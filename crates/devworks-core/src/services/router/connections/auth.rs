@@ -1,15 +1,12 @@
-//! The subscription OAuth protocols, ported from the simple-router reference without a Codex or
-//! Claude CLI: the Codex device-code flow (`Codex/CodexOAuthClient.cs`) and the Claude PKCE
-//! authorization-code flow (`Claude/ClaudeOAuthClient.cs`), each with code exchange and token
-//! refresh. Every request goes through [`HttpTransport`]; a response body is never kept in an
-//! error because it may hold credentials.
+//! Codex device-code sign-in and refresh. The credential codec also reads historical
+//! subscription records. Every request goes through [`HttpTransport`], and errors omit the
+//! response body, which may hold credentials.
 use super::profiles::{AUTH_USER_AGENT, AuthEndpoints};
 use crate::ports::http::{
-    HttpError, HttpRequest, HttpResponse, HttpTransport, base64url, base64url_decode, form, percent,
+    HttpError, HttpRequest, HttpResponse, HttpTransport, base64url_decode, form,
 };
 use crate::ports::secrets::Secret;
 use serde_json::{Value, json};
-use sha2::Digest;
 
 /// Access tokens without a reported lifetime are assumed to last an hour (reference
 /// `DefaultLifetime`).
@@ -21,8 +18,6 @@ const DEFAULT_INTERVAL_MS: i64 = 5_000;
 const MAX_INTERVAL_MS: i64 = 30_000;
 /// How long a device code may wait to be entered (reference `DeviceCodeTimeout`).
 pub const DEVICE_LIFETIME_MS: i64 = 15 * 60 * 1000;
-/// How long a browser sign-in waits for its pasted code (a bound of the in-memory verifier).
-pub const BROWSER_LIFETIME_MS: i64 = 15 * 60 * 1000;
 
 /// OAuth tokens of one subscription account. Plaintext only in memory and the secret store.
 #[derive(Clone, PartialEq, Eq)]
@@ -345,131 +340,10 @@ pub fn codex_refresh(
     )
 }
 
-// ---------------------------------------------------------------------------------------------
-// Claude PKCE
-
-/// The PKCE S256 challenge of `verifier`.
-pub fn challenge(verifier: &str) -> String {
-    base64url(sha2::Sha256::digest(verifier.as_bytes()).as_slice())
-}
-
-/// The browser authorization URL (reference `StartLogin`).
-pub fn claude_authorize_url(ep: &AuthEndpoints, verifier: &Secret, state: &Secret) -> String {
-    let query = [
-        ("code", "true"),
-        ("client_id", ep.claude_client_id.as_str()),
-        ("response_type", "code"),
-        ("redirect_uri", ep.claude_redirect_uri.as_str()),
-        ("scope", ep.claude_scope.as_str()),
-        ("code_challenge", &challenge(verifier.expose())),
-        ("code_challenge_method", "S256"),
-        ("state", state.expose()),
-    ]
-    .iter()
-    .map(|(k, v)| format!("{k}={}", percent(v)))
-    .collect::<Vec<_>>()
-    .join("&");
-    format!("{}?{query}", ep.claude_authorize_url)
-}
-
-/// Splits the pasted `code#state` value and checks the state is this sign-in's (reference
-/// `ClaudeLoginCommand.CompleteAsync`). A model-generated or foreign value cannot pass.
-pub fn claude_pasted_code(pasted: &Secret, state: &Secret) -> Result<Secret, &'static str> {
-    let trimmed = pasted.expose().trim();
-    let Some((code, got)) = trimmed.split_once('#') else {
-        return Err("expected the code#state value Claude shows");
-    };
-    if code.is_empty() || got.is_empty() {
-        return Err("expected the code#state value Claude shows");
-    }
-    // Constant-time comparison of the state.
-    let (a, b) = (got.as_bytes(), state.expose().as_bytes());
-    let mut diff = a.len() ^ b.len();
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= usize::from(x ^ y);
-    }
-    if diff != 0 {
-        return Err("the authorization state did not match this sign-in");
-    }
-    Ok(Secret::new(code))
-}
-
-fn claude_token(
-    http: &dyn HttpTransport,
-    ep: &AuthEndpoints,
-    body: Value,
-    previous: Option<&Tokens>,
-    now_ms: i64,
-) -> Result<Tokens, AuthFailure> {
-    let r = send(
-        http,
-        HttpRequest::post(
-            ep.claude_token_url.clone(),
-            "application/json",
-            body.to_string().into_bytes(),
-        ),
-    )?;
-    let t = tokens(&r, previous.map(|p| &p.refresh), now_ms, |body| {
-        body["account"]["uuid"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    })?;
-    Ok(Tokens {
-        account: t
-            .account
-            .clone()
-            .or_else(|| previous.and_then(|p| p.account.clone())),
-        ..t
-    })
-}
-
-pub fn claude_exchange(
-    http: &dyn HttpTransport,
-    ep: &AuthEndpoints,
-    code: &Secret,
-    state: &Secret,
-    verifier: &Secret,
-    now_ms: i64,
-) -> Result<Tokens, AuthFailure> {
-    claude_token(
-        http,
-        ep,
-        json!({
-            "grant_type": "authorization_code",
-            "code": code.expose(),
-            "state": state.expose(),
-            "client_id": ep.claude_client_id,
-            "redirect_uri": ep.claude_redirect_uri,
-            "code_verifier": verifier.expose(),
-        }),
-        None,
-        now_ms,
-    )
-}
-
-pub fn claude_refresh(
-    http: &dyn HttpTransport,
-    ep: &AuthEndpoints,
-    previous: &Tokens,
-    now_ms: i64,
-) -> Result<Tokens, AuthFailure> {
-    claude_token(
-        http,
-        ep,
-        json!({
-            "grant_type": "refresh_token",
-            "refresh_token": previous.refresh.expose(),
-            "client_id": ep.claude_client_id,
-        }),
-        Some(previous),
-        now_ms,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ports::http::base64url;
 
     fn jwt(claims: Value) -> String {
         format!("e30.{}.sig", base64url(claims.to_string().as_bytes()))
@@ -482,18 +356,6 @@ mod tests {
         let b = jwt(json!({"organizations": [{"id": "org-2"}]}));
         assert_eq!(codex_account(Some(&b)).as_deref(), Some("org-2"));
         assert_eq!(codex_account(Some("not-a-jwt")), None);
-    }
-
-    #[test]
-    fn the_pasted_code_must_carry_this_sign_ins_state() {
-        let state = Secret::new("s-123");
-        assert_eq!(
-            claude_pasted_code(&Secret::new(" abc#s-123 \n"), &state).unwrap(),
-            Secret::new("abc")
-        );
-        assert!(claude_pasted_code(&Secret::new("abc#s-999"), &state).is_err());
-        assert!(claude_pasted_code(&Secret::new("abc"), &state).is_err());
-        assert!(claude_pasted_code(&Secret::new("#s-123"), &state).is_err());
     }
 
     #[test]

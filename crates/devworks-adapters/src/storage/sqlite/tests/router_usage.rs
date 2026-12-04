@@ -1229,138 +1229,218 @@ fn ttl_unrestricted_legacy_price_survives_actual_quote_settlement_and_gateway_re
 }
 
 #[test]
+fn a_recorded_subscription_request_cannot_retry_with_a_paid_api_key() {
+    let f = NativeFx::profile("AnthropicMessages");
+    f.fx.add_model(versioned(
+        "legacy-opus",
+        "claude-opus-6-1",
+        RETIRED_CLAUDE,
+        "legacy-claude",
+    ));
+    f.fx.store
+        .with_writer_connection(|conn| {
+            super::super::super::conn::db(conn.execute(
+            "UPDATE router_requests SET model_id = 'legacy-opus', connection_id = 'legacy-claude'
+             WHERE request_id = 'logical'",
+            [],
+        ))?;
+            Ok(())
+        })
+        .unwrap();
+
+    assert!(matches!(
+        f.admit(), Admission::SourceChanged(reason)
+            if reason == "claude_subscription_retired"
+    ));
+}
+
+#[test]
+fn an_immutable_subscription_attempt_blocks_paid_retry_after_catalog_removal() {
+    let mut f = NativeFx::profile("AnthropicMessages");
+    let first = f.admitted();
+    // Import the historical billing identity into a disposable fixture. The current
+    // router forbids creating a direct Claude attempt through its admission API.
+    let attempt = first.attempt_id.clone();
+    let operation = first.operation_id.clone();
+    f.fx.store.with_writer_connection(move |conn| {
+        use super::super::super::conn::db;
+        let guard: String = db(conn.query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='usage_attempts_immutable_binding'",
+            [], |row| row.get(0),
+        ))?;
+        db(conn.execute_batch("BEGIN IMMEDIATE; DROP TRIGGER usage_attempts_immutable_binding;"))?;
+        db(conn.execute(
+            "UPDATE usage_attempts SET endpoint_profile='ClaudeSubscriptionMessages',
+             access_mode='Subscription', catalog_model_id='removed-opus', connection_id='removed-claude'
+             WHERE attempt_id=?1", [attempt.as_str()],
+        ))?;
+        db(conn.execute(
+            "UPDATE router_requests SET model_id='removed-opus', connection_id='removed-claude'
+             WHERE request_id='logical'", [],
+        ))?;
+        db(conn.execute_batch(&guard))?;
+        db(conn.execute_batch("COMMIT;"))
+    }).unwrap();
+
+    f.request.admission_key = id("no-paid-retry");
+    assert!(matches!(f.admit(), Admission::SourceChanged(reason)
+        if reason == "claude_subscription_retired"));
+    let recorded =
+        f.fx.read(|read| read.operations().operation(&operation))
+            .unwrap();
+    assert_eq!(recorded.attempts.len(), 1);
+}
+
+#[test]
+fn an_old_request_without_immutable_billing_evidence_refuses_a_new_attempt() {
+    let f = NativeFx::profile("AnthropicMessages");
+    f.fx.store
+        .with_writer_connection(|conn| {
+            use super::super::super::conn::db;
+            db(conn.execute(
+            "UPDATE operations SET payload_json = json_remove(payload_json, '$.endpointProfile')
+             WHERE id = (SELECT operation_id FROM router_requests WHERE request_id='logical')",
+            [],
+        ))?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(f.admit(), Admission::SourceChanged(reason)
+        if reason == "historical_route_unverified"));
+}
+
+#[test]
 fn subscription_reported_usd_never_becomes_api_charge_without_a_matching_tariff() {
     use devworks_core::ports::usage::{PriceResolver, PublishedTariff};
-    for profile in ["CodexSubscriptionResponses", "ClaudeSubscriptionMessages"] {
-        for priced in [false, true] {
-            let mut f = NativeFx::profile(profile);
-            if priced {
-                let profile = profile.to_owned();
-                f.fx.write(move |tx| {
-                    tx.usage().put_price_override(
-                        &StoredPriceOverride {
-                            model_id: id("accounted"),
-                            revision: 2,
-                            mode: "Set".into(),
-                            tariffs: ["Input", "Output"]
-                                .map(|kind| PublishedTariff {
-                                    upstream_model_id: "upstream/accounted".into(),
-                                    service_tier: "Standard".into(),
-                                    context_lower_exclusive: None,
-                                    context_upper_inclusive: None,
-                                    modality: "Text".into(),
-                                    charge_kind: kind.into(),
-                                    cache_ttl_seconds: None,
-                                    unit: "Token".into(),
-                                    units: 1_000_000,
-                                    amount_usd: "1".into(),
-                                    region: None,
-                                    endpoint_profile: Some(profile.clone()),
-                                })
-                                .to_vec(),
-                            updated_by: actor("user-a"),
-                            updated_at_ms: T0,
-                        },
-                        1,
-                    )
-                });
-                f.request.override_revision = 2;
-            }
-            f.request.quote = f.fx.read(|r| {
-                devworks_core::services::prices::CatalogPriceResolver.quote(r, &f.request.query)
+    let profile = "CodexSubscriptionResponses";
+    for priced in [false, true] {
+        let mut f = NativeFx::profile(profile);
+        if priced {
+            let profile = profile.to_owned();
+            f.fx.write(move |tx| {
+                tx.usage().put_price_override(
+                    &StoredPriceOverride {
+                        model_id: id("accounted"),
+                        revision: 2,
+                        mode: "Set".into(),
+                        tariffs: ["Input", "Output"]
+                            .map(|kind| PublishedTariff {
+                                upstream_model_id: "upstream/accounted".into(),
+                                service_tier: "Standard".into(),
+                                context_lower_exclusive: None,
+                                context_upper_inclusive: None,
+                                modality: "Text".into(),
+                                charge_kind: kind.into(),
+                                cache_ttl_seconds: None,
+                                unit: "Token".into(),
+                                units: 1_000_000,
+                                amount_usd: "1".into(),
+                                region: None,
+                                endpoint_profile: Some(profile.clone()),
+                            })
+                            .to_vec(),
+                        updated_by: actor("user-a"),
+                        updated_at_ms: T0,
+                    },
+                    1,
+                )
             });
-            assert_eq!(
-                f.request.quote.classification,
-                if priced {
-                    CostClassification::SubscriptionApiEquivalent
-                } else {
-                    CostClassification::Untracked
-                }
-            );
-            let attempt = f.admitted();
-            assert_eq!(attempt.access_mode, "Subscription");
-            let (src, _) = source(
-                vec![
-                    InferenceFrame::Usage(observation(
-                        "reported-subscription",
-                        1,
-                        Some(100),
-                        Some("0.012345"),
-                    )),
-                    InferenceFrame::Terminal(AttemptEnd::Completed),
-                ],
-                false,
-            );
-            let DriveOutcome::Settled(balance) = f
-                .host()
-                .drive(attempt.attempt_id.clone(), src, Cancellation::new())
-                .unwrap()
-            else {
-                panic!("unsettled")
-            };
-            assert_eq!(
-                balance.priced_micro_usd,
-                priced.then_some(100),
-                "{profile},priced={priced}"
-            );
-            assert_ne!(
-                balance.classification,
-                devworks_core::ports::usage::CostClassification::ReportedCharge
-            );
-            assert_eq!(
-                accounting::summary(&balance)
-                    .unwrap()
-                    .reported_cost
-                    .unwrap()
-                    .amount,
-                "0.012345"
-            );
-            let persisted =
-                f.fx.read(|r| {
-                    r.usage()
-                        .usage_observation(&attempt.attempt_id, "reported-subscription")
-                })
-                .unwrap();
-            assert_eq!(persisted.payload["reported_cost"]["amount"], "0.012345");
-            f.fx.cases = std::mem::take(&mut f.fx.cases).with_usage(Arc::new(
-                devworks_core::services::usage::UsageService::new(
-                    f.fx.h.ids.clone(),
-                    f.fx.h.clock.clone(),
-                ),
-            ));
-            let report = result(f.fx.query_at(
-                &f.fx.user(),
-                "router.usage",
-                json!({"sessionId":"s1","page":{"limit":10},"endMs":(T0+1).to_string()}),
-                Some(3),
-            ));
-            let OperationResult::RouterUsage {
-                value:
-                    devworks_core::protocol::records::RouterUsageResult::Current(
-                        devworks_core::protocol::records::UsageQueryResult::Attempts { page },
-                    ),
-            } = report
-            else {
-                panic!("{report:?}")
-            };
-            assert_eq!(page.totals.reported_micro_usd.get(), 0);
-            assert_eq!(
-                page.totals.tracked_micro_usd.get(),
-                if priced { 100 } else { 0 }
-            );
-            assert_eq!(
-                page.items.0[0]
-                    .cost
-                    .amount_micro_usd
-                    .as_ref()
-                    .map(|v| v.get()),
-                priced.then_some(100)
-            );
-            assert_eq!(
-                page.items.0[0].cost.original_amount.as_ref().unwrap().0,
-                "0.012345"
-            );
+            f.request.override_revision = 2;
         }
+        f.request.quote = f.fx.read(|r| {
+            devworks_core::services::prices::CatalogPriceResolver.quote(r, &f.request.query)
+        });
+        assert_eq!(
+            f.request.quote.classification,
+            if priced {
+                CostClassification::SubscriptionApiEquivalent
+            } else {
+                CostClassification::Untracked
+            }
+        );
+        let attempt = f.admitted();
+        assert_eq!(attempt.access_mode, "Subscription");
+        let (src, _) = source(
+            vec![
+                InferenceFrame::Usage(observation(
+                    "reported-subscription",
+                    1,
+                    Some(100),
+                    Some("0.012345"),
+                )),
+                InferenceFrame::Terminal(AttemptEnd::Completed),
+            ],
+            false,
+        );
+        let DriveOutcome::Settled(balance) = f
+            .host()
+            .drive(attempt.attempt_id.clone(), src, Cancellation::new())
+            .unwrap()
+        else {
+            panic!("unsettled")
+        };
+        assert_eq!(
+            balance.priced_micro_usd,
+            priced.then_some(100),
+            "{profile},priced={priced}"
+        );
+        assert_ne!(
+            balance.classification,
+            devworks_core::ports::usage::CostClassification::ReportedCharge
+        );
+        assert_eq!(
+            accounting::summary(&balance)
+                .unwrap()
+                .reported_cost
+                .unwrap()
+                .amount,
+            "0.012345"
+        );
+        let persisted =
+            f.fx.read(|r| {
+                r.usage()
+                    .usage_observation(&attempt.attempt_id, "reported-subscription")
+            })
+            .unwrap();
+        assert_eq!(persisted.payload["reported_cost"]["amount"], "0.012345");
+        f.fx.cases = std::mem::take(&mut f.fx.cases).with_usage(Arc::new(
+            devworks_core::services::usage::UsageService::new(
+                f.fx.h.ids.clone(),
+                f.fx.h.clock.clone(),
+            ),
+        ));
+        let report = result(f.fx.query_at(
+            &f.fx.user(),
+            "router.usage",
+            json!({"sessionId":"s1","page":{"limit":10},"endMs":(T0+1).to_string()}),
+            Some(3),
+        ));
+        let OperationResult::RouterUsage {
+            value:
+                devworks_core::protocol::records::RouterUsageResult::Current(
+                    devworks_core::protocol::records::UsageQueryResult::Attempts { page },
+                ),
+        } = report
+        else {
+            panic!("{report:?}")
+        };
+        assert_eq!(page.totals.reported_micro_usd.get(), 0);
+        assert_eq!(
+            page.totals.tracked_micro_usd.get(),
+            if priced { 100 } else { 0 }
+        );
+        assert_eq!(
+            page.items.0[0]
+                .cost
+                .amount_micro_usd
+                .as_ref()
+                .map(|v| v.get()),
+            priced.then_some(100)
+        );
+        assert_eq!(
+            page.items.0[0].cost.original_amount.as_ref().unwrap().0,
+            "0.012345"
+        );
     }
 }
 

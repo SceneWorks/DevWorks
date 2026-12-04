@@ -2130,7 +2130,16 @@ pub(crate) fn route_session_head(
                         && binding.kind == PrincipalKind::Agent
                         && binding.role.is_some_and(AgentRole::read_only)
                 });
-            match read.router().session_pin(session_id)? {
+            use devworks_core::services::router::historical_pin_block;
+            let pin = read.router().session_pin(session_id)?;
+            // A pre-cutover receipt may still replay its historical choice. Fence it before a
+            // managed turn can consume that choice or replace its unverified billing lane.
+            if let Some(pin) = &pin
+                && let Some(block) = historical_pin_block(read.router(), pin)?
+            {
+                return Err(StorageError::InvalidRecord(block.target().into()));
+            }
+            match pin {
                 Some(pin) => Ok((
                     serde_json::from_str::<RouteIntent>(&pin.intent)
                         .map_err(|_| StorageError::InvalidRecord("stored route intent".into()))?,

@@ -1,23 +1,22 @@
 //! Settings → Provider connections, Models, and Embeddings & decisions (ROUTE-09, ROUTE-10,
-//! ROUTE-18, SEC-01; DW-18): the native controls for Codex and Claude subscriptions, Anthropic/OpenRouter/OpenAI API keys, OpenAI-
+//! ROUTE-18, SEC-01; DW-18): the native controls for Codex subscriptions, Anthropic/OpenRouter/OpenAI API keys, OpenAI-
 //! compatible endpoints (Ollama, LM Studio), embedding and SystemOne endpoints, plus the
 //! conversational catalog's context windows and connection bindings.
 //!
 //! Everything shown comes from `router.connections` and `router.catalog` and
 //! every change is a `router.configure` command: the panel decides nothing. Secrets never sit in
-//! this state longer than one submission: an API key or pasted sign-in code is handed to the host
-//! intake (the OS secret store, or memory for a pasted code) by the request that publishes it, and
-//! the field is cleared at once. The Claude subscription shows the exact risk notice and can only
-//! be enabled by accepting it.
+//! this state longer than one submission. An API key is handed to the host intake by the request
+//! that publishes its handle, and the field is cleared at once. Retired Claude subscription
+//! connections remain visible as history.
 use crate::backend::SecretStoreStatus;
 use crate::edit::{self, Fields, pick};
 use crate::frame;
 use crate::paged::Paged;
 use crate::widgets::{self, Tone, chip};
 use devworks_core::ports::secrets::Secret;
-use devworks_core::protocol::helpers::profiles::{
-    Auth, PROFILES, Profile, RISK_NOTICE, profile, risk_notice_sha256,
-};
+#[cfg(test)]
+use devworks_core::protocol::helpers::profiles::risk_notice_sha256;
+use devworks_core::protocol::helpers::profiles::{Auth, PROFILES, Profile, profile};
 use devworks_core::protocol::provider::Digest;
 use devworks_core::protocol::records::{
     AccountAction, ConnectionLifecycle, ConnectionRecord, DecisionCatalogModel, DecisionModel,
@@ -27,6 +26,9 @@ use devworks_core::protocol::records::{
 use devworks_core::protocol::support::BoundedList;
 use devworks_core::protocol::wire_name;
 use devworks_core::protocol::{Id, Revision};
+use devworks_core::services::router::{
+    CLAUDE_SUBSCRIPTION_RETIRED, is_retired_claude_subscription,
+};
 use eframe::egui::{self, RichText, Ui};
 use std::collections::BTreeMap;
 
@@ -38,6 +40,7 @@ pub const EFFORTS: [&str; 6] = ["Minimal", "Low", "Medium", "High", "XHigh", "Ma
 pub const COST_TIERS: [&str; 6] = ["", "low", "medium", "high", "xhigh", "max"];
 /// The accessible label of the session-only fallback button.
 pub const SESSION_ONLY_LABEL: &str = "Keep credentials for this session only";
+const CLAUDE_CHAT_RECOVERY: &str = "For Claude subscription access, open Project Chat, choose Prepare project worktree, and follow Claude Code's sign-in instructions.";
 
 /// The part of the panel a Settings page shows. All parts share one set of records and drafts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,20 +68,17 @@ pub enum ConnectionAction {
     Decide(Box<devworks_core::operations::router::DecideInput>),
     DecisionCompletion(devworks_core::protocol::OperationId),
     /// A `router.configure` action; `key` (an API key the user typed) is staged in the OS secret
-    /// store first and its handle set as the action's `credentialRef`; `code` (a pasted
-    /// `code#state`) is attached to the open sign-in `flow` first.
+    /// store first and its handle set as the action's `credentialRef`.
     Configure {
         label: String,
         action: RouterConfigAction,
         key: Option<Secret>,
-        code: Option<(Id, Secret)>,
     },
     /// A save from the open editor. Its captured draft is settled only by this command.
     ConfigureEdit {
         label: String,
         action: RouterConfigAction,
         key: Option<Secret>,
-        code: Option<(Id, Secret)>,
     },
     /// The user's explicit choice to keep credentials for this session only.
     UseSessionOnly,
@@ -92,9 +92,6 @@ struct Edit {
     endpoint: String,
     /// A replacement key being typed (cleared when submitted).
     key: String,
-    /// A pasted `code#state` (cleared when submitted).
-    code: String,
-    notice_read: bool,
     local_free: bool,
     local_free_changed: bool,
     open: bool,
@@ -473,6 +470,9 @@ fn serving(servers: &[Server], m: &RouteCatalogModel, profile: &str) -> Result<S
 
 /// The one state a connection's row shows, the most pressing first.
 fn connection_status(r: &ConnectionRecord) -> (&'static str, Tone) {
+    if is_retired_claude_subscription(&wire_name(&r.profile)) {
+        return ("Retired", Tone::Neutral);
+    }
     let lifecycle = r.lifecycle.as_ref().map(wire_name).unwrap_or_default();
     if r.enabled == Some(false) {
         ("Turned off", Tone::Neutral)
@@ -494,10 +494,7 @@ fn about(ms: i64) -> String {
 }
 /// The kinds of connection, in the order and groups they are offered.
 const KINDS: [(&str, &[&str]); 3] = [
-    (
-        "Add a subscription",
-        &["CodexSubscriptionResponses", "ClaudeSubscriptionMessages"],
-    ),
+    ("Add a subscription", &["CodexSubscriptionResponses"]),
     (
         "Add an API key",
         &["AnthropicMessages", "OpenAiResponses", "OpenRouterChat"],
@@ -510,9 +507,6 @@ const KINDS: [(&str, &[&str]); 3] = [
 fn kind_caption(profile: &str) -> &'static str {
     match profile {
         "CodexSubscriptionResponses" => "Your ChatGPT plan. You sign in with a device code.",
-        "ClaudeSubscriptionMessages" => {
-            "Your Claude plan. Anthropic does not support this for other apps."
-        }
         "AnthropicMessages" => "Billed separately from a Claude plan.",
         "OpenAiResponses" => "Billed separately from a ChatGPT plan.",
         "OpenRouterChat" => "Many providers through one key.",
@@ -739,6 +733,11 @@ impl ConnectionsPanel {
                 continue;
             };
             let name = m.display_name.0.clone();
+            if is_retired_claude_subscription(&wire_name(&m.endpoint_profile)) {
+                edit.invalid(crate::routing::reason(CLAUDE_SUBSCRIPTION_RETIRED).into());
+                held.push(name);
+                continue;
+            }
             match model_action(m, &edit.draft) {
                 Ok(action) if edit.submit().is_some() => out.push((id.clone(), name, action)),
                 Ok(_) => held.push(name),
@@ -959,7 +958,6 @@ impl ConnectionsPanel {
                         binding_digest: removal.binding_digest,
                     },
                     key: None,
-                    code: None,
                 }),
                 None if !modal.should_close() => self.pending_removal = Some(removal),
                 _ => {}
@@ -978,15 +976,17 @@ impl ConnectionsPanel {
         let id = r.id.as_str().to_owned();
         let wire_profile = wire_name(&r.profile);
         let p = profile(&wire_profile);
-        let gated = p.is_some_and(|p| p.risk_gated) && !r.subscription_risk_accepted;
-        let sign_in_needed = p.is_some_and(|p| p.oauth())
+        let retired = is_retired_claude_subscription(&wire_profile);
+        let sign_in_needed = !retired
+            && p.is_some_and(|p| p.oauth())
             && matches!(
                 r.lifecycle.as_ref().map(wire_name).as_deref(),
                 Some("Disconnected" | "ReauthenticationRequired")
             );
         // What needs the user is shown without asking; an open editor or sign-in stays visible.
-        let pinned = r.sign_in.is_some() || self.edits.get(&id).is_some_and(|e| e.open);
-        let needs_user = gated || sign_in_needed || r.healthy == Some(false);
+        let pinned =
+            !retired && (r.sign_in.is_some() || self.edits.get(&id).is_some_and(|e| e.open));
+        let needs_user = sign_in_needed || (!retired && r.healthy == Some(false));
         let before = match self.rows.get(&id) {
             Some((open, needed)) if *needed || !needs_user => *open,
             _ => needs_user,
@@ -1044,6 +1044,14 @@ impl ConnectionsPanel {
     ) {
         let id = r.id.as_str().to_owned();
         let revision = r.revision.get().to_string();
+        if is_retired_claude_subscription(&wire_name(&r.profile)) {
+            widgets::caption(
+                ui,
+                "This connection and its model records are kept for history.",
+            );
+            widgets::caption(ui, CLAUDE_CHAT_RECOVERY);
+            return;
+        }
         let p = profile(&wire_name(&r.profile));
         let mut facts: Vec<(&str, String)> = Vec::new();
         let mut test = match r.healthy {
@@ -1111,19 +1119,12 @@ impl ConnectionsPanel {
         let Some(p) = p else {
             return;
         };
-        // The Claude subscription: the exact notice. Until it is accepted nothing reaches
-        // the provider (sign-in, test, refresh); local edits, turning the connection off,
-        // removing it and deleting its credential stay available.
-        let gated = p.risk_gated && !r.subscription_risk_accepted;
-        if p.risk_gated {
-            self.risk_ui(ui, r, &id, actions);
-        }
-        if !gated && let Some(ch) = &r.sign_in {
-            self.challenge_ui(ui, r, &id, ch, actions);
+        if let Some(ch) = &r.sign_in {
+            Self::challenge_ui(ui, ch);
         }
         ui.horizontal_wrapped(|ui| {
             match p.auth {
-                Auth::DeviceCode | Auth::AuthorizationCode if !gated && r.sign_in.is_none() => {
+                Auth::DeviceCode if r.sign_in.is_none() => {
                     let label = if r.credential_ref.is_some() {
                         "Sign in again"
                     } else {
@@ -1140,7 +1141,7 @@ impl ConnectionsPanel {
                 }
                 _ => {}
             }
-            if !gated && (r.credential_ref.is_some() || !p.needs_credential()) {
+            if r.credential_ref.is_some() || !p.needs_credential() {
                 if ui.button("Test connection").clicked() {
                     actions.push(sign_in(
                         &r.id,
@@ -1203,7 +1204,6 @@ impl ConnectionsPanel {
                     },
                     action,
                     key: None,
-                    code: None,
                 });
             }
             if ui.button("Remove connection").clicked() {
@@ -1227,7 +1227,6 @@ impl ConnectionsPanel {
                             expected_revision: r.revision.clone(),
                         },
                         key: None,
-                        code: None,
                     }),
                 }
             }
@@ -1427,7 +1426,6 @@ impl ConnectionsPanel {
                 label: "Saving decision model".into(),
                 action,
                 key: None,
-                code: None,
             });
             close = true;
         }
@@ -1502,57 +1500,7 @@ impl ConnectionsPanel {
         self.decision_request_open = open;
     }
 
-    fn risk_ui(
-        &mut self,
-        ui: &mut Ui,
-        r: &ConnectionRecord,
-        id: &str,
-        actions: &mut Vec<ConnectionAction>,
-    ) {
-        let e = self.edits.entry(id.to_owned()).or_default();
-        if r.subscription_risk_accepted {
-            ui.horizontal(|ui| {
-                chip(ui, "Risk notice accepted", Tone::Attention);
-                if ui.button("Withdraw acceptance").clicked() {
-                    actions.push(ConnectionAction::Configure {
-                        label: "Withdrawing the risk acceptance".into(),
-                        action: risk_action(&r.id, &r.revision, false),
-                        key: None,
-                        code: None,
-                    });
-                }
-            });
-            return;
-        }
-        ui.label(RichText::new("Risk notice").strong());
-        ui.label(RISK_NOTICE);
-        ui.checkbox(
-            &mut e.notice_read,
-            "I have read this notice and accept the risk",
-        );
-        if ui
-            .add_enabled(e.notice_read, egui::Button::new("Accept and enable"))
-            .clicked()
-        {
-            e.notice_read = false;
-            actions.push(ConnectionAction::Configure {
-                label: "Accepting the risk notice".into(),
-                action: risk_action(&r.id, &r.revision, true),
-                key: None,
-                code: None,
-            });
-        }
-    }
-
-    fn challenge_ui(
-        &mut self,
-        ui: &mut Ui,
-        r: &ConnectionRecord,
-        id: &str,
-        ch: &devworks_core::protocol::records::SignInChallenge,
-        actions: &mut Vec<ConnectionAction>,
-    ) {
-        let _ = r;
+    fn challenge_ui(ui: &mut Ui, ch: &devworks_core::protocol::records::SignInChallenge) {
         if let Some(code) = &ch.user_code {
             let url = ch
                 .verification_url
@@ -1568,40 +1516,6 @@ impl ConnectionsPanel {
                 ui,
                 "DevWorks finishes the sign-in as soon as the code is approved.",
             );
-        }
-        if let Some(url) = &ch.authorize_url {
-            ui.label("Open the Claude sign-in page, approve access and paste the code it shows:");
-            ui.hyperlink_to("Open the Claude sign-in page", url.0.clone());
-            let e = self.edits.entry(id.to_owned()).or_default();
-            ui.horizontal(|ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut e.code)
-                        .password(true)
-                        .hint_text("code#state"),
-                );
-                field.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Authorization code")
-                });
-                if ui
-                    .add_enabled(
-                        !e.code.trim().is_empty(),
-                        egui::Button::new("Finish sign-in"),
-                    )
-                    .clicked()
-                {
-                    let pasted = Secret::new(std::mem::take(&mut e.code));
-                    actions.push(ConnectionAction::Configure {
-                        label: "Finishing sign-in".into(),
-                        action: RouterConfigAction::SignIn {
-                            connection_id: r.id.clone(),
-                            action: AccountAction::CompleteSignIn,
-                            flow_id: Some(ch.flow_id.clone()),
-                        },
-                        key: None,
-                        code: Some((ch.flow_id.clone(), pasted)),
-                    });
-                }
-            });
         }
     }
 
@@ -1807,7 +1721,6 @@ impl ConnectionsPanel {
                 label: "Saving the connection".into(),
                 action,
                 key,
-                code: None,
             });
         }
     }
@@ -1826,6 +1739,9 @@ impl ConnectionsPanel {
         for (title, kinds) in KINDS {
             ui.add_space(16.0);
             widgets::section_title(ui, title, "");
+            if kinds.contains(&"CodexSubscriptionResponses") {
+                widgets::caption(ui, CLAUDE_CHAT_RECOVERY);
+            }
             widgets::row_group(ui, |ui| {
                 for (row, name) in kinds.iter().enumerate() {
                     let index = PROFILES.iter().position(|p| p.name == *name);
@@ -1879,6 +1795,9 @@ impl ConnectionsPanel {
 
     fn add_form_ui(&mut self, ui: &mut Ui, actions: &mut Vec<ConnectionAction>) {
         let p = PROFILES[self.add_profile.min(PROFILES.len() - 1)];
+        if is_retired_claude_subscription(p.name) {
+            return;
+        }
         if self.add_endpoint.is_empty() {
             self.add_endpoint = p.default_endpoint.to_owned();
         }
@@ -1903,12 +1822,7 @@ impl ConnectionsPanel {
                 ui,
                 "Sign in with a device code after adding it (your ChatGPT subscription).",
             ),
-            Auth::AuthorizationCode => widgets::caption(
-                ui,
-                "Not supported by Anthropic for third-party apps: you will be asked to accept \
-                 the risk notice before you can sign in. Billed to your Claude subscription, \
-                 never to API credits.",
-            ),
+            Auth::AuthorizationCode => return,
         }
         ui.checkbox(&mut self.add_local_free, "Local or free to use")
             .on_hover_text("Its requests are recorded without a price.");
@@ -1933,7 +1847,6 @@ impl ConnectionsPanel {
                         label: "Adding the connection".into(),
                         action,
                         key,
-                        code: None,
                     });
                     self.adding = None;
                 }
@@ -1953,7 +1866,8 @@ impl ConnectionsPanel {
                 profile: wire_name(&c.profile),
                 // The router sends nothing to a connection in one of these states. The others
                 // pass by themselves.
-                usable: c.enabled != Some(false)
+                usable: !is_retired_claude_subscription(&wire_name(&c.profile))
+                    && c.enabled != Some(false)
                     && !matches!(
                         c.lifecycle,
                         Some(
@@ -2004,7 +1918,9 @@ impl ConnectionsPanel {
                 Some(why) => crate::routing::reason(&why.0).to_owned(),
                 None => "not confirmed by the provider yet".to_owned(),
             };
-            let place = if alias {
+            let place = if is_retired_claude_subscription(&profile) {
+                Err(crate::routing::reason(CLAUDE_SUBSCRIPTION_RETIRED).to_owned())
+            } else if alias {
                 Err(format!("no current version · {lacks}"))
             } else if !self.connections.loaded {
                 // Nothing is known about the connections: their models are not called unavailable.
@@ -2143,7 +2059,7 @@ impl ConnectionsPanel {
         }
         caption.extend(row.reason.clone());
         let caption = caption.join(" · ");
-        if row.alias {
+        if row.alias || is_retired_claude_subscription(&row.profile) {
             widgets::Row {
                 id: &key,
                 title: &name,
@@ -2247,7 +2163,11 @@ impl ConnectionsPanel {
         );
         let chat: Vec<&Profile> = PROFILES
             .iter()
-            .filter(|p| p.name != "SystemOne" && p.name != "Embedding")
+            .filter(|p| {
+                p.name != "SystemOne"
+                    && p.name != "Embedding"
+                    && !is_retired_claude_subscription(p.name)
+            })
             .collect();
         let current = chat[n.profile.min(chat.len() - 1)];
         field(
@@ -2307,7 +2227,6 @@ impl ConnectionsPanel {
                     label: "Adding the model".into(),
                     action,
                     key: None,
-                    code: None,
                 }),
                 Err(why) => {
                     self.message = Some((Tone::Bad, why));
@@ -2421,6 +2340,7 @@ pub(crate) fn connection_action(
 }
 
 /// The `SubscriptionRisk` action accepting or withdrawing the risk notice.
+#[cfg(test)]
 pub(crate) fn risk_action(
     connection_id: &Id,
     expected_revision: &Revision,
@@ -2449,7 +2369,6 @@ pub(crate) fn sign_in(
             flow_id: flow.cloned(),
         },
         key: None,
-        code: None,
     }
 }
 

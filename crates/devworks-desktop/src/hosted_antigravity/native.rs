@@ -288,7 +288,7 @@ fn same_checkout(first: &StoredGitWorktree, second: &StoredGitWorktree) -> bool 
         && first.ownership_revision == second.ownership_revision
 }
 
-fn scope_tree(
+pub(crate) fn scope_tree(
     read: &dyn ReadSnapshot,
     project: &ProjectId,
     worktree: &Id,

@@ -85,6 +85,7 @@ pub enum Block {
     /// The pool names a model the catalog does not have.
     NotInCatalog,
     Disabled,
+    ClaudeSubscriptionRetired,
     EffortUnsupported,
     VisionUnsupported,
     ToolsUnsupported,
@@ -111,6 +112,7 @@ impl Block {
         match self {
             Self::NotInCatalog => "NotInCatalog",
             Self::Disabled => "Disabled",
+            Self::ClaudeSubscriptionRetired => super::CLAUDE_SUBSCRIPTION_RETIRED,
             Self::EffortUnsupported => "EffortUnsupported",
             Self::VisionUnsupported => "VisionUnsupported",
             Self::ToolsUnsupported => "ToolsUnsupported",
@@ -131,6 +133,7 @@ impl Block {
             self,
             Self::NotInCatalog
                 | Self::Disabled
+                | Self::ClaudeSubscriptionRetired
                 | Self::EffortUnsupported
                 | Self::VisionUnsupported
                 | Self::ToolsUnsupported
@@ -228,6 +231,12 @@ pub struct Inventory {
 }
 
 pub fn inventory(model: &StoredRouteModel, connections: &[ConnectionStatus]) -> Inventory {
+    if super::is_retired_claude_subscription(&model.endpoint_profile) {
+        return Inventory {
+            available: Some(false),
+            reason: Some(super::CLAUDE_SUBSCRIPTION_RETIRED),
+        };
+    }
     let serving: Vec<_> = connections
         .iter()
         .filter(|c| c.profile == model.endpoint_profile)
@@ -369,6 +378,14 @@ pub fn assess(
             blocks: vec![Block::NotInCatalog],
         };
     };
+    if super::is_retired_claude_subscription(&model.endpoint_profile) {
+        return Assessed {
+            model_id: model_id.clone(),
+            model: Some(model.clone()),
+            connection: None,
+            blocks: vec![Block::ClaudeSubscriptionRetired],
+        };
+    }
     let mut blocks = capability_blocks(model, need);
     let connection = match connection_for(model, connections, preferred_connection) {
         Ok(c) => Some(c),

@@ -1,12 +1,18 @@
 # Provider connection setup and credential recovery
 
-The **Provider connections** page lists the accounts and endpoints DevWorks sends work to, one row each with its status. Open the arrow for the last test, the credential, billing, the endpoint, and the actions: **Test connection**, **Refresh models**, sign in or out, **Edit**, **Turn off** and **Remove connection**. A connection that needs you, for a sign-in or a risk notice, opens by itself. Select **Add** beside a kind of connection to open its form.
+The **Provider connections** page lists accounts and endpoints with their status. Open a row to see its last test, credential, billing, endpoint and available actions. A connection that needs sign-in opens by itself. Select **Add** beside a kind of connection to open its form.
 
 Provider connections are separate from tier membership, model metadata, and prices. Add the intended profile with its exact endpoint, give it a useful name, and use the native credential/sign-in controls. Inspect its status and last successful model discovery before using it.
 
 ## Profiles and credentials
 
-OpenAI Responses and Anthropic Messages API profiles use API keys. Anthropic API requests use the pinned versioned API profile; they do not inherit subscription identity or OAuth beta headers. Codex subscription uses device-code sign-in; Claude subscription uses direct browser authorization-code/PKCE sign-in and is disabled until a human accepts the exact risk notice. Claude subscription access is unsupported by Anthropic for third-party apps and may be refused or stopped. It is distinct from API billing and does not require a Claude CLI.
+OpenAI Responses and Anthropic Messages API profiles use API keys. Anthropic API requests use the pinned versioned API profile and are billed separately from your Claude plan. Codex subscription uses device-code sign-in.
+
+On Apple silicon, use Claude Code for subscription-backed project Chat and DevWorks Auto delegation. Install Claude Code 2.1.336, then open **Project Chat** and choose **Prepare project worktree**. Follow the sign-in command shown there if needed. It opens Claude Code's own sign-in for the DevWorks profile. Turn off **Usage credits** in Claude to use the included plan. DevWorks checks that setting before each hosted prompt.
+
+Choose a Claude Code model under **Project Chat** for an interactive session in that worktree. To let DevWorks Auto hand Claude Code an assigned task, enable **Claude Code delegation** in that project's settings. DevWorks asks for approval before Claude Code can read or write files through DevWorks in the task's checkout.
+
+The former direct Claude subscription connection now shows **Retired**. Its connection and model records, chat history, and usage history remain available. To keep using a conversation that pinned the old connection, choose a different named model. To use your subscription in Claude Code, start a new Project Chat after preparing its worktree.
 
 Compatible Chat and Embedding accept configured local or remote endpoints, including keyless local services where supported. Plain HTTP is an explicit compatible/local configuration exception, not a downgrade for subscription/API profiles.
 
@@ -15,7 +21,6 @@ Compatible Chat and Embedding accept configured local or remote endpoints, inclu
 | Profile | Default base endpoint |
 | --- | --- |
 | Codex subscription Responses | `https://chatgpt.com/backend-api/codex` |
-| Claude subscription Messages | `https://api.anthropic.com` |
 | Anthropic API Messages | `https://api.anthropic.com` |
 | OpenAI API Responses | `https://api.openai.com/v1` |
 | OpenRouter Chat | `https://openrouter.ai/api/v1` |
@@ -23,7 +28,7 @@ Compatible Chat and Embedding accept configured local or remote endpoints, inclu
 | Compatible Embedding | `http://localhost:11434/v1` |
 | SystemOne decision | `http://localhost:8000/v1` |
 
-These are defaults, not connectivity checks. Enter the endpoint actually serving your configured upstream models. Endpoint/profile/account changes can invalidate credential or risk bindings. A local-free billing control, when offered, is an explicit human-authored choice and defaults off; hostname detection cannot declare a request free.
+Enter the endpoint serving your configured upstream models. Endpoint, profile or account changes can invalidate credential bindings. A local-free billing control defaults off and requires your explicit choice.
 
 ## Refresh and edit safely
 

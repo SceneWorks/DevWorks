@@ -113,13 +113,6 @@ fn native(f: &mut Fx, endpoint: &str) {
         let mut connection = tx.router().connection(&id("connection"))?.unwrap();
         let expected = connection.revision;
         connection.endpoint = endpoint;
-        if let Some(risk) = connection.risk.as_mut() {
-            risk.binding = devworks_core::services::router::connections::profiles::risk_binding(
-                &connection.profile,
-                &connection.endpoint,
-                connection.account_digest.as_deref(),
-            );
-        }
         tx.router()
             .put_connection(&connection, Some(expected))
             .map(|_| ())
@@ -139,7 +132,6 @@ fn real_http_subscription_windows_create_exact_router_cooldown_without_fallback_
     runtime().block_on(async{
         for (profile,headers,until) in [
             ("CodexSubscriptionResponses",vec![("x-codex-primary-used-percent","100"),("x-codex-primary-reset-after-seconds","37")],T0+37_000),
-            ("ClaudeSubscriptionMessages",vec![("anthropic-ratelimit-unified-5h-status","rejected"),("anthropic-ratelimit-unified-5h-reset","1700000041")],T0+41_000),
         ]{
             let mut f=Fx::new(profile,Script::sse(""),false);
             let server=LocalHttp::new(429,&headers,r#"{"error":{"code":"rate_limit_error","message":"subscription window exhausted"}}"#);
@@ -271,7 +263,7 @@ fn success(profile: &str) -> String {
 #[test]
 fn model_specific_403_preserves_current_credential_and_another_model_really_dispatches() {
     runtime().block_on(async{
-        for profile in ["CodexSubscriptionResponses","ClaudeSubscriptionMessages"] {
+        for profile in ["CodexSubscriptionResponses","AnthropicMessages"] {
             for code in ["usage_not_included","unsupported_model"] {
                 let headers=if profile=="CodexSubscriptionResponses"{vec![("x-codex-primary-used-percent","100"),("x-codex-primary-reset-after-seconds","37")]}else{vec![("anthropic-ratelimit-unified-5h-status","rejected"),("anthropic-ratelimit-unified-5h-reset","1700000041")]};
                 let body=json!({"error":{"code":code,"message":"model entitlement missing despite rate limit wording"}}).to_string();
@@ -364,7 +356,7 @@ fn actual_http_oauth_401_refreshes_once_but_genuine_403_requires_reauthenticatio
         for status in [401, 403] {
             let refresh = Arc::new(RefreshOwner(AtomicUsize::new(0)));
             let mut f = Fx::with_access(
-                "ClaudeSubscriptionMessages",
+                "CodexSubscriptionResponses",
                 Script::sse(""),
                 false,
                 refresh.clone(),

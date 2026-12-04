@@ -274,6 +274,10 @@ pub struct StoredProcess {
     pub group: Option<i64>,
     /// `unix` or `windows`.
     pub platform: String,
+    /// Native tree emptiness alone cannot settle this process.
+    pub scope_verification_required: bool,
+    /// Exact Git checkout protected by a scoped launch, including rootless project Chat.
+    pub scope_worktree_id: Option<Id>,
     /// The program name (redacted, without its directory) and the digest of the full argv.
     pub program: String,
     pub argv_sha256: String,
@@ -297,6 +301,8 @@ pub struct StoredProcess {
 pub struct NewProcess {
     pub id: Id,
     pub platform: String,
+    pub scope_verification_required: bool,
+    pub scope_worktree_id: Option<Id>,
     pub program: String,
     pub argv_sha256: String,
     pub operation_id: Option<OperationId>,
@@ -322,6 +328,8 @@ pub enum ProcessFilter {
     Unsettled,
     /// Processes not yet quiesced, of any boot, recorded under this root.
     UnsettledRoot(RootId),
+    /// Processes whose scoped launch holds this exact checkout.
+    UnsettledWorktree(Id),
 }
 
 /// Durable ownership and observed lifecycle of a container created for agent work. The public

@@ -13,6 +13,7 @@ struct Call {
     resumed: bool,
     retained_native_session: Option<String>,
     delegated: bool,
+    owned_checkout: Option<Id>,
     chat_worktree: Option<Id>,
     prompt: String,
 }
@@ -40,6 +41,9 @@ impl ScriptedAgent {
         } else {
             HostedAgentSelection::ClaudeCode {
                 model: id("fixture-claude"),
+                worktree: (purpose == HostedAgentPurpose::Chat).then(|| id(chat_worktree)),
+                worktree_revision: (purpose == HostedAgentPurpose::Chat)
+                    .then(|| Revision::new(1).unwrap()),
             }
         }
     }
@@ -92,6 +96,7 @@ impl HostedAgentConnector for ScriptedAgent {
                 .as_ref()
                 .map(|n| n.session_id.clone()),
             delegated: ctx.assignment_id().is_some(),
+            owned_checkout: ctx.worktree().map(|tree| tree.id().clone()),
             chat_worktree: turn
                 .selection
                 .chat_checkout()
@@ -169,7 +174,7 @@ fn verify_saved_chat(antigravity: bool) {
     runtime().block_on(async {
         let app = boot(ports).await.unwrap();
         let start = |project: &str| {
-            json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":42,
+            json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":if antigravity {42} else {43},
             "requestKey":format!("open-{project}"),"body":{"kind":"sessions.start","scope":{"kind":"Project","projectId":project},"title":"Hosted project chat",
             "hostedAgent":agent.selection(HostedAgentPurpose::Chat, "checkout-a")}})
         };
@@ -208,7 +213,7 @@ fn verify_saved_chat(antigravity: bool) {
             );
             assert!(!calls[0].delegated && !calls[1].delegated);
             for call in &*calls {
-                assert_eq!(call.chat_worktree, antigravity.then(|| id("checkout-a")));
+                assert_eq!(call.chat_worktree, Some(id("checkout-a")));
             }
             assert_eq!(calls[0].prompt, "First question");
             assert_eq!(calls[1].prompt, "Second question");
@@ -270,7 +275,7 @@ fn verify_first_turn_hold(process_lost: bool) {
     ports.config.hosted_agents = Some(agent.clone());
     runtime().block_on(async {
         let app = boot(ports).await.unwrap();
-        let open = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":42,"requestKey":"uncertain-host","body":{"kind":"sessions.start","scope":{"kind":"Project","projectId":"project-a"},"title":"Hosted","hostedAgent":{"kind":"ClaudeCode","model":"fixture-claude"}}});
+        let open = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":43,"requestKey":"uncertain-host","body":{"kind":"sessions.start","scope":{"kind":"Project","projectId":"project-a"},"title":"Hosted","hostedAgent":agent.selection(HostedAgentPurpose::Chat, "checkout-a")}});
         let session = applied(&app.command(&f.user, "sessions.start", open.to_string().as_bytes()).unwrap());
         let session = id(session["id"].as_str().unwrap());
         let message = |key: &str, revision: i64| json!({"protocol":PROTOCOL,"schemaRevision":33,"requestKey":key,"sessionId":session,"expectedSessionRevision":revision.to_string(),"content":[{"kind":"Text","text":"Inspect the task"}]}).to_string();
@@ -388,7 +393,9 @@ fn hosted_agent_preprompt_refusal_reaches_native_parent_as_one_failed_child() {
 
 #[test]
 fn hosted_agent_child_settlement_failure_rolls_back_result_and_keeps_reconciliation_hold() {
-    verify_scoped_native_delegation(true, ChildEnd::SettlementFailure);
+    for antigravity in [true, false] {
+        verify_scoped_native_delegation(antigravity, ChildEnd::SettlementFailure);
+    }
 }
 
 fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
@@ -411,7 +418,7 @@ fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
         resumed: false.into(),
     });
     let mut ports = workspace_reply::workspace_ports(&f, wire.clone());
-    let source = antigravity.then(|| {
+    let (source, owned) = {
         ports.process_host = Arc::new(devworks_adapters::process::NativeProcessHost);
         use devworks_core::ports::storage::StoredRepository;
         use devworks_core::services::git::{GitConfig, RegisteredGitRoot};
@@ -502,7 +509,7 @@ fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
             enrichers: Vec::new(),
         });
         (source, owned)
-    });
+    };
     ports.config.hosted_agents = Some(agent.clone());
     ports.application.settings = Some(devworks_engine::SettingsPorts {
         roles: Arc::new(devworks_core::authority::HostRoles {
@@ -682,18 +689,16 @@ fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
         assert_eq!(child.state, if end == ChildEnd::Refusal { AssignmentState::Failed } else { AssignmentState::Completed });
         assert_eq!(terminal, Some(if end == ChildEnd::Refusal { HostedTurnState::Refused } else { HostedTurnState::Completed }));
         assert!(child.parent_id.is_some());
-        if let Some((source, owned)) = source {
-            let checkouts = read(&*f.store, |read| read.git().git_worktrees(&root.0, None, 64));
-            let [checkout] = checkouts.as_slice() else {
-                panic!("expected one checkout, got {checkouts:?}");
-            };
-            let path = std::path::Path::new(&checkout.path);
-            assert!(path.starts_with(owned) && path != source);
-            assert_eq!(checkout.owner_assignment_id.as_ref(), Some(&child.id));
-            assert_eq!(checkout.owner_root_id.as_ref(), Some(&root));
-            assert!(checkout.pending_operation_id.is_none() && checkout.location.is_some());
-            assert_eq!(std::fs::read_to_string(path.join("README.md")).unwrap(), "base");
-        }
+        let checkouts = read(&*f.store, |read| read.git().git_worktrees(&root.0, None, 64));
+        let [checkout] = checkouts.as_slice() else {
+            panic!("expected one checkout, got {checkouts:?}");
+        };
+        let path = std::path::Path::new(&checkout.path);
+        assert!(path.starts_with(owned) && path != source);
+        assert_eq!(checkout.owner_assignment_id.as_ref(), Some(&child.id));
+        assert_eq!(checkout.owner_root_id.as_ref(), Some(&root));
+        assert!(checkout.pending_operation_id.is_none() && checkout.location.is_some());
+        assert_eq!(std::fs::read_to_string(path.join("README.md")).unwrap(), "base");
         let retained = read(&*f.store, |r| r.sessions().hosted_native_session(&child.session_id));
         assert_eq!(
             retained.as_ref().map(|s| s.session_id.as_str()),
@@ -706,10 +711,9 @@ fn verify_scoped_native_delegation(antigravity: bool, end: ChildEnd) {
             assert_eq!(calls.len(), 1);
             assert!(calls[0].delegated && calls[0].prompt.contains("Verify the complete scoped issue."));
             assert!(calls[0].chat_worktree.is_none());
-            if antigravity {
-                for field in ["Canonical card title", "Canonical card description", "Canonical card goal", "Work-card-only acceptance criterion"] {
-                    assert!(calls[0].prompt.contains(field), "missing {field} in hosted provider prompt");
-                }
+            assert_eq!(calls[0].owned_checkout.as_ref(), Some(&checkout.id));
+            for field in ["Canonical card title", "Canonical card description", "Canonical card goal", "Work-card-only acceptance criterion"] {
+                assert!(calls[0].prompt.contains(field), "missing {field} in hosted provider prompt");
             }
         }
         app.shutdown().await;

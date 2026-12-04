@@ -26,6 +26,17 @@ impl GitService {
         if tree.removed || tree.pending_operation_id.is_some() {
             return Err(refuse(DomainErrorCode::Conflict, "git_ownership", id));
         }
+        if !tx
+            .resources()
+            .processes(&ProcessFilter::UnsettledWorktree(tree.id.clone()), None, 1)?
+            .is_empty()
+        {
+            return Err(refuse(
+                DomainErrorCode::Conflict,
+                "git_prior_writer_not_quiesced",
+                id,
+            ));
+        }
         // A different agent cannot take an unassigned branch merely by naming its ID. The
         // current assignment must name this agent, this task, and its actual agent session.
         let brief = crate::services::work::model::WorkBrief::of(&work)?;

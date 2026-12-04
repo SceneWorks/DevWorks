@@ -7,7 +7,7 @@ use crate::memory::RouteMemory;
 use crate::ops::{self, Failure, LifecycleChange};
 use crate::paged::{Applied, Fetch, Paged};
 use crate::project_purge::Live;
-use crate::projects_ops::ProjectsSlot;
+use crate::projects_ops::{DelegationProvider, ProjectsSlot};
 use crate::projects_screen::{
     Action, MoreOf, PortfolioView, RepositoriesView, confirm_window, same_access,
 };
@@ -21,7 +21,7 @@ use crate::screen::{Cx, Effect, Screen, ScreenContext, ScreenId, controller};
 use crate::shell::indexing::IndexAction;
 use crate::widgets::Tone;
 use devworks_core::ports::storage::{ConfigScope, ProjectPurgeClientScope};
-use devworks_core::protocol::records::LifeState;
+use devworks_core::protocol::records::{HostedAgentSelection, LifeState};
 use devworks_core::protocol::{DomainErrorCode, Id, ProjectId};
 use devworks_core::settings::validate::codes;
 use devworks_core::settings::view::{Health, SettingsView};
@@ -190,31 +190,51 @@ impl ProjectsCtl<'_, '_> {
                     &[
                         BASE_DIRECTORY,
                         CONTAINER_RUNTIME,
-                        devworks_core::settings::catalog::ANTIGRAVITY_DELEGATION_KEY,
+                        DelegationProvider::Antigravity.key(),
+                        DelegationProvider::ClaudeCode.key(),
                     ],
                 )
             },
         );
-        self.check_antigravity_delegation(project);
+        for provider in DelegationProvider::ALL {
+            self.check_delegation(project, provider);
+        }
     }
-    fn check_antigravity_delegation(&mut self, project: &str) {
+    fn check_delegation(&mut self, project: &str, provider: DelegationProvider) {
         let Ok(id) = Id::new(project.to_owned()) else {
             return;
         };
         if self.cx.task(
-            ProjectsSlot::AntigravityDelegationAvailability(project.to_owned()),
-            "Checking Antigravity availability",
+            provider.availability_slot(project.to_owned()),
+            &format!("Checking {} availability", provider.name()),
             move |backend| {
-                backend
-                    .antigravity_delegation_available(&ProjectId(id))
-                    .map(|()| TaskOutput::Refreshed)
+                let project = ProjectId(id);
+                match provider {
+                    DelegationProvider::Antigravity => {
+                        backend.antigravity_delegation_available(&project)?;
+                    }
+                    DelegationProvider::ClaudeCode => {
+                        let offers = backend.hosted_chat_models(&project)?;
+                        let available = offers.iter().any(|offer| {
+                            matches!(offer, HostedAgentSelection::ClaudeCode { .. })
+                        });
+                        if !available {
+                            return Err(
+                                "Open project Chat and check Claude Code for a worktree before enabling delegation."
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                Ok(TaskOutput::Refreshed)
             },
         ) {
             self.projects
                 .base
                 .entry(project.to_owned())
                 .or_default()
-                .antigravity_delegation = None;
+                .delegation
+                .remove(&provider);
         }
     }
     fn load_delivery(&mut self, project: &str, repository: &str) {
@@ -398,7 +418,7 @@ impl ProjectsCtl<'_, '_> {
                     self.navigate(Route::Overview);
                 }
                 Action::LoadBase(p) => self.load_base(&p),
-                Action::CheckAntigravityDelegation(p) => self.check_antigravity_delegation(&p),
+                Action::CheckDelegation(p, provider) => self.check_delegation(&p, provider),
                 Action::LoadDelivery(p, r) => self.load_delivery(&p, &r),
                 Action::SaveDelivery(p, r) => {
                     let Some(b) = self.backend() else { continue };
@@ -453,13 +473,18 @@ impl ProjectsCtl<'_, '_> {
                     let Some(view) = settings.view.as_ref() else {
                         continue;
                     };
-                    let enabling_delegation = view
-                        .item(devworks_core::settings::catalog::ANTIGRAVITY_DELEGATION_KEY)
-                        .and_then(|item| item.draft.as_ref())
-                        .and_then(|value| value.as_bool())
-                        == Some(true);
-                    if enabling_delegation
-                        && !matches!(&settings.antigravity_delegation, Some(Ok(())))
+                    let enabling: Vec<_> = DelegationProvider::ALL
+                        .into_iter()
+                        .filter(|provider| {
+                            view.item(provider.key())
+                                .and_then(|item| item.draft.as_ref())
+                                .and_then(|value| value.as_bool())
+                                == Some(true)
+                        })
+                        .collect();
+                    if enabling
+                        .iter()
+                        .any(|provider| !matches!(settings.delegation.get(provider), Some(Ok(()))))
                     {
                         continue;
                     }
@@ -472,20 +497,24 @@ impl ProjectsCtl<'_, '_> {
                     }
                     if let Some(c) = &mut self.cx.client {
                         let slot = ProjectsSlot::ProjectSettingsSave(p).into();
-                        if enabling_delegation {
-                            c.confirm_hosted_delegation(
-                                slot,
-                                "Enabling Antigravity delegation",
-                                frame,
-                            );
-                        } else {
-                            c.command(
+                        match enabling.as_slice() {
+                            [] => c.command(
                                 slot,
                                 "Saving project settings",
                                 "settings.save_revision",
                                 frame,
-                            );
-                        }
+                            ),
+                            [provider] => c.confirm_hosted_delegation(
+                                slot,
+                                &format!("Enabling {} delegation", provider.name()),
+                                frame,
+                            ),
+                            _ => c.confirm_hosted_delegation(
+                                slot,
+                                "Enabling hosted task delegation",
+                                frame,
+                            ),
+                        };
                     }
                 }
                 Action::InspectGit(r) => self.load_git(&r),
@@ -763,15 +792,30 @@ impl ProjectsCtl<'_, '_> {
                 }
                 self.check_base_health(&p);
             }
-            (ProjectsSlot::AntigravityDelegationAvailability(p), Reply::Task(result)) => {
-                self.projects
-                    .base
-                    .entry(p)
-                    .or_default()
-                    .antigravity_delegation = Some(result.and_then(|outcome| match outcome {
-                    TaskOutput::Refreshed => Ok(()),
-                    _ => Err("Antigravity availability could not be checked.".into()),
-                }));
+            (
+                slot @ (ProjectsSlot::AntigravityDelegationAvailability(_)
+                | ProjectsSlot::ClaudeDelegationAvailability(_)),
+                Reply::Task(result),
+            ) => {
+                let (p, provider) = match slot {
+                    ProjectsSlot::AntigravityDelegationAvailability(p) => {
+                        (p, DelegationProvider::Antigravity)
+                    }
+                    ProjectsSlot::ClaudeDelegationAvailability(p) => {
+                        (p, DelegationProvider::ClaudeCode)
+                    }
+                    _ => unreachable!(),
+                };
+                self.projects.base.entry(p).or_default().delegation.insert(
+                    provider,
+                    result.and_then(|outcome| match outcome {
+                        TaskOutput::Refreshed => Ok(()),
+                        _ => Err(format!(
+                            "{} availability could not be checked.",
+                            provider.name()
+                        )),
+                    }),
+                );
             }
             (ProjectsSlot::ProjectSettingsHealth(p), Reply::Query(q)) => {
                 if let (Ok(report), Some(v)) = (

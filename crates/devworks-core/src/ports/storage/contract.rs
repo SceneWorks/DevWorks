@@ -2440,6 +2440,8 @@ pub fn resource_reservation_records(h: &mut dyn StoreHarness) {
         let mut p = tx.resources().insert_process(NewProcess {
             id: id("proc-a"),
             platform: "unix".into(),
+            scope_verification_required: false,
+            scope_worktree_id: None,
             program: "sleep".into(),
             argv_sha256: "a".repeat(64),
             operation_id: None,
@@ -2479,6 +2481,8 @@ pub fn resource_reservation_records(h: &mut dyn StoreHarness) {
         let mut rooted = tx.resources().insert_process(NewProcess {
             id: id("proc-b"),
             platform: "unix".into(),
+            scope_verification_required: false,
+            scope_worktree_id: None,
             program: "sleep".into(),
             argv_sha256: "b".repeat(64),
             operation_id: None,

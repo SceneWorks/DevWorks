@@ -7,11 +7,11 @@
 //!
 //! # Connections
 //!
-//! A connection is one endpoint of one profile: Codex subscription (device-code sign-in), Claude
-//! subscription (browser PKCE sign-in, disabled until a human accepts [`profiles::RISK_NOTICE`]),
+//! A connection is one endpoint of one profile: Codex subscription (device-code sign-in),
 //! Anthropic API key, OpenRouter API key, OpenAI API key, or an OpenAI-compatible endpoint
 //! (Ollama, LM Studio; optional key), a compatible embedding endpoint or a SystemOne decision
-//! endpoint. Subscription and API credentials never cross: a subscription token is only ever
+//! endpoint. Direct Claude subscription records are historical. Subscription and API credentials
+//! never cross: a subscription token is only ever
 //! published by its sign-in, an API key only to an API-key profile, and changing a connection's
 //! profile or endpoint origin drops its credential. Billing is the profile's, and the router
 //! only routes a model to connections of the model's own profile (and, when bound, the one
@@ -25,8 +25,8 @@
 //! token rotation), then delete the old handle. A handle that was written but not published is
 //! deleted by `settle` (refused or replayed commands) or by [`ConnectionService::reconcile`]
 //! (crashes), which lists the store's own namespace and never reads a value. API keys and pasted
-//! authorization codes enter through the host intake ([`ConnectionService::stage_api_key`],
-//! [`ConnectionService::submit_authorization_code`]): only the native UI of the human who will
+//! settings credentials enter through the host intake ([`ConnectionService::stage_api_key`]):
+//! only the native UI of the human who will
 //! submit the command uses it, and a staged handle is only accepted from that same principal.
 //! Nothing secret is written to SQLite, receipts, history, results, logs or diagnostics.
 //!
@@ -34,9 +34,9 @@
 //!
 //! Stored: `Disconnected`, `Connected`, `ReauthenticationRequired`, `Unavailable`. Derived in this
 //! process: `Authorizing` (an open sign-in flow), `Refreshing` (a running token refresh) and
-//! `Disabled` (a Claude subscription without an effective risk acceptance). A risk acceptance is
-//! bound to the exact notice, profile, endpoint, account and store restore epoch; a credential to
-//! the restore epoch it was published in, so a restored store needs a new sign-in.
+//! `Disabled` (turned off or retired). Historical risk acceptance retains its original notice,
+//! profile, endpoint, account and store restore epoch. A credential belongs to the restore epoch
+//! it was published in, so a restored store needs a new sign-in.
 //!
 //! # Effects
 //!
@@ -68,7 +68,7 @@ use crate::context::{InvocationContext, PrincipalKind};
 use crate::gateway::{AdmittedCommand, AdmittedQuery};
 use crate::locks::LockExt;
 use crate::operations::{OperationInput, router as ops};
-use crate::ports::http::{Entropy, HttpTransport, base64url};
+use crate::ports::http::{Entropy, HttpTransport};
 use crate::ports::router::{ConnectionDirectory, ConnectionState, ConnectionStatus};
 use crate::ports::secrets::{
     Secret, SecretError, SecretKey, SecretRef, SecretResolver, SecretStore, SecretUnavailable,
@@ -76,8 +76,8 @@ use crate::ports::secrets::{
 };
 use crate::ports::storage::{
     ApplicationStore, DiscoveredModel, NewEvent, ReadOptions, ReadSnapshot, RouterRead,
-    SettingsSecretState, StorageError, StoredConnection, StoredDecisionModel, StoredRiskAcceptance,
-    StoredRouteModel, WriteOptions, WriteTransaction, read_snapshot, run_write,
+    SettingsSecretState, StorageError, StoredConnection, StoredDecisionModel, StoredRouteModel,
+    WriteOptions, WriteTransaction, read_snapshot, run_write,
 };
 use crate::ports::{
     Clock, CommandHandler, Decided, HandlerFailure, IdKind, IdSource, Preparation, Prepared,
@@ -98,8 +98,8 @@ use crate::protocol::{
 use crate::services::cursor::{self, CursorBinding};
 use crate::services::kernel::{Failure, Refusal, counter, decided, label, query_fault, rev};
 use crate::services::router::{
-    TIERS, all_models, catalog_tier_members, invalid, latest, parse_wire, select, tier_members,
-    wire,
+    CLAUDE_SUBSCRIPTION_RETIRED_TARGET, TIERS, all_models, catalog_tier_members, invalid,
+    is_retired_claude_subscription, latest, parse_wire, select, tier_members, wire,
 };
 use auth::{AuthFailure, Credential, DeviceCode, Tokens};
 use discovery::{Discovery, ListFailure};
@@ -140,18 +140,6 @@ const CREDENTIAL: &str = "credential_ref";
 // ---------------------------------------------------------------------------------------------
 // In-process state
 
-enum FlowKind {
-    Device {
-        code: DeviceCode,
-        next_poll_ms: i64,
-    },
-    Browser {
-        verifier: Secret,
-        state: Secret,
-        authorize_url: String,
-        pasted: Option<Secret>,
-    },
-}
 struct Flow {
     id: Id,
     connection_id: Id,
@@ -161,7 +149,8 @@ struct Flow {
     /// compare-and-set on it.
     credential_revision: i64,
     started_by: ActorId,
-    kind: FlowKind,
+    code: DeviceCode,
+    next_poll_ms: i64,
     expires_at_ms: i64,
     /// Set by `decide` of the command that began it; `settle` activates a decided flow of an
     /// applied command and drops every other one (a refusal, a replay, a rollback).
@@ -238,7 +227,7 @@ pub enum AccessError {
     ReauthenticationRequired(String),
     /// The provider or the secret store is temporarily unavailable.
     Unavailable(String),
-    /// A Claude subscription without an effective risk acceptance.
+    /// A turned-off or historical connection.
     Disabled,
 }
 
@@ -272,6 +261,13 @@ fn text(s: &str) -> Option<BoundedText<1, 4096>> {
 }
 fn refuse(code: DomainErrorCode, kind: &'static str, id: Option<&Id>) -> Failure {
     Refusal::new(code, kind, id.cloned()).into()
+}
+fn refuse_retired(id: Option<&Id>) -> Failure {
+    refuse(
+        DomainErrorCode::UnsupportedCapability,
+        CLAUDE_SUBSCRIPTION_RETIRED_TARGET,
+        id,
+    )
 }
 fn summary(id: &Id, revision: i64, changed: bool) -> OperationResult {
     OperationResult::RouterConfigure {
@@ -412,7 +408,7 @@ fn record_bound_inference_rejection(
     let Some(mut current) = tx.router().connection(connection)? else {
         return Ok(false);
     };
-    if !bound(&current) {
+    if is_retired_claude_subscription(&current.profile) || !bound(&current) {
         return Ok(false);
     }
     if current.lifecycle == "ReauthenticationRequired" {
@@ -512,7 +508,11 @@ fn status_filter(c: &StoredConnection) -> ConnectionStatus {
     ConnectionStatus {
         id: c.id.clone(),
         profile: c.profile.clone(),
-        state: ConnectionState::Connected,
+        state: if is_retired_claude_subscription(&c.profile) {
+            ConnectionState::Disabled
+        } else {
+            ConnectionState::Connected
+        },
         discovered: c
             .discovered
             .as_ref()
@@ -645,13 +645,6 @@ impl ConnectionService {
     fn correlation(&self) -> CorrelationId {
         CorrelationId(self.ids.next_id(IdKind::Correlation))
     }
-    fn random(&self) -> Secret {
-        let mut buf = [0u8; 32];
-        self.entropy.fill(&mut buf);
-        let s = Secret::new(base64url(&buf));
-        buf.iter_mut().for_each(|b| *b = 0);
-        s
-    }
     fn live(&self) -> std::sync::MutexGuard<'_, Live> {
         self.live.locked()
     }
@@ -675,6 +668,12 @@ impl ConnectionService {
         restore_epoch: i64,
         now: i64,
     ) -> (ConnectionState, Option<String>) {
+        if is_retired_claude_subscription(&c.profile) {
+            return (
+                ConnectionState::Disabled,
+                Some(CLAUDE_SUBSCRIPTION_RETIRED_TARGET.into()),
+            );
+        }
         if !c.enabled {
             return (
                 ConnectionState::Disabled,
@@ -687,12 +686,6 @@ impl ConnectionService {
                 Some("unknown endpoint profile".into()),
             );
         };
-        if p.risk_gated && !risk_effective(c, restore_epoch) {
-            return (
-                ConnectionState::Disabled,
-                Some("the subscription risk notice is not accepted for this connection".into()),
-            );
-        }
         if live
             .flows
             .values()
@@ -766,23 +759,13 @@ impl ConnectionService {
                         && f.expires_at_ms > now
                         && &f.started_by == who
                 })
-                .map(|f| match &f.kind {
-                    FlowKind::Device { code, .. } => SignInChallenge {
-                        flow_id: f.id.clone(),
-                        method: SignInMethod::DeviceCode,
-                        user_code: Some(label(&code.user_code, "code")),
-                        verification_url: Some(Url(code.verification_url.clone())),
-                        authorize_url: None,
-                        expires_at_ms: counter(f.expires_at_ms),
-                    },
-                    FlowKind::Browser { authorize_url, .. } => SignInChallenge {
-                        flow_id: f.id.clone(),
-                        method: SignInMethod::AuthorizationCode,
-                        user_code: None,
-                        verification_url: None,
-                        authorize_url: Some(Url(authorize_url.clone())),
-                        expires_at_ms: counter(f.expires_at_ms),
-                    },
+                .map(|flow| SignInChallenge {
+                    flow_id: flow.id.clone(),
+                    method: SignInMethod::DeviceCode,
+                    user_code: Some(label(&flow.code.user_code, "code")),
+                    verification_url: Some(Url(flow.code.verification_url.clone())),
+                    authorize_url: None,
+                    expires_at_ms: counter(flow.expires_at_ms),
                 })
         });
         Ok(ConnectionRecord {
@@ -808,7 +791,7 @@ impl ConnectionService {
             discovered_model_ids: ids.map(BoundedList),
             access_expires_at_ms: c.access_expires_at_ms.map(counter),
             sign_in,
-            enabled: Some(c.enabled),
+            enabled: Some(c.enabled && !is_retired_claude_subscription(&c.profile)),
             local_free: Some(c.local_free),
             open_router: constraints_of(c),
             removal_preview: None,
@@ -868,7 +851,9 @@ impl ConnectionService {
         Ok(OperationResult::RouterConnections {
             value: page.try_into_page(|c| {
                 let mut record = self.record(c, &live, restore, now, human)?;
-                if let Some((tiers, decisions)) = &removal_inputs {
+                if let Some((tiers, decisions)) = &removal_inputs
+                    && !is_retired_claude_subscription(&c.profile)
+                {
                     record.removal_preview = Some(
                         removal::plan(snapshot.router(), c, restore, tiers, decisions)?.preview,
                     );

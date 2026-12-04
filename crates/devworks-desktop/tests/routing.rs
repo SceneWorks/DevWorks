@@ -21,12 +21,12 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use std::sync::Arc;
 
-/// Both subscriptions connected (no discovery yet).
+/// Anthropic API and Codex subscription model inventories.
 struct Connected;
 impl ConnectionDirectory for Connected {
     fn connections(&self, _: &dyn RouterRead) -> Result<Vec<ConnectionStatus>, StorageError> {
         Ok([
-            ("ClaudeSubscriptionMessages", "conn-claude"),
+            ("AnthropicMessages", "conn-claude"),
             ("CodexSubscriptionResponses", "conn-codex"),
         ]
         .into_iter()
@@ -34,7 +34,7 @@ impl ConnectionDirectory for Connected {
             id: Id::new(id).unwrap(),
             profile: profile.into(),
             state: ConnectionState::Connected,
-            discovered: Some(if profile == "ClaudeSubscriptionMessages" {
+            discovered: Some(if profile == "AnthropicMessages" {
                 [
                     "claude-fable-5-1",
                     "claude-opus-5-5",
@@ -60,7 +60,17 @@ impl ConnectionDirectory for Connected {
 fn start_connected(root: &Root) -> Engine {
     let mut c = config(&root.0);
     c.connections = Some(Arc::new(Connected));
-    Engine::start(c).expect("the runtime boots")
+    let engine = Engine::start(c).expect("the runtime boots");
+    // Keep the fixture models and tier ordering while exercising the independent API profile.
+    let db = rusqlite::Connection::open(root.0.join("workspace.sqlite")).unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    db.execute(
+        "UPDATE router_models SET endpoint_profile = 'AnthropicMessages'
+         WHERE endpoint_profile = 'ClaudeSubscriptionMessages'",
+        [],
+    )
+    .unwrap();
+    engine
 }
 
 fn combo_text(
@@ -356,6 +366,85 @@ fn a_pinned_conversation_shows_its_pin_and_changes_through_router_pin() {
     wait_for_visible_pin(&mut h, &session);
     assert_eq!(combo_text(&h, ROUTE_LABEL), "Tier Low");
     assert!(has_text(&h, "Pinned: claude-haiku-5-5 · Medium"));
+}
+
+#[test]
+fn a_retired_tier_pin_requires_a_concrete_selection_in_the_desktop() {
+    use devworks_core::ports::storage::{StoredPin, WriteOptions, run_write};
+    use devworks_desktop::memory::Memory;
+
+    let root = Root::new("routing-retired-pin");
+    let engine = start_connected(&root);
+    let backend = engine.backend();
+    let session = ops::started(backend.command(
+        "sessions.start",
+        &ops::session_start(backend.as_ref(), "Historical subscription conversation"),
+    ))
+    .unwrap()
+    .id;
+    let pin_session = session.clone();
+    run_write(
+        &**engine.host().runtime().store(),
+        WriteOptions::fixture(),
+        move |tx| {
+            tx.router().put_session_pin(
+                &StoredPin {
+                    session_id: pin_session,
+                    pin_id: Id::new("fixture-retired-pin").unwrap(),
+                    revision: 1,
+                    model_id: Id::new("legacy-opus").unwrap(),
+                    connection_id: Id::new("legacy-connection").unwrap(),
+                    upstream_model_id: Some("legacy-claude-opus".into()),
+                    endpoint_profile: Some("ClaudeSubscriptionMessages".into()),
+                    identity_origin: "Resolved".into(),
+                    intent: json!({"kind":"Tier","tier":"High"}).to_string(),
+                    requested_effort: "High".into(),
+                    effective_effort: "High".into(),
+                    required_capabilities: vec![],
+                    replaced_pin_id: None,
+                    reason: "Initial".into(),
+                    updated_at_ms: 1,
+                },
+                None,
+            )
+        },
+    )
+    .unwrap();
+    Memory {
+        selected_session: Some(session.as_str().to_owned()),
+        ..Default::default()
+    }
+    .save(&root.memory())
+    .unwrap();
+    let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 900.0);
+    wait_for_visible_pin(&mut h, session.as_str());
+    assert!(has_text(
+        &h,
+        "The direct Claude subscription route was retired."
+    ));
+    assert!(
+        h.get_by_role_and_label(Role::ComboBox, EFFORT_LABEL)
+            .accesskit_node()
+            .is_disabled()
+    );
+    let menu = options(&mut h, ROUTE_LABEL);
+    for unsupported in [
+        "Tier Low",
+        "DevWorks Auto",
+        "Haiku Latest",
+        "Open Router Auto",
+    ] {
+        assert!(!menu.iter().any(|item| item == unsupported), "{menu:?}");
+    }
+    assert_eq!(
+        pin_of(backend.as_ref(), session.as_str()).unwrap().0,
+        "legacy-opus"
+    );
+    choose(&mut h, ROUTE_LABEL, "Sonnet");
+    let (model, intent, effort) = pin_of(backend.as_ref(), session.as_str()).unwrap();
+    assert_eq!(model, "sonnet");
+    assert!(matches!(intent, RouteIntent::Model { .. }));
+    assert_eq!(effort, "Default");
 }
 
 #[test]

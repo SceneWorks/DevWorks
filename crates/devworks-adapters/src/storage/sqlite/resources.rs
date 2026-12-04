@@ -310,10 +310,10 @@ fn check_lease(l: &StoredLease) -> Result<(), StorageError> {
 
 const PROCESS_COLUMNS: &str = "id,boot_id,state,pid,birth,process_group,platform,program,argv_sha256,\
     operation_id,lease_id,actor_id,session_id,project_id,root_id,\
-    assignment_id,exit_code,detail,created_at,updated_at,revision";
-type ProcessRaw = (Vec<Option<String>>, [Option<i64>; 4], [i64; 3]);
+    assignment_id,exit_code,detail,created_at,updated_at,revision,scope_verification_required,scope_worktree_id";
+type ProcessRaw = (Vec<Option<String>>, [Option<i64>; 4], [i64; 3], bool);
 fn process_row(r: &Row<'_>) -> rusqlite::Result<ProcessRaw> {
-    let text = [0, 1, 2, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17]
+    let text = [0, 1, 2, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 22]
         .iter()
         .map(|i| r.get(*i))
         .collect::<rusqlite::Result<Vec<Option<String>>>>()?;
@@ -321,9 +321,12 @@ fn process_row(r: &Row<'_>) -> rusqlite::Result<ProcessRaw> {
         text,
         [r.get(3)?, r.get(5)?, r.get(16)?, None],
         [r.get(18)?, r.get(19)?, r.get(20)?],
+        r.get(21)?,
     ))
 }
-fn process_of((text, opt, num): ProcessRaw) -> Result<StoredProcess, StorageError> {
+fn process_of(
+    (text, opt, num, scope_verification_required): ProcessRaw,
+) -> Result<StoredProcess, StorageError> {
     let mut t = text.into_iter();
     let mut next = || t.next().flatten();
     let need = |v: Option<String>| v.ok_or_else(|| corrupt("process column is NULL"));
@@ -344,6 +347,7 @@ fn process_of((text, opt, num): ProcessRaw) -> Result<StoredProcess, StorageErro
     let root_id = opt_id(next())?.map(RootId);
     let assignment_id = opt_id(next())?.map(AssignmentId);
     let detail = next();
+    let scope_worktree_id = opt_id(next())?;
     Ok(StoredProcess {
         id,
         boot_id,
@@ -352,6 +356,8 @@ fn process_of((text, opt, num): ProcessRaw) -> Result<StoredProcess, StorageErro
         birth,
         group: opt[1],
         platform,
+        scope_verification_required,
+        scope_worktree_id,
         program,
         argv_sha256,
         operation_id,
@@ -589,6 +595,11 @@ macro_rules! resource_reads {
                         self.conn,
                         &format!("{UNSETTLED} AND root_id=?1 AND id>?2 ORDER BY id LIMIT ?3"),
                         params![root.0.as_str(), after, n],
+                    ),
+                    ProcessFilter::UnsettledWorktree(worktree) => processes(
+                        self.conn,
+                        &format!("{UNSETTLED} AND scope_worktree_id=?1 AND id>?2 ORDER BY id LIMIT ?3"),
+                        params![worktree.as_str(), after, n],
                     ),
                 }
             }
@@ -837,8 +848,8 @@ impl ResourceRepository for Unit<'_> {
         db(db(self.conn.prepare_cached(
             "INSERT INTO owned_processes(id,boot_id,state,platform,program,\
                 argv_sha256,operation_id,lease_id,actor_id,session_id,project_id,\
-                root_id,assignment_id,created_at,updated_at,revision) VALUES(?1,?2,\
-                'Launching',?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,1)",
+                root_id,assignment_id,created_at,updated_at,revision,scope_verification_required,scope_worktree_id)
+                VALUES(?1,?2,'Launching',?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,1,?14,?15)",
         ))?
         .execute(params![
             p.id.as_str(),
@@ -854,6 +865,8 @@ impl ResourceRepository for Unit<'_> {
             p.root_id.as_ref().map(|x| x.0.as_str()),
             p.assignment_id.as_ref().map(|x| x.0.as_str()),
             self.now,
+            p.scope_verification_required,
+            p.scope_worktree_id.as_ref().map(Id::as_str),
         ]))?;
         self.process(&p.id)?
             .ok_or_else(|| corrupt("process vanished inside its transaction"))
@@ -870,6 +883,8 @@ impl ResourceRepository for Unit<'_> {
             || current.actor != p.actor
             || current.lease_id != p.lease_id
             || current.argv_sha256 != p.argv_sha256
+            || current.scope_verification_required != p.scope_verification_required
+            || current.scope_worktree_id != p.scope_worktree_id
             || matches!(current.phase, ProcessPhase::Reaped | ProcessPhase::Failed)
             || (current.pid.is_some() && current.pid != p.pid)
         {

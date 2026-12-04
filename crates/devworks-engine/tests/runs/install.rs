@@ -721,6 +721,8 @@ fn an_interrupted_dependency_install_settles_from_its_owned_process_record() {
                     .insert_process(devworks_core::ports::storage::NewProcess {
                         id: process_id,
                         platform: "unix".into(),
+                        scope_verification_required: false,
+                        scope_worktree_id: None,
                         program: "npm".into(),
                         argv_sha256: "0".repeat(64),
                         operation_id: Some(lost_id),

@@ -216,28 +216,21 @@ impl ConnectionService {
         Ok(deleted)
     }
 
-    /// Attaches the `code#state` value Claude showed to `principal`'s open browser sign-in, for
-    /// the `CompleteSignIn` command that follows. It stays in memory only.
+    /// Historic desktop clients can still submit this request. All current sign-in
+    /// challenges use device codes and never accept pasted authorization credentials.
     pub fn submit_authorization_code(
         &self,
         principal: &ActorId,
         flow_id: &Id,
-        pasted: Secret,
+        _pasted: Secret,
     ) -> Result<(), IntakeError> {
-        let mut live = self.live();
+        let live = self.live();
         let now = self.now();
-        let flow = live
-            .flows
-            .get_mut(flow_id.as_str())
+        live.flows
+            .get(flow_id.as_str())
             .filter(|f| f.active && &f.started_by == principal && f.expires_at_ms > now)
             .ok_or(IntakeError::UnknownFlow)?;
-        match &mut flow.kind {
-            FlowKind::Browser { pasted: slot, .. } => {
-                *slot = Some(pasted);
-                Ok(())
-            }
-            FlowKind::Device { .. } => Err(IntakeError::NotBrowserFlow),
-        }
+        Err(IntakeError::NotBrowserFlow)
     }
 
     /// Deletes each handle that no connection references and no intake has staged.

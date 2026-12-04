@@ -663,10 +663,16 @@ impl Chat {
 
     /// An explicit managed selection must agree with the latest observed router pin.
     pub(crate) fn managed_route_ready(&self) -> bool {
-        if !self.managed() || !self.native_routing() {
+        if !self.native_routing() {
             return true;
         }
         let key = self.draft_key();
+        if self.route_replacement_guidance(&key).is_some() {
+            return false;
+        }
+        if !self.managed() {
+            return true;
+        }
         if self.route_selection_locked(&key) {
             return false;
         }
@@ -687,6 +693,13 @@ impl Chat {
                     }
             })
     }
+    pub(crate) fn route_replacement_guidance(&self, key: &str) -> Option<&'static str> {
+        self.routing
+            .status
+            .get(key)
+            .and_then(routing::Status::replacement_guidance)
+    }
+
     pub fn coordinator_reply_notice(&self) -> Option<(Tone, &str)> {
         use devworks_engine::WorkspaceReplyStatus::*;
         let id = self.selected.as_ref()?;
@@ -729,7 +742,9 @@ impl Chat {
             )),
             Unavailable => Some((
                 Tone::Attention,
-                "The coordinator could not finish the reply. Check model availability below before sending again.",
+                self.route_replacement_guidance(id).unwrap_or(
+                    "The coordinator could not finish the reply. Check model availability below before sending again.",
+                ),
             )),
             BillingLimit => Some((
                 Tone::Attention,
@@ -1573,6 +1588,8 @@ fn composer(
                         reason
                     } else if chat.sending.is_some() {
                         "Saving the previous message…"
+                    } else if let Some(guidance) = chat.route_replacement_guidance(&chat.draft_key()) {
+                        guidance
                     } else if !route_ready {
                         "Choose a confirmed route before sending."
                     } else if draft.is_some_and(Draft::busy) {
@@ -1664,6 +1681,7 @@ fn selectors(
 ) {
     let r = &chat.routing;
     let managed = chat.managed();
+    let needs_route_replacement = chat.route_replacement_guidance(&chat.draft_key()).is_some();
     let managed_default = managed && !r.selections.contains_key(&chat.draft_key());
     let route_ready = chat.managed_route_ready();
     let current = if managed_default {
@@ -1673,15 +1691,24 @@ fn selectors(
     };
     let effort_text = format!("Effort: {}", routing::effort_label(&selection.effort));
     let mut picked = None;
-    let route_hover = r
-        .catalog_error
-        .clone()
-        .unwrap_or_else(|| "Tiers allocate round robin; a named model is used directly.".into());
+    let route_hover = r.catalog_error.clone().unwrap_or_else(|| {
+        if needs_route_replacement {
+            "Choose an available model to replace the retired pin with provider-default effort."
+                .into()
+        } else {
+            "Tiers allocate round robin; a named model is used directly.".into()
+        }
+    });
     ui.add_enabled_ui(enabled, |ui| {
         egui::ComboBox::from_id_salt(("model", surface.salt()))
             .selected_text(current.clone())
             .show_ui(ui, |ui| {
-                for (label, intent) in routing::options(&r.catalog.items) {
+                let options = if needs_route_replacement {
+                    routing::replacement_options(&r.catalog.items, &selection.intent)
+                } else {
+                    routing::options(&r.catalog.items)
+                };
+                for (label, intent) in options {
                     let on = !managed_default && routing::same_intent(&intent, &selection.intent);
                     if managed && !on && matches!(intent, devworks_core::protocol::records::RouteIntent::DevWorksAuto {}) {
                         // Managed automatic routing resolves from its configured input policy.
@@ -1696,7 +1723,7 @@ fn selectors(
             .on_hover_text(route_hover)
             .widget_info(|| combo_info(routing::ROUTE_LABEL, enabled, &current));
         let mut effort = None;
-        let can_pick_effort = enabled && !managed_default;
+        let can_pick_effort = enabled && !managed_default && !needs_route_replacement;
         ui.add_enabled_ui(can_pick_effort, |ui| {
             egui::ComboBox::from_id_salt(("effort", surface.salt()))
                 .selected_text(effort_text.clone())
@@ -1721,11 +1748,15 @@ fn selectors(
         }
     });
     if let Some(intent) = picked {
-        // Effort is kept independently of the route; one the new route does not declare is
-        // shown as not eligible rather than changed silently.
+        // Ordinary route changes retain effort. Replacing a retired pin begins at provider
+        // default, as disclosed by the chooser, so the inherited effort cannot block the new model.
         actions.push(ChatAction::SetSelection(Selection {
             intent,
-            effort: selection.effort.clone(),
+            effort: if needs_route_replacement {
+                devworks_core::protocol::records::EffortName::Default
+            } else {
+                selection.effort.clone()
+            },
         }));
     }
 }
@@ -1855,16 +1886,20 @@ pub(crate) fn project_chat_actions(
             .max_height(360.0)
             .show(ui, |ui| {
                 if menu.probing {
-                    widgets::caption(ui, "Checking Antigravity’s sign-in and sandbox…");
+                    widgets::caption(ui, "Checking hosted sign-in and sandbox…");
                 }
                 if let Some(error) = &menu.probe_error {
                     widgets::caption(ui, error);
                 }
                 match &menu.worktrees {
                     Some(Ok(trees)) if !trees.is_empty() => {
-                        ui.menu_button("Prepare Antigravity worktree", |ui| {
+                        ui.menu_button("Prepare project worktree", |ui| {
                             for tree in trees {
-                                if ui.add_enabled(online && !menu.probing, egui::Button::new(&tree.branch))
+                                if ui
+                                    .add_enabled(
+                                        online && !menu.probing,
+                                        egui::Button::new(&tree.branch),
+                                    )
                                     .on_hover_text(&tree.path)
                                     .clicked()
                                 {
@@ -1878,26 +1913,51 @@ pub(crate) fn project_chat_actions(
                         });
                     }
                     Some(Ok(_)) if menu.models.is_empty() => {
-                        widgets::caption(ui, "Create an owned worktree for a project work item to use Antigravity Chat.");
+                        widgets::caption(
+                            ui,
+                            "Create an owned worktree for a project work item to use hosted Chat.",
+                        );
                     }
-                    Some(Err(error)) => { widgets::caption(ui, error); }
-                    None if menu.models.is_empty() => { widgets::caption(ui, "Finding project worktrees…"); }
+                    Some(Err(error)) => {
+                        widgets::caption(ui, error);
+                    }
+                    None if menu.models.is_empty() => {
+                        widgets::caption(ui, "Finding project worktrees…");
+                    }
                     _ => {}
                 }
-                if ui.add_enabled(online && !menu.probing, egui::Button::new("Refresh project worktrees")).clicked() {
+                if ui
+                    .add_enabled(
+                        online && !menu.probing,
+                        egui::Button::new("Refresh project worktrees"),
+                    )
+                    .clicked()
+                {
                     actions.push(ChatAction::RefreshHostedWorktrees(project.clone()));
                 }
                 for (offer, selection) in menu.models.iter().enumerate() {
                     let model = hosted_model_label(selection);
                     let checkout = selection.chat_checkout().and_then(|(id, _)| {
-                        menu.worktrees.as_ref()?.as_ref().ok()?.iter().find(|tree| &tree.id == id)
+                        menu.worktrees
+                            .as_ref()?
+                            .as_ref()
+                            .ok()?
+                            .iter()
+                            .find(|tree| &tree.id == id)
                     });
                     let label = match checkout {
-                        Some(tree) => format!("New {} chat · {model} · {}", selection.provider_label(), tree.branch),
+                        Some(tree) => format!(
+                            "New {} chat · {model} · {}",
+                            selection.provider_label(),
+                            tree.branch
+                        ),
                         None => format!("New {} chat · {model}", selection.provider_label()),
                     };
                     if ui
-                        .add_enabled(online && !menu.probing && chat.starting.is_none(), egui::Button::new(label))
+                        .add_enabled(
+                            online && !menu.probing && chat.starting.is_none(),
+                            egui::Button::new(label),
+                        )
                         .clicked()
                     {
                         actions.push(ChatAction::StartHosted {

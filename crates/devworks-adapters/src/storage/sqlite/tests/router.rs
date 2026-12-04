@@ -70,7 +70,8 @@ impl ConnectionDirectory for Directory {
         Ok(self.0.lock().unwrap().clone())
     }
 }
-const CLAUDE: &str = "ClaudeSubscriptionMessages";
+const CLAUDE: &str = "AnthropicMessages";
+const RETIRED_CLAUDE: &str = "ClaudeSubscriptionMessages";
 const CODEX: &str = "CodexSubscriptionResponses";
 
 struct Fx {
@@ -83,7 +84,7 @@ struct Fx {
 }
 
 impl Fx {
-    /// A store with both subscriptions connected, the user, two agents and project sessions.
+    /// A store with Anthropic API and Codex connected, the user, two agents and project sessions.
     fn new() -> Self {
         let fx = Self::open(
             Harness::new(),
@@ -111,7 +112,9 @@ impl Fx {
             .with_writer_connection(|c| {
                 super::super::conn::db(c.execute_batch(
                     "INSERT INTO projects VALUES('project-a','A','Active',1,1,1);
-                     INSERT INTO projects VALUES('project-b','B','Active',1,1,1);",
+                     INSERT INTO projects VALUES('project-b','B','Active',1,1,1);
+                     UPDATE router_models SET endpoint_profile = 'AnthropicMessages'
+                     WHERE endpoint_profile = 'ClaudeSubscriptionMessages';",
                 ))
             })
             .unwrap();
@@ -1303,6 +1306,308 @@ fn auxiliary_requests_never_repin_or_take_a_turn() {
         .unwrap_err();
     assert_eq!(blocked.unavailable, Unavailable::Credentials);
     assert_eq!(blocked.codes, ["NoConnection"]);
+}
+
+#[test]
+fn retired_subscription_pins_survive_restart_without_redirecting_any_request() {
+    let fx = Fx::new();
+    fx.add_model(versioned(
+        "legacy-opus",
+        "claude-opus-6-1",
+        RETIRED_CLAUDE,
+        "legacy-claude",
+    ));
+    fx.dir.set(
+        RETIRED_CLAUDE,
+        "legacy-claude",
+        ConnectionState::Connected,
+        Some(&["claude-opus-6-1"]),
+    );
+    fx.set_members("High", &["legacy-opus", "opus", "sol"]);
+    let auto = json!({"kind": "DevWorksAuto"});
+    for (session, intent, unknown) in [
+        ("s1", tier("High"), false),
+        ("s2", named("opus-latest"), false),
+        ("work-a", auto.clone(), true),
+    ] {
+        fx.write(move |tx| {
+            let session_id = id(session);
+            if unknown {
+                tx.router().begin_auto_route(&session_id, &json!({}))?;
+                tx.router().finish_auto_route(
+                    &session_id,
+                    &json!({
+                        "tier": "High", "rubricVersion": 1, "inputDigest": "old",
+                        "classifier": "Low", "modelId": "old-low", "requestId": "old-request"
+                    }),
+                )?;
+            }
+            tx.router().put_session_pin(
+                &StoredPin {
+                    session_id,
+                    pin_id: id(&format!("old-{session}")),
+                    revision: 1,
+                    model_id: id(if unknown {
+                        "removed-model"
+                    } else {
+                        "legacy-opus"
+                    }),
+                    connection_id: id("legacy-claude"),
+                    upstream_model_id: (!unknown).then(|| "claude-opus-6-1".into()),
+                    endpoint_profile: (!unknown).then(|| RETIRED_CLAUDE.into()),
+                    identity_origin: if unknown { "Unknown" } else { "Resolved" }.into(),
+                    intent: intent.to_string(),
+                    requested_effort: "Default".into(),
+                    effective_effort: "Default".into(),
+                    required_capabilities: vec![],
+                    replaced_pin_id: None,
+                    reason: "Initial".into(),
+                    updated_at_ms: T0,
+                },
+                None,
+            )
+        });
+    }
+    let fx = fx.restart();
+
+    let blocked_target = |fault: DomainFault| {
+        assert_eq!(fault.code, DomainErrorCode::UnsupportedCapability);
+        assert_eq!(fault.target_kind.unwrap().0, "claude_subscription_retired");
+        assert_eq!(fault.retry, RetryAdvice::Never);
+    };
+    for (session, intent) in [
+        ("s1", tier("High")),
+        ("s2", named("opus-latest")),
+        ("work-a", auto),
+    ] {
+        let old_pin = fx.pin_row(session).unwrap();
+        let availability = result(fx.query_at(
+            &fx.user(),
+            "router.availability",
+            json!({
+                "sessionId": session, "intent": intent, "effort": "Default",
+                "requiredCapabilities": []
+            }),
+            Some(3),
+        ));
+        let OperationResult::RouterAvailability { value } = availability else {
+            panic!("{availability:?}");
+        };
+        assert!(!value.available);
+        assert_eq!(codes(&value), ["ClaudeSubscriptionRetiredBinding"]);
+        assert_eq!(value.pin.unwrap().pin_id, old_pin.pin_id);
+        blocked_target(refused(fx.command_keyed_at(
+            &fx.user(),
+            "router.route",
+            &format!("retry-{session}"),
+            json!({
+                "sessionId": session, "expectedContextEpoch": "0",
+                "intent": intent, "effort": "Default", "requiredCapabilities": []
+            }),
+            3,
+        )));
+        blocked_target(refused(fx.route(session, named("opus"), "Default", &[])));
+        let auxiliary = fx
+            .read(|snapshot| {
+                fx.router.route_auxiliary(
+                    snapshot,
+                    &AuxiliaryRequest {
+                        purpose: Purpose::Compaction,
+                        session_id: Some(id(session)),
+                        intent: RouteIntent::Tier {
+                            tier: TierName::High,
+                        },
+                        effort: EffortName::Default,
+                        required_capabilities: vec![],
+                    },
+                )
+            })
+            .unwrap_err();
+        assert_eq!(auxiliary.codes, ["ClaudeSubscriptionRetiredBinding"]);
+        let router = fx.router.clone();
+        let session_id = id(session);
+        let refused = fx.write(move |tx| {
+            let result = router.admit_request(
+                tx,
+                &RequestAdmission {
+                    request_id: id("fallback"),
+                    purpose: Purpose::Conversation,
+                    session_id: Some(session_id),
+                    project_id: None,
+                    root_id: None,
+                    model_id: id("opus"),
+                    connection_id: id("conn-claude"),
+                    pin_id: None,
+                    args_digest: "a".repeat(64),
+                },
+            );
+            assert!(matches!(
+                result, Err(StorageError::InvalidRecord(reason))
+                    if reason == "claude_subscription_retired"
+            ));
+            tx.router().route_request(&id("fallback"))
+        });
+        assert!(refused.is_none());
+        assert_eq!(fx.pin_row(session), Some(old_pin));
+    }
+    assert_eq!(fx.cursor("High"), 0);
+    let work_agent = fx.agent("agent-a", "project-a", "work-a");
+    blocked_target(refused(fx.command(
+        &work_agent,
+        "router.pin",
+        json!({
+            "sessionId": "work-a", "expectedPinRevision": "1",
+            "intent": named("opus"), "effort": "Default"
+        }),
+    )));
+    assert_eq!(fx.pin_row("work-a").unwrap().pin_id.as_str(), "old-work-a");
+
+    blocked_target(refused(fx.pin("s1", 1, tier("High"), "High")));
+    blocked_target(refused(fx.pin("s1", 1, tier("Low"), "Default")));
+    blocked_target(refused(fx.pin("s1", 1, named("opus-latest"), "Default")));
+    blocked_target(refused(fx.pin(
+        "s1",
+        1,
+        named("openrouter-auto"),
+        "Default",
+    )));
+    let mut custom_auto = custom("custom-auto", "OpenRouterChat", false, None);
+    custom_auto.upstream_model_id = "openrouter/auto-beta".into();
+    fx.add_model(custom_auto);
+    blocked_target(refused(fx.pin("s1", 1, named("custom-auto"), "Default")));
+    assert_eq!(fx.cursor("High"), 0);
+    assert_eq!(fx.cursor("Low"), 0);
+    let (explicit, _) = chosen(fx.pin("s1", 1, named("opus"), "Default"));
+    assert_eq!(explicit.connection_id.as_str(), "conn-claude");
+    assert_eq!(explicit.replaced_pin_id.unwrap().as_str(), "old-s1");
+    let (kept, wrote) = chosen(fx.route("s1", named("opus"), "Default", &[]));
+    assert_eq!(kept.pin_id, explicit.pin_id);
+    assert!(!wrote);
+}
+
+#[test]
+fn a_pin_with_no_historical_billing_identity_waits_for_a_specific_human_selection() {
+    let fx = Fx::new();
+    fx.set_members("High", &["opus"]);
+    fx.write(|tx| {
+        tx.router().put_session_pin(
+            &StoredPin {
+                session_id: id("s1"),
+                pin_id: id("unverified-pin"),
+                revision: 1,
+                model_id: id("missing-legacy-model"),
+                connection_id: id("missing-legacy-connection"),
+                upstream_model_id: None,
+                endpoint_profile: None,
+                identity_origin: "Unknown".into(),
+                intent: tier("High").to_string(),
+                requested_effort: "Default".into(),
+                effective_effort: "Default".into(),
+                required_capabilities: Vec::new(),
+                replaced_pin_id: None,
+                reason: "Initial".into(),
+                updated_at_ms: T0,
+            },
+            None,
+        )
+    });
+    let fx = fx.restart();
+    let refusal = refused(fx.route("s1", tier("High"), "Default", &[]));
+    assert_eq!(
+        refusal.target_kind.unwrap().0,
+        "historical_route_unverified"
+    );
+    assert_eq!(refusal.retry, RetryAdvice::Never);
+    assert_eq!(fx.pin_row("s1").unwrap().pin_id, id("unverified-pin"));
+    assert_eq!(fx.read(|read| read.router().tier_cursor("High")), 0);
+    let (changed, _) = chosen(fx.pin("s1", 1, named("opus"), "Default"));
+    assert_eq!(changed.connection_id.as_str(), "conn-claude");
+}
+
+#[test]
+fn a_saved_low_plan_cannot_retry_a_retired_subscription_or_extend_to_paid_models() {
+    let fx = Fx::new();
+    let router = fx.router.clone();
+    fx.write(move |tx| {
+        let session = id("s1");
+        tx.router().begin_auto_route(&session, &json!({}))?;
+        let prior = json!([{
+            "modelId": "legacy-haiku", "connectionId": "legacy-claude",
+            "upstream": "claude-haiku-5-5", "endpoint": RETIRED_CLAUDE,
+            "modelRevision": 1, "accountRevision": 1, "ordinal": 0
+        }]);
+        tx.router().save_auto_low_plan(&session, &prior, None)?;
+        let cursor = tx.router().auto_low_cursor()?;
+        for extend in [false, true] {
+            let blocked = router
+                .auto_low_candidates(tx, &session, &[], extend, &[])
+                .expect("read saved plan")
+                .unwrap_err();
+            assert_eq!(blocked.codes, ["ClaudeSubscriptionRetiredBinding"]);
+            assert_eq!(tx.router().auto_low_cursor()?, cursor);
+            assert_eq!(
+                tx.router().auto_route(&session)?.unwrap().low_plan.as_ref(),
+                Some(&prior)
+            );
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn legacy_inventory_is_historical_and_cannot_supply_latest_or_a_named_route() {
+    let fx = Fx::new();
+    fx.add_model(versioned(
+        "legacy-opus",
+        "claude-opus-6-1",
+        RETIRED_CLAUDE,
+        "legacy-claude",
+    ));
+    fx.dir.set(
+        RETIRED_CLAUDE,
+        "legacy-claude",
+        ConnectionState::Connected,
+        Some(&["claude-opus-6-1"]),
+    );
+    let catalog = |include_disabled| {
+        let reply = result(fx.query_at(
+            &fx.user(),
+            "router.catalog",
+            json!({"includeDisabled": include_disabled, "page": {"limit": 50}}),
+            Some(3),
+        ));
+        let OperationResult::RouterCatalog { value } = reply else {
+            panic!("{reply:?}");
+        };
+        value.items.0
+    };
+    let active = catalog(false);
+    assert!(!active.iter().any(|row| row.id.as_str() == "legacy-opus"));
+    let latest = active
+        .iter()
+        .find(|row| row.id.as_str() == "opus-latest")
+        .unwrap();
+    assert_eq!(
+        latest.resolves_to_model_ids.as_ref().unwrap().0,
+        [id("opus")]
+    );
+    let history = catalog(true);
+    let historical = history
+        .iter()
+        .find(|row| row.id.as_str() == "legacy-opus")
+        .unwrap();
+    assert_eq!(historical.available, Some(false));
+    assert!(!historical.enabled);
+    assert_eq!(
+        historical.availability_reason.as_ref().unwrap().0,
+        "ClaudeSubscriptionRetired"
+    );
+    let refusal = refused(fx.route("s1", named("legacy-opus"), "Default", &[]));
+    assert_eq!(
+        refusal.target_kind.unwrap().0,
+        "claude_subscription_retired"
+    );
+    assert!(fx.pin_row("s1").is_none());
 }
 
 #[test]

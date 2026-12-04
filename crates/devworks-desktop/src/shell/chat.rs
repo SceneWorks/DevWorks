@@ -759,9 +759,10 @@ impl ChatCtl<'_, '_> {
             return;
         };
         let received = client.control_epoch();
+        let probed_worktree = worktree.clone();
         if client.network_task(
             slot.into(),
-            "Checking Antigravity on this worktree",
+            "Checking hosted Chat on this worktree",
             move |backend| {
                 backend
                     .probe_hosted_chat(project, worktree, received)
@@ -770,6 +771,11 @@ impl ChatCtl<'_, '_> {
         ) {
             self.chat.hosted_menu.probing = true;
             self.chat.hosted_menu.probe_error = None;
+            self.chat.hosted_menu.models.retain(|offer| {
+                offer
+                    .chat_checkout()
+                    .is_none_or(|(id, _)| id != &probed_worktree)
+            });
         }
     }
 
@@ -1035,9 +1041,20 @@ impl ChatCtl<'_, '_> {
     fn select_route(&mut self, sel: crate::routing::Selection) {
         let key = self.chat.draft_key();
         let managed = self.chat.managed();
+        let needs_replacement = self.chat.route_replacement_guidance(&key).is_some();
         if !self.chat.native_routing()
             || self.chat.input_block().is_some()
+            || (needs_replacement
+                && (!crate::routing::retirement_replacement(
+                    &self.chat.routing.catalog.items,
+                    &sel.intent,
+                ) || crate::routing::same_intent(&sel.intent, &self.chat.selection().intent)
+                    || !matches!(
+                        sel.effort,
+                        devworks_core::protocol::records::EffortName::Default
+                    )))
             || (self.chat.selection() == sel
+                && !needs_replacement
                 && (!managed
                     || self.chat.managed_route_ready()
                         && self.chat.routing.selections.contains_key(&key)))
@@ -1221,7 +1238,11 @@ impl ChatCtl<'_, '_> {
         let Some(draft) = self.chat.drafts.get(&id) else {
             return;
         };
-        if self.chat.sending.is_some() || draft.is_empty() || draft.busy() {
+        if self.chat.sending.is_some()
+            || self.chat.route_replacement_guidance(&id).is_some()
+            || draft.is_empty()
+            || draft.busy()
+        {
             return;
         }
         let hosted = self.chat.hosted_state(&id);
@@ -2553,16 +2574,14 @@ impl ChatCtl<'_, '_> {
                     menu.probing = false;
                     menu.models_loaded = true;
                     match result {
-                        Ok(TaskOutput::HostedChatProbe(models)) => {
-                            menu.models = models;
+                        Ok(TaskOutput::HostedChatProbe(probe)) => {
+                            menu.models = probe.offers;
+                            menu.probe_error = probe.notice;
                         }
                         Err(error) => {
-                            menu.models.clear();
                             menu.probe_error = Some(error);
                         }
-                        _ => {
-                            menu.models.clear();
-                        }
+                        _ => {}
                     }
                 }
             }

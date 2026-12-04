@@ -82,6 +82,24 @@ impl Failure {
     pub fn describe(&self) -> String {
         match self {
             Self::Refused(f) => {
+                use devworks_core::services::router::{
+                    CLAUDE_SUBSCRIPTION_RETIRED_TARGET, HISTORICAL_ROUTE_UNVERIFIED_TARGET,
+                };
+                if let Some(guidance) =
+                    f.target_kind
+                        .as_ref()
+                        .and_then(|target| match target.0.as_str() {
+                            CLAUDE_SUBSCRIPTION_RETIRED_TARGET => {
+                                Some(crate::routing::CLAUDE_RETIREMENT_RECOVERY)
+                            }
+                            HISTORICAL_ROUTE_UNVERIFIED_TARGET => {
+                                Some(crate::routing::HISTORICAL_ROUTE_RECOVERY)
+                            }
+                            _ => None,
+                        })
+                {
+                    return format!("{} Reference {}.", guidance, f.correlation_id.0.as_str());
+                }
                 let target = f
                     .target_kind
                     .as_ref()
@@ -538,9 +556,14 @@ pub fn hosted_chat_start(
     selection: devworks_core::protocol::records::HostedAgentSelection,
     title: &str,
 ) -> Vec<u8> {
+    use devworks_core::protocol::records::HostedAgentSelection;
+    let revision = match &selection {
+        HostedAgentSelection::Antigravity { .. } => 42,
+        HostedAgentSelection::ClaudeCode { .. } => 43,
+    };
     frame::with(
         backend,
-        Negotiate::pinned(42, "project Chat requires an explicit hosted agent"),
+        Negotiate::pinned(revision, "project Chat requires an explicit hosted agent"),
         || {
             Some(In::Sessions(sessions::Input::Start(sessions::StartInput {
                 hosted_agent: Some(selection),

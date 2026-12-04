@@ -1,7 +1,8 @@
-//! Prepare a live Antigravity child checkout through the ordinary Git operation owner.
+//! Prepare a hosted child checkout through the ordinary Git operation owner.
 use crate::{store, turn_engine::TurnEngine};
 use devworks_core::context::InvocationContext;
 use devworks_core::ports::storage::StorageError;
+use devworks_core::protocol::records::HostedAgentSelection;
 use devworks_core::protocol::results::DomainDecision;
 use devworks_core::protocol::{CommandReply, OperationId, OperationState};
 use devworks_core::services::git::{GitService, HostedCheckout};
@@ -26,10 +27,11 @@ impl From<StorageError> for CheckoutFailure {
 pub(super) async fn provision(
     engine: &TurnEngine,
     ctx: &InvocationContext,
+    selection: &HostedAgentSelection,
     mut stop: watch::Receiver<bool>,
 ) -> Result<InvocationContext, CheckoutFailure> {
     let git = engine.git.as_ref().ok_or_else(|| {
-        CheckoutFailure::Refused("The Git owner is unavailable for this Antigravity child.".into())
+        CheckoutFailure::Refused("The Git owner is unavailable for this hosted child.".into())
     })?;
     let operation = match prepare(git, ctx, &stop).await? {
         HostedCheckout::Owned(bound) => return Ok(*bound),
@@ -37,19 +39,23 @@ pub(super) async fn provision(
         HostedCheckout::Create(input) => {
             let assignment = ctx.assignment_id().ok_or_else(|| {
                 CheckoutFailure::Refused(
-                    "The Antigravity request has no current child assignment.".into(),
+                    "The request has no current hosted child assignment.".into(),
                 )
             })?;
             // The logical checkout request survives an activation replacement. Replaying a
             // lost acknowledgement cannot allocate a second worktree under a new epoch.
             let key = devworks_core::fingerprint::sha256_hex(assignment.0.as_str().as_bytes());
+            let provider = match selection {
+                HostedAgentSelection::Antigravity { .. } => "antigravity",
+                HostedAgentSelection::ClaudeCode { .. } => "claude-code",
+            };
             let mut body = serde_json::to_value(input).map_err(|_| {
                 CheckoutFailure::Refused("The scoped checkout request could not be encoded.".into())
             })?;
             body["kind"] = json!("git.worktree");
             let frame = json!({
                 "mode":"Command", "protocol":"1.0-draft.1",
-                "requestKey":format!("antigravity-checkout-{key}"), "body":body
+                "requestKey":format!("{provider}-checkout-{key}"), "body":body
             })
             .to_string();
             let (engine, context, stopping) = (engine.clone(), ctx.clone(), stop.clone());
@@ -61,7 +67,7 @@ pub(super) async fn provision(
                     Ok(CommandReply::Recorded { receipt, .. }) => match receipt.decision {
                         DomainDecision::Accepted { operation_id } => Ok(operation_id),
                         DomainDecision::Refused { fault } => Err(CheckoutFailure::Refused(
-                            format!("Git refused the Antigravity checkout ({:?}).", fault.code),
+                            format!("Git refused the hosted checkout ({:?}).", fault.code),
                         )),
                         _ => Err(uncertain(None)),
                     },
@@ -94,7 +100,7 @@ pub(super) async fn provision(
                     return Err(CheckoutFailure::Stopped);
                 }
                 return Err(CheckoutFailure::Refused(format!(
-                    "Git could not create checkout for this Antigravity child (operation {}).",
+                    "Git could not create checkout for this hosted child (operation {}).",
                     operation.0.as_str()
                 )));
             }
@@ -134,10 +140,10 @@ async fn prepare(
                     CheckoutFailure::Stopped
                 }
                 Failure::Storage(error) => CheckoutFailure::Refused(format!(
-                    "The Antigravity checkout scope is unavailable ({error})."
+                    "The hosted checkout scope is unavailable ({error})."
                 )),
                 Failure::Refused(reason) => CheckoutFailure::Refused(format!(
-                    "The Antigravity checkout scope was refused ({:?}, {}).",
+                    "The hosted checkout scope was refused ({:?}, {}).",
                     reason.code, reason.target_kind
                 )),
             })
@@ -148,11 +154,12 @@ async fn prepare(
 fn uncertain(operation: Option<&OperationId>) -> CheckoutFailure {
     let detail = match operation {
         Some(operation) => format!(
-            "Reconcile Git checkout operation {} before retrying this Antigravity child.",
+            "Reconcile Git checkout operation {} before retrying this hosted child.",
             operation.0.as_str()
         ),
-        None => "Reconcile the scoped Git checkout request before retrying this Antigravity child."
-            .into(),
+        None => {
+            "Reconcile the scoped Git checkout request before retrying this hosted child.".into()
+        }
     };
     CheckoutFailure::Unresolved(detail)
 }

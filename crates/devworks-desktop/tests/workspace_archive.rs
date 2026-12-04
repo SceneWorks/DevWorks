@@ -513,7 +513,9 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
                       + (SELECT count(*) FROM sessions
                            WHERE hosted_agent_json IS NOT NULL OR hosted_native_session_json IS NOT NULL)
                       + (SELECT count(*) FROM decision_approvals
-                           WHERE hosted_permission_closed IS NOT NULL)",
+                           WHERE hosted_permission_closed IS NOT NULL)
+                      + (SELECT count(*) FROM owned_processes
+                           WHERE scope_verification_required = 1 OR scope_worktree_id IS NOT NULL)",
                 [],
                 |row| row.get(0),
             )
@@ -537,6 +539,9 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
              DROP TABLE hosted_agent_events;
              DROP TABLE hosted_agent_turns;
              DROP INDEX sessions_hosted_native_session;
+             DROP INDEX process_scope_worktree;
+             ALTER TABLE owned_processes DROP COLUMN scope_worktree_id;
+             ALTER TABLE owned_processes DROP COLUMN scope_verification_required;
              ALTER TABLE sessions DROP COLUMN hosted_native_session_json;
              ALTER TABLE sessions DROP COLUMN hosted_agent_json;
              ALTER TABLE decision_approvals DROP COLUMN hosted_permission_closed;

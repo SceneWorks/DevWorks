@@ -2,6 +2,8 @@
 
 All application inference must use the shared router: conversations, planning, review, compaction, titles, vision, semantic work, embeddings, and package/MCP-initiated inference when those producers are installed. Configuring a connection or having a provider-shaped DTO does not establish that the corresponding runtime is qualified.
 
+Claude subscription access runs through hosted Claude Code in project Chat and explicitly enabled Auto delegation. When a native Chat pin points to the retired direct Claude subscription connection, DevWorks keeps the pin visible and asks you to choose a route before sending again. See [Provider connections](help:settings-connections).
+
 ## Select identity and effort
 
 A tier is a configured pool; a named model identifies a concrete catalog entry or supported family alias. Session routing pins the selected model and connection. An eligible replacement can become the persistent pin after failover; recovery of the old model does not silently switch it back. Explicit effort is independent of tier and cannot disappear on failover. Unknown image, tool, structured-output, embedding, effort, or cache support is not inferred from a provider brand or compatible URL.

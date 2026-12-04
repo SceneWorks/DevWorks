@@ -192,47 +192,41 @@ pub(crate) async fn child(
         )
         .await;
     };
-    let bound;
-    let antigravity = matches!(selection, HostedAgentSelection::Antigravity { .. });
-    let ctx = if antigravity {
-        use super::checkout::CheckoutFailure;
-        let project = ctx.project_id().ok_or(StorageError::ScopeDenied)?;
-        if require_offer(
-            Some(connector.as_ref()),
-            project,
-            HostedAgentPurpose::Delegation,
-            &selection,
+    let project = ctx.project_id().ok_or(StorageError::ScopeDenied)?;
+    if require_offer(
+        Some(connector.as_ref()),
+        project,
+        HostedAgentPurpose::Delegation,
+        &selection,
+    )
+    .is_err()
+    {
+        return refuse_child(
+            engine,
+            ctx,
+            "The selected hosted model is no longer available for delegation.".into(),
         )
-        .is_err()
-        {
-            return refuse_child(
-                engine,
-                ctx,
-                "Antigravity no longer offers the selected model and thinking level.".into(),
-            )
-            .await;
+        .await;
+    }
+    use super::checkout::CheckoutFailure;
+    let bound = match super::checkout::provision(engine, ctx, &selection, stop.clone()).await {
+        Ok(bound) => bound,
+        Err(CheckoutFailure::Refused(detail)) => {
+            return refuse_child(engine, ctx, detail).await;
         }
-        bound = match super::checkout::provision(engine, ctx, stop.clone()).await {
-            Ok(bound) => bound,
-            Err(CheckoutFailure::Refused(detail)) => {
-                return refuse_child(engine, ctx, detail).await;
-            }
-            Err(CheckoutFailure::Stopped) => {
-                return Ok(Some(LaunchEnd::Finished {
-                    outcome: ActivationOutcome::Interrupted,
-                    detail: Some("Antigravity checkout stopped.".into()),
-                }));
-            }
-            Err(CheckoutFailure::Unresolved(detail)) => {
-                return Ok(Some(LaunchEnd::Failed(
-                    ActivationFailure::ReconciliationRequired(detail),
-                )));
-            }
-        };
-        &bound
-    } else {
-        ctx
+        Err(CheckoutFailure::Stopped) => {
+            return Ok(Some(LaunchEnd::Finished {
+                outcome: ActivationOutcome::Interrupted,
+                detail: Some("Hosted checkout stopped.".into()),
+            }));
+        }
+        Err(CheckoutFailure::Unresolved(detail)) => {
+            return Ok(Some(LaunchEnd::Failed(
+                ActivationFailure::ReconciliationRequired(detail),
+            )));
+        }
     };
+    let ctx = &bound;
     let (prompt, work_card) = {
         let app = engine.store().clone();
         let (ctx, agent) = (ctx.clone(), agent.clone());
@@ -243,13 +237,8 @@ pub(crate) async fn child(
                 .into_iter()
                 .map(|i| i.text)
                 .collect::<Vec<_>>();
-            let work_card = if antigravity {
-                let (witness, card) = WorkCard::read(&*app, &ctx)?;
-                text.push(card);
-                Some(witness)
-            } else {
-                None
-            };
+            let (work_card, card) = WorkCard::read(&*app, &ctx)?;
+            text.push(card);
             for message in input.messages {
                 for content in message.content {
                     let ContentBlock::Text { text: value, .. } = content else {
@@ -280,14 +269,10 @@ pub(crate) async fn child(
             .map_err(|f| invalid(&format!("Hosted assignment dispatch fenced: {f:?}")))?;
         // The assignment's instructions are frozen. The card and redirects are read for the
         // prompt. Recheck each before it can be sent to the hosted runtime.
-        let work_card_current = match work_card {
-            Some(card) => card.still_current(tx, &context)?,
-            None => true,
-        };
         if admission.instruction_revision != prompt_control.instruction_revision
             || admission.generation != prompt_control.generation
             || admission.stop_epoch != prompt_control.stop_epoch
-            || !work_card_current
+            || !work_card.still_current(tx, &context)?
             || tx
                 .runs()
                 .assignment(context.assignment_id().ok_or(StorageError::ScopeDenied)?)?

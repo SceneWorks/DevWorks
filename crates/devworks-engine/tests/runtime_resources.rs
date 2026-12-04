@@ -226,6 +226,8 @@ fn boot_recovers_processes_and_leases_before_admission_and_shutdown_releases_the
         let mut p = tx.resources().insert_process(NewProcess {
             id: id("process-orphan"),
             platform,
+            scope_verification_required: false,
+            scope_worktree_id: None,
             program: "sh".into(),
             argv_sha256: "a".repeat(64),
             operation_id: None,

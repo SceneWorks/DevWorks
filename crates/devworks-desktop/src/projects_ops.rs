@@ -1,6 +1,38 @@
 //! The requests of All projects and Repositories. Their frames are the shared `projects.*`,
 //! `repositories.*`, `settings.*` and `git.*` builders in [`crate::ops`].
 use crate::backend::screen_slot;
+use devworks_core::settings::catalog::{ANTIGRAVITY_DELEGATION_KEY, CLAUDE_CODE_DELEGATION_KEY};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DelegationProvider {
+    Antigravity,
+    ClaudeCode,
+}
+
+impl DelegationProvider {
+    pub const ALL: [Self; 2] = [Self::Antigravity, Self::ClaudeCode];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::ClaudeCode => "Claude Code",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Antigravity => ANTIGRAVITY_DELEGATION_KEY,
+            Self::ClaudeCode => CLAUDE_CODE_DELEGATION_KEY,
+        }
+    }
+
+    pub fn availability_slot(self, project: String) -> ProjectsSlot {
+        match self {
+            Self::Antigravity => ProjectsSlot::AntigravityDelegationAvailability(project),
+            Self::ClaudeCode => ProjectsSlot::ClaudeDelegationAvailability(project),
+        }
+    }
+}
 
 /// The All projects and Repositories requests the screen waits for. The names are persisted
 /// (see [`crate::backend::Slot`]).
@@ -22,6 +54,7 @@ pub enum ProjectsSlot {
     ProjectSettingsHealth(String),
     ProjectSettingsSave(String),
     AntigravityDelegationAvailability(String),
+    ClaudeDelegationAvailability(String),
     /// A repository's delivery settings in one project (project ID, repository ID): the read,
     /// and the save.
     RepositoryDelivery(String, String),

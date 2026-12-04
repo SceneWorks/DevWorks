@@ -120,8 +120,11 @@ type Definitions = Vec<(String, String, String, Option<String>)>;
 /// and removes the per-turn evidence before removing the session.
 /// Migration 89 keeps the final native permission disposition in its existing project-owned
 /// approval row. No new owner or reference is introduced. Purge removes it with the approval.
+/// Migration 90 keeps scope verification and an optional checkout witness on the existing
+/// process row. A scoped checkout belongs to the process's recorded project, checked at launch;
+/// the process still follows project_id, and the lookup index adds no ownership.
 pub(super) const REVIEWED_SCHEMA_SHA256: &str =
-    "e150c453f3d8e950258511ec0d7486e7f7f6af93b5f8598ab8a0fbec9409bf5b";
+    "70019947692539e3c716d541d046e44e53030c982a5257e96af81d4962187a09";
 
 fn definitions(conn: &Connection) -> Result<Definitions, StorageError> {
     let mut statement = db(conn.prepare(

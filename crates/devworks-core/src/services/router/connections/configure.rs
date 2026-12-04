@@ -107,19 +107,20 @@ impl ConnectionService {
                 expected_revision.get(),
                 Some(binding_digest),
             ),
-            RouterConfigAction::SubscriptionRisk {
-                connection_id,
-                expected_revision,
-                notice_sha256,
-                accepted,
-            } => self.subscription_risk(
-                tx,
-                &actor,
-                connection_id,
-                expected_revision.get(),
-                &String::from(notice_sha256.clone()),
-                *accepted,
-            ),
+            RouterConfigAction::SubscriptionRisk { connection_id, .. } => {
+                let connection = tx.router().connection(connection_id)?.ok_or_else(|| {
+                    refuse(DomainErrorCode::NotFound, CONNECTION, Some(connection_id))
+                })?;
+                Err(if is_retired_claude_subscription(&connection.profile) {
+                    refuse_retired(Some(connection_id))
+                } else {
+                    refuse(
+                        DomainErrorCode::UnsupportedCapability,
+                        "subscription_risk",
+                        Some(connection_id),
+                    )
+                })
+            }
             _ => Err(refuse(
                 DomainErrorCode::UnsupportedCapability,
                 "embedding_configuration",
@@ -134,6 +135,9 @@ impl ConnectionService {
         actor: &ActorId,
         e: ConnectionEdit<'_>,
     ) -> Result<DomainDecision, Failure> {
+        if is_retired_claude_subscription(e.profile) {
+            return Err(refuse_retired(e.id));
+        }
         let p = profile(e.profile).ok_or_else(|| invalid("profile"))?;
         profiles::check_endpoint(p, e.endpoint).map_err(invalid)?;
         // OpenRouter constraints belong to an OpenRouter connection only; an empty set clears
@@ -159,6 +163,9 @@ impl ConnectionService {
                     .router()
                     .connection(id)?
                     .ok_or_else(|| refuse(DomainErrorCode::NotFound, CONNECTION, Some(id)))?;
+                if is_retired_claude_subscription(&c.profile) {
+                    return Err(refuse_retired(Some(id)));
+                }
                 if c.revision != expected {
                     return Err(Failure::Storage(StorageError::conflict(
                         RevisionDimension::Configuration,
@@ -171,7 +178,10 @@ impl ConnectionService {
                 Some(c)
             }
             (Some(id), None) => {
-                if tx.router().connection(id)?.is_some() {
+                if let Some(c) = tx.router().connection(id)? {
+                    if is_retired_claude_subscription(&c.profile) {
+                        return Err(refuse_retired(Some(id)));
+                    }
                     return Err(refuse(DomainErrorCode::Conflict, CONNECTION, Some(id)));
                 }
                 None
@@ -377,6 +387,9 @@ impl ConnectionService {
             .router()
             .connection(id)?
             .ok_or_else(|| refuse(DomainErrorCode::NotFound, CONNECTION, Some(id)))?;
+        if is_retired_claude_subscription(&c.profile) {
+            return Err(refuse_retired(Some(id)));
+        }
         if c.revision != expected {
             if confirmation.is_some() {
                 return Err(refuse(
@@ -443,94 +456,5 @@ impl ConnectionService {
             connection_payload(&c),
         )?;
         Ok(applied(id, expected + 1))
-    }
-
-    pub(super) fn subscription_risk(
-        &self,
-        tx: &mut dyn WriteTransaction,
-        actor: &ActorId,
-        id: &Id,
-        expected: i64,
-        notice: &str,
-        accepted: bool,
-    ) -> Result<DomainDecision, Failure> {
-        let c = tx
-            .router()
-            .connection(id)?
-            .ok_or_else(|| refuse(DomainErrorCode::NotFound, CONNECTION, Some(id)))?;
-        let p = profile(&c.profile).ok_or_else(|| invalid("profile"))?;
-        if !p.risk_gated {
-            return Err(refuse(
-                DomainErrorCode::UnsupportedCapability,
-                "subscription_risk",
-                Some(id),
-            ));
-        }
-        if c.revision != expected {
-            return Err(Failure::Storage(StorageError::conflict(
-                RevisionDimension::Configuration,
-                CONNECTION,
-                id.clone(),
-                rev(expected),
-                rev(c.revision),
-            )));
-        }
-        // Only the exact current notice can be accepted.
-        if accepted && notice != profiles::risk_notice_sha256() {
-            return Err(Refusal::new(
-                DomainErrorCode::SourceChanged,
-                "risk_notice",
-                Some(id.clone()),
-            )
-            .retry(RetryAdvice::RefreshAndNewRequest)
-            .into());
-        }
-        let restore = tx.store().restore_epoch;
-        let effective = risk_effective(&c, restore);
-        if accepted == effective && (accepted || c.risk.is_none()) {
-            return Ok(unchanged(id, c.revision));
-        }
-        let now = tx.now_ms();
-        let mut next = c.clone();
-        next.risk = accepted.then(|| StoredRiskAcceptance {
-            notice_sha256: profiles::risk_notice_sha256(),
-            binding: profiles::risk_binding(&c.profile, &c.endpoint, c.account_digest.as_deref()),
-            restore_epoch: restore,
-            accepted_by: actor.0.as_str().to_owned(),
-            accepted_at_ms: now,
-        });
-        if !accepted && self.sign_in_pending(id) {
-            // The open sign-in is cancelled below: refuse its publication durably.
-            next.credential_revision += 1;
-        }
-        next.updated_at_ms = now;
-        let saved = tx.router().put_connection(&next, Some(c.revision))?;
-        routing::adopt(
-            tx,
-            actor,
-            id,
-            Some(routing::connection_revision(&c)?),
-            routing::connection_revision(&saved)?,
-            "SubscriptionRiskChanged",
-        )?;
-        if !accepted {
-            self.cancel_flows(id);
-        }
-        event(
-            tx,
-            actor,
-            (CONNECTION_AGGREGATE, id, saved.revision),
-            if accepted {
-                "SubscriptionRiskAccepted"
-            } else {
-                "SubscriptionRiskRevoked"
-            },
-            json!({
-                "connectionId": id.as_str(),
-                "noticeSha256": profiles::risk_notice_sha256(),
-                "accepted": accepted,
-            }),
-        )?;
-        Ok(applied(id, saved.revision))
     }
 }

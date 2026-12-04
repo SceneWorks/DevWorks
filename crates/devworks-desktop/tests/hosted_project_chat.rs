@@ -44,6 +44,8 @@ impl HostedAgentCatalog for ChatScript {
         {
             vec![HostedAgentSelection::ClaudeCode {
                 model: Id::new("chat-fixture").unwrap(),
+                worktree: Some(Id::new("fixture-checkout").unwrap()),
+                worktree_revision: Some(devworks_core::protocol::Revision::new(1).unwrap()),
             }]
         } else {
             Vec::new()
@@ -59,7 +61,7 @@ impl HostedAgentConnector for ChatScript {
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> HostedTurnFuture {
         assert_eq!(self.project.lock().unwrap().as_ref(), ctx.project_id());
-        let HostedAgentSelection::ClaudeCode { model } = &turn.selection else {
+        let HostedAgentSelection::ClaudeCode { model, .. } = &turn.selection else {
             panic!("unexpected hosted provider in scripted Chat fixture");
         };
         assert_eq!(model.as_str(), "chat-fixture");

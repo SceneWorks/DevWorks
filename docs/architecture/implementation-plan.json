@@ -10,13 +10,13 @@
     }
   ],
   "sourceSha256": {
-    "implementation-slices.json": "c5e4bd0d78264180b4a3f1d9897c66693152c255cf0eb5acbf08dafee0de20a9",
+    "implementation-slices.json": "1c2d0f41a6b5223dca20fa9d5c3e94bc0392e355731054f0c864ed2a5b47e8f9",
     "devworks-capability-catalog.json": "74cc6c94556bd4039ef9cebbbcbaeca9137b60c6a597886c84d019eac96e78bd",
     "devworks-requirements-traceability.json": "85ab62c6e3282f2ba9eaf813aa80a8cd81dc96d614a924c17fae9943e3db232d",
     "codegraph-capability-inventory.json": "285cab4d95f162b118fd965be7c068208dad5fc493604495fcdd8e83298f5d01",
     "capability-validation-contracts.json": "9722c1fe17c9aaed5c65fc43f1f4f412cca2813276e5108c7daf15585ae2ed81",
     "validation-workloads.json": "62c76bba3f262331403a5a38fa3d1aa1c7dc649737e36369ca4736780cfc3dcf",
-    "contracts/family-coverage.json": "7add6353833f2f2e15475b71281702f2accd33ab242404be6a9b4123ed273212",
+    "contracts/family-coverage.json": "dc3376031aa67e85de35ab4508aa6a7e16c269c50667d027311c8ed75e73f10c",
     "mcp-publication-candidates.json": "b84bb684443dfc796cb47ce03ed110e36c26b4ce52e7c48acd20509ea9ff95e1",
     "codegraph-work-map.json": "b0c85f12da4d7a6210e7590424ade8466d2f3ef05ace36fc27c4418aa1f0e83e"
   },
@@ -1595,7 +1595,7 @@
         "settings",
         "router"
       ],
-      "acceptance": "Native subscription/API/compatible connections preserve sign-in, refresh, reauthentication, credential revisions, removal/discovery/health and safe redaction. Prove target SecretStore/signing flows; no external agent CLI or old router server. Deliver distinct ClaudeSubscriptionMessages and AnthropicMessages connections. Subscription is disabled until exact-notice human risk acceptance; retain direct simple-router PKCE/token refresh without a Claude CLI. API-key replacement/removal and pricing remain independent; revoke risk acceptance on notice/profile/account changes and restore. No automatic billing crossover.",
+      "acceptance": "Native subscription, API and compatible connections preserve sign-in, refresh, reauthentication, credential revisions, removal, discovery, health and safe redaction. Prove target SecretStore and signing flows. DW-F25 supersedes the AD72 direct ClaudeSubscriptionMessages route with hosted Claude Code. Preserve historical direct-subscription records and keep AnthropicMessages API-key replacement, removal and pricing independent.",
       "gates": [
         "G03",
         "G04",
@@ -1669,7 +1669,7 @@
         "credentials",
         "sessions"
       ],
-      "acceptance": "Qualify every retained access/profile: Messages, Responses, Chat Completions, OpenRouter and local/custom variants, generation and embedding. Script SSE fragmentation, terminal/partial/tool/image/cache/native continuation errors; never flatten calls or omit unsupported images. Preserve simple-router subscription bearer/beta/identity behavior in the opt-in adapter only; the Anthropic API adapter uses its documented versioned key-auth profile without subscription identity injection. Pin and qualify both; known external restrictions remain visible.",
+      "acceptance": "Qualify Messages, Responses, Chat Completions, OpenRouter and local or custom generation and embedding profiles. Exercise SSE fragmentation, terminal and partial responses, tool and image inputs, caches and native continuation. Anthropic API uses its versioned key-auth profile. DW-F25 qualifies hosted Claude Code for subscriptions and retires direct subscription dispatch.",
       "gates": [
         "G03"
       ],

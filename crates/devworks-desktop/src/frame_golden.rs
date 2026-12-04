@@ -475,7 +475,7 @@ fn the_registry_lists_the_wire_revisions_the_desktop_expects() {
         ("mcp.resources", 8),
         ("mcp.prompts", 8),
         ("sessions.list", 33),
-        ("sessions.start", 42),
+        ("sessions.start", 43),
         ("sessions.get", 33),
         ("browser.sessions", 3),
         ("router.catalog", 4),

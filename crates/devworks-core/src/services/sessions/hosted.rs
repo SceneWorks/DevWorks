@@ -15,7 +15,7 @@ pub enum HostedAgentPurpose {
 impl HostedAgentSelection {
     pub fn model(&self) -> &Id {
         match self {
-            Self::Antigravity { model, .. } | Self::ClaudeCode { model } => model,
+            Self::Antigravity { model, .. } | Self::ClaudeCode { model, .. } => model,
         }
     }
 
@@ -26,7 +26,7 @@ impl HostedAgentSelection {
         }
     }
 
-    /// The immutable checkout selected when the user starts an Antigravity chat.
+    /// The immutable checkout selected when the user starts a hosted chat.
     pub fn chat_checkout(&self) -> Option<(&Id, &Revision)> {
         let (worktree, revision) = self.checkout_scope();
         worktree.zip(revision)
@@ -38,22 +38,20 @@ impl HostedAgentSelection {
                 worktree,
                 worktree_revision,
                 ..
+            }
+            | Self::ClaudeCode {
+                worktree,
+                worktree_revision,
+                ..
             } => (worktree.as_ref(), worktree_revision.as_ref()),
-            Self::ClaudeCode { .. } => (None, None),
         }
     }
 
     pub fn allows_purpose(&self, purpose: HostedAgentPurpose) -> bool {
-        match self {
-            Self::Antigravity {
-                worktree,
-                worktree_revision,
-                ..
-            } => match purpose {
-                HostedAgentPurpose::Chat => self.chat_checkout().is_some(),
-                HostedAgentPurpose::Delegation => worktree.is_none() && worktree_revision.is_none(),
-            },
-            Self::ClaudeCode { .. } => true,
+        let (worktree, revision) = self.checkout_scope();
+        match purpose {
+            HostedAgentPurpose::Chat => worktree.is_some() && revision.is_some(),
+            HostedAgentPurpose::Delegation => worktree.is_none() && revision.is_none(),
         }
     }
 
@@ -232,7 +230,30 @@ pub fn require_offer(
 
 #[cfg(test)]
 mod tests {
-    use super::chat_slash_command;
+    use super::{HostedAgentPurpose, HostedAgentSelection, chat_slash_command};
+
+    #[test]
+    fn claude_chat_requires_an_exact_checkout_while_legacy_selection_stays_readable() {
+        let legacy: HostedAgentSelection =
+            serde_json::from_str(r#"{"kind":"ClaudeCode","model":"haiku"}"#).unwrap();
+        let partial: HostedAgentSelection =
+            serde_json::from_str(r#"{"kind":"ClaudeCode","model":"haiku","worktree":"checkout"}"#)
+                .unwrap();
+        let scoped: HostedAgentSelection = serde_json::from_str(
+            r#"{"kind":"ClaudeCode","model":"haiku","worktree":"checkout","worktreeRevision":"4"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.model().as_str(), "haiku");
+        assert!(!legacy.allows_purpose(HostedAgentPurpose::Chat));
+        assert!(legacy.allows_purpose(HostedAgentPurpose::Delegation));
+        assert!(!partial.allows_purpose(HostedAgentPurpose::Chat));
+        assert!(!partial.allows_purpose(HostedAgentPurpose::Delegation));
+        assert!(scoped.allows_purpose(HostedAgentPurpose::Chat));
+        assert!(!scoped.allows_purpose(HostedAgentPurpose::Delegation));
+        let (worktree, revision) = scoped.chat_checkout().unwrap();
+        assert_eq!(worktree.as_str(), "checkout");
+        assert_eq!(revision.get(), 4);
+    }
 
     #[test]
     fn hosted_slash_commands_exclude_settings_background_actions_and_chains() {

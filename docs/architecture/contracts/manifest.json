@@ -595,6 +595,10 @@
       "sha256": "2639486258a81c7cde0c2d5453cec1edbb8fbcda1ba4001d78a44c01464c2f53"
     },
     {
+      "file": "domain-request.r43.schema.json",
+      "sha256": "7581f6110dc86112b324510a0ee76897ca5e170d809d0bfb5589ab8e16b8e338"
+    },
+    {
       "file": "domain-request.r5.schema.json",
       "sha256": "3952650edfd9e53f99d8dc1c4a16fa3d0306dad27056a3b8675e5f4cae97023e"
     },

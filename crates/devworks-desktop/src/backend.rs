@@ -50,6 +50,12 @@ pub struct HostedChatWorktree {
     pub path: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct HostedChatProbe {
+    pub offers: Vec<devworks_core::protocol::records::HostedAgentSelection>,
+    pub notice: Option<String>,
+}
+
 /// The application operations the shell may use.
 pub trait Backend: Send + Sync {
     fn assess_eval_failure(
@@ -393,7 +399,7 @@ pub trait Backend: Send + Sync {
         Err("Native project purge custody is unavailable".into())
     }
     /// Offers, history and state for the host-bound human's project Chat.
-    /// Owned checkouts available for the selected project's Antigravity chat.
+    /// Owned checkouts available for the selected project's hosted Chat.
     fn hosted_chat_worktrees(
         &self,
         _project: &ProjectId,
@@ -406,8 +412,8 @@ pub trait Backend: Send + Sync {
         _project: ProjectId,
         _worktree: Id,
         _received: ControlEpoch,
-    ) -> Result<Vec<devworks_core::protocol::records::HostedAgentSelection>, String> {
-        Err("Antigravity project Chat is unavailable.".into())
+    ) -> Result<HostedChatProbe, String> {
+        Err("Hosted project Chat is unavailable.".into())
     }
     fn hosted_chat_models(
         &self,
@@ -787,7 +793,7 @@ pub enum TaskOutput {
     /// The saved status of a workspace reply.
     WorkspaceReplyStatus(Option<devworks_engine::WorkspaceReplyStatus>),
     HostedChatWorktrees(Vec<HostedChatWorktree>),
-    HostedChatProbe(Vec<devworks_core::protocol::records::HostedAgentSelection>),
+    HostedChatProbe(HostedChatProbe),
     HostedChatModels(Vec<devworks_core::protocol::records::HostedAgentSelection>),
     HostedChatHistory(devworks_engine::hosted_agent::ChatPage),
     HostedChatState(Option<devworks_engine::hosted_agent::ChatState>),

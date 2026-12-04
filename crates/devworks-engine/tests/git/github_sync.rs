@@ -1945,6 +1945,8 @@ impl HelperRunner for ScriptedDockerHelpers {
                 let mut row = tx.resources().insert_process(NewProcess {
                     id: proc_id,
                     platform: if cfg!(windows) { "windows" } else { "unix" }.into(),
+                    scope_verification_required: false,
+                    scope_worktree_id: None,
                     program: "docker".into(),
                     argv_sha256,
                     operation_id: Some(op_copy),

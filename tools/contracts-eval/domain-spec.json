@@ -698,8 +698,14 @@
     "HostedAgentSelection": {
       "kind": "union",
       "variants": {
-        "ClaudeCode": {"model": "Id"},
+        "ClaudeCode": {"model": "Id", "worktree": "?Id", "worktree_revision": "?Revision"},
         "Antigravity": {"model": "Id", "thinking": "?Id", "worktree": "?Id", "worktree_revision": "?Revision"}
+      },
+      "variantSince": {
+        "ClaudeCode": {
+          "worktree": 43,
+          "worktree_revision": 43
+        }
       }
     },
     "AgentRecord": {
@@ -14013,12 +14019,13 @@
       3,
       33
     ],
-    "agents.delegate": [1, 42],
+    "agents.delegate": [1, 42, 43],
     "sessions.start": [
       1,
       2,
       33,
-      42
+      42,
+      43
     ],
     "sessions.end": [
       1,

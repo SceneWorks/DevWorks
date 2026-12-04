@@ -476,8 +476,28 @@ pub(crate) fn admit_attempt(
         .operation(&route.operation_id)?
         .ok_or_else(|| invalid("missing router journal operation"))?;
     let digest = intent(request, &route)?;
+    use crate::services::router::{
+        CLAUDE_SUBSCRIPTION_RETIRED_TARGET, HISTORICAL_ROUTE_UNVERIFIED_TARGET,
+        is_retired_claude_subscription,
+    };
+    if operation.payload["endpointProfile"]
+        .as_str()
+        .is_some_and(is_retired_claude_subscription)
+    {
+        return Ok(Admission::SourceChanged(
+            CLAUDE_SUBSCRIPTION_RETIRED_TARGET.into(),
+        ));
+    }
+    let mut replay = None;
+    let mut has_attempt = false;
     for prior in &operation.attempts {
         if let Some(attempt) = tx.usage().inference_attempt(&prior.id.0)? {
+            if is_retired_claude_subscription(&attempt.endpoint_profile) {
+                return Ok(Admission::SourceChanged(
+                    CLAUDE_SUBSCRIPTION_RETIRED_TARGET.into(),
+                ));
+            }
+            has_attempt = true;
             let before = snapshot(&attempt)?;
             if before.admission_key == request.admission_key {
                 if before.intent_digest != digest {
@@ -485,12 +505,20 @@ pub(crate) fn admit_attempt(
                         "attempt admission key reused with different intent",
                     ));
                 }
-                return Ok(Admission::Admitted {
-                    attempt,
-                    reused: true,
-                });
+                replay = Some(attempt);
             }
         }
+    }
+    if let Some(attempt) = replay {
+        return Ok(Admission::Admitted {
+            attempt,
+            reused: true,
+        });
+    }
+    if !has_attempt && operation.payload.get("endpointProfile").is_none() {
+        return Ok(Admission::SourceChanged(
+            HISTORICAL_ROUTE_UNVERIFIED_TARGET.into(),
+        ));
     }
     if let Some(reason) = router.attempt_route_current(
         tx,

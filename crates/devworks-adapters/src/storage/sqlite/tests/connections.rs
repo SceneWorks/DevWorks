@@ -24,7 +24,7 @@ use devworks_core::protocol::{
 };
 use devworks_core::services::UseCases;
 use devworks_core::services::router::InferenceRouter;
-use devworks_core::services::router::connections::auth::Tokens;
+use devworks_core::services::router::connections::auth::{Credential, Tokens};
 use devworks_core::services::router::connections::profiles::{AuthEndpoints, risk_notice_sha256};
 use devworks_core::services::router::connections::{
     AccessCredential, AccessError, ConnectionService, DISCOVERY_INTERVAL_MS,
@@ -202,8 +202,8 @@ impl Entropy for Counting {
 }
 
 const ANTHROPIC: &str = "https://api.anthropic.test";
-const CLAUDE_TOKEN: &str = "https://console.anthropic.test/v1/oauth/token";
 const CODEX_ISSUER: &str = "https://auth.openai.test";
+const CODEX_TOKEN: &str = "https://auth.openai.test/oauth/token";
 const CODEX_API: &str = "https://chatgpt.test/backend-api/codex";
 const OPENROUTER: &str = "https://openrouter.test/api/v1";
 
@@ -282,8 +282,6 @@ impl Cx {
                 Arc::new(Counting(AtomicU8::new(0))),
             )
             .with_endpoints(AuthEndpoints {
-                claude_authorize_url: "https://claude.test/oauth/authorize".into(),
-                claude_token_url: CLAUDE_TOKEN.into(),
                 codex_issuer: CODEX_ISSUER.into(),
                 ..AuthEndpoints::default()
             }),
@@ -593,9 +591,6 @@ fn jwt(claims: Value) -> String {
 }
 fn header<'a>(r: &'a HttpRequest, name: &str) -> Option<&'a str> {
     r.header_value(name)
-}
-fn body_json(r: &HttpRequest) -> Value {
-    serde_json::from_slice(r.body.as_deref().unwrap()).unwrap()
 }
 fn body_form(r: &HttpRequest) -> String {
     String::from_utf8(r.body.clone().unwrap()).unwrap()
@@ -1050,265 +1045,159 @@ fn staged_keys_are_bound_to_their_principal_and_only_publish_to_key_profiles() {
     );
 }
 
-#[test]
-fn a_claude_subscription_is_disabled_until_the_exact_notice_is_accepted_and_signs_in_with_pkce() {
-    let cx = Cx::new();
-    cx.add("claude", "ClaudeSubscriptionMessages", ANTHROPIC, None);
-    let c = cx.connection("claude");
-    assert!(is(lifecycle(&c), "Disabled"));
-    assert!(!c.subscription_risk_accepted);
-    assert!(codes(&cx.availability("opus")).contains(&"ConnectionDisabled"));
-    // No sign-in before acceptance.
-    let f = refused(
-        cx.configure(json!({"kind": "SignIn", "connectionId": "claude",
-        "action": "BeginSignIn"})),
-    );
-    assert_eq!(f.code, DomainErrorCode::PermissionDenied);
-    // Only the exact current notice can be accepted.
-    let f = refused(
-        cx.configure(json!({"kind": "SubscriptionRisk", "connectionId": "claude",
-        "expectedRevision": c.revision.get().to_string(), "noticeSha256": "0".repeat(64),
-        "accepted": true})),
-    );
-    assert_eq!(f.code, DomainErrorCode::SourceChanged);
-    assert!(
-        summary(
-            cx.configure(json!({"kind": "SubscriptionRisk", "connectionId": "claude",
-        "expectedRevision": c.revision.get().to_string(), "noticeSha256": risk_notice_sha256(),
-        "accepted": true}))
-        )
-        .2
-    );
-    let c = cx.connection("claude");
-    assert!(c.subscription_risk_accepted);
-    assert!(is(lifecycle(&c), "Disconnected"));
-
-    // Browser sign-in: the challenge is shown only to the human who began it.
-    assert!(
-        summary(
-            cx.configure(json!({"kind": "SignIn", "connectionId": "claude",
-        "action": "BeginSignIn"}))
-        )
-        .2
-    );
-    let c = cx.connection("claude");
-    assert!(is(lifecycle(&c), "Authorizing"));
-    let challenge = c.sign_in.clone().expect("challenge");
-    let url = challenge.authorize_url.expect("authorize URL").0;
-    assert!(url.starts_with("https://claude.test/oauth/authorize?code=true&client_id="));
-    assert!(url.contains("code_challenge_method=S256"));
-    let other = cx.ctx("user-b", PrincipalKind::Human);
-    assert!(cx.connections_as(&other, 2)[0].sign_in.is_none());
-    let state = url.split("state=").nth(1).unwrap().to_owned();
-    let flow = challenge.flow_id.clone();
-
-    // A pasted value with another state is refused before any exchange.
-    cx.svc
-        .submit_authorization_code(&actor("user-a"), &flow, Secret::new("the-code#forged"))
-        .unwrap();
-    let f = refused(
-        cx.configure(json!({"kind": "SignIn", "connectionId": "claude",
-        "action": "CompleteSignIn", "flowId": flow.as_str()})),
-    );
-    assert_eq!(f.code, DomainErrorCode::InvalidArgument);
-    assert!(cx.http.requests(CLAUDE_TOKEN).is_empty());
-    // Another principal cannot paste into this sign-in.
-    assert!(
-        cx.svc
-            .submit_authorization_code(&actor("user-b"), &flow, Secret::new("x#y"))
-            .is_err()
-    );
-
-    cx.http.on(
-        Method::Post,
-        CLAUDE_TOKEN,
-        200,
-        json!({"access_token": "at-1",
-        "refresh_token": "rt-1", "expires_in": 3600, "account": {"uuid": "account-1"}}),
-    );
-    cx.svc
-        .submit_authorization_code(
-            &actor("user-a"),
-            &flow,
-            Secret::new(format!("the-code#{state}")),
-        )
-        .unwrap();
-    assert!(
-        summary(
-            cx.configure(json!({"kind": "SignIn", "connectionId": "claude",
-        "action": "CompleteSignIn", "flowId": flow.as_str()}))
-        )
-        .2
-    );
-    let exchange = &cx.http.requests(CLAUDE_TOKEN)[0];
-    let body = body_json(exchange);
-    assert_eq!(body["grant_type"], "authorization_code");
-    assert_eq!(body["code"], "the-code");
-    // The verifier the exchange sends is the one whose S256 challenge the browser saw.
-    let verifier = body["code_verifier"].as_str().unwrap();
-    use sha2::Digest;
-    let challenge = base64url(sha2::Sha256::digest(verifier.as_bytes()).as_slice());
-    assert!(url.contains(&format!("code_challenge={challenge}")));
-    assert_eq!(header(exchange, "user-agent"), Some("simple-router/1.0"));
-    let c = cx.connection("claude");
-    assert!(is(lifecycle(&c), "Connected"), "{c:?}");
-    assert!(
-        c.subscription_risk_accepted,
-        "the first account binds the acceptance"
-    );
-    assert!(c.sign_in.is_none());
-    assert!(cx.availability("opus").available);
-    let text = cx.database_text();
-    assert!(!text.contains("at-1") && !text.contains("rt-1") && !text.contains("the-code"));
-
-    // Token refresh: a token near expiry is refreshed once and the rotation persisted.
-    cx.http.on(
-        Method::Post,
-        CLAUDE_TOKEN,
-        200,
-        json!({"access_token": "at-2",
-        "refresh_token": "rt-2", "expires_in": 3600, "account": {"uuid": "account-1"}}),
-    );
-    cx.advance(3_600_000);
-    let before = cx.row("claude");
-    let access = cx.svc.access(&id("claude"), None).unwrap();
-    assert!(
-        matches!(&access.credential, AccessCredential::Bearer { token, .. } if token.expose() == "at-2")
-    );
-    let refresh = cx.http.requests(CLAUDE_TOKEN).pop().unwrap();
-    assert_eq!(body_json(&refresh)["grant_type"], "refresh_token");
-    assert_eq!(body_json(&refresh)["refresh_token"], "rt-1");
-    let after = cx.row("claude");
-    assert_eq!(after.credential_revision, before.credential_revision + 1);
-    assert_eq!(
-        cx.secret(before.credential_ref.as_ref().unwrap()),
-        None,
-        "the rotated handle is deleted"
-    );
-    // A rejected refresh requires reauthentication of this connection only.
-    cx.http.reset(
-        Method::Post,
-        CLAUDE_TOKEN,
-        400,
-        json!({"error": "invalid_grant"}),
-    );
-    cx.advance(3_600_000);
-    assert!(matches!(
-        cx.svc.access(&id("claude"), None),
-        Err(AccessError::ReauthenticationRequired(_))
-    ));
-    assert!(is(
-        lifecycle(&cx.connection("claude")),
-        "ReauthenticationRequired"
-    ));
-    assert!(codes(&cx.availability("opus")).contains(&"CredentialsRequired"));
-
-    // Another account revokes the acceptance.
-    let c = cx.connection("claude");
-    let _ = c;
-    let flow = {
-        let reply = cx.configure(json!({"kind": "SignIn", "connectionId": "claude",
-            "action": "BeginSignIn"}));
-        assert!(summary(reply).2);
-        cx.connection("claude").sign_in.unwrap()
-    };
-    let state = flow
-        .authorize_url
-        .unwrap()
-        .0
-        .split("state=")
-        .nth(1)
-        .unwrap()
-        .to_owned();
-    cx.http.reset(
-        Method::Post,
-        CLAUDE_TOKEN,
-        200,
-        json!({"access_token": "at-3",
-        "refresh_token": "rt-3", "expires_in": 3600, "account": {"uuid": "account-2"}}),
-    );
-    cx.svc
-        .submit_authorization_code(
-            &actor("user-a"),
-            &flow.flow_id,
-            Secret::new(format!("c2#{state}")),
-        )
-        .unwrap();
-    assert!(
-        summary(
-            cx.configure(json!({"kind": "SignIn", "connectionId": "claude",
-        "action": "CompleteSignIn", "flowId": flow.flow_id.as_str()}))
-        )
-        .2
-    );
-    let c = cx.connection("claude");
-    assert!(
-        !c.subscription_risk_accepted,
-        "a new account needs a new acceptance"
-    );
-    assert!(is(lifecycle(&c), "Disabled"));
+fn assert_retired(reply: DomainCommandReply) {
+    let fault = refused(reply);
+    assert_eq!(fault.code, DomainErrorCode::UnsupportedCapability);
+    assert_eq!(fault.target_kind.unwrap().0, "claude_subscription_retired");
 }
 
 #[test]
-fn risk_acceptance_is_revoked_by_endpoint_changes_and_restore() {
+fn direct_claude_subscription_rows_are_historical_even_if_pre_cutover_state_is_enabled() {
     let cx = Cx::new();
-    cx.add("claude", "ClaudeSubscriptionMessages", ANTHROPIC, None);
-    let c = cx.connection("claude");
-    summary(
-        cx.configure(json!({"kind": "SubscriptionRisk", "connectionId": "claude",
-        "expectedRevision": c.revision.get().to_string(), "noticeSha256": risk_notice_sha256(),
-        "accepted": true})),
-    );
-    let c = cx.connection("claude");
-    assert!(c.subscription_risk_accepted);
-    // Another endpoint is not what was accepted.
-    summary(
-        cx.configure(json!({"kind": "Connection", "connectionId": "claude",
-        "expectedRevision": c.revision.get().to_string(), "name": "Claude",
-        "profile": "ClaudeSubscriptionMessages", "endpoint": "https://proxy.example.test"})),
-    );
-    let c = cx.connection("claude");
-    assert!(!c.subscription_risk_accepted);
-    assert!(is(lifecycle(&c), "Disabled"));
-    // Accept again, then restore the workspace: the acceptance does not survive a restore.
-    summary(
-        cx.configure(json!({"kind": "SubscriptionRisk", "connectionId": "claude",
-        "expectedRevision": c.revision.get().to_string(), "noticeSha256": risk_notice_sha256(),
-        "accepted": true})),
-    );
-    assert!(cx.connection("claude").subscription_risk_accepted);
-    // A credential published before the restore is not part of the backup either.
-    let key = cx.stage("sk-before-restore");
-    cx.add(
-        "or",
-        "OpenRouterChat",
-        "https://openrouter.test/api/v1",
-        Some(&key),
-    );
-    assert!(cx.svc.access(&id("or"), None).is_ok());
-    cx.store
-        .with_writer_connection(|c| {
-            super::super::conn::db(c.execute(
-                "UPDATE store_meta SET restore_epoch = restore_epoch + 1",
-                [],
-            ))
-        })
+    cx.add("claude", "AnthropicMessages", ANTHROPIC, None);
+    let handle = cx
+        .svc
+        .stage_tokens_for_test(
+            &actor("user-a"),
+            Tokens {
+                access: Secret::new("historic-access"),
+                refresh: Secret::new("historic-refresh"),
+                expires_at_ms: cx.now() + 60_000,
+                account: Some("historic-account".into()),
+            },
+        )
         .unwrap();
-    let cx = cx.restart();
-    let c = cx.connection("claude");
-    assert!(
-        !c.subscription_risk_accepted,
-        "a restore revokes the acceptance"
+    let stored_handle = handle.clone();
+    let before = cx.write(move |tx| {
+        use devworks_core::services::router::connections::profiles;
+        let mut row = tx.router().connection(&id("claude"))?.unwrap();
+        let prior = row.revision;
+        row.profile = "ClaudeSubscriptionMessages".into();
+        row.credential_ref = Some(stored_handle);
+        row.credential_revision += 1;
+        row.account_revision += 1;
+        row.credential_epoch = Some(tx.store().restore_epoch);
+        row.access_expires_at_ms = Some(T0 + 60_000);
+        row.account_digest = Some(profiles::account_digest("historic-account"));
+        row.lifecycle = "Connected".into();
+        row.discovered = Some(vec![DiscoveredModel {
+            id: "claude-opus-historical".into(),
+            context_tokens: Some(200_000),
+        }]);
+        row.risk = Some(StoredRiskAcceptance {
+            notice_sha256: profiles::risk_notice_sha256(),
+            binding: profiles::risk_binding(
+                &row.profile,
+                &row.endpoint,
+                row.account_digest.as_deref(),
+            ),
+            restore_epoch: tx.store().restore_epoch,
+            accepted_by: "user-a".into(),
+            accepted_at_ms: T0,
+        });
+        tx.router().put_connection(&row, Some(prior))
+    });
+    cx.hooked
+        .during_get(&handle, || panic!("retired Claude credential was read"));
+
+    for action in [
+        "BeginSignIn",
+        "CompleteSignIn",
+        "Inspect",
+        "Refresh",
+        "Disconnect",
+    ] {
+        let mut command = json!({
+            "kind": "SignIn", "connectionId": "claude", "action": action
+        });
+        if action == "CompleteSignIn" {
+            command["flowId"] = json!("legacy-flow");
+        }
+        assert_retired(cx.configure(command));
+    }
+    assert_retired(cx.configure(json!({
+        "kind": "SubscriptionRisk", "connectionId": "claude",
+        "expectedRevision": before.revision.to_string(), "noticeSha256": risk_notice_sha256(),
+        "accepted": true
+    })));
+    assert_retired(edit_connection(
+        &cx,
+        "claude",
+        "ClaudeSubscriptionMessages",
+        ANTHROPIC,
+        json!({"enabled":true}),
+    ));
+    assert_retired(edit_connection(
+        &cx,
+        "claude",
+        "AnthropicMessages",
+        ANTHROPIC,
+        json!({}),
+    ));
+    assert_retired(cx.configure(json!({
+        "kind": "Connection", "connectionId": "new-claude", "name": "Claude",
+        "profile": "ClaudeSubscriptionMessages", "endpoint": ANTHROPIC
+    })));
+    assert_retired(cx.configure(json!({
+        "kind": "RemoveConnection", "connectionId": "claude",
+        "expectedRevision": before.revision.to_string()
+    })));
+    assert_retired(cx.command_keyed(
+        &cx.user(),
+        "router.configure",
+        "retired-confirmed-removal",
+        json!({ "action": {
+            "kind": "RemoveConnectionWithDiscoveredModels", "connectionId": "claude",
+            "expectedRevision": before.revision.to_string(), "bindingDigest":"a".repeat(64)
+        }}),
+        Some(5),
+    ));
+
+    let historical_model = cx.read(|r| r.router().route_model(&id("opus"))).unwrap();
+    let mut model = json!({
+        "id": "new-direct", "displayName": "New direct Claude",
+        "endpointProfile": "ClaudeSubscriptionMessages",
+        "upstreamModelId": "claude-opus-historical", "enabled": true,
+        "tierMemberships": [], "efforts": [], "imageInput": false, "tools": false,
+        "revision": "1", "connectionId":"claude"
+    });
+    assert_retired(cx.configure(json!({"kind":"Model", "model":model})));
+    model["id"] = json!(historical_model.id);
+    model["endpointProfile"] = json!("AnthropicMessages");
+    model.as_object_mut().unwrap().remove("connectionId");
+    assert_retired(cx.configure(json!({
+        "kind":"Model", "model":model, "expectedRevision":historical_model.revision.to_string()
+    })));
+
+    assert_eq!(
+        cx.svc.access(&id("claude"), None).err(),
+        Some(AccessError::Disabled)
     );
-    assert!(is(
-        lifecycle(&cx.connection("or")),
-        "ReauthenticationRequired"
-    ));
-    assert!(matches!(
-        cx.svc.access(&id("or"), None),
-        Err(AccessError::ReauthenticationRequired(_))
-    ));
-    assert!(codes(&cx.availability("openrouter-auto")).contains(&"CredentialsRequired"));
+    assert_eq!(
+        cx.svc.refresh(&id("claude")).err(),
+        Some(AccessError::Disabled)
+    );
+    cx.svc.tick();
+    assert!(cx.http.requests("").is_empty());
+    assert_eq!(cx.row("claude"), before);
+    assert!(cx.secret(&handle).is_some());
+
+    let row = cx.connection("claude");
+    assert!(is(lifecycle(&row), "Disabled"));
+    assert_eq!(row.enabled, Some(false));
+    assert_eq!(row.state_reason.unwrap().0, "claude_subscription_retired");
+    assert_eq!(row.credential_ref, Some(handle));
+    assert_eq!(
+        row.credential_revision.unwrap().get(),
+        before.credential_revision
+    );
+    assert!(row.subscription_risk_accepted);
+    assert!(row.sign_in.is_none());
+    assert_eq!(row.discovered_model_count.unwrap().get(), 1);
+    assert!(removal_record(&cx, &id("claude")).removal_preview.is_none());
+    let text = cx.database_text();
+    assert!(!text.contains("historic-access"));
+    assert!(!text.contains("historic-refresh"));
 }
 
 #[test]
@@ -1647,14 +1536,14 @@ fn compatible_endpoints_need_no_key_and_bound_models_route_only_to_their_endpoin
 fn tiers_and_decision_models_keep_their_own_homes() {
     let cx = Cx::new();
     // A catalog edit cannot change tier membership: the Tier action (routing settings) does.
-    let opus = cx.read(|r| r.router().route_model(&id("opus"))).unwrap();
-    let edit = json!({"id": "opus", "displayName": "Opus", "endpointProfile": "ClaudeSubscriptionMessages",
-        "upstreamModelId": "claude-opus-5-5", "enabled": true, "tierMemberships": ["Max"],
+    let astra = cx.read(|r| r.router().route_model(&id("astra"))).unwrap();
+    let edit = json!({"id": "astra", "displayName": "Astra", "endpointProfile": "CodexSubscriptionResponses",
+        "upstreamModelId": "gpt-6.2-astra", "enabled": true, "tierMemberships": ["Max"],
         "efforts": ["Low", "Medium", "High", "XHigh", "Max"], "imageInput": true, "tools": true,
         "revision": "1"});
     assert_eq!(
         refused(cx.configure(json!({"kind": "Model", "model": edit,
-        "expectedRevision": opus.revision.to_string()})))
+        "expectedRevision": astra.revision.to_string()})))
         .code,
         DomainErrorCode::InvalidArgument
     );
@@ -1667,13 +1556,13 @@ fn tiers_and_decision_models_keep_their_own_homes() {
     let rev = settings.map_or(1, |s| s.revision);
     assert!(
         summary(cx.configure(json!({"kind": "Tier", "tier": "Max",
-        "expectedRevision": rev.to_string(), "memberIds": ["opus", "astra"]})))
+        "expectedRevision": rev.to_string(), "memberIds": ["sol", "astra"]})))
         .2
     );
     let members = cx.read(|r| devworks_core::services::router::tier_members(r.configuration()));
     assert_eq!(
         members["Max"].iter().map(Id::as_str).collect::<Vec<_>>(),
-        ["opus", "astra"]
+        ["sol", "astra"]
     );
 
     // SystemOne decision models: their own IDs on a SystemOne connection, never tier members.
@@ -1834,72 +1723,23 @@ fn an_unavailable_secret_store_keeps_credentials_unavailable_not_lost() {
 #[test]
 fn concurrent_requests_share_one_token_refresh() {
     let cx = Arc::new(Cx::new());
-    cx.add("claude", "ClaudeSubscriptionMessages", ANTHROPIC, None);
-    let c = cx.connection("claude");
-    summary(
-        cx.configure(json!({"kind": "SubscriptionRisk", "connectionId": "claude",
-        "expectedRevision": c.revision.get().to_string(), "noticeSha256": risk_notice_sha256(),
-        "accepted": true})),
-    );
-    summary(
-        cx.configure(json!({"kind": "SignIn", "connectionId": "claude", "action": "BeginSignIn"})),
-    );
-    let flow = cx.connection("claude").sign_in.unwrap();
-    let state = flow
-        .authorize_url
-        .unwrap()
-        .0
-        .split("state=")
-        .nth(1)
-        .unwrap()
-        .to_owned();
-    cx.http.on(
-        Method::Post,
-        CLAUDE_TOKEN,
-        200,
-        json!({"access_token": "at-1",
-        "refresh_token": "rt-1", "expires_in": 60}),
-    );
-    cx.svc
-        .submit_authorization_code(
-            &actor("user-a"),
-            &flow.flow_id,
-            Secret::new(format!("c#{state}")),
-        )
-        .unwrap();
-    summary(
-        cx.configure(json!({"kind": "SignIn", "connectionId": "claude",
-        "action": "CompleteSignIn", "flowId": flow.flow_id.as_str()})),
-    );
-    // Inside the refresh skew: every caller needs a refresh, one performs it.
-    cx.http.on(
-        Method::Post,
-        CLAUDE_TOKEN,
-        200,
-        json!({"access_token": "at-2",
-        "refresh_token": "rt-2", "expires_in": 3600}),
-    );
+    codex_due_for_refresh(&cx);
     let threads: Vec<_> = (0..4)
         .map(|_| {
             let cx = cx.clone();
-            std::thread::spawn(move || cx.svc.access(&id("claude"), None).unwrap())
+            std::thread::spawn(move || cx.svc.access(&id("codex"), None).unwrap())
         })
         .collect();
     for t in threads {
-        let a = t.join().unwrap();
+        let access = t.join().unwrap();
         assert!(
-            matches!(a.credential, AccessCredential::Bearer { token, .. } if token.expose() == "at-2")
+            matches!(access.credential, AccessCredential::Bearer { token, .. }
+            if token.expose() == "at-rotated")
         );
     }
-    let refreshes = cx
-        .http
-        .requests(CLAUDE_TOKEN)
-        .iter()
-        .filter(|r| body_json(r)["grant_type"] == "refresh_token")
-        .count();
-    assert_eq!(refreshes, 1);
-    let _ = T0;
-    let _ = cx.now();
+    let refreshes = cx.http.requests(CODEX_TOKEN);
+    assert_eq!(refreshes.len(), 1);
+    assert!(body_form(&refreshes[0]).contains("grant_type=refresh_token"));
 }
 
 #[test]
@@ -2528,79 +2368,76 @@ fn a_credential_replaced_while_it_is_read_is_read_again_not_reported_lost() {
     ));
 }
 
-/// Begins and completes a Claude subscription sign-in whose token expires in `expires_in` s.
-fn claude_sign_in(cx: &Cx, access: &str, expires_in: i64) {
-    summary(
-        cx.configure(json!({"kind": "SignIn", "connectionId": "claude", "action": "BeginSignIn"})),
-    );
-    let flow = cx.connection("claude").sign_in.unwrap();
-    let state = flow
-        .authorize_url
-        .unwrap()
-        .0
-        .split("state=")
-        .nth(1)
-        .unwrap()
-        .to_owned();
-    cx.http.reset(
-        Method::Post,
-        CLAUDE_TOKEN,
-        200,
-        json!({"access_token": access,
-        "refresh_token": format!("rt-{access}"), "expires_in": expires_in}),
-    );
-    cx.svc
-        .submit_authorization_code(
-            &actor("user-a"),
-            &flow.flow_id,
-            Secret::new(format!("c#{state}")),
+/// Publishes a Codex token under the same custody metadata as a successful sign-in.
+fn seed_codex_tokens(cx: &Cx, access: &str, expires_in: i64) {
+    // This fixture represents a published credential, so it has no staging reservation.
+    let handle = id(&format!(
+        "fixture-codex-token-{}",
+        cx.n.fetch_add(1, Ordering::SeqCst)
+    ));
+    let credential = Credential::OAuth(Tokens {
+        access: Secret::new(access),
+        refresh: Secret::new(format!("rt-{access}")),
+        expires_at_ms: cx.now() + expires_in * 1000,
+        account: Some("fixture-account".into()),
+    });
+    cx.secrets
+        .put(
+            &SecretKey::new(cx.store.info().secret_namespace(), handle.clone()),
+            &credential.to_secret(),
         )
         .unwrap();
-    summary(
-        cx.configure(json!({"kind": "SignIn", "connectionId": "claude",
-        "action": "CompleteSignIn", "flowId": flow.flow_id.as_str()})),
-    );
+    cx.write(move |tx| {
+        let mut row = tx.router().connection(&id("codex"))?.unwrap();
+        let prior = row.revision;
+        row.credential_ref = Some(handle);
+        row.credential_revision += 1;
+        row.account_revision += 1;
+        row.account_digest = Some(
+            devworks_core::services::router::connections::profiles::account_digest(
+                "fixture-account",
+            ),
+        );
+        row.credential_epoch = Some(tx.store().restore_epoch);
+        row.lifecycle = "Connected".into();
+        row.state_reason = None;
+        tx.router().put_connection(&row, Some(prior))
+    });
 }
 
 #[test]
 fn unknown_refresh_outcomes_are_counted_per_credential() {
     let cx = Cx::new();
-    cx.add("claude", "ClaudeSubscriptionMessages", ANTHROPIC, None);
-    let c = cx.connection("claude");
-    summary(
-        cx.configure(json!({"kind": "SubscriptionRisk", "connectionId": "claude",
-        "expectedRevision": c.revision.get().to_string(), "noticeSha256": risk_notice_sha256(),
-        "accepted": true})),
-    );
+    cx.add("codex", "CodexSubscriptionResponses", CODEX_API, None);
     // Inside the refresh skew, so every use refreshes; the refresh's outcome is unknown.
-    claude_sign_in(&cx, "at-1", 60);
-    cx.http.reset(Method::Post, CLAUDE_TOKEN, 0, json!({}));
+    seed_codex_tokens(&cx, "at-1", 60);
+    cx.http.reset(Method::Post, CODEX_TOKEN, 0, json!({}));
     assert!(matches!(
-        cx.svc.access(&id("claude"), None),
+        cx.svc.access(&id("codex"), None),
         Err(AccessError::Unavailable(_))
     ));
     // A new sign-in is another credential: its first unknown outcome is its first.
-    claude_sign_in(&cx, "at-2", 60);
-    cx.http.reset(Method::Post, CLAUDE_TOKEN, 0, json!({}));
+    seed_codex_tokens(&cx, "at-2", 60);
+    cx.http.reset(Method::Post, CODEX_TOKEN, 0, json!({}));
     assert!(matches!(
-        cx.svc.access(&id("claude"), None),
+        cx.svc.access(&id("codex"), None),
         Err(AccessError::Unavailable(_))
     ));
-    assert!(is(lifecycle(&cx.connection("claude")), "Connected"));
+    assert!(is(lifecycle(&cx.connection("codex")), "Connected"));
     // Its second requires a new sign-in.
     assert!(matches!(
-        cx.svc.access(&id("claude"), None),
+        cx.svc.access(&id("codex"), None),
         Err(AccessError::ReauthenticationRequired(_))
     ));
     // A test does not retry a refused subscription token (only a new sign-in recovers it).
-    let sent = cx.http.requests(CLAUDE_TOKEN).len() + cx.http.requests(ANTHROPIC).len();
-    summary(cx.configure(json!({"kind": "SignIn", "connectionId": "claude", "action": "Inspect"})));
+    let sent = cx.http.requests(CODEX_TOKEN).len() + cx.http.requests(CODEX_API).len();
+    summary(cx.configure(json!({"kind": "SignIn", "connectionId": "codex", "action": "Inspect"})));
     assert_eq!(
-        cx.http.requests(CLAUDE_TOKEN).len() + cx.http.requests(ANTHROPIC).len(),
+        cx.http.requests(CODEX_TOKEN).len() + cx.http.requests(CODEX_API).len(),
         sent
     );
     assert!(is(
-        lifecycle(&cx.connection("claude")),
+        lifecycle(&cx.connection("codex")),
         "ReauthenticationRequired"
     ));
 }
@@ -2608,14 +2445,8 @@ fn unknown_refresh_outcomes_are_counted_per_credential() {
 #[test]
 fn a_refresh_overtaken_by_a_new_sign_in_uses_the_new_credential() {
     let cx = Cx::new();
-    cx.add("claude", "ClaudeSubscriptionMessages", ANTHROPIC, None);
-    let c = cx.connection("claude");
-    summary(
-        cx.configure(json!({"kind": "SubscriptionRisk", "connectionId": "claude",
-        "expectedRevision": c.revision.get().to_string(), "noticeSha256": risk_notice_sha256(),
-        "accepted": true})),
-    );
-    claude_sign_in(&cx, "at-old", 60);
+    cx.add("codex", "CodexSubscriptionResponses", CODEX_API, None);
+    seed_codex_tokens(&cx, "at-old", 60);
     // A sign-in completes while the old token's refresh is in flight.
     let fresh = cx
         .svc
@@ -2632,14 +2463,14 @@ fn a_refresh_overtaken_by_a_new_sign_in_uses_the_new_credential() {
     let store = cx.store.clone();
     cx.http.reset(
         Method::Post,
-        CLAUDE_TOKEN,
+        CODEX_TOKEN,
         200,
         json!({"access_token": "at-rotated",
         "refresh_token": "rt-rotated", "expires_in": 3600}),
     );
-    cx.http.during(CLAUDE_TOKEN, move || {
+    cx.http.during(CODEX_TOKEN, move || {
         run_write(&*store, WriteOptions::fixture(), move |tx| {
-            let mut c = tx.router().connection(&id("claude"))?.unwrap();
+            let mut c = tx.router().connection(&id("codex"))?.unwrap();
             let expected = c.revision;
             c.credential_ref = Some(fresh);
             c.credential_revision += 1;
@@ -2650,66 +2481,11 @@ fn a_refresh_overtaken_by_a_new_sign_in_uses_the_new_credential() {
     });
     let a = cx
         .svc
-        .access(&id("claude"), None)
+        .access(&id("codex"), None)
         .expect("the new sign-in's token is used");
     assert!(
         matches!(&a.credential, AccessCredential::Bearer { token, .. } if token.expose() == "at-new")
     );
-}
-
-#[test]
-fn signing_out_during_a_claude_code_exchange_leaves_the_connection_signed_out() {
-    let cx = Arc::new(Cx::new());
-    cx.add("claude", "ClaudeSubscriptionMessages", ANTHROPIC, None);
-    let c = cx.connection("claude");
-    summary(
-        cx.configure(json!({"kind": "SubscriptionRisk", "connectionId": "claude",
-        "expectedRevision": c.revision.get().to_string(), "noticeSha256": risk_notice_sha256(),
-        "accepted": true})),
-    );
-    summary(
-        cx.configure(json!({"kind": "SignIn", "connectionId": "claude", "action": "BeginSignIn"})),
-    );
-    let flow = cx.connection("claude").sign_in.unwrap();
-    let state = flow
-        .authorize_url
-        .unwrap()
-        .0
-        .split("state=")
-        .nth(1)
-        .unwrap()
-        .to_owned();
-    cx.svc
-        .submit_authorization_code(
-            &actor("user-a"),
-            &flow.flow_id,
-            Secret::new(format!("c#{state}")),
-        )
-        .unwrap();
-    cx.http.on(
-        Method::Post,
-        CLAUDE_TOKEN,
-        200,
-        json!({"access_token": "at-late",
-        "refresh_token": "rt-late", "expires_in": 3600}),
-    );
-    // The user signs out (no credential stored yet) while the pasted code is exchanged.
-    let inner = cx.clone();
-    cx.http.during(CLAUDE_TOKEN, move || {
-        let (_, _, changed) = summary(inner.configure(json!({"kind": "SignIn",
-            "connectionId": "claude", "action": "Disconnect"})));
-        assert!(changed, "cancelling a pending sign-in is recorded");
-    });
-    let f = refused(
-        cx.configure(json!({"kind": "SignIn", "connectionId": "claude",
-        "action": "CompleteSignIn", "flowId": flow.flow_id.as_str()})),
-    );
-    assert_eq!(f.code, DomainErrorCode::SourceChanged);
-    let c = cx.connection("claude");
-    assert_eq!(c.credential_ref, None, "{c:?}");
-    assert_eq!(c.credential_revision.as_ref().map(Counter::get), Some(1));
-    assert!(c.sign_in.is_none());
-    assert_eq!(cx.secrets.len(), 0, "the exchanged tokens are discarded");
 }
 
 /// Starts a Codex device sign-in on `codex` whose approval arrives at the next poll.
@@ -2875,34 +2651,23 @@ fn a_refused_key_that_becomes_valid_again_recovers_through_an_explicit_test() {
     }
 }
 
-/// Accepts (or withdraws) the risk notice of `claude` at its current revision.
-fn set_risk(cx: &Cx, accepted: bool) {
-    let c = cx.connection("claude");
-    let (_, _, changed) = summary(cx.configure(json!({"kind": "SubscriptionRisk",
-        "connectionId": "claude", "expectedRevision": c.revision.get().to_string(),
-        "noticeSha256": risk_notice_sha256(), "accepted": accepted})));
-    assert!(changed);
-}
-
-/// A Claude subscription signed in with a token inside the refresh skew (every use refreshes),
-/// and the rotated tokens its next refresh receives. Returns the signed-in row.
-fn claude_due_for_refresh(cx: &Cx) -> StoredConnection {
-    cx.add("claude", "ClaudeSubscriptionMessages", ANTHROPIC, None);
-    set_risk(cx, true);
-    claude_sign_in(cx, "at-old", 60);
+/// A Codex sign-in approaching expiry and the tokens returned by its next refresh.
+fn codex_due_for_refresh(cx: &Cx) -> StoredConnection {
+    cx.add("codex", "CodexSubscriptionResponses", CODEX_API, None);
+    seed_codex_tokens(cx, "at-old", 60);
     cx.http.reset(
         Method::Post,
-        CLAUDE_TOKEN,
+        CODEX_TOKEN,
         200,
         json!({"access_token": "at-rotated",
         "refresh_token": "rt-rotated", "expires_in": 3600}),
     );
-    cx.row("claude")
+    cx.row("codex")
 }
 
 /// The rotation was published (and the replaced handle deleted) although nothing used it.
 fn assert_rotation_kept(cx: &Cx, before: &StoredConnection) {
-    let after = cx.row("claude");
+    let after = cx.row("codex");
     assert_eq!(after.credential_revision, before.credential_revision + 1);
     let handle = after.credential_ref.expect("a credential");
     assert_ne!(Some(&handle), before.credential_ref.as_ref());
@@ -2912,95 +2677,70 @@ fn assert_rotation_kept(cx: &Cx, before: &StoredConnection) {
 }
 
 #[test]
-fn withdrawing_the_risk_acceptance_during_a_test_refresh_sends_no_model_list() {
-    for action in ["Inspect", "Refresh"] {
-        let cx = Arc::new(Cx::new());
-        let before = claude_due_for_refresh(&cx);
-        let (tokens, lists) = (
-            cx.http.requests(CLAUDE_TOKEN).len(),
-            cx.http.requests(ANTHROPIC).len(),
-        );
-        // The user withdraws the acceptance (no sign-in is pending, so the credential revision
-        // stays) while the token exchange is in flight.
-        let inner = cx.clone();
-        cx.http
-            .during(CLAUDE_TOKEN, move || set_risk(&inner, false));
-        let _ = cx.configure(json!({"kind": "SignIn", "connectionId": "claude",
-            "action": action}));
-        assert_eq!(cx.http.requests(CLAUDE_TOKEN).len(), tokens + 1, "{action}");
-        assert_eq!(
-            cx.http.requests(ANTHROPIC).len(),
-            lists,
-            "{action}: nothing is sent with the refreshed token of a disabled connection"
-        );
-        assert!(cx.row("claude").risk.is_none());
-        assert_rotation_kept(&cx, &before);
-        assert_eq!(
-            cx.svc.access(&id("claude"), None).err(),
-            Some(AccessError::Disabled)
-        );
-    }
-}
-
-#[test]
 fn a_connection_turned_off_during_a_routed_refresh_gets_no_credential() {
     let cx = Arc::new(Cx::new());
-    let before = claude_due_for_refresh(&cx);
-    let tokens = cx.http.requests(CLAUDE_TOKEN).len();
+    let before = codex_due_for_refresh(&cx);
+    let tokens = cx.http.requests(CODEX_TOKEN).len();
     let inner = cx.clone();
-    cx.http.during(CLAUDE_TOKEN, move || {
+    cx.http.during(CODEX_TOKEN, move || {
         assert!(
             summary(edit_connection(
                 &inner,
-                "claude",
-                "ClaudeSubscriptionMessages",
-                ANTHROPIC,
+                "codex",
+                "CodexSubscriptionResponses",
+                CODEX_API,
                 json!({"enabled": false})
             ))
             .2
         );
     });
     assert_eq!(
-        cx.svc.access(&id("claude"), None).err(),
+        cx.svc.access(&id("codex"), None).err(),
         Some(AccessError::Disabled)
     );
-    assert_eq!(cx.http.requests(CLAUDE_TOKEN).len(), tokens + 1);
-    assert!(!cx.row("claude").enabled);
+    assert_eq!(cx.http.requests(CODEX_TOKEN).len(), tokens + 1);
+    assert!(!cx.row("codex").enabled);
     assert_rotation_kept(&cx, &before);
 }
 
 #[test]
-fn risk_withdrawn_while_a_refresh_waits_for_another_sends_no_second_refresh() {
+fn a_connection_disabled_while_a_refresh_waits_sends_no_second_refresh() {
     let cx = Arc::new(Cx::new());
-    let before = claude_due_for_refresh(&cx);
+    let before = codex_due_for_refresh(&cx);
     let handle = before.credential_ref.clone().unwrap();
     // The first refresh fails with an availability error (no new sign-in is required).
-    cx.http.reset(Method::Post, CLAUDE_TOKEN, 503, json!({}));
-    let tokens = cx.http.requests(CLAUDE_TOKEN).len();
+    cx.http.reset(Method::Post, CODEX_TOKEN, 503, json!({}));
+    let tokens = cx.http.requests(CODEX_TOKEN).len();
     type Waiting = std::thread::JoinHandle<Result<(), AccessError>>;
     let waiting: Arc<Mutex<Option<Waiting>>> = Arc::default();
     let (inner, slot) = (cx.clone(), waiting.clone());
-    cx.http.during(CLAUDE_TOKEN, move || {
+    cx.http.during(CODEX_TOKEN, move || {
         // A second request passes the gate and reads the credential while this refresh holds
-        // the connection's refresh lock; then the user withdraws the acceptance.
+        // the connection's refresh lock; then the user disables the connection.
         let (passed, gate) = std::sync::mpsc::channel();
         inner
             .hooked
             .during_get(&handle, move || passed.send(()).unwrap());
         let second = inner.clone();
-        let t = std::thread::spawn(move || second.svc.access(&id("claude"), None).map(|_| ()));
+        let t = std::thread::spawn(move || second.svc.access(&id("codex"), None).map(|_| ()));
         gate.recv().unwrap();
-        set_risk(&inner, false);
+        summary(edit_connection(
+            &inner,
+            "codex",
+            "CodexSubscriptionResponses",
+            CODEX_API,
+            json!({"enabled":false}),
+        ));
         *slot.lock().unwrap() = Some(t);
     });
     assert!(matches!(
-        cx.svc.access(&id("claude"), None),
+        cx.svc.access(&id("codex"), None),
         Err(AccessError::Unavailable(_))
     ));
     let second = waiting.lock().unwrap().take().unwrap().join().unwrap();
     assert_eq!(second, Err(AccessError::Disabled));
     assert_eq!(
-        cx.http.requests(CLAUDE_TOKEN).len(),
+        cx.http.requests(CODEX_TOKEN).len(),
         tokens + 1,
         "the waiting request does not refresh a disabled connection's token"
     );
@@ -3459,7 +3199,7 @@ fn catalog_projected_concrete_model_edits_preserve_raw_tiers_before_and_after_pr
         })
     };
     let revision = setting().map_or(1, |s| s.revision);
-    summary(cx.configure(json!({"kind":"Tier", "tier":"High", "expectedRevision":revision.to_string(), "memberIds":["opus"]})));
+    summary(cx.configure(json!({"kind":"Tier", "tier":"High", "expectedRevision":revision.to_string(), "memberIds":["sol"]})));
     let before = setting().unwrap();
     let model_from_catalog = || {
         let OperationResult::RouterCatalog { value } = result(cx.query(
@@ -3474,11 +3214,11 @@ fn catalog_projected_concrete_model_edits_preserve_raw_tiers_before_and_after_pr
             .items
             .0
             .into_iter()
-            .find(|m| m.id.as_str() == "opus")
+            .find(|m| m.id.as_str() == "sol")
             .unwrap();
         assert!(
             row.tier_memberships.0.is_empty(),
-            "the legacy family anchor projects onto opus-latest"
+            "the legacy family anchor projects onto sol-latest"
         );
         let mut row = serde_json::to_value(row).unwrap();
         for key in [
@@ -3501,20 +3241,20 @@ fn catalog_projected_concrete_model_edits_preserve_raw_tiers_before_and_after_pr
     assert_eq!(setting().unwrap(), before);
     // Publish an explicit higher version on a configured connection; the old seed anchor's
     // projection remains editable without rewriting the user's saved raw membership.
-    cx.add("claude", "ClaudeSubscriptionMessages", ANTHROPIC, None);
+    cx.add("codex", "CodexSubscriptionResponses", CODEX_API, None);
     cx.write(|tx| {
-        let mut c = tx.router().connection(&id("claude"))?.unwrap();
+        let mut c = tx.router().connection(&id("codex"))?.unwrap();
         let revision = c.revision;
         c.discovered = Some(vec![DiscoveredModel {
-            id: "claude-opus-6-10".into(),
+            id: "gpt-9.10-sol".into(),
             context_tokens: None,
         }]);
         c.discovered_at_ms = Some(T0);
         tx.router().put_connection(&c, Some(revision))?;
-        let mut m = tx.router().route_model(&id("opus"))?.unwrap();
-        m.id = id("opus-new");
-        m.upstream_model_id = "claude-opus-6-10".into();
-        m.connection_id = Some(id("claude"));
+        let mut m = tx.router().route_model(&id("sol"))?.unwrap();
+        m.id = id("sol-new");
+        m.upstream_model_id = "gpt-9.10-sol".into();
+        m.connection_id = Some(id("codex"));
         tx.router().put_route_model(&m, None)
     });
     let mut model = model_from_catalog();
@@ -3539,14 +3279,14 @@ fn catalog_projected_concrete_model_edits_preserve_raw_tiers_before_and_after_pr
     assert!(
         summary(cx.configure(
             json!({"kind":"Tier", "tier":"High", "expectedRevision":before.revision.to_string(),
-        "memberIds":["opus-latest"]})
+        "memberIds":["sol-latest"]})
         ))
         .2
     );
     let members = cx.read(|r| devworks_core::services::router::tier_members(r.configuration()));
     assert_eq!(
         members["High"].iter().map(Id::as_str).collect::<Vec<_>>(),
-        ["opus-latest"]
+        ["sol-latest"]
     );
     let before_legacy_edit = setting().unwrap();
     let OperationResult::RouterCatalog { value } = result(cx.query(
@@ -3561,7 +3301,7 @@ fn catalog_projected_concrete_model_edits_preserve_raw_tiers_before_and_after_pr
         .items
         .0
         .into_iter()
-        .find(|m| m.id.as_str() == "opus-new")
+        .find(|m| m.id.as_str() == "sol-new")
         .unwrap();
     assert!(matches!(
         row.tier_memberships.0.as_slice(),
@@ -3965,30 +3705,33 @@ fn native_account_identity_service_changes_do_not_alias_rotation_or_removed_conn
 #[test]
 fn native_same_account_oauth_refresh_preserves_continuation_but_new_account_fences_it() {
     let cx = Cx::new();
-    let before = claude_due_for_refresh(&cx);
-    cx.svc.access(&id("claude"), None).unwrap();
-    let rotated = cx.row("claude");
+    let before = codex_due_for_refresh(&cx);
+    cx.svc.access(&id("codex"), None).unwrap();
+    let rotated = cx.row("codex");
     assert_eq!(rotated.credential_revision, before.credential_revision + 1);
     assert_eq!(
         rotated.account_revision, before.account_revision,
         "ordinary refresh must preserve native replay identity"
     );
+    let account =
+        jwt(json!({"https://api.openai.com/auth": {"chatgpt_account_id":"different-account"}}));
     cx.http.reset(
         Method::Post,
-        CLAUDE_TOKEN,
+        CODEX_TOKEN,
         200,
         json!({
             "access_token": "new-account-access",
             "refresh_token": "new-account-refresh",
             "expires_in": 3600,
-            "account": {"uuid": "different-account"}
+            "id_token": account
         }),
     );
-    assert!(matches!(
-        cx.svc.refresh(&id("claude")),
-        Err(AccessError::Disabled)
-    ));
-    let changed = cx.row("claude");
+    let access = cx.svc.refresh(&id("codex")).unwrap();
+    assert!(
+        matches!(access.credential, AccessCredential::Bearer { ref account, .. }
+        if account.as_deref() == Some("different-account"))
+    );
+    let changed = cx.row("codex");
     assert_eq!(changed.account_revision, rotated.account_revision + 1);
     assert!(changed.risk.is_none());
 }
