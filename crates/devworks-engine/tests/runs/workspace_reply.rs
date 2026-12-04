@@ -135,6 +135,19 @@ fn workspace_coordinator_uses_discovered_codex_tools_and_routes_without_a_model_
         ) -> Result<Box<dyn HttpStream>, TransportError> {
             assert_eq!(request.url, format!("{ENDPOINT}/responses"));
             let payload: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+            let values = |name: &str| {
+                request
+                    .headers
+                    .iter()
+                    .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.as_str())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(values("Content-Type"), ["application/json"]);
+            assert_eq!(
+                values("session_id"),
+                [payload["prompt_cache_key"].as_str().unwrap()]
+            );
             let model = payload["model"].as_str().unwrap();
             self.models_sent.lock().unwrap().push(model.to_owned());
             let input = payload["input"].as_array().unwrap();

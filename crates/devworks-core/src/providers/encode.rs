@@ -186,9 +186,6 @@ pub fn prepare(
         headers.push(("OpenAI-Beta".into(), "responses=experimental".into()));
         headers.push(("originator".into(), profiles::CODEX_ORIGINATOR.into()));
         headers.push(("User-Agent".into(), profiles::CODEX_ORIGINATOR.into()));
-        if let Some(key) = &session_key {
-            headers.push(("session_id".into(), key.clone()));
-        }
     }
     Ok(PreparedRequest {
         identity,

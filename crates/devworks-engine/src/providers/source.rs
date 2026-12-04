@@ -2,7 +2,7 @@
 use crate::package_host::codec::PackageCodec;
 use devworks_core::{
     ports::{
-        http::HttpRequest,
+        http::{HttpRequest, Method},
         provider_http::{HttpStream, SendPhase, StreamLimits, StreamingHttp, TransportFailure},
         secrets::Secret,
         storage::*,
@@ -262,15 +262,17 @@ impl OwnedInferenceSource for NativeProviderSource {
         {
             return Err(StorageError::ScopeDenied);
         }
-        let mut request = HttpRequest::post(
-            format!(
+        // Prepared inference headers own the public wire fields, including Content-Type.
+        // Authentication and optional session affinity are applied below at dispatch.
+        let mut request = HttpRequest {
+            method: Method::Post,
+            body: Some(self.prepared.body.clone()),
+            ..HttpRequest::get(format!(
                 "{}{}",
                 access.endpoint.trim_end_matches('/'),
                 self.prepared.path
-            ),
-            "application/json",
-            self.prepared.body.clone(),
-        );
+            ))
+        };
         for (name, value) in &self.prepared.headers {
             request = request.header(name, value);
         }
