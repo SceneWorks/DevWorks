@@ -73,9 +73,56 @@ impl StorageHealthProbe for NoFreeSpace {
     fn database(&self) -> Result<StorageDatabase, StorageError> {
         self.0.database()
     }
-    fn integrity(&self) -> Result<IntegrityReport, StorageError> {
-        self.0.integrity()
+    fn integrity(&self, cancellation: &Cancellation) -> Result<IntegrityReport, StorageError> {
+        self.0.integrity(cancellation)
     }
+}
+
+#[test]
+fn a_cancelled_integrity_check_keeps_the_previous_health_reading() {
+    struct AbortIntegrity {
+        store: Arc<SqliteStore>,
+        abort: std::sync::atomic::AtomicBool,
+    }
+    impl StorageHealthProbe for AbortIntegrity {
+        fn files(&self) -> StorageFiles {
+            self.store.files()
+        }
+        fn database(&self) -> Result<StorageDatabase, StorageError> {
+            self.store.database()
+        }
+        fn integrity(&self, cancellation: &Cancellation) -> Result<IntegrityReport, StorageError> {
+            if self.abort.load(Ordering::SeqCst) {
+                cancellation.cancel();
+            }
+            self.store.integrity(cancellation)
+        }
+    }
+
+    let fx = Fx::new();
+    let probe = Arc::new(AbortIntegrity {
+        store: fx.store.clone(),
+        abort: false.into(),
+    });
+    let svc = DiagnosticService::new(
+        fx.store.clone(),
+        fx.h.ids.clone(),
+        fx.h.clock.clone(),
+        Some(probe.clone()),
+    );
+    let first = svc.refresh_monitor();
+    assert!(
+        first
+            .integrity
+            .as_ref()
+            .is_some_and(|(_, result)| matches!(result, Ok(problems) if problems.is_empty()))
+    );
+    probe.abort.store(true, Ordering::SeqCst);
+    let cancellation = Cancellation::new();
+    let next = svc.refresh_monitor_unless(&cancellation);
+    assert!(cancellation.is_cancelled());
+    assert_eq!(next.integrity, first.integrity);
+    assert!(fx.store.integrity_check().unwrap().ok());
 }
 
 /// Authorizes every request (the host grant a package's command would carry).

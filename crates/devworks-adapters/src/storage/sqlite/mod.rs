@@ -722,26 +722,47 @@ impl StorageMaintenance for SqliteStore {
     }
 
     fn integrity_check(&self) -> Result<IntegrityReport, StorageError> {
-        let lease = self.lease(None)?;
-        let conn = lease.conn.as_ref().expect("leased");
-        let mut problems = Vec::new();
-        let mut stmt = db(conn.prepare("PRAGMA integrity_check"))?;
-        let rows: Vec<String> = db(db(stmt.query_map([], |r| r.get(0)))?.collect())?;
-        problems.extend(rows.into_iter().filter(|r| r != "ok"));
-        let mut stmt =
-            db(conn.prepare("SELECT \"table\",rowid,parent FROM pragma_foreign_key_check"))?;
-        let fks: Vec<String> = db(db(stmt.query_map([], |r| {
-            Ok(format!(
-                "foreign key violation in {} row {:?} -> {}",
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<i64>>(1)?,
-                r.get::<_, String>(2)?
-            ))
-        }))?
-        .collect())?;
-        problems.extend(fks);
-        Ok(IntegrityReport { problems })
+        self.check_integrity(&Cancellation::new())
     }
+}
+
+impl SqliteStore {
+    fn check_integrity(
+        &self,
+        cancellation: &Cancellation,
+    ) -> Result<IntegrityReport, StorageError> {
+        let mut lease = self.lease(Some(cancellation))?;
+        let token = cancellation.clone();
+        let conn = lease.conn.as_mut().expect("leased");
+        // SQLite checks the VM callback during both the b-tree scan and the SQL integrity
+        // checks. ReadLease clears the callback before returning this reader to the pool.
+        db(conn.progress_handler(1000, Some(move || token.is_cancelled())))?;
+        let result = integrity_report(conn);
+        if cancellation.is_cancelled() {
+            Err(StorageError::Cancelled)
+        } else {
+            result
+        }
+    }
+}
+
+fn integrity_report(conn: &Connection) -> Result<IntegrityReport, StorageError> {
+    let mut problems = Vec::new();
+    let mut stmt = db(conn.prepare("PRAGMA integrity_check"))?;
+    let rows: Vec<String> = db(db(stmt.query_map([], |r| r.get(0)))?.collect())?;
+    problems.extend(rows.into_iter().filter(|r| r != "ok"));
+    let mut stmt = db(conn.prepare("SELECT \"table\",rowid,parent FROM pragma_foreign_key_check"))?;
+    let fks: Vec<String> = db(db(stmt.query_map([], |r| {
+        Ok(format!(
+            "foreign key violation in {} row {:?} -> {}",
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<i64>>(1)?,
+            r.get::<_, String>(2)?
+        ))
+    }))?
+    .collect())?;
+    problems.extend(fks);
+    Ok(IntegrityReport { problems })
 }
 
 /// Async facade over the same write admission: the future resolves after the outcome is known.

@@ -14,7 +14,7 @@ use crate::runtime::{BootError, BootReport, CollectionPass};
 use crate::workers::Ticker;
 use devworks_core::ports::diagnostics::Metric;
 use devworks_core::ports::files::FileFault;
-use devworks_core::ports::storage::StorageError;
+use devworks_core::ports::storage::{Cancellation, StorageError};
 use devworks_core::protocol::OperationState;
 use devworks_core::protocol::records::{
     DiagnosticErrorClass, DiagnosticOutcome, HealthState, Severity,
@@ -425,6 +425,7 @@ pub fn sources(
 #[derive(Default)]
 pub struct Monitor {
     ticker: Ticker,
+    cancellation: Cancellation,
 }
 impl Monitor {
     /// One pass at once, then every `interval`, until stopped. Once stopped, a pass in progress
@@ -433,14 +434,14 @@ impl Monitor {
     pub async fn run(self: Arc<Self>, service: Arc<DiagnosticService>, interval: Duration) {
         self.ticker
             .run(interval, || async {
-                let (svc, me) = (service.clone(), self.clone());
+                let (svc, cancellation) = (service.clone(), self.cancellation.clone());
                 let _ = tokio::task::spawn_blocking(move || {
-                    let stopped = || me.ticker.is_stopped();
+                    let stopped = || cancellation.is_cancelled();
                     if !stopped() {
                         let _ = svc.prune();
                     }
                     if !stopped() {
-                        svc.refresh_monitor_unless(&stopped);
+                        svc.refresh_monitor_unless(&cancellation);
                     }
                     if !stopped() {
                         svc.sweep_exports();
@@ -451,6 +452,7 @@ impl Monitor {
             .await;
     }
     pub fn stop(&self) {
+        self.cancellation.cancel();
         self.ticker.stop();
     }
 }

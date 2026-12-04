@@ -691,8 +691,8 @@ impl StorageHealthProbe for SqliteStore {
         })
     }
 
-    fn integrity(&self) -> Result<IntegrityReport, StorageError> {
-        self.integrity_check()
+    fn integrity(&self, cancellation: &Cancellation) -> Result<IntegrityReport, StorageError> {
+        self.check_integrity(cancellation)
     }
 }
 
