@@ -156,6 +156,8 @@ impl Revisioned for StartInput {
     fn retain_revision(&mut self, revision: u32) {
         if revision < 42 {
             self.hosted_agent = None;
+        } else {
+            self.hosted_agent.retain_revision(revision);
         }
     }
 }

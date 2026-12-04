@@ -759,9 +759,10 @@ impl ChatCtl<'_, '_> {
             return;
         };
         let received = client.control_epoch();
+        let probed_worktree = worktree.clone();
         if client.network_task(
             slot.into(),
-            "Checking Antigravity on this worktree",
+            "Checking hosted Chat on this worktree",
             move |backend| {
                 backend
                     .probe_hosted_chat(project, worktree, received)
@@ -770,6 +771,9 @@ impl ChatCtl<'_, '_> {
         ) {
             self.chat.hosted_menu.probing = true;
             self.chat.hosted_menu.probe_error = None;
+            self.chat.hosted_menu.models.retain(|offer| {
+                offer.chat_checkout().is_none_or(|(id, _)| id != &probed_worktree)
+            });
         }
     }
 
@@ -2553,16 +2557,14 @@ impl ChatCtl<'_, '_> {
                     menu.probing = false;
                     menu.models_loaded = true;
                     match result {
-                        Ok(TaskOutput::HostedChatProbe(models)) => {
-                            menu.models = models;
+                        Ok(TaskOutput::HostedChatProbe(probe)) => {
+                            menu.models = probe.offers;
+                            menu.probe_error = probe.notice;
                         }
                         Err(error) => {
-                            menu.models.clear();
                             menu.probe_error = Some(error);
                         }
-                        _ => {
-                            menu.models.clear();
-                        }
+                        _ => {}
                     }
                 }
             }

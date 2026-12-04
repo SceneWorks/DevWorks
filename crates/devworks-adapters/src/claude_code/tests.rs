@@ -34,6 +34,17 @@ fn initialized_plan_and_clean_environment_are_separate_from_funding_admission() 
         account_plan(&native_account(paid.clone())),
         Ok("Claude Ultra")
     );
+    let signed_out = json!({"apiProvider":"firstParty","tokenSource":"none"});
+    assert_eq!(
+        account_plan(&native_account(signed_out.clone())),
+        Err(ClaudeError::SignInRequired)
+    );
+    let mut competing = signed_out;
+    competing["apiKeySource"] = "ANTHROPIC_API_KEY".into();
+    assert_eq!(
+        account_plan(&native_account(competing)),
+        Err(ClaudeError::UnverifiedFunding)
+    );
     for (field, value) in [
         ("apiProvider", "other"),
         ("apiKeySource", "ANTHROPIC_API_KEY"),
@@ -65,6 +76,46 @@ fn initialized_plan_and_clean_environment_are_separate_from_funding_admission() 
         spec.env.pop();
     }
 }
+#[test]
+fn requires_current_subscription_usage_and_explicit_disabled_credits() {
+    let usage = json!({"type":"control_response","response":{
+        "request_id":"usage-0","subtype":"success","response":{
+            "subscription_type":"max","rate_limits_available":true,
+            "rate_limits":{"limits":[{"utilization":5}],"model_scoped":[],
+                "extra_usage":{"is_enabled":false}}
+        }
+    }});
+    assert_eq!(included_usage(&usage, "usage-0", "Claude Ultra"), Ok(()));
+    assert_eq!(
+        included_usage(&usage, "usage-1", "Claude Ultra"),
+        Err(ClaudeError::UnverifiedFunding)
+    );
+    assert_eq!(
+        included_usage(&usage, "usage-0", "Claude Pro"),
+        Err(ClaudeError::UnverifiedFunding)
+    );
+    let mut enabled = usage.clone();
+    let rate = "/response/response/rate_limits";
+    enabled.pointer_mut(rate).unwrap()["extra_usage"]["is_enabled"] = true.into();
+    assert_eq!(
+        included_usage(&enabled, "usage-0", "Claude Ultra"),
+        Err(ClaudeError::UsageCreditsEnabled)
+    );
+    for field in ["extra_usage", "model_scoped", "limits"] {
+        let mut missing = usage.clone();
+        missing
+            .pointer_mut(rate)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert_eq!(
+            included_usage(&missing, "usage-0", "Claude Ultra"),
+            Err(ClaudeError::UnverifiedFunding)
+        );
+    }
+}
+
 #[test]
 fn session_binding_and_model_are_fixed_at_launch_and_resume() {
     let mut opts = options();

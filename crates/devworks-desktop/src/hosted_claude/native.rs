@@ -1,0 +1,308 @@
+use super::{ClaudeLaunch, QualifiedClaudeHost};
+use crate::hosted_antigravity::scoped_hosted_worktree;
+use devworks_adapters::claude_code::{
+    ClaudeCodeSession, ClaudeError, ClaudeSdkTool, ClaudeSessionOptions, MacClaudeProcessHost,
+    PinnedClaudeBinary, new_session_id,
+};
+use devworks_adapters::fs::NativeFilesystem;
+use devworks_core::authority::destructive::ProtectedRoots;
+use devworks_core::context::{InvocationContext, PrincipalKind};
+use devworks_core::locks::LockExt;
+use devworks_core::ports::storage::{ApplicationStore, StoredGitWorktree, read_snapshot};
+use devworks_core::protocol::provider::Digest;
+use devworks_core::protocol::records::HostedAgentSelection;
+use devworks_core::protocol::{Id, ProjectId, Revision};
+use devworks_core::services::process::{
+    LaunchPolicy, ProcessSupervisor, ScopedCheckout, StopOutcome,
+};
+use devworks_core::services::sessions::hosted::{
+    HostedAgentCatalog, HostedAgentPurpose, require_delegation_enabled,
+};
+use devworks_engine::hosted_agent::HostedTurn;
+use std::collections::HashMap;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub(crate) struct NativeClaudeHost {
+    store: Arc<dyn ApplicationStore>,
+    binary: Arc<PinnedClaudeBinary>,
+    profile: PathBuf,
+    stage: tempfile::TempDir,
+    roots: ProtectedRoots,
+    offers: Mutex<HashMap<(ProjectId, Id), Vec<HostedAgentSelection>>>,
+}
+
+impl NativeClaudeHost {
+    pub(crate) fn install(
+        store: Arc<dyn ApplicationStore>,
+        data_root: &Path,
+        binary: &Path,
+        profile: &Path,
+        roots: ProtectedRoots,
+    ) -> Result<Self, ClaudeError> {
+        let data_root = data_root
+            .canonicalize()
+            .map_err(|_| ClaudeError::Unavailable)?;
+        let stage = tempfile::Builder::new()
+            .prefix("hosted-claude-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(&data_root)
+            .map_err(|_| ClaudeError::Unavailable)?;
+        let binary = Arc::new(PinnedClaudeBinary::stage(binary, stage.path())?);
+        if !profile.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(profile)
+                .map_err(|_| ClaudeError::Unavailable)?;
+        }
+        let profile = profile
+            .canonicalize()
+            .map_err(|_| ClaudeError::Unavailable)?;
+        Ok(Self {
+            store,
+            binary,
+            profile,
+            stage,
+            roots,
+            offers: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub(crate) fn sign_in_command(&self) -> Option<String> {
+        let quote = |path: &Path| {
+            path.to_str()
+                .map(|path| format!("'{}'", path.replace('\'', "'\"'\"'")))
+        };
+        Some(format!(
+            "CLAUDE_CONFIG_DIR={} {} auth login --claudeai",
+            quote(&self.profile)?,
+            quote(self.binary.path())?
+        ))
+    }
+
+    fn read_tree(&self, project: &ProjectId, id: &Id) -> Result<StoredGitWorktree, ClaudeError> {
+        read_snapshot(&*self.store, &Default::default(), |read| {
+            scoped_hosted_worktree(read, project, id)
+        })
+        .map_err(|_| ClaudeError::LaunchRefused)
+    }
+
+    fn profile_binding(&self) -> Result<Digest, ClaudeError> {
+        // A directory replacement invalidates previously retained sessions.
+        profile_binding(&self.profile, &*self.store)
+    }
+
+    pub(crate) fn discover(
+        &self,
+        supervisor: Arc<ProcessSupervisor>,
+        context: &InvocationContext,
+        id: &Id,
+    ) -> Result<Vec<HostedAgentSelection>, ClaudeError> {
+        if !matches!(
+            context.principal_kind(),
+            PrincipalKind::Human | PrincipalKind::Host
+        ) {
+            return Err(ClaudeError::LaunchRefused);
+        }
+        let info = self.store.info();
+        if context.store_id() != &info.store_id
+            || context.restore_epoch().get() != info.restore_epoch
+        {
+            return Err(ClaudeError::LaunchRefused);
+        }
+        let project = context.project_id().ok_or(ClaudeError::LaunchRefused)?;
+        let key = (project.clone(), id.clone());
+        self.offers.locked().remove(&key);
+        let tree = self.read_tree(project, id)?;
+        if tree.owner_assignment_id.is_some() {
+            return Err(ClaudeError::LaunchRefused);
+        }
+        let revision = Revision::try_from(tree.ownership_revision.to_string())
+            .map_err(|_| ClaudeError::LaunchRefused)?;
+        let binding = self.profile_binding()?;
+        let host = self.process_host(project, None, binding)?;
+        let options = ClaudeSessionOptions {
+            worktree: PathBuf::from(&tree.path),
+            checkout: Some(ScopedCheckout {
+                id: id.clone(),
+                revision: tree.revision,
+            }),
+            model: "default".into(),
+            session_id: new_session_id()?,
+            resume: false,
+            tools: Vec::new(),
+            sdk_tools: sdk_tools(),
+        };
+        let fs = NativeFilesystem::default();
+        let policy = LaunchPolicy {
+            fs: &fs,
+            roots: &self.roots,
+            protected_branches: &[],
+        };
+        let mut child = ClaudeCodeSession::start(supervisor, context, &policy, host, options)?;
+        let result = child.subscription_models().map(|models| {
+            models
+                .iter()
+                .filter_map(|model| Id::try_from(model.clone()).ok())
+                .map(|model| HostedAgentSelection::ClaudeCode {
+                    model,
+                    worktree: Some(id.clone()),
+                    worktree_revision: Some(revision.clone()),
+                })
+                .collect::<Vec<_>>()
+        });
+        if !matches!(child.stop(), StopOutcome::Reaped { .. }) {
+            return Err(ClaudeError::UncertainStop);
+        }
+        let offers = result?;
+        let current = self.read_tree(project, id)?;
+        if current.revision != tree.revision || current.location != tree.location {
+            return Err(ClaudeError::LaunchRefused);
+        }
+        self.offers.locked().insert(key, offers.clone());
+        Ok(offers)
+    }
+
+    fn process_host(
+        &self,
+        project: &ProjectId,
+        delegate: Option<HostedAgentSelection>,
+        binding: Digest,
+    ) -> Result<Arc<MacClaudeProcessHost>, ClaudeError> {
+        let store = self.store.clone();
+        let profile = self.profile.clone();
+        let project = project.clone();
+        MacClaudeProcessHost::new(
+            self.binary.clone(),
+            &self.profile,
+            self.stage.path(),
+            move |_, _, _| {
+                if profile_binding(&profile, &*store)? != binding {
+                    return Err(ClaudeError::LaunchRefused);
+                }
+                if let Some(selection) = &delegate {
+                    let enabled = read_snapshot(&*store, &Default::default(), |read| {
+                        Ok(
+                            require_delegation_enabled(read.configuration(), &project, selection)
+                                .is_ok(),
+                        )
+                    })
+                    .map_err(|_| ClaudeError::LaunchRefused)?;
+                    if !enabled {
+                        return Err(ClaudeError::LaunchRefused);
+                    }
+                }
+                Ok(())
+            },
+        )
+        .map(Arc::new)
+    }
+}
+
+fn sdk_tools() -> Vec<ClaudeSdkTool> {
+    vec![ClaudeSdkTool::ReadFile, ClaudeSdkTool::WriteFile]
+}
+
+fn profile_binding(profile: &Path, store: &dyn ApplicationStore) -> Result<Digest, ClaudeError> {
+    let metadata = std::fs::symlink_metadata(profile).map_err(|_| ClaudeError::Unavailable)?;
+    if !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
+        return Err(ClaudeError::LaunchRefused);
+    }
+    let info = store.info();
+    let identity = serde_json::json!([
+        info.store_id,
+        info.restore_epoch,
+        metadata.dev(),
+        metadata.ino()
+    ]);
+    Digest::try_from(devworks_core::fingerprint::sha256_hex(
+        identity.to_string().as_bytes(),
+    ))
+    .map_err(|_| ClaudeError::Unavailable)
+}
+
+impl HostedAgentCatalog for NativeClaudeHost {
+    fn offers(
+        &self,
+        project: &ProjectId,
+        purpose: HostedAgentPurpose,
+    ) -> Vec<HostedAgentSelection> {
+        let mut options = self
+            .offers
+            .locked()
+            .iter()
+            .filter(|((owner, _), _)| owner == project)
+            .flat_map(|(_, offers)| offers.iter())
+            .map(|offer| match purpose {
+                HostedAgentPurpose::Chat => offer.clone(),
+                HostedAgentPurpose::Delegation => HostedAgentSelection::ClaudeCode {
+                    model: offer.model().clone(),
+                    worktree: None,
+                    worktree_revision: None,
+                },
+            })
+            .collect::<Vec<_>>();
+        options.sort_by(|a, b| {
+            (
+                a.chat_checkout().map(|(id, _)| id.as_str()),
+                a.model().as_str(),
+            )
+                .cmp(&(
+                    b.chat_checkout().map(|(id, _)| id.as_str()),
+                    b.model().as_str(),
+                ))
+        });
+        options.dedup();
+        options
+    }
+}
+
+impl QualifiedClaudeHost for NativeClaudeHost {
+    fn authorize(
+        &self,
+        context: &InvocationContext,
+        turn: &HostedTurn,
+    ) -> Result<ClaudeLaunch, ClaudeError> {
+        let project = context.project_id().ok_or(ClaudeError::LaunchRefused)?;
+        let (tree, delegate) = if let Some(assignment) = context.assignment_id() {
+            let bound = context.worktree().ok_or(ClaudeError::LaunchRefused)?;
+            let tree = self.read_tree(project, bound.id())?;
+            if turn.selection.chat_checkout().is_some()
+                || tree.owner_assignment_id.as_ref() != Some(assignment)
+                || tree.owner_root_id.as_ref() != context.root_id()
+                || &tree.owner != context.principal()
+                || &tree.repository_id != bound.repository_id()
+                || &tree.work_id != bound.work_id()
+                || tree.ownership_revision != bound.ownership_revision()
+            {
+                return Err(ClaudeError::LaunchRefused);
+            }
+            (tree, Some(turn.selection.clone()))
+        } else {
+            let (id, revision) = turn
+                .selection
+                .chat_checkout()
+                .ok_or(ClaudeError::LaunchRefused)?;
+            let tree = self.read_tree(project, id)?;
+            if tree.owner_assignment_id.is_some() || tree.ownership_revision != revision.get() {
+                return Err(ClaudeError::LaunchRefused);
+            }
+            (tree, None)
+        };
+        let binding = self.profile_binding()?;
+        Ok(ClaudeLaunch {
+            host: self.process_host(project, delegate, binding.clone())?,
+            worktree: PathBuf::from(tree.path),
+            worktree_id: tree.id,
+            login_binding: binding,
+            tools: Vec::new(),
+            sdk_tools: sdk_tools(),
+            roots: self.roots.clone(),
+            protected_branches: Vec::new(),
+            deadline: Instant::now() + Duration::from_secs(30 * 60),
+        })
+    }
+}

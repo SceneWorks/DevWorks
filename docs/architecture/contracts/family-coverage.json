@@ -4217,6 +4217,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r41.schema.json",
               "completionSchema": "operation-completion.r41.schema.json"
+            },
+            {
+              "revision": 43,
+              "inputSchema": "domain-request.r43.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r41.schema.json",
+              "completionSchema": "operation-completion.r41.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -5393,6 +5401,14 @@
             {
               "revision": 42,
               "inputSchema": "domain-request.r42.schema.json",
+              "resultSchema": "operation-result.r41.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r41.schema.json",
+              "completionSchema": "operation-completion.r41.schema.json"
+            },
+            {
+              "revision": 43,
+              "inputSchema": "domain-request.r43.schema.json",
               "resultSchema": "operation-result.r41.schema.json",
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r41.schema.json",

@@ -1855,14 +1855,14 @@ pub(crate) fn project_chat_actions(
             .max_height(360.0)
             .show(ui, |ui| {
                 if menu.probing {
-                    widgets::caption(ui, "Checking Antigravity’s sign-in and sandbox…");
+                    widgets::caption(ui, "Checking hosted sign-in and sandbox…");
                 }
                 if let Some(error) = &menu.probe_error {
                     widgets::caption(ui, error);
                 }
                 match &menu.worktrees {
                     Some(Ok(trees)) if !trees.is_empty() => {
-                        ui.menu_button("Prepare Antigravity worktree", |ui| {
+                        ui.menu_button("Prepare project worktree", |ui| {
                             for tree in trees {
                                 if ui.add_enabled(online && !menu.probing, egui::Button::new(&tree.branch))
                                     .on_hover_text(&tree.path)
@@ -1878,7 +1878,7 @@ pub(crate) fn project_chat_actions(
                         });
                     }
                     Some(Ok(_)) if menu.models.is_empty() => {
-                        widgets::caption(ui, "Create an owned worktree for a project work item to use Antigravity Chat.");
+                        widgets::caption(ui, "Create an owned worktree for a project work item to use hosted Chat.");
                     }
                     Some(Err(error)) => { widgets::caption(ui, error); }
                     None if menu.models.is_empty() => { widgets::caption(ui, "Finding project worktrees…"); }

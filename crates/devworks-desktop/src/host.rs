@@ -152,6 +152,9 @@ pub struct DesktopConfig {
     /// Opt in only from a separate live qualification, before booting the installed runtime.
     #[cfg(feature = "test-support")]
     pub use_installed_antigravity: bool,
+    /// Exact installed executable and isolated native profile for desktop qualification.
+    #[cfg(all(feature = "test-support", target_os = "macos", target_arch = "aarch64"))]
+    pub claude_code_installation: Option<(PathBuf, PathBuf)>,
     /// The interval of the connection service's background tick (device-code polling, flow
     /// expiry, periodic connection checks, secret reconciliation); `None` disables it.
     pub connection_tick: Option<Duration>,
@@ -219,6 +222,8 @@ impl DesktopConfig {
             hosted_agents_fixture: None,
             #[cfg(feature = "test-support")]
             use_installed_antigravity: false,
+            #[cfg(all(feature = "test-support", target_os = "macos", target_arch = "aarch64"))]
+            claude_code_installation: None,
             connection_tick: Some(CONNECTION_TICK),
             web: Arc::new(native_ports),
             indexing: IndexingConfig::default(),
@@ -377,6 +382,8 @@ fn install_antigravity(
 pub struct Host {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     antigravity: Result<AntigravityInstallation, devworks_adapters::antigravity::RuntimeFault>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    claude_code: Option<Arc<crate::hosted_claude::native::NativeClaudeHost>>,
     signed_build_source: Option<Arc<crate::build_evaluation::SignedBuildSource>>,
     runtime: Arc<Runtime>,
     navigation: Arc<devworks_core::services::navigation::NavigationContextService>,
@@ -639,14 +646,65 @@ async fn compose(
         }
     };
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if let Ok(installation) = &antigravity {
-        runtime_config.hosted_agents = Some(Arc::new(
-            crate::hosted_antigravity::AntigravityConnector::from_boot(
-                store.clone(),
-                installation.supervisor.clone(),
-                installation.host.clone(),
-            ),
-        ));
+    let claude_code = {
+        #[cfg(feature = "test-support")]
+        let locate = config.claude_code_installation.clone();
+        #[cfg(not(feature = "test-support"))]
+        let locate = std::env::var_os("HOME").map(|home| {
+            let profile = std::env::var_os("DEVWORKS_CLAUDE_PROFILE")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .unwrap_or_else(|| config.data_root.join("claude-code/profile"));
+            (PathBuf::from(home).join(".local/bin/claude"), profile)
+        });
+        if let Some((binary, profile)) = locate {
+            let store = store.clone();
+            let data_root = config.data_root.clone();
+            let roots = protected_roots(config);
+            tokio::task::spawn_blocking(move || {
+                crate::hosted_claude::native::NativeClaudeHost::install(
+                    store, &data_root, &binary, &profile, roots,
+                )
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(Arc::new)
+        } else {
+            None
+        }
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let claude_supervisor = Arc::new(std::sync::OnceLock::new());
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use devworks_engine::hosted_agent::HostedAgentConnector;
+        let antigravity =
+            antigravity
+                .as_ref()
+                .ok()
+                .map(|installation| -> Arc<dyn HostedAgentConnector> {
+                    Arc::new(crate::hosted_antigravity::AntigravityConnector::from_boot(
+                        store.clone(),
+                        installation.supervisor.clone(),
+                        installation.host.clone(),
+                    ))
+                });
+        let claude = claude_code
+            .as_ref()
+            .map(|policy| -> Arc<dyn HostedAgentConnector> {
+                Arc::new(crate::hosted_claude::ClaudeConnector::from_boot(
+                    store.clone(),
+                    claude_supervisor.clone(),
+                    policy.clone(),
+                ))
+            });
+        runtime_config.hosted_agents = match (antigravity, claude) {
+            (Some(antigravity), Some(claude)) => Some(Arc::new(
+                crate::hosted_agents::HostedAgents::new(antigravity, claude),
+            )),
+            (antigravity, claude) => antigravity.or(claude),
+        };
     }
 
     #[cfg(feature = "test-support")]
@@ -946,6 +1004,8 @@ async fn compose(
     if let Ok(installation) = &antigravity {
         let _ = installation.supervisor.set(runtime.processes().clone());
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let _ = claude_supervisor.set(runtime.processes().clone());
 
     runtime.attach_suite_managed_runtime();
     let web = runtime
@@ -1045,6 +1105,8 @@ async fn compose(
     Ok(Host {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         antigravity,
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        claude_code,
         signed_build_source,
         runtime,
         navigation,
@@ -2113,10 +2175,12 @@ impl Backend for DesktopBackend {
         {
             use devworks_core::protocol::records::HostedAgentSelection;
 
-            self.host
-                .antigravity
-                .as_ref()
-                .map_err(|fault| fault.guidance().to_owned())?;
+            if self.host.antigravity.is_err() && self.host.claude_code.is_none() {
+                return Err(
+                    "Install a supported Antigravity or Claude Code runtime to use hosted Chat."
+                        .into(),
+                );
+            }
             let offers = self
                 .host
                 .runtime
@@ -2278,26 +2342,80 @@ impl Backend for DesktopBackend {
         project: devworks_core::protocol::ProjectId,
         worktree: Id,
         received: ControlEpoch,
-    ) -> Result<Vec<devworks_core::protocol::records::HostedAgentSelection>, String> {
+    ) -> Result<crate::backend::HostedChatProbe, String> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             if !self.host.runtime.control_quiet_since(received) {
-                return Err("Preparing Antigravity Chat requires direct desktop input.".into());
+                return Err("Preparing hosted Chat requires direct desktop input.".into());
             }
-            let probe = self
+            use devworks_adapters::claude_code::ClaudeError;
+            let antigravity = self
                 .host
-                .antigravity_models_for_worktree(project, worktree)
-                .map_err(|fault| fault.guidance().to_owned())?;
-            self.host
-                .async_runtime
-                .block_on(probe)
-                .map_err(|_| "The Antigravity worktree check was interrupted.".to_owned())?
-                .map_err(|fault| fault.guidance().to_owned())
+                .antigravity_models_for_worktree(project.clone(), worktree.clone());
+            let claude = self.host.claude_code.as_ref().map(|policy| {
+                let context = self
+                    .host
+                    .ctx
+                    .clone()
+                    .with_lineage(Some(project.clone()), None, None);
+                let policy = policy.clone();
+                let supervisor = self.host.runtime.processes().clone();
+                self.host
+                    .async_runtime
+                    .spawn_blocking(move || policy.discover(supervisor, &context, &worktree))
+            });
+            let antigravity = self.host.async_runtime.block_on(async {
+                match antigravity {
+                    Ok(probe) => probe
+                        .await
+                        .map_err(|_| "The Antigravity worktree check was interrupted.".to_owned())?
+                        .map_err(|fault| fault.guidance().to_owned()),
+                    Err(fault) => Err(fault.guidance().to_owned()),
+                }
+            });
+            let claude = claude.map(|probe| match self.host.async_runtime.block_on(probe) {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(ClaudeError::SignInRequired)) => {
+                    let command = self
+                        .host
+                        .claude_code
+                        .as_ref()
+                        .and_then(|policy| policy.sign_in_command());
+                    Err(command.map_or_else(
+                        || "Sign in to Claude Code, then retry.".into(),
+                        |command| {
+                            format!(
+                                "Sign in to Claude Code from Terminal with `{command}`, then retry."
+                            )
+                        },
+                    ))
+                }
+                Ok(Err(ClaudeError::UsageCreditsEnabled)) => {
+                    Err("Turn off Usage credits in Claude, then retry.".into())
+                }
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("The Claude Code worktree check was interrupted.".into()),
+            });
+            if claude.as_ref().is_some_and(Result::is_ok) || antigravity.is_ok() {
+                let offers = self
+                    .host
+                    .runtime
+                    .hosted_chat_models(&self.host.ctx, &project)
+                    .map_err(|e| e.to_string())?;
+                return Ok(crate::backend::HostedChatProbe {
+                    offers,
+                    notice: claude.and_then(Result::err),
+                });
+            }
+            Err(claude
+                .and_then(Result::err)
+                .or_else(|| antigravity.err())
+                .unwrap_or_else(|| "Hosted project Chat is unavailable.".into()))
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = (project, worktree, received);
-            Err("Antigravity's tool sandbox is unverified on this platform.".into())
+            Err("Hosted project Chat is unavailable on this platform.".into())
         }
     }
 

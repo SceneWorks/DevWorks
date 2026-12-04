@@ -46,6 +46,21 @@ printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed",
 printf '{"type":"result","subtype":"success","uuid":"result","user_message_uuid":"efc6c0ca-c304-42fe-9d37-9abe6bfb052f","session_id":"bf703ae6-4a89-4ca8-b138-862fe7cb4353","is_error":false,"result":"%s","usage":{"input_tokens":2,"output_tokens":1}}\n' "$answer"
 IFS= read -r final
 "#;
+const HUNG_USAGE_PEER: &str = r#"#!/bin/sh
+IFS= read -r init || exit 2
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"init","response":{"account":{"email":"test@example.invalid","organization":"Fixture","apiProvider":"firstParty","subscriptionType":"Claude Pro"},"models":[{"value":"haiku"}]}}}'
+IFS= read -r usage || exit 3
+case "$usage" in
+    *'"subtype":"get_usage"'*) ;;
+    *) exit 4 ;;
+esac
+case "$usage" in
+    *'"skip_behaviors":true'*) ;;
+    *) exit 4 ;;
+esac
+: > requested-usage
+IFS= read -r unexpected && : > unexpected-prompt
+"#;
 
 #[derive(Clone, Copy)]
 enum Review {
@@ -56,6 +71,8 @@ enum Review {
     RevokeAuthority,
     StopBeforePrompt,
     StopDuringPromptAdmission,
+    StopDuringUsageCheck,
+    UsageCheckTimeout,
     StopDuringApprovalAdmission,
     StopDelivery,
     ChangeWorktree,
@@ -66,6 +83,7 @@ struct FixturePolicy {
     uncertain: bool,
     stop_on_admission: Option<(usize, Arc<SqliteStore>)>,
     admissions: AtomicUsize,
+    require_usage: bool,
 }
 impl HostedAgentCatalog for FixturePolicy {
     fn offers(&self, _: &ProjectId, _: HostedAgentPurpose) -> Vec<HostedAgentSelection> {
@@ -82,6 +100,10 @@ impl QualifiedClaudeHost for FixturePolicy {
     }
 }
 impl ClaudeCodeHost for FixturePolicy {
+    fn requires_live_usage(&self) -> bool {
+        self.require_usage
+    }
+
     fn prepare(
         &self,
         opts: &ClaudeSessionOptions,
@@ -203,7 +225,19 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
     let root = TempRoot::new("dw-hosted-claude").created();
     let work = root.path().canonicalize().unwrap();
     let script = work.join("peer");
-    std::fs::write(&script, SCRIPT).unwrap();
+    let require_usage = matches!(
+        review,
+        Review::StopDuringUsageCheck | Review::UsageCheckTimeout
+    );
+    std::fs::write(
+        &script,
+        if require_usage {
+            HUNG_USAGE_PEER
+        } else {
+            SCRIPT
+        },
+    )
+    .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     let clock = Arc::new(FixedClock);
     let ids = Arc::new(TestIds::new());
@@ -234,6 +268,7 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
         uncertain,
         stop_on_admission,
         admissions: AtomicUsize::new(0),
+        require_usage,
     });
     let agent = ActorId(id("fixture-agent"));
     let human = context(&*store, ActorId(id("fixture-human")), PrincipalKind::Human);
@@ -347,7 +382,11 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
         })?;
         tx.sessions().bind_hosted_agent(
             session_id,
-            &HostedAgentSelection::ClaudeCode { model: id("haiku") },
+            &HostedAgentSelection::ClaudeCode {
+                model: id("haiku"),
+                worktree: Some(tree.id.clone()),
+                worktree_revision: Some(Revision::new(tree.ownership_revision).unwrap()),
+            },
         )?;
         let operation = OperationId(turn.clone());
         let intent = tx.operations().record_intent(NewOperation {
@@ -429,17 +468,18 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
         store: &*store,
         ids: &*ids,
     };
+    let supervisor = Arc::new(ProcessSupervisor::new(
+        store.clone(),
+        Arc::new(NativeProcessHost),
+        Arc::new(ResourceService::new(ids.clone(), clock.clone())),
+    ));
     let installation = Installation {
         store: store.clone(),
-        supervisor: Arc::new(ProcessSupervisor::new(
-            store.clone(),
-            Arc::new(NativeProcessHost),
-            Arc::new(ResourceService::new(ids.clone(), clock.clone())),
-        )),
+        supervisor: Arc::new(supervisor.clone().into()),
         policy: fixture.clone(),
     };
     let session = ClaudeCodeSession::start(
-        installation.supervisor.clone(),
+        supervisor,
         &context,
         &LaunchPolicy {
             fs: &NativeFilesystem::default(),
@@ -505,6 +545,10 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
     };
     let acted = std::cell::Cell::new(false);
     let stopped = || {
+        if matches!(review, Review::StopDuringUsageCheck) && work.join("requested-usage").is_file()
+        {
+            return true;
+        }
         if acted.get() {
             return matches!(review, Review::Cancel | Review::ChangeWorktree);
         }
@@ -705,6 +749,11 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
     ) {
         assert!(current_approval(&*store, &project).is_none());
     }
+    if require_usage {
+        assert!(work.join("requested-usage").is_file());
+        assert!(!work.join("unexpected-prompt").exists());
+        assert!(current_approval(&*store, &project).is_none());
+    }
     (end, seen.into_inner())
 }
 
@@ -787,6 +836,27 @@ fn durable_stop_before_prompt_reaps_the_peer_without_sending() {
             [HostedEvent::ProcessStarted { .. }]
         ));
     }
+}
+
+#[test]
+fn a_cancelled_or_hung_usage_check_cannot_send_a_prompt() {
+    let (stopped, events) = interaction(Review::StopDuringUsageCheck, false);
+    assert!(
+        matches!(stopped, HostedTurnEnd::Interrupted(_)),
+        "{stopped:?}"
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [HostedEvent::ProcessStarted { .. }]
+    ));
+    let (timed_out, events) = interaction(Review::UsageCheckTimeout, false);
+    assert!(
+        matches!(timed_out, HostedTurnEnd::Refused(message) if message.contains("UnverifiedFunding"))
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [HostedEvent::ProcessStarted { .. }]
+    ));
 }
 
 #[test]

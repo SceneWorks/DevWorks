@@ -538,9 +538,14 @@ pub fn hosted_chat_start(
     selection: devworks_core::protocol::records::HostedAgentSelection,
     title: &str,
 ) -> Vec<u8> {
+    use devworks_core::protocol::records::HostedAgentSelection;
+    let revision = match &selection {
+        HostedAgentSelection::Antigravity { .. } => 42,
+        HostedAgentSelection::ClaudeCode { .. } => 43,
+    };
     frame::with(
         backend,
-        Negotiate::pinned(42, "project Chat requires an explicit hosted agent"),
+        Negotiate::pinned(revision, "project Chat requires an explicit hosted agent"),
         || {
             Some(In::Sessions(sessions::Input::Start(sessions::StartInput {
                 hosted_agent: Some(selection),

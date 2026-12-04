@@ -41,6 +41,9 @@ impl ScriptedAgent {
         } else {
             HostedAgentSelection::ClaudeCode {
                 model: id("fixture-claude"),
+                worktree: (purpose == HostedAgentPurpose::Chat).then(|| id(chat_worktree)),
+                worktree_revision: (purpose == HostedAgentPurpose::Chat)
+                    .then(|| Revision::new(1).unwrap()),
             }
         }
     }
@@ -171,7 +174,7 @@ fn verify_saved_chat(antigravity: bool) {
     runtime().block_on(async {
         let app = boot(ports).await.unwrap();
         let start = |project: &str| {
-            json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":42,
+            json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":if antigravity {42} else {43},
             "requestKey":format!("open-{project}"),"body":{"kind":"sessions.start","scope":{"kind":"Project","projectId":project},"title":"Hosted project chat",
             "hostedAgent":agent.selection(HostedAgentPurpose::Chat, "checkout-a")}})
         };
@@ -210,7 +213,7 @@ fn verify_saved_chat(antigravity: bool) {
             );
             assert!(!calls[0].delegated && !calls[1].delegated);
             for call in &*calls {
-                assert_eq!(call.chat_worktree, antigravity.then(|| id("checkout-a")));
+                assert_eq!(call.chat_worktree, Some(id("checkout-a")));
             }
             assert_eq!(calls[0].prompt, "First question");
             assert_eq!(calls[1].prompt, "Second question");
@@ -272,7 +275,7 @@ fn verify_first_turn_hold(process_lost: bool) {
     ports.config.hosted_agents = Some(agent.clone());
     runtime().block_on(async {
         let app = boot(ports).await.unwrap();
-        let open = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":42,"requestKey":"uncertain-host","body":{"kind":"sessions.start","scope":{"kind":"Project","projectId":"project-a"},"title":"Hosted","hostedAgent":{"kind":"ClaudeCode","model":"fixture-claude"}}});
+        let open = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":43,"requestKey":"uncertain-host","body":{"kind":"sessions.start","scope":{"kind":"Project","projectId":"project-a"},"title":"Hosted","hostedAgent":agent.selection(HostedAgentPurpose::Chat, "checkout-a")}});
         let session = applied(&app.command(&f.user, "sessions.start", open.to_string().as_bytes()).unwrap());
         let session = id(session["id"].as_str().unwrap());
         let message = |key: &str, revision: i64| json!({"protocol":PROTOCOL,"schemaRevision":33,"requestKey":key,"sessionId":session,"expectedSessionRevision":revision.to_string(),"content":[{"kind":"Text","text":"Inspect the task"}]}).to_string();

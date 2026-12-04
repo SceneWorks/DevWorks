@@ -8,6 +8,7 @@ use crate::indexing_screen::{self, IndexAction, IndexingScreen};
 use crate::memory::RouteMemory;
 use crate::ops::LifecycleChange;
 use crate::paged::{ListText, Paged, list_body};
+use crate::projects_ops::DelegationProvider;
 use crate::route::Route;
 use crate::theme;
 use crate::virtual_list::Scrolls;
@@ -75,7 +76,7 @@ pub struct BaseDirectory {
     /// The text the running save submitted: text typed after it stays a draft when the save
     /// settles.
     pub submitted: Option<String>,
-    pub antigravity_delegation: Option<Result<(), String>>,
+    pub(crate) delegation: BTreeMap<DelegationProvider, Result<(), String>>,
     pub error: Option<String>,
 }
 
@@ -184,7 +185,7 @@ pub(crate) enum Action {
     Open(String),
     OpenGraph(String, String),
     LoadBase(String),
-    CheckAntigravityDelegation(String),
+    CheckDelegation(String, DelegationProvider),
     ChooseBase(String),
     SaveBase(String),
     InheritBase(String),
@@ -1278,31 +1279,35 @@ fn base_directory(
             "An unavailable runtime stays selected until you choose another.",
         );
     }
-    let delegation_key = devworks_core::settings::catalog::ANTIGRAVITY_DELEGATION_KEY;
-    if let Some(item) = view.item(delegation_key) {
+    for provider in DelegationProvider::ALL {
+        let key = provider.key();
+        let name = provider.name();
+        let Some(item) = view.item(key) else {
+            continue;
+        };
         let mut enabled = item.shown().as_bool().unwrap_or(false);
-        let available = matches!(&b.antigravity_delegation, Some(Ok(())));
+        let availability = b.delegation.get(&provider);
         if ui
             .add_enabled(
-                !saving && !b.saving && (enabled || available),
-                egui::Checkbox::new(&mut enabled, "Allow Antigravity task delegation"),
+                !saving && !b.saving && (enabled || matches!(availability, Some(Ok(())))),
+                egui::Checkbox::new(&mut enabled, format!("Allow {name} task delegation")),
             )
             .changed()
         {
-            let _ = view.edit(delegation_key, json!(enabled));
+            let _ = view.edit(key, json!(enabled));
         }
-        match &b.antigravity_delegation {
+        match availability {
             Some(Ok(())) => widgets::caption(
                 ui,
-                "DevWorks Auto can assign complete project tasks to Antigravity once you save.",
+                format!("DevWorks Auto can assign complete project tasks to {name} once you save."),
             ),
             Some(Err(reason)) => {
                 widgets::caption(ui, reason);
-                if widgets::secondary_button(ui, "Check Antigravity again").clicked() {
-                    actions.push(Action::CheckAntigravityDelegation(project.to_owned()));
+                if widgets::secondary_button(ui, &format!("Check {name} again")).clicked() {
+                    actions.push(Action::CheckDelegation(project.to_owned(), provider));
                 }
             }
-            None => widgets::caption(ui, "Checking Antigravity…"),
+            None => widgets::caption(ui, format!("Checking {name}…")),
         }
     }
     let dirty = !view.dirty_keys().is_empty();

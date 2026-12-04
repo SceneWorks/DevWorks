@@ -1516,6 +1516,20 @@ impl Check for AgentSummary {
 pub enum HostedAgentSelection {
     ClaudeCode {
         model: Id,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "Id", extend("x-since" = 43))]
+        worktree: Option<Id>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "Revision", extend("x-since" = 43))]
+        worktree_revision: Option<Revision>,
     },
     Antigravity {
         model: Id,
@@ -1530,8 +1544,14 @@ pub enum HostedAgentSelection {
 impl Check for HostedAgentSelection {
     fn check(&self) -> Result<(), String> {
         match self {
-            Self::ClaudeCode { model } => {
+            Self::ClaudeCode {
+                model,
+                worktree,
+                worktree_revision,
+            } => {
                 model.check()?;
+                worktree.check()?;
+                worktree_revision.check()?;
             }
             Self::Antigravity {
                 model,
@@ -1546,6 +1566,26 @@ impl Check for HostedAgentSelection {
             }
         }
         Ok(())
+    }
+}
+
+impl Revisioned for HostedAgentSelection {
+    fn retain_revision(&mut self, revision: u32) {
+        match self {
+            Self::ClaudeCode {
+                worktree,
+                worktree_revision,
+                ..
+            } => {
+                if revision < 43 {
+                    *worktree = None;
+                }
+                if revision < 43 {
+                    *worktree_revision = None;
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -31928,11 +31968,15 @@ impl Revisioned for DomainCommand {
             Self::AgentsDelegate { hosted_agent, .. } => {
                 if revision < 42 {
                     *hosted_agent = None;
+                } else {
+                    hosted_agent.retain_revision(revision);
                 }
             }
             Self::SessionsStart { hosted_agent, .. } => {
                 if revision < 42 {
                     *hosted_agent = None;
+                } else {
+                    hosted_agent.retain_revision(revision);
                 }
             }
             Self::AnalysisLinkAndDetect { link_mode, .. } => {

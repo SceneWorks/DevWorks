@@ -35,6 +35,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) mod native;
+
 /// Scope resolved from this invocation's current owner and generation by the native installation.
 pub struct ClaudeLaunch {
     pub host: Arc<dyn ClaudeCodeHost>,
@@ -63,7 +66,7 @@ pub trait QualifiedClaudeHost: HostedAgentCatalog {
 
 struct Installation {
     store: Arc<dyn ApplicationStore>,
-    supervisor: Arc<ProcessSupervisor>,
+    supervisor: Arc<std::sync::OnceLock<Arc<ProcessSupervisor>>>,
     policy: Arc<dyn QualifiedClaudeHost>,
 }
 
@@ -86,6 +89,18 @@ impl ClaudeConnector {
     pub fn with_host(
         store: Arc<dyn ApplicationStore>,
         supervisor: Arc<ProcessSupervisor>,
+        policy: Arc<dyn QualifiedClaudeHost>,
+    ) -> Self {
+        Self::from_boot(store, Arc::new(supervisor.into()), policy)
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    pub(crate) fn from_boot(
+        store: Arc<dyn ApplicationStore>,
+        supervisor: Arc<std::sync::OnceLock<Arc<ProcessSupervisor>>>,
         policy: Arc<dyn QualifiedClaudeHost>,
     ) -> Self {
         Self(Some(Arc::new(Installation {
@@ -231,12 +246,14 @@ impl Driver {
         let Ok(tree) = worktree else {
             return refused(ClaudeError::LaunchRefused);
         };
-        let binding = native_binding(&self.turn.native_session_id, &tree, &grant.login_binding);
-        if !matches_native_binding(
-            &binding,
-            self.turn.retained_native_session.as_ref(),
-            self.turn.resume,
-        ) {
+        if let Some(retained) = &self.turn.retained_native_session {
+            if retained.session_id != self.turn.native_session_id
+                || retained.binding["provider"] != "claude-code"
+                || retained.binding["checkout"] != checkout_binding(&tree)
+            {
+                return refused(ClaudeError::LaunchRefused);
+            }
+        } else if self.turn.resume {
             return refused(ClaudeError::LaunchRefused);
         }
         let checkout = ScopedCheckout {
@@ -249,11 +266,10 @@ impl Driver {
                 identity: tree.location.as_ref().map(|location| location.root),
             })
         });
-        let worktree = hosted_permission::Worktree::from(tree);
         if self.stopped() || Instant::now() >= grant.deadline {
             return interrupted();
         }
-        let HostedAgentSelection::ClaudeCode { model } = &self.turn.selection else {
+        let HostedAgentSelection::ClaudeCode { model, .. } = &self.turn.selection else {
             return refused(ClaudeError::Unavailable);
         };
         let options = ClaudeSessionOptions {
@@ -271,8 +287,11 @@ impl Driver {
             roots: &grant.roots,
             protected_branches: &grant.protected_branches,
         };
-        let session = match ClaudeCodeSession::start(
-            self.installation.supervisor.clone(),
+        let Some(supervisor) = self.installation.supervisor.get() else {
+            return refused(ClaudeError::Unavailable);
+        };
+        let mut session = match ClaudeCodeSession::start(
+            supervisor.clone(),
             &self.context,
             &policy,
             grant.host,
@@ -281,6 +300,24 @@ impl Driver {
             Ok(child) => child,
             Err(error) => return refused(error),
         };
+        let login_binding = session
+            .account_binding(grant.login_binding.as_str().as_bytes())
+            .and_then(|binding| Digest::try_from(binding).ok())
+            .unwrap_or(grant.login_binding);
+        let binding = native_binding(&self.turn.native_session_id, &tree, &login_binding);
+        if !matches_native_binding(
+            &binding,
+            self.turn.retained_native_session.as_ref(),
+            self.turn.resume,
+        ) {
+            let process = session.process().id.clone();
+            return settle(
+                refused(ClaudeError::LaunchRefused),
+                session.stop(),
+                &process,
+            );
+        }
+        let worktree = hosted_permission::Worktree::from(tree);
         let stopped = || self.stopped();
         let record = |event| {
             self.runtime
@@ -319,15 +356,19 @@ fn native_binding(
     tree: &StoredGitWorktree,
     login_binding: &Digest,
 ) -> StoredHostedNativeSession {
-    let checkout = json!([tree.id, tree.ownership_revision, tree.path, tree.location]);
     StoredHostedNativeSession {
         session_id: session_id.into(),
         binding: json!({
             "provider": "claude-code",
-            "checkout": devworks_core::fingerprint::sha256_hex(checkout.to_string().as_bytes()),
+            "checkout": checkout_binding(tree),
             "loginBinding": login_binding,
         }),
     }
+}
+
+fn checkout_binding(tree: &StoredGitWorktree) -> String {
+    let checkout = json!([tree.id, tree.ownership_revision, tree.path, tree.location]);
+    devworks_core::fingerprint::sha256_hex(checkout.to_string().as_bytes())
 }
 
 fn matches_native_binding(
@@ -370,13 +411,18 @@ impl ActiveTurn<'_> {
         } else if (self.stopped)() || Instant::now() >= deadline {
             interrupted()
         } else {
-            match session.send_turn_with_id(self.native_message, prompt, || {
-                self.ensure_running(deadline)?;
-                bind_native_session()?;
-                self.authorize_dispatch(&process)
-                    .map_err(|_| ClaudeError::LaunchRefused)?;
-                self.ensure_running(deadline)
-            }) {
+            match session.send_turn_with_id(
+                self.native_message,
+                prompt,
+                || self.ensure_running(deadline),
+                || {
+                    self.ensure_running(deadline)?;
+                    bind_native_session()?;
+                    self.authorize_dispatch(&process)
+                        .map_err(|_| ClaudeError::LaunchRefused)?;
+                    self.ensure_running(deadline)
+                },
+            ) {
                 Ok(()) => self
                     .consume(&mut session, deadline, &mut pending)
                     .unwrap_or_else(|end| end),
@@ -743,6 +789,14 @@ struct Pending {
 }
 
 fn refused(error: ClaudeError) -> HostedTurnEnd {
+    if error == ClaudeError::SignInRequired {
+        return HostedTurnEnd::Refused(
+            "Sign in to Claude Code with your Claude account, then retry.".into(),
+        );
+    }
+    if error == ClaudeError::UsageCreditsEnabled {
+        return HostedTurnEnd::Refused("Turn off Usage credits in Claude, then retry.".into());
+    }
     if let ClaudeError::StartUncertain(process) = &error {
         return HostedTurnEnd::Unresolved(format!(
             "Claude Code process {} needs reconciliation after launch.",

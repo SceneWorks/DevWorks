@@ -1803,5 +1803,17 @@ case('r42-input-sessions.start-antigravity','domain-request.r42',command_at('ses
 case('r42-input-agents.delegate-antigravity','domain-request.r42',command_at('agents.delegate',42,
  rootId='root-a',expectedControlRevision='1',taskIds=['task-a'],roleId='worker',
  instruction="Verify the assigned task's acceptance criteria.",hostedAgent=antigravity))
+claude={'kind':'ClaudeCode','model':'haiku'}
+scoped_claude={**claude,'worktree':'worktree-a','worktreeRevision':'7'}
+claude_chat={'scope':{'kind':'Project','projectId':'project-a'},'title':'Review the project worktree'}
+case('r42-input-sessions.start-legacy-claude','domain-request.r42',
+ command_at('sessions.start',42,**claude_chat,hostedAgent=claude))
+case('reject-r42-input-sessions.start-scoped-claude','domain-request.r42',
+ command_at('sessions.start',42,**claude_chat,hostedAgent=scoped_claude),False,False)
+case('r43-input-sessions.start-scoped-claude','domain-request.r43',
+ command_at('sessions.start',43,**claude_chat,hostedAgent=scoped_claude))
+case('r42-input-agents.delegate-claude','domain-request.r42',command_at('agents.delegate',42,
+ rootId='root-a',expectedControlRevision='1',taskIds=['task-a'],roleId='worker',
+ instruction="Verify the assigned task's acceptance criteria.",hostedAgent=claude))
 (D/'domain-fixtures.json').write_text(json.dumps(CASES,indent=2)+'\n')
 print(json.dumps({'fixtures':len(CASES),'positive':sum(c['typedValid'] for c in CASES),'negative':sum(not c['typedValid'] for c in CASES),'inputOperationModes':sum(2 if d['mode']=='Hybrid' else 1 for d in OPS.values()),'resultOperations':len(OPS)+len(LEGACY_RESULTS)}))

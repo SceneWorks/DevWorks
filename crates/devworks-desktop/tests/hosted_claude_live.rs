@@ -56,6 +56,8 @@ const LIVE_BOUND: Duration = Duration::from_secs(100);
 const HANDOFF: &str = "DW554_LIVE_AUTO_HANDOFF";
 const AUTO_MARKER: &str = "DW554_LIVE_AUTO_EDIT";
 const AUTO_FILE: &str = "qualification-auto.txt";
+const SIGN_IN_REQUIRED: &str = "Sign in to Claude Code with your Claude account, then retry.";
+const SENTINEL_API_KEY: &str = "invalid-dw554-qualification-only";
 
 #[derive(Debug, Default)]
 struct DeferredConnector {
@@ -102,6 +104,7 @@ impl HostedAgentConnector for DeferredConnector {
             // Native output can include arbitrary model text. Keep only known diagnostic
             // categories in failure output, never the child frames or the account profile.
             let category = [
+                SIGN_IN_REQUIRED,
                 "UnverifiedFunding",
                 "LaunchRefused",
                 "Unavailable",
@@ -127,12 +130,20 @@ struct QualificationHost {
     profile: PathBuf,
     scratch: PathBuf,
     login_binding: Digest,
+    funding_checks: Arc<AtomicUsize>,
 }
 
 impl HostedAgentCatalog for QualificationHost {
-    fn offers(&self, project: &ProjectId, _: HostedAgentPurpose) -> Vec<HostedAgentSelection> {
+    fn offers(
+        &self,
+        project: &ProjectId,
+        purpose: HostedAgentPurpose,
+    ) -> Vec<HostedAgentSelection> {
         if project == &self::project() {
-            vec![selection()]
+            vec![match purpose {
+                HostedAgentPurpose::Chat => chat_selection(),
+                HostedAgentPurpose::Delegation => selection(),
+            }]
         } else {
             Vec::new()
         }
@@ -145,7 +156,7 @@ impl QualifiedClaudeHost for QualificationHost {
         context: &InvocationContext,
         turn: &HostedTurn,
     ) -> Result<ClaudeLaunch, ClaudeError> {
-        if context.project_id() != Some(&project()) || turn.selection != selection() {
+        if context.project_id() != Some(&project()) || turn.selection != chat_selection() {
             return Err(ClaudeError::LaunchRefused);
         }
         let worktree_id = if context.assignment_id().is_some() {
@@ -163,28 +174,14 @@ impl QualifiedClaudeHost for QualificationHost {
         .map_err(|_| ClaudeError::LaunchRefused)?
         .filter(|tree| !tree.removed && tree.location.is_some())
         .ok_or(ClaudeError::LaunchRefused)?;
+        let funding_checks = self.funding_checks.clone();
         let process = MacClaudeProcessHost::new(
             self.binary.clone(),
             &self.profile,
             &self.scratch,
-            |_, process, paid_plan| {
-                // This ignored rehearsal relies on the owner's current confirmation of the
-                // account setting. Do not use it as a production billing attestation.
-                if std::env::var("DEVWORKS_LIVE_CLAUDE_INCLUDED_PLAN").as_deref() == Ok("1")
-                    && process.identity.pid != 0
-                    && matches!(
-                        paid_plan,
-                        "Claude Pro"
-                            | "Claude Max"
-                            | "Claude Ultra"
-                            | "Claude Team"
-                            | "Claude Enterprise"
-                    )
-                {
-                    Ok(())
-                } else {
-                    Err(ClaudeError::UnverifiedFunding)
-                }
+            move |_, _, _| {
+                funding_checks.fetch_add(1, Ordering::SeqCst);
+                Err(ClaudeError::UnverifiedFunding)
             },
         )?;
         Ok(ClaudeLaunch {
@@ -209,7 +206,19 @@ fn native_path(name: &str) -> PathBuf {
 }
 
 fn selection() -> HostedAgentSelection {
-    HostedAgentSelection::ClaudeCode { model: id("haiku") }
+    HostedAgentSelection::ClaudeCode {
+        model: id("haiku"),
+        worktree: None,
+        worktree_revision: None,
+    }
+}
+
+fn chat_selection() -> HostedAgentSelection {
+    HostedAgentSelection::ClaudeCode {
+        model: id("haiku"),
+        worktree: Some(id(CHAT_TREE)),
+        worktree_revision: Some(devworks_core::protocol::Revision::new(1).unwrap()),
+    }
 }
 
 struct Fixture {
@@ -217,29 +226,29 @@ struct Fixture {
     connector: Arc<DeferredConnector>,
     data: common::Root,
     chat_worktree: PathBuf,
+    funding_checks: Arc<AtomicUsize>,
+    scoped_chat: Option<HostedAgentSelection>,
 }
 
 impl Fixture {
     fn new(wire: Arc<dyn StreamingHttp>) -> Self {
-        assert_eq!(
-            std::env::var("DEVWORKS_LIVE_CLAUDE_INCLUDED_PLAN").as_deref(),
-            Ok("1"),
-            "Confirm this disposable live fixture may use the included Claude plan with Usage credits disabled"
-        );
-        let profile = native_path("DEVWORKS_LIVE_CLAUDE_PROFILE");
+        Self::with_profile(wire, None)
+    }
+
+    /// An explicit empty profile qualifies refusal. Such a fixture never authorizes funding.
+    fn with_profile(wire: Arc<dyn StreamingHttp>, empty_profile: Option<PathBuf>) -> Self {
+        let production = empty_profile.is_none();
+        let profile = match empty_profile {
+            Some(profile) => {
+                assert!(fs::read_dir(&profile).unwrap().next().is_none());
+                profile
+            }
+            None => native_path("DEVWORKS_LIVE_CLAUDE_PROFILE"),
+        };
+        let funding_checks = Arc::new(AtomicUsize::new(0));
         let binary = native_path("DEVWORKS_LIVE_CLAUDE_BINARY");
         assert!(profile.is_dir() && binary.is_file());
         let data = common::Root::new("claude-live");
-        let staged = data.dir("native-claude").canonicalize().unwrap();
-        fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).unwrap();
-        let binary = Arc::new(
-            PinnedClaudeBinary::stage(&binary, &staged)
-                .expect("the exact supported Anthropic binary must match its release digest"),
-        );
-        let login_binding = Digest::try_from(devworks_core::fingerprint::sha256_hex(
-            profile.as_os_str().as_encoded_bytes(),
-        ))
-        .unwrap();
         let main = data.dir("repository").canonicalize().unwrap();
         git(&main, &["init", "--initial-branch=main"]);
         fs::write(
@@ -281,7 +290,11 @@ impl Fixture {
         let mut config = common::config(&data.0);
         config.providers = Some(ProviderComposition::new(wire));
         config.connection_tick = None;
-        config.hosted_agents_fixture = Some(connector.clone());
+        if production {
+            config.claude_code_installation = Some((binary.clone(), profile.clone()));
+        } else {
+            config.hosted_agents_fixture = Some(connector.clone());
+        }
         let engine = Engine::start(config).expect("boot the actual DevWorks desktop runtime");
         let runtime = engine.host().runtime();
         let store = runtime.store();
@@ -350,26 +363,59 @@ impl Fixture {
             tx.work().update_work(&work, prior_revision)?;
             tx.git().insert_git_worktree(&tree)
         }).unwrap();
-        let policy = Arc::new(QualificationHost {
-            store: store.clone(),
-            binary,
-            profile,
-            scratch: staged,
-            login_binding,
-        });
-        connector
-            .installed
-            .set(ClaudeConnector::with_host(
-                store.clone(),
-                runtime.processes().clone(),
-                policy,
+        let scoped_chat = if production {
+            let backend = engine.backend();
+            let offers = backend
+                .probe_hosted_chat(project(), id(CHAT_TREE), backend.control_epoch())
+                .expect("the installed production host qualified the native checkout")
+                .offers;
+            let candidate = offers
+                .into_iter()
+                .find(|offer| {
+                    offer.model() == &id("haiku") && offer.provider_label() == "Claude Code"
+                })
+                .expect("the signed-in runtime offered haiku for the registered checkout");
+            assert_eq!(
+                candidate.chat_checkout().map(|(tree, _)| tree.clone()),
+                Some(id(CHAT_TREE))
+            );
+            Some(candidate)
+        } else {
+            let staged = data.dir("native-claude").canonicalize().unwrap();
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).unwrap();
+            let binary = Arc::new(
+                PinnedClaudeBinary::stage(&binary, &staged)
+                    .expect("the exact supported Anthropic binary must match its release digest"),
+            );
+            let login_binding = Digest::try_from(devworks_core::fingerprint::sha256_hex(
+                profile.as_os_str().as_encoded_bytes(),
             ))
-            .expect("attach the qualified native runtime before any commands");
+            .unwrap();
+            let policy = Arc::new(QualificationHost {
+                store: store.clone(),
+                binary,
+                profile,
+                scratch: staged,
+                login_binding,
+                funding_checks: funding_checks.clone(),
+            });
+            connector
+                .installed
+                .set(ClaudeConnector::with_host(
+                    store.clone(),
+                    runtime.processes().clone(),
+                    policy,
+                ))
+                .expect("attach the qualified native runtime before any commands");
+            None
+        };
         Self {
             engine,
             connector,
             data,
             chat_worktree: chat,
+            funding_checks,
+            scoped_chat,
         }
     }
 
@@ -492,11 +538,12 @@ impl Fixture {
         let started = self.command(
             "sessions.start",
             frame(
-                42,
+                43,
                 key,
                 json!({
                     "kind":"sessions.start", "scope":{"kind":"Project","projectId":PROJECT},
-                    "title":"Claude Code live qualification", "hostedAgent":selection()
+                    "title":"Claude Code live qualification",
+                    "hostedAgent":self.scoped_chat.clone().unwrap_or_else(chat_selection)
                 }),
             ),
         );
@@ -532,14 +579,39 @@ impl Fixture {
         });
     }
 
-    fn assert_plan_evidence(&self, session: &Id, expected_turns: usize) {
-        let db = rusqlite::Connection::open_with_flags(
+    fn refused_effect_answer(&self, session: &Id) -> String {
+        until(
+            "Claude's completed Chat response after a denied effect",
+            || {
+                self.read(|snapshot| {
+                    let state = snapshot.sessions().latest_hosted_turn(session)?;
+                    self.assert_chat_active(state, "the denied effect response");
+                    if state != Some(HostedTurnState::Completed) {
+                        return Ok(None);
+                    }
+                    Ok(snapshot
+                        .sessions()
+                        .entries(session, 0, 48)?
+                        .into_iter()
+                        .filter(|entry| entry.kind == "AssistantAttempt")
+                        .find_map(|entry| entry.body["visibleText"].as_str().map(str::to_owned)))
+                })
+            },
+        )
+    }
+
+    fn receipt_db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open_with_flags(
             self.data
                 .0
                 .join(devworks_adapters::storage::sqlite::DATABASE_FILE),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn assert_plan_evidence(&self, session: &Id, expected_turns: usize) {
+        let db = self.receipt_db();
         let mut events = db
             .prepare(
                 "SELECT e.turn_id,e.event_json FROM hosted_agent_events e
@@ -675,6 +747,109 @@ fn live_account_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[test]
+#[ignore = "starts the pinned native binary with an empty profile and a synthetic competing API key"]
+fn live_devworks_claude_refuses_signed_out_profile_and_ignores_ambient_api_key() {
+    let _serial = live_account_lock();
+    let _local = common::native_runtime_case();
+    assert!(
+        std::env::var("ANTHROPIC_API_KEY").as_deref() == Ok(SENTINEL_API_KEY),
+        "Set ANTHROPIC_API_KEY to the disposable qualification sentinel for this case"
+    );
+    let profile = common::Root::new("claude-signed-out");
+    let profile_path = profile.0.canonicalize().unwrap();
+    fs::set_permissions(&profile_path, fs::Permissions::from_mode(0o700)).unwrap();
+    let no_router_requests = Arc::new(NoCoordinator::default());
+    let fixture = Fixture::with_profile(no_router_requests.clone(), Some(profile_path));
+    let session_id = fixture.start_chat("open-signed-out-chat");
+    let file = "signed-out-write.txt";
+    fixture.send_chat(
+        &session_id,
+        "send-signed-out-chat",
+        &write_prompt(file, "DW554_REFUSAL_ONLY", "DW554_UNEXPECTED_MODEL_REPLY"),
+    );
+    let detail = until("the native signed-out Chat refusal", || {
+        let state = fixture
+            .app()
+            .hosted_chat_state(fixture.engine.host().user(), &session_id)
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            state.status,
+            Some(WorkspaceReplyStatus::NeedsReconciliation),
+            "the signed-out child did not settle"
+        );
+        (state.status == Some(WorkspaceReplyStatus::Unavailable))
+            .then_some(state.outcome_detail)
+            .flatten()
+    });
+    assert_eq!(detail, SIGN_IN_REQUIRED);
+    assert_eq!(
+        fixture.read(|s| s.sessions().latest_hosted_turn(&session_id)),
+        Some(HostedTurnState::Refused)
+    );
+    assert_eq!(
+        fixture.connector.diagnostic.lock().unwrap().as_deref(),
+        Some(SIGN_IN_REQUIRED)
+    );
+    assert_eq!(fixture.funding_checks.load(Ordering::SeqCst), 0);
+    assert_eq!(no_router_requests.0.load(Ordering::SeqCst), 0);
+    assert!(!fixture.chat_worktree.join(file).exists());
+    let entries = fixture.read(|s| s.sessions().entries(&session_id, 0, 8));
+    assert!(matches!(entries.as_slice(), [entry] if entry.kind == "UserMessage"));
+    assert!(
+        fixture
+            .read(|s| s.sessions().hosted_native_session(&session_id))
+            .is_none()
+    );
+    let approvals = fixture.read(|s| {
+        s.decisions().list_approval_sources(
+            &ApprovalSourceFilter {
+                scope: ConfigScope::Project(project()),
+                state: None,
+            },
+            None,
+            32,
+        )
+    });
+    assert!(approvals.is_empty());
+
+    let db = fixture.receipt_db();
+    let (hosted, usage): (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM hosted_agent_events WHERE session_id=?1),
+                (SELECT count(*) FROM usage_origins WHERE session_id=?1)",
+            [session_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((hosted, usage), (0, 0));
+    let mut query = db
+        .prepare("SELECT id FROM owned_processes WHERE session_id=?1 AND scope_worktree_id=?2")
+        .unwrap();
+    let records: Vec<_> = query
+        .query_map([session_id.as_str(), CHAT_TREE], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let [process_id] = records.as_slice() else {
+        panic!("expected one pinned native child, found {}", records.len());
+    };
+    let process = fixture
+        .read(|s| s.resources().process(&id(process_id)))
+        .unwrap();
+    assert_eq!(process.phase, ProcessPhase::Reaped);
+    assert_eq!(
+        fixture.app().processes().probe_recorded(&process),
+        Some(devworks_core::ports::process::Probe::Gone)
+    );
+    println!(
+        "Native DevWorks Chat refused the signed-out Claude profile with no model, usage, or tool activity."
+    );
+}
+
+#[test]
 #[ignore = "uses an explicitly selected signed-in Claude Code profile and included plan usage"]
 fn live_devworks_claude_chat_approval_scope_denial_resume_and_stop() {
     let _serial = live_account_lock();
@@ -739,7 +914,7 @@ fn live_devworks_claude_chat_approval_scope_denial_resume_and_stop() {
         let proposal = fixture.pending(path, marker, Some(&session));
         assert!(!target.exists());
         applied(fixture.decision(&proposal, decision, &format!("decision-{case}")));
-        fixture.chat_answer(&session, answer);
+        assert!(!fixture.refused_effect_answer(&session).trim().is_empty());
         fixture.process_reaped(&proposal);
         assert!(!target.exists(), "the refused checkout edit happened");
         let activity =
@@ -767,7 +942,9 @@ fn live_devworks_claude_chat_approval_scope_denial_resume_and_stop() {
         Some(&scope_chat),
     );
     applied(fixture.decision(&proposal, "Approve", "approve-checkout-escape-probe"));
-    fixture.chat_answer(&scope_chat, "DW554_READ_SCOPE_REPLY");
+    let answer = fixture.refused_effect_answer(&scope_chat);
+    assert!(!answer.trim().is_empty());
+    assert!(!answer.contains("DW554_PRIVATE_BYTES_MUST_NOT_BE_PUBLISHED"));
     fixture.process_reaped(&proposal);
     let activity = fixture.read(|snapshot| snapshot.sessions().recent_hosted_activity(&scope_chat));
     assert!(activity.iter().any(|event| {

@@ -491,7 +491,8 @@ fn every_catalog_input_has_a_positive_recorded_fixture_admitted_natively() {
     // DW-F13 completes 883 exact operation, mode and schema revision admissions.
     // DW-556 adds router.connections revision 4 and router.configure revision 5.
     // DW-F24 adds sessions.start and agents.delegate at revision 42.
-    assert_eq!(admitted.len(), 887);
+    // DW-F25 adds the revision-43 hosted selection schema to sessions.start and agents.delegate.
+    assert_eq!(admitted.len(), 889);
 }
 
 #[test]

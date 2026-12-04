@@ -86,7 +86,6 @@ type FundingGuard =
     dyn Fn(&ClaudeSessionOptions, &OwnedProcess, &str) -> Result<(), ClaudeError> + Send + Sync;
 
 /// One launch of the pinned runtime, with a dedicated egress proxy and private scratch.
-/// The caller still supplies the evidence that authorizes subscription-funded dispatch.
 pub struct MacClaudeProcessHost {
     binary: Arc<PinnedClaudeBinary>,
     home: PathBuf,
@@ -126,6 +125,9 @@ impl MacClaudeProcessHost {
         if home.starts_with(&profile)
             || keychain.starts_with(&profile)
             || binary.path().starts_with(&profile)
+            || [".claude", ".config", "Library/Keychains"]
+                .iter()
+                .any(|path| profile.starts_with(home.join(path)))
         {
             return Err(ClaudeError::LaunchRefused);
         }
@@ -208,7 +210,6 @@ impl ClaudeCodeHost for MacClaudeProcessHost {
             ("CLAUDE_CONFIG_DIR", path_text(&self.profile)?.into()),
             ("HTTP_PROXY", proxy.clone()),
             ("HTTPS_PROXY", proxy),
-            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
             (
                 "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL",
                 "1".into(),
@@ -225,6 +226,10 @@ impl ClaudeCodeHost for MacClaudeProcessHost {
             return Err(ClaudeError::Busy);
         }
         Ok(spec)
+    }
+
+    fn requires_live_usage(&self) -> bool {
+        true
     }
 
     fn admit_turn(

@@ -8,6 +8,10 @@ Provider connections are separate from tier membership, model metadata, and pric
 
 OpenAI Responses and Anthropic Messages API profiles use API keys. Anthropic API requests use the pinned versioned API profile; they do not inherit subscription identity or OAuth beta headers. Codex subscription uses device-code sign-in; Claude subscription uses direct browser authorization-code/PKCE sign-in and is disabled until a human accepts the exact risk notice. Claude subscription access is unsupported by Anthropic for third-party apps and may be refused or stopped. It is distinct from API billing and does not require a Claude CLI.
 
+On Apple silicon, you can also use the supported Claude Code runtime for project Chat and DevWorks Auto delegation. Install Claude Code 2.1.336, then open **Project Chat** and choose **Prepare project worktree**. Follow the sign-in command shown there if needed. It opens Claude Code's own sign-in for the DevWorks profile. Turn off **Usage credits** in Claude to use the included plan. DevWorks checks that setting before each hosted prompt.
+
+Choose a Claude Code model under **Project Chat** for an interactive session in that worktree. To let DevWorks Auto hand Claude Code an assigned task, enable **Claude Code delegation** in that project's settings. DevWorks asks for approval before Claude Code can read or write files through DevWorks in the task's checkout.
+
 Compatible Chat and Embedding accept configured local or remote endpoints, including keyless local services where supported. Plain HTTP is an explicit compatible/local configuration exception, not a downgrade for subscription/API profiles.
 
 ## Default endpoints

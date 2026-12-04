@@ -52,6 +52,13 @@ pub(super) fn account_plan(frame: &Value) -> Result<&'static str, ClaudeError> {
         return Err(ClaudeError::Protocol);
     }
     let account = &frame["response"]["response"]["account"];
+    if account["apiProvider"] == "firstParty"
+        && account["apiKeySource"].is_null()
+        && account["tokenSource"] == "none"
+        && account["subscriptionType"].is_null()
+    {
+        return Err(ClaudeError::SignInRequired);
+    }
     if account["apiProvider"] != "firstParty"
         || !account["apiKeySource"].is_null()
         || !account["tokenSource"].is_null()
@@ -65,6 +72,35 @@ pub(super) fn account_plan(frame: &Value) -> Result<&'static str, ClaudeError> {
         Some("Claude Team") => Ok("Claude Team"),
         Some("Claude Enterprise") => Ok("Claude Enterprise"),
         _ => Err(ClaudeError::UnverifiedFunding),
+    }
+}
+
+pub(super) fn included_usage(frame: &Value, id: &str, plan: &str) -> Result<(), ClaudeError> {
+    let envelope = &frame["response"];
+    let usage = &envelope["response"];
+    let limits = &usage["rate_limits"];
+    let expected_plan = match plan {
+        "Claude Pro" => "pro",
+        "Claude Max" | "Claude Ultra" => "max",
+        "Claude Team" => "team",
+        "Claude Enterprise" => "enterprise",
+        _ => return Err(ClaudeError::UnverifiedFunding),
+    };
+    if frame["type"] != "control_response"
+        || envelope["request_id"] != id
+        || envelope["subtype"] != "success"
+        || usage["subscription_type"] != expected_plan
+        || usage["rate_limits_available"] != true
+        // SDK 0.3.336 only includes model_scoped on fresh usage fetches.
+        || !limits["model_scoped"].is_array()
+        || !limits["limits"].as_array().is_some_and(|meters| !meters.is_empty())
+    {
+        return Err(ClaudeError::UnverifiedFunding);
+    }
+    match limits["extra_usage"]["is_enabled"].as_bool() {
+        Some(false) => Ok(()),
+        Some(true) => Err(ClaudeError::UsageCreditsEnabled),
+        None => Err(ClaudeError::UnverifiedFunding),
     }
 }
 
@@ -215,10 +251,16 @@ impl Conversation {
             }
             "rate_limit_event" => {
                 let info = &frame["rate_limit_info"];
+                let overage = info["isUsingOverage"].as_bool();
+                let other_overage = info["overageInUse"].as_bool();
                 ClaudeEvent::RateLimit(ClaudeRateLimit {
                     status: rate_status(&info["status"]),
                     overage_status: rate_status(&info["overageStatus"]),
-                    is_using_overage: info["isUsingOverage"].as_bool(),
+                    is_using_overage: if overage == Some(true) || other_overage == Some(true) {
+                        Some(true)
+                    } else {
+                        overage.or(other_overage)
+                    },
                 })
             }
             "result" => {

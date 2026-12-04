@@ -13,7 +13,7 @@ mod protocol;
 mod sdk_tools;
 mod transport;
 pub use protocol::{ClaudeEvent, ClaudePermission, ClaudeRateLimit, ClaudeResult, ClaudeUsage};
-use protocol::{Conversation, account_plan};
+use protocol::{Conversation, account_plan, included_usage};
 pub use sdk_tools::ClaudeSdkTool;
 use transport::Pipes;
 
@@ -52,6 +52,8 @@ pub enum ClaudeError {
     Transport,
     Protocol,
     Timeout,
+    SignInRequired,
+    UsageCreditsEnabled,
     UnverifiedFunding,
     Busy,
     StalePermission,
@@ -78,6 +80,12 @@ pub trait ClaudeCodeHost: Send + Sync {
         options: &ClaudeSessionOptions,
         runtime_args: &[String],
     ) -> Result<ProcessSpec, ClaudeError>;
+
+    /// The pinned native launch needs fresh subscription evidence from its own SDK channel.
+    /// Protocol fixtures do not have access to a usage endpoint.
+    fn requires_live_usage(&self) -> bool {
+        false
+    }
 
     /// Verify the continuing funding and effect boundary for this *same* process, including
     /// expiry or revocation throughout the turn. A native plan label alone cannot authorize it.
@@ -132,6 +140,22 @@ fn valid_uuid(id: &str) -> bool {
                 b.is_ascii_hexdigit()
             }
         })
+}
+
+pub fn new_session_id() -> Result<String, ClaudeError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| ClaudeError::Unavailable)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = format!("{:032x}", u128::from_be_bytes(bytes));
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
 }
 
 impl ClaudeSessionOptions {
@@ -230,9 +254,12 @@ pub struct ClaudeCodeSession {
     process: OwnedProcess,
     pipes: Option<Pipes>,
     plan: &'static str,
+    account_witness: Option<String>,
+    models: Vec<String>,
     conversation: Conversation,
     sdk: sdk_tools::SdkTools,
     effective_sdk_tools_verified: bool,
+    next_usage_check: u64,
     stopped: Option<StopOutcome>,
 }
 
@@ -289,9 +316,12 @@ impl ClaudeCodeSession {
             process,
             pipes: None,
             plan: "",
+            account_witness: None,
+            models: Vec::new(),
             conversation: Conversation::default(),
             sdk,
             effective_sdk_tools_verified: false,
+            next_usage_check: 0,
             stopped: None,
         };
         if let Err(error) = session.initialize() {
@@ -330,6 +360,25 @@ impl ClaudeCodeSession {
                 continue;
             }
             self.plan = account_plan(&frame)?;
+            if self.host.requires_live_usage() {
+                let response = &frame["response"]["response"];
+                let account = &response["account"];
+                let email = protocol::required_text(account, "email")?;
+                let organization = protocol::required_text(account, "organization")?;
+                self.account_witness = Some(devworks_core::fingerprint::sha256_hex(
+                    json!([email, organization]).to_string().as_bytes(),
+                ));
+                self.models = response["models"]
+                    .as_array()
+                    .ok_or(ClaudeError::Unavailable)?
+                    .iter()
+                    .filter_map(|model| model["value"].as_str())
+                    .map(str::to_owned)
+                    .collect();
+                if !self.models.contains(&self.options.model) {
+                    return Err(ClaudeError::Unavailable);
+                }
+            }
             break;
         }
         if !self.sdk.is_configured() {
@@ -376,21 +425,28 @@ impl ClaudeCodeSession {
         &self.process
     }
 
+    /// Opaque account identity salted by the app's private profile binding before persistence.
+    pub fn account_binding(&self, salt: &[u8]) -> Option<String> {
+        let witness = self.account_witness.as_ref()?;
+        Some(devworks_core::fingerprint::sha256_hex(
+            &[salt, witness.as_bytes()].concat(),
+        ))
+    }
+
+    /// Model discovery uses only initialize and usage control frames.
+    pub fn subscription_models(&mut self) -> Result<&[String], ClaudeError> {
+        if !self.host.requires_live_usage() || self.conversation.active_message.is_some() {
+            return Err(ClaudeError::UnverifiedFunding);
+        }
+        self.check_included_usage(|| Ok(()))?;
+        self.host
+            .admit_turn(&self.options, &self.process, self.plan)?;
+        Ok(&self.models)
+    }
+
     pub fn send_turn(&mut self, text: &str) -> Result<(), ClaudeError> {
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).map_err(|_| ClaudeError::Unavailable)?;
-        bytes[6] = (bytes[6] & 0x0f) | 0x40;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        let hex = format!("{:032x}", u128::from_be_bytes(bytes));
-        let id = format!(
-            "{}-{}-{}-{}-{}",
-            &hex[..8],
-            &hex[8..12],
-            &hex[12..16],
-            &hex[16..20],
-            &hex[20..]
-        );
-        self.send_turn_with_id(&id, text, || Ok(()))
+        let id = new_session_id()?;
+        self.send_turn_with_id(&id, text, || Ok(()), || Ok(()))
     }
 
     /// A durable owner may record its own user-message UUID before dispatch. A terminal message
@@ -400,9 +456,13 @@ impl ClaudeCodeSession {
         &mut self,
         id: &str,
         text: &str,
+        ensure_running: impl Fn() -> Result<(), ClaudeError>,
         authorize: impl FnOnce() -> Result<(), ClaudeError>,
     ) -> Result<(), ClaudeError> {
-        let pipes = self.pipes.as_ref().ok_or(ClaudeError::Interrupted)?;
+        ensure_running()?;
+        if self.pipes.is_none() {
+            return Err(ClaudeError::Interrupted);
+        }
         if self.conversation.active_message.is_some() || self.conversation.interrupt_pending() {
             return Err(ClaudeError::Busy);
         }
@@ -411,6 +471,11 @@ impl ClaudeCodeSession {
             || text.len() > devworks_core::framing::MAX_FRAME_BYTES
         {
             return Err(ClaudeError::InvalidOptions);
+        }
+        if self.host.requires_live_usage()
+            && let Err(error) = self.check_included_usage(&ensure_running)
+        {
+            return Err(self.fail(error));
         }
         if let Err(error) = self
             .host
@@ -421,11 +486,55 @@ impl ClaudeCodeSession {
         let frame = json!({"type":"user","uuid":id,"session_id":self.options.session_id,"parent_tool_use_id":null,"client_composed":true,
             "message":{"role":"user","content":text}});
         authorize()?;
+        let pipes = self.pipes.as_ref().ok_or(ClaudeError::Interrupted)?;
         if let Err(error) = pipes.write(&frame) {
             return Err(self.fail(error));
         }
         self.conversation.active_message = Some(id.to_owned());
         Ok(())
+    }
+
+    fn check_included_usage(
+        &mut self,
+        ensure_running: impl Fn() -> Result<(), ClaudeError>,
+    ) -> Result<(), ClaudeError> {
+        let pipes = self.pipes.as_ref().ok_or(ClaudeError::Interrupted)?;
+        let id = format!("usage-{}", self.next_usage_check);
+        self.next_usage_check = self
+            .next_usage_check
+            .checked_add(1)
+            .ok_or(ClaudeError::UnverifiedFunding)?;
+        pipes
+            .write(&json!({"type":"control_request","request_id":id,
+                "request":{"subtype":"get_usage","skip_behaviors":true}}))
+            .map_err(|_| ClaudeError::UnverifiedFunding)?;
+        let deadline = Instant::now() + CONTROL_TIMEOUT;
+        loop {
+            ensure_running()?;
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(ClaudeError::UnverifiedFunding);
+            }
+            let Some(frame) = pipes
+                .read(deadline.min(now + Duration::from_millis(100)))
+                .map_err(|_| ClaudeError::UnverifiedFunding)?
+            else {
+                continue;
+            };
+            if frame["type"] == "system" {
+                continue;
+            }
+            if self.sdk_request(&frame) {
+                let sdk_tools::Message::Reply(reply) = self.sdk.message(&frame, false)? else {
+                    return Err(ClaudeError::UnverifiedFunding);
+                };
+                pipes
+                    .write(&reply)
+                    .map_err(|_| ClaudeError::UnverifiedFunding)?;
+                continue;
+            }
+            return included_usage(&frame, &id, self.plan);
+        }
     }
 
     /// None means the poll deadline elapsed. EOF, bad frames and ambiguous dispatch are errors;
