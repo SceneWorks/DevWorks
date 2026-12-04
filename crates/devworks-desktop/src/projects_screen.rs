@@ -400,49 +400,57 @@ impl ProjectsScreen {
                 |ui, st| {
                     let (projects, mem, actions) = (&mut *st.0, &*st.1, &mut *st.2);
                     widgets::secondary_pane(ui, "Project", |ui| {
-                        let found = mem.selection.as_deref().and_then(|id| {
-                            v.lists
-                                .list
-                                .items
-                                .iter()
-                                .chain(&projects.deleted.items)
-                                .find(|p| p.id.0.as_str() == id)
-                                .cloned()
-                        });
-                        match found {
-                            None => {
-                                widgets::state_block(
-                                    ui,
-                                    &ViewState::Empty {
-                                        title: "Nothing selected".into(),
-                                        body: "Select a project to see and change it here.".into(),
-                                    },
-                                );
-                            }
-                            Some(p) => {
-                                let id = p.id.0.as_str().to_owned();
-                                project_detail(
-                                    ui,
-                                    projects,
-                                    &v.lists.repositories.items,
-                                    &p,
-                                    online.is_ok() && !v.waiting.contains(&id),
-                                    v.base_waiting.contains(&id),
-                                    v.selected_nav == Some(id.as_str()),
-                                    actions,
-                                );
-                                // The project's scheduled jobs and their run status (JOB-01).
-                                widgets::divider(ui);
-                                ui.label(RichText::new("Scheduled jobs").strong());
-                                match v.job_status.get(&id) {
-                                    Some(s) => widgets::caption(ui, s.clone()),
-                                    None => widgets::caption(ui, "Loading…"),
+                        egui::ScrollArea::vertical()
+                            .id_salt("portfolio-project-detail")
+                            .max_height(ui.available_height())
+                            .show(ui, |ui| {
+                                let found = mem.selection.as_deref().and_then(|id| {
+                                    v.lists
+                                        .list
+                                        .items
+                                        .iter()
+                                        .chain(&projects.deleted.items)
+                                        .find(|p| p.id.0.as_str() == id)
+                                        .cloned()
+                                });
+                                match found {
+                                    None => {
+                                        widgets::state_block(
+                                            ui,
+                                            &ViewState::Empty {
+                                                title: "Nothing selected".into(),
+                                                body: "Select a project to see and change it here."
+                                                    .into(),
+                                            },
+                                        );
+                                    }
+                                    Some(p) => {
+                                        let id = p.id.0.as_str().to_owned();
+                                        project_detail(
+                                            ui,
+                                            projects,
+                                            &v.lists.repositories.items,
+                                            &p,
+                                            online.is_ok() && !v.waiting.contains(&id),
+                                            v.base_waiting.contains(&id),
+                                            v.selected_nav == Some(id.as_str()),
+                                            actions,
+                                        );
+                                        // The project's scheduled jobs and their run status (JOB-01).
+                                        widgets::divider(ui);
+                                        ui.label(RichText::new("Scheduled jobs").strong());
+                                        match v.job_status.get(&id) {
+                                            Some(s) => widgets::caption(ui, s.clone()),
+                                            None => widgets::caption(ui, "Loading…"),
+                                        }
+                                        if widgets::secondary_button(ui, "Open scheduled jobs")
+                                            .clicked()
+                                        {
+                                            actions.push(Action::OpenJobs(id.clone()));
+                                        }
+                                    }
                                 }
-                                if widgets::secondary_button(ui, "Open scheduled jobs").clicked() {
-                                    actions.push(Action::OpenJobs(id.clone()));
-                                }
-                            }
-                        }
+                            });
                     });
                 },
             );

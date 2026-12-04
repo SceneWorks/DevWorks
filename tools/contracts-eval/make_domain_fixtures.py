@@ -1812,8 +1812,10 @@ case('reject-r42-input-sessions.start-scoped-claude','domain-request.r42',
  command_at('sessions.start',42,**claude_chat,hostedAgent=scoped_claude),False,False)
 case('r43-input-sessions.start-scoped-claude','domain-request.r43',
  command_at('sessions.start',43,**claude_chat,hostedAgent=scoped_claude))
-case('r42-input-agents.delegate-claude','domain-request.r42',command_at('agents.delegate',42,
- rootId='root-a',expectedControlRevision='1',taskIds=['task-a'],roleId='worker',
- instruction="Verify the assigned task's acceptance criteria.",hostedAgent=claude))
+for revision in (42, 43):
+ case(f'r{revision}-input-agents.delegate-claude',f'domain-request.r{revision}',
+  command_at('agents.delegate',revision,rootId='root-a',expectedControlRevision='1',
+   taskIds=['task-a'],roleId='worker',
+   instruction="Verify the assigned task's acceptance criteria.",hostedAgent=claude))
 (D/'domain-fixtures.json').write_text(json.dumps(CASES,indent=2)+'\n')
 print(json.dumps({'fixtures':len(CASES),'positive':sum(c['typedValid'] for c in CASES),'negative':sum(not c['typedValid'] for c in CASES),'inputOperationModes':sum(2 if d['mode']=='Hybrid' else 1 for d in OPS.values()),'resultOperations':len(OPS)+len(LEGACY_RESULTS)}))

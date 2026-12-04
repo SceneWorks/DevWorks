@@ -18107,5 +18107,12 @@
     "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"agents.delegate\",\"rootId\":\"root-a\",\"expectedControlRevision\":\"1\",\"taskIds\":[\"task-a\"],\"roleId\":\"worker\",\"instruction\":\"Verify the assigned task's acceptance criteria.\",\"hostedAgent\":{\"kind\":\"ClaudeCode\",\"model\":\"haiku\"}},\"schemaRevision\":42}",
     "typedValid": true,
     "schemaValid": true
+  },
+  {
+    "id": "r43-input-agents.delegate-claude",
+    "entry": "domain-request.r43",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"agents.delegate\",\"rootId\":\"root-a\",\"expectedControlRevision\":\"1\",\"taskIds\":[\"task-a\"],\"roleId\":\"worker\",\"instruction\":\"Verify the assigned task's acceptance criteria.\",\"hostedAgent\":{\"kind\":\"ClaudeCode\",\"model\":\"haiku\"}},\"schemaRevision\":43}",
+    "typedValid": true,
+    "schemaValid": true
   }
 ]

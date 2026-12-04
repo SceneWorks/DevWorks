@@ -365,7 +365,7 @@ fn shared_operation_fixtures_match_recorded_outcomes() {
 
 #[test]
 fn domain_fixtures_match_recorded_outcomes() {
-    assert_eq!(run("domain-fixtures.json", 2583), 2583);
+    assert_eq!(run("domain-fixtures.json", 2588), 2588);
 }
 
 #[test]
