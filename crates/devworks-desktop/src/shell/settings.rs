@@ -415,7 +415,7 @@ impl SettingsCtl<'_, '_> {
             self.settings.part_saved(&name, Err(false));
         }
         for (id, name, action) in changes {
-            let sequence = self.configure(format!("Saving {name}"), action, None, None, false);
+            let sequence = self.configure(format!("Saving {name}"), action, None, false);
             let panel = &mut self.settings.connections;
             panel.saving_model(sequence.unwrap_or_default(), id);
             if sequence.is_none() {
@@ -979,19 +979,8 @@ impl SettingsCtl<'_, '_> {
                     }
                 }
             }
-            A::Configure {
-                label,
-                action,
-                key,
-                code,
-            }
-            | A::ConfigureEdit {
-                label,
-                action,
-                key,
-                code,
-            } => {
-                self.configure(label, action, key, code, saving_editor);
+            A::Configure { label, action, key } | A::ConfigureEdit { label, action, key } => {
+                self.configure(label, action, key, saving_editor);
             }
         }
     }
@@ -1003,7 +992,6 @@ impl SettingsCtl<'_, '_> {
         label: String,
         action: RouterConfigAction,
         key: Option<devworks_core::ports::secrets::Secret>,
-        code: Option<(Id, devworks_core::ports::secrets::Secret)>,
         saving_editor: bool,
     ) -> Option<u64> {
         if self.online().is_err() {
@@ -1028,9 +1016,6 @@ impl SettingsCtl<'_, '_> {
                     if let RouterConfigAction::Connection { credential_ref, .. } = &mut action {
                         *credential_ref = Some(handle);
                     }
-                }
-                if let Some((flow, pasted)) = code {
-                    b.submit_sign_in_code(&flow, pasted)?;
                 }
                 Ok(TaskOutput::Prepared {
                     frame: ops::router_configure(b, action),

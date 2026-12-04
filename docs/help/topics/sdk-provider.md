@@ -2,7 +2,7 @@
 
 Provider contributions declare explicit endpoint profiles and allowed endpoint IDs. Built-in native adapters and package codecs use distinct internal/public contracts; neither can choose the caller's actor, work ownership, price classification, budget, credentials, or dispatch authority.
 
-The retained generation profiles are public Responses, Codex subscription Responses, Anthropic API Messages, Claude subscription Messages, OpenRouter Chat and compatible Chat. Embedding is a separate input/result contract. A shared brand or OpenAI-compatible syntax does not establish tools, images, parallel calls, dimensions control, effort, structured output or cache support. Advertise only actual model/endpoint/access declarations and refuse required unknown semantics before sending.
+The active generation profiles are public Responses, Codex subscription Responses, Anthropic API Messages, OpenRouter Chat and compatible Chat. DevWorks reads the old Claude subscription Messages profile for history. Claude Code hosts Claude subscription Chat and delegation separately. Embedding is a separate input/result contract. A shared brand or OpenAI-compatible syntax does not establish tools, images, parallel calls, dimensions control, effort, structured output or cache support. Advertise only actual model/endpoint/access declarations and refuse required unknown semantics before sending.
 
 ## Encode and decode faithfully
 

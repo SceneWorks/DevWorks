@@ -27,7 +27,7 @@ use devworks_core::services::artifacts::{
 use devworks_core::services::prices::CatalogPriceResolver;
 use devworks_core::services::router::auto_routing::Source;
 use devworks_core::services::router::{
-    Purpose, RequestAdmission,
+    CLAUDE_SUBSCRIPTION_RETIRED, CLAUDE_SUBSCRIPTION_RETIRED_TARGET, Purpose, RequestAdmission,
     accounting::{AttemptSelection, ReportCategory},
     auto_routing::{
         self, Assignment, CLASSIFIER_INSTRUCTIONS, ClassifierKind, LowCandidate, RUBRIC,
@@ -268,12 +268,7 @@ pub(crate) async fn assign_low(
                 devworks_core::services::router::select::Unavailable::Cooling(until) => {
                     wait_until_clock(clock, until, cancel).await?;
                 }
-                _ => {
-                    return Err(failure(
-                        format!("No eligible Low classifier: {}.", blocked.codes.join(", ")),
-                        RetryAdvice::AfterBlockerClears,
-                    ));
-                }
+                _ => return Err(low_route_failure(&blocked)),
             },
         }
     };
@@ -303,6 +298,11 @@ pub(crate) async fn assign_low(
                 match plan {
                     Ok(plan) if !plan.is_empty() => plan,
                     other => {
+                        if let Err(blocked) = &other
+                            && blocked.codes.contains(&CLAUDE_SUBSCRIPTION_RETIRED)
+                        {
+                            return Err(low_route_failure(blocked));
+                        }
                         let from_router =
                             other.err().and_then(|blocked| match blocked.unavailable {
                                 devworks_core::services::router::select::Unavailable::Cooling(
@@ -357,6 +357,19 @@ pub(crate) async fn assign_low(
         "No eligible classifier returned a valid tier.".into(),
         RetryAdvice::AfterBlockerClears,
     ))
+}
+
+fn low_route_failure(blocked: &devworks_core::services::router::RouteBlocked) -> TurnError {
+    if blocked.codes.contains(&CLAUDE_SUBSCRIPTION_RETIRED) {
+        return failure(
+            CLAUDE_SUBSCRIPTION_RETIRED_TARGET.into(),
+            RetryAdvice::Never,
+        );
+    }
+    failure(
+        format!("No eligible Low classifier: {}.", blocked.codes.join(", ")),
+        RetryAdvice::AfterBlockerClears,
+    )
 }
 
 fn check_cancel(cancel: &Cancellation) -> Result<(), TurnError> {

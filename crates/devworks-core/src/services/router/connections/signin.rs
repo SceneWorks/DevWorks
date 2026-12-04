@@ -55,6 +55,9 @@ pub(super) fn publish_tokens(
     let Some(c) = tx.router().connection(&t.connection_id)? else {
         return Ok(Err(CONNECTION));
     };
+    if is_retired_claude_subscription(&c.profile) {
+        return Ok(Err(CLAUDE_SUBSCRIPTION_RETIRED_TARGET));
+    }
     if c.profile != t.profile
         || c.endpoint != t.endpoint
         || c.credential_revision != t.credential_revision
@@ -116,10 +119,7 @@ impl ConnectionService {
             let live = self.live();
             live.flows
                 .get(flow_id.as_str())
-                .and_then(|f| match &f.kind {
-                    FlowKind::Device { code, .. } => Some((code.clone(), f.started_by.clone())),
-                    FlowKind::Browser { .. } => None,
-                })
+                .map(|flow| (flow.code.clone(), flow.started_by.clone()))
         };
         let Some((code, actor)) = snapshot else {
             return;
@@ -130,9 +130,7 @@ impl ConnectionService {
                 let mut live = self.live();
                 if let Some(f) = live.flows.get_mut(flow_id.as_str()) {
                     f.busy = false;
-                    if let FlowKind::Device { code, next_poll_ms } = &mut f.kind {
-                        *next_poll_ms = self.now() + code.interval_ms;
-                    }
+                    f.next_poll_ms = self.now() + f.code.interval_ms;
                 }
             }
             Exchange::Failed(_, why) => {
@@ -290,6 +288,9 @@ impl ConnectionService {
             .router()
             .connection(connection_id)?
             .ok_or_else(|| refuse(DomainErrorCode::NotFound, CONNECTION, Some(connection_id)))?;
+        if is_retired_claude_subscription(&c.profile) {
+            return Err(refuse_retired(Some(connection_id)));
+        }
         let p = profile(&c.profile).ok_or_else(|| invalid("profile"))?;
         let restore = tx.store().restore_epoch;
         match action {
@@ -298,13 +299,6 @@ impl ConnectionService {
                     return Err(refuse(
                         DomainErrorCode::UnsupportedCapability,
                         "sign_in",
-                        Some(&c.id),
-                    ));
-                }
-                if p.risk_gated && !risk_effective(&c, restore) {
-                    return Err(refuse(
-                        DomainErrorCode::PermissionDenied,
-                        "subscription_risk",
                         Some(&c.id),
                     ));
                 }
@@ -341,13 +335,6 @@ impl ConnectionService {
             }
             AccountAction::CompleteSignIn => {
                 let flow = flow_id.ok_or_else(|| invalid("flow_id"))?;
-                if p.risk_gated && !risk_effective(&c, restore) {
-                    return Err(refuse(
-                        DomainErrorCode::PermissionDenied,
-                        "subscription_risk",
-                        Some(&c.id),
-                    ));
-                }
                 match prep {
                     Some(Prep::Complete {
                         flow_id: prepared,
@@ -400,15 +387,6 @@ impl ConnectionService {
                     },
                     _ => Err(refuse(DomainErrorCode::NotFound, FLOW, Some(flow))),
                 }
-            }
-            AccountAction::Refresh | AccountAction::Inspect
-                if p.risk_gated && !risk_effective(&c, restore) =>
-            {
-                Err(refuse(
-                    DomainErrorCode::PermissionDenied,
-                    "subscription_risk",
-                    Some(&c.id),
-                ))
             }
             AccountAction::Refresh | AccountAction::Inspect => match prep {
                 Some(Prep::Check(checked)) => {
@@ -501,13 +479,14 @@ impl ConnectionService {
             }
             RouterConfigAction::RemoveConnection { connection_id, .. }
             | RouterConfigAction::RemoveConnectionWithDiscoveredModels { connection_id, .. } => {
-                let retire = self
-                    .read(|s| s.router().connection(connection_id))?
-                    .and_then(|c| c.credential_ref)
-                    .into_iter()
-                    .collect();
+                let Some(c) = self.read(|s| s.router().connection(connection_id))? else {
+                    return Ok(None);
+                };
+                if is_retired_claude_subscription(&c.profile) {
+                    return Ok(None);
+                }
                 Ok(Some(Prep::Handles {
-                    retire,
+                    retire: c.credential_ref.into_iter().collect(),
                     staged: None,
                 }))
             }
@@ -519,6 +498,11 @@ impl ConnectionService {
                 let Some(c) = self.read(|s| s.router().connection(connection_id))? else {
                     return Ok(None);
                 };
+                if is_retired_claude_subscription(&c.profile) {
+                    // Decide records the retirement refusal without loading a secret or
+                    // running sign-in, refresh, discovery, or a credential deletion.
+                    return Ok(None);
+                }
                 match action {
                     AccountAction::Disconnect => Ok(Some(Prep::Handles {
                         retire: c.credential_ref.into_iter().collect(),
@@ -528,13 +512,6 @@ impl ConnectionService {
                     AccountAction::CompleteSignIn => Ok(flow_id
                         .as_ref()
                         .and_then(|f| self.complete_flow(ctx, &c, f))),
-                    AccountAction::Refresh | AccountAction::Inspect
-                        if profile(&c.profile).is_some_and(|p| p.risk_gated)
-                            && !risk_effective(&c, self.restore_epoch()) =>
-                    {
-                        // Refused by `decide`; nothing is sent for a disabled subscription.
-                        Ok(None)
-                    }
                     AccountAction::Refresh | AccountAction::Inspect => {
                         let force = matches!(action, AccountAction::Refresh)
                             && profile(&c.profile).is_some_and(Profile::oauth);
@@ -555,32 +532,14 @@ impl ConnectionService {
     ) -> Option<Result<Id, String>> {
         let p = profile(&c.profile)?;
         let now = self.now();
-        let kind = match p.auth {
-            profiles::Auth::DeviceCode => match auth::codex_start(&*self.http, &self.endpoints) {
-                Ok(code) => FlowKind::Device {
-                    next_poll_ms: now + code.interval_ms,
-                    code,
-                },
-                Err(e) => return Some(Err(e.reason())),
-            },
-            profiles::Auth::AuthorizationCode => {
-                let verifier = self.random();
-                let state = self.random();
-                let authorize_url = auth::claude_authorize_url(&self.endpoints, &verifier, &state);
-                FlowKind::Browser {
-                    verifier,
-                    state,
-                    authorize_url,
-                    pasted: None,
-                }
-            }
-            profiles::Auth::ApiKey { .. } => return None,
+        if p.auth != profiles::Auth::DeviceCode {
+            return None;
+        }
+        let code = match auth::codex_start(&*self.http, &self.endpoints) {
+            Ok(code) => code,
+            Err(error) => return Some(Err(error.reason())),
         };
         let id = self.ids.next_id(IdKind::SignInFlow);
-        let lifetime = match kind {
-            FlowKind::Device { .. } => auth::DEVICE_LIFETIME_MS,
-            FlowKind::Browser { .. } => auth::BROWSER_LIFETIME_MS,
-        };
         let mut live = self.live();
         live.failures.remove(c.id.as_str());
         live.flows.insert(
@@ -592,8 +551,9 @@ impl ConnectionService {
                 endpoint: c.endpoint.clone(),
                 credential_revision: c.credential_revision,
                 started_by: ctx.principal().clone(),
-                kind,
-                expires_at_ms: now + lifetime,
+                next_poll_ms: now + code.interval_ms,
+                code,
+                expires_at_ms: now + auth::DEVICE_LIFETIME_MS,
                 decided: false,
                 active: false,
                 busy: false,
@@ -610,65 +570,29 @@ impl ConnectionService {
         flow_id: &Id,
     ) -> Option<Prep> {
         let now = self.now();
-        let taken = {
+        let code = {
             let mut live = self.live();
             let f = live.flows.get_mut(flow_id.as_str()).filter(|f| {
                 f.active
                     && !f.busy
                     && f.connection_id == c.id
+                    && f.profile == c.profile
                     && &f.started_by == ctx.principal()
                     && f.expires_at_ms > now
             })?;
             f.busy = true;
-            match &mut f.kind {
-                FlowKind::Device { code, .. } => Ok(code.clone()),
-                FlowKind::Browser {
-                    verifier,
-                    state,
-                    pasted,
-                    ..
-                } => Err((verifier.clone(), state.clone(), pasted.take())),
-            }
+            f.code.clone()
         };
-        let device = taken.is_ok();
-        let outcome = match taken {
-            Ok(code) => self.device_step(ctx.principal(), &code),
-            Err((_, _, None)) => Exchange::Failed(
-                DomainErrorCode::InvalidArgument,
-                "no authorization code was entered".into(),
-            ),
-            Err((verifier, state, Some(pasted))) => {
-                match auth::claude_pasted_code(&pasted, &state) {
-                    Err(why) => Exchange::Failed(DomainErrorCode::InvalidArgument, why.into()),
-                    Ok(code) => match auth::claude_exchange(
-                        &*self.http,
-                        &self.endpoints,
-                        &code,
-                        &state,
-                        &verifier,
-                        now,
-                    ) {
-                        Ok(tokens) => self.stage_tokens(ctx.principal(), tokens),
-                        Err(e @ AuthFailure::Rejected(_)) => {
-                            Exchange::Failed(DomainErrorCode::CredentialsRequired, e.reason())
-                        }
-                        Err(e) => Exchange::Failed(DomainErrorCode::ExternalFailure, e.reason()),
-                    },
-                }
-            }
-        };
+        let outcome = self.device_step(ctx.principal(), &code);
         let mut live = self.live();
         if let Exchange::Failed(_, why) = &outcome {
             live.failures.insert(c.id.as_str().to_owned(), why.clone());
         }
-        if device && matches!(outcome, Exchange::Failed(..)) {
-            // A denied or expired device code is finished; a wrong browser paste may be retried.
+        if matches!(outcome, Exchange::Failed(..)) {
             live.flows.remove(flow_id.as_str());
         } else if let Some(f) = live.flows.get_mut(flow_id.as_str()) {
             f.busy = false;
-            if let FlowKind::Device { code, next_poll_ms } = &mut f.kind {
-                *next_poll_ms = now + code.interval_ms;
-            }
+            f.next_poll_ms = now + f.code.interval_ms;
         }
         Some(Prep::Complete {
             flow_id: flow_id.clone(),

@@ -77,7 +77,7 @@ pub(super) fn apply_check(
         return Ok(false);
     };
     // Recorded only for the exact credential and destination the request was sent with.
-    if !checked.basis.matches(&c) {
+    if is_retired_claude_subscription(&c.profile) || !checked.basis.matches(&c) {
         return Ok(false);
     }
     let outcome = &checked.outcome;
@@ -325,6 +325,11 @@ impl ConnectionService {
             basis: CheckBasis::of(c),
             outcome,
         };
+        if is_retired_claude_subscription(&c.profile) {
+            return unsent(Err(ListFailure::Unreachable(
+                CLAUDE_SUBSCRIPTION_RETIRED_TARGET.into(),
+            )));
+        }
         let access = self.access_with(&c.id, None, force_refresh, true);
         let access = match access {
             Ok(a) => a,
@@ -334,7 +339,7 @@ impl ConnectionService {
             Err(AccessError::NotFound) => return unsent(Err(ListFailure::Malformed("connection"))),
             Err(AccessError::Disabled) => {
                 return unsent(Err(ListFailure::Unreachable(
-                    "the subscription risk notice is not accepted".into(),
+                    "the connection is disabled".into(),
                 )));
             }
             Err(AccessError::Disconnected) | Err(AccessError::ReauthenticationRequired(_)) => {
@@ -366,8 +371,11 @@ impl ConnectionService {
                 (AccessCredential::Bearer { token, account }, "CodexSubscriptionResponses") => {
                     discovery::Auth::Codex(token, account.as_deref().unwrap_or(""))
                 }
-                (AccessCredential::Bearer { token, .. }, _) => {
-                    discovery::Auth::ClaudeSubscription(token)
+                (AccessCredential::Bearer { .. }, _) => {
+                    return Checked {
+                        basis,
+                        outcome: Err(ListFailure::Unauthorized(401)),
+                    };
                 }
             };
             Checked {
@@ -440,13 +448,10 @@ impl ConnectionService {
             live.flows.retain(|_, f| f.expires_at_ms > now || f.busy);
             live.flows
                 .values_mut()
-                .filter(|f| f.active && !f.busy)
-                .filter_map(|f| match &f.kind {
-                    FlowKind::Device { next_poll_ms, .. } if *next_poll_ms <= now => {
-                        f.busy = true;
-                        Some(f.id.clone())
-                    }
-                    _ => None,
+                .filter(|f| f.active && !f.busy && f.next_poll_ms <= now)
+                .map(|f| {
+                    f.busy = true;
+                    f.id.clone()
                 })
                 .collect()
         };

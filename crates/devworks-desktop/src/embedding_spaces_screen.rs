@@ -72,7 +72,6 @@ fn configure(actions: &mut Vec<ConnectionAction>, label: String, action: RouterC
         label,
         action,
         key: None,
-        code: None,
     });
 }
 fn stop_using(

@@ -2710,14 +2710,45 @@ fn protocol_profiles_inject_only_their_current_access_credentials() {
     runtime().block_on(async{
     let messages=r#"{"id":"msg_actual","model":"fixture-model","content":[{"type":"text","text":"messages"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#;
     let responses=r#"{"id":"resp_actual","model":"fixture-model","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"responses"}]}],"usage":{"input_tokens":3,"output_tokens":2}}"#;
-    for profile in ["AnthropicMessages","ClaudeSubscriptionMessages","OpenAiResponses"] {
-        let f=Fx::new(profile,Script::aggregate(if profile=="OpenAiResponses"{responses}else{messages}),false);
+    for profile in ["AnthropicMessages","OpenAiResponses","CodexSubscriptionResponses"] {
+        let script = match profile {
+            "AnthropicMessages" => Script::aggregate(messages),
+            "OpenAiResponses" => Script::aggregate(responses),
+            _ => Script::sse(&format!("event: response.completed\ndata: {}\n\n", json!({
+                "type":"response.completed",
+                "response":serde_json::from_str::<Value>(responses).unwrap()
+            }))),
+        };
+        let f=Fx::new(profile,script,false);
         let out=f.produce(f.generation(vec![])).await.unwrap();assert_eq!(out.result.outcome,Some(AttemptEnd::Completed),"{profile}");
         let http=f.http.lock().unwrap();let requests=http.requests.lock().unwrap();let sent=&requests[0];
         if profile=="AnthropicMessages" {assert_eq!(sent.header_value("x-api-key"),Some("actual-fixture-key"));assert!(sent.header_value("Authorization").is_none());}
         else {assert_eq!(sent.header_value("Authorization"),Some(if profile=="OpenAiResponses"{"Bearer actual-fixture-key"}else{"Bearer actual-fixture-access"}));assert!(sent.header_value("x-api-key").is_none());}
     }
 });
+}
+
+#[test]
+fn retired_claude_subscription_cannot_dispatch_an_existing_model() {
+    runtime().block_on(async {
+        let f = Fx::new("ClaudeSubscriptionMessages", Script::aggregate(""), false);
+        let outcome = f.produce(f.generation(vec![])).await;
+        assert!(!outcome.is_ok_and(|run| run.result.outcome == Some(AttemptEnd::Completed)));
+        assert!(f.http.lock().unwrap().requests.lock().unwrap().is_empty());
+        assert_eq!(
+            read(f.store.as_ref(), |s| s.usage().inference_attempts(
+                &UsageAttemptFilter::default(),
+                None,
+                10
+            ))
+            .len(),
+            0
+        );
+        assert_eq!(
+            f.connections.access(&id("connection"), None).err(),
+            Some(devworks_core::services::router::connections::AccessError::Disabled)
+        );
+    });
 }
 
 #[test]

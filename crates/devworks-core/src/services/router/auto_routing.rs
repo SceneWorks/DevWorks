@@ -1,5 +1,8 @@
 //! First-session automatic routing keeps the input and tier independent of the generation pin.
-use super::{InferenceRouter, facts_with, select, tier_members};
+use super::{
+    InferenceRouter, facts_with, is_retired_claude_subscription, retired_route_blocked, select,
+    session_has_retired_claude_pin, tier_members,
+};
 use crate::ports::storage::{RouterRead, StorageError, WriteTransaction};
 use crate::protocol::Id;
 use crate::protocol::records::{RouteIntent, TierName};
@@ -108,6 +111,9 @@ impl InferenceRouter {
         extend: bool,
         elapsed_cooldowns: &[Id],
     ) -> Result<Result<Vec<LowCandidate>, super::RouteBlocked>, StorageError> {
+        if session_has_retired_claude_pin(tx.router(), Some(session))? {
+            return Ok(Err(retired_route_blocked()));
+        }
         let record = tx
             .router()
             .auto_route(session)?
@@ -123,11 +129,17 @@ impl InferenceRouter {
             .map(decode)
             .transpose()?
             .unwrap_or_default();
-        if !extend && !prior.is_empty() {
-            return Ok(Ok(prior));
-        }
         if record.decision.is_some() {
             return Ok(Ok(Vec::new()));
+        }
+        if prior
+            .iter()
+            .any(|candidate| is_retired_claude_subscription(&candidate.endpoint))
+        {
+            return Ok(Err(retired_route_blocked()));
+        }
+        if !extend && !prior.is_empty() {
+            return Ok(Ok(prior));
         }
         if let Some(operation) = record.systemone_operation {
             use crate::protocol::OperationState;

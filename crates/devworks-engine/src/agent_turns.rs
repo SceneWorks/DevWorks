@@ -2130,7 +2130,15 @@ pub(crate) fn route_session_head(
                         && binding.kind == PrincipalKind::Agent
                         && binding.role.is_some_and(AgentRole::read_only)
                 });
+            use devworks_core::services::router::{
+                CLAUDE_SUBSCRIPTION_RETIRED_TARGET, retired_claude_pin,
+            };
             match read.router().session_pin(session_id)? {
+                // A pre-cutover routing receipt may still replay its exact historical choice.
+                // Refuse it here before a managed turn can consume that choice.
+                Some(pin) if retired_claude_pin(read.router(), &pin)? => Err(
+                    StorageError::InvalidRecord(CLAUDE_SUBSCRIPTION_RETIRED_TARGET.into()),
+                ),
                 Some(pin) => Ok((
                     serde_json::from_str::<RouteIntent>(&pin.intent)
                         .map_err(|_| StorageError::InvalidRecord("stored route intent".into()))?,

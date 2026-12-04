@@ -179,9 +179,11 @@ The evidence distinguishes structural schema rejection from stricter native cros
 
 Edit [domain-spec.json](../../tools/contracts-eval/domain-spec.json), regenerate typed source/schemas/fixtures/register, run the verifier and rebuild the readers/implementation coverage. Native framing/authority/SDK/provider/platform acceptance remains explicit. Routine decisions are recorded as AD69–71; there is no pending product question from this schema pass.
 
-## Anthropic profile clarification 2 November 2026
+## Anthropic profile clarification
 
-AD72 retains both `AnthropicMessages` and `ClaudeSubscriptionMessages`. `RouterConfigAction::SubscriptionRisk` requests acceptance/revocation for the current connection revision and exact notice digest. Host-authenticated human interaction, the current notice/profile/account binding and fresh eligibility remain mandatory; setting `accepted=true` in agent JSON cannot enable the connection. The host derives `ConnectionRecord.subscriptionRiskAccepted` and `riskNoticeSha256`. API-key access is separately configured and priced. Both remain routed through the shared native authority/accounting boundary. No public operation is added and the catalog remains 347.
+DW-F25 retains the AD72 direct subscription profile and acceptance records as historical wire shapes. The retirement-aware router refuses direct subscription configuration and dispatch, reports `ClaudeSubscriptionRetired` in availability, and preserves old connections and pins. A human can use `router.pin` with an eligible concrete model to replace a retired pin. The independent `AnthropicMessages` API-key profile remains active.
+
+The 2 November 2026 AD72 baseline registered `AnthropicMessages` and `ClaudeSubscriptionMessages` as separate profiles. Its `RouterConfigAction::SubscriptionRisk` used the exact notice digest and connection revision. `ConnectionRecord.subscriptionRiskAccepted` and `riskNoticeSha256` record the old decision. The checkpoint added no public operation and had 347 operations.
 
 The baseline review rechecks 1,036 combined messages, including 714 domain fixtures and 49 negative cases, after the Anthropic profile/risk action and Helix engine removal. [Current evidence](validation/architecture-gates/schema-model-results.json) supersedes the original checkpoint counts for the current schema bytes; actual host human-authority enforcement remains implementation acceptance.
 

@@ -28,8 +28,8 @@ use devworks_engine::hosted_agent::{
     HostedAgentConnector, HostedEvent, HostedPermissionDecision, HostedSteering, HostedTurn,
     HostedTurnEnd, HostedTurnFuture,
 };
-pub use native::{NativeAntigravityHost, NativeAntigravitySettings};
 pub(crate) use native::scope_tree as scoped_hosted_worktree;
+pub use native::{NativeAntigravityHost, NativeAntigravitySettings};
 #[cfg(test)]
 mod tests;
 use serde_json::{Value, json};

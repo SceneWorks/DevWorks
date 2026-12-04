@@ -19,6 +19,10 @@ use devworks_core::protocol::records::{
     EffortName, RouteAvailability, RouteCatalogModel, RouteChoice, RouteIntent, TierName,
 };
 use devworks_core::protocol::wire_name;
+use devworks_core::services::router::{
+    CLAUDE_SUBSCRIPTION_RETIRED, CLAUDE_SUBSCRIPTION_RETIRED_TARGET,
+    can_replace_retired_claude_pin, is_retired_claude_subscription,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -51,6 +55,59 @@ impl Default for Selection {
 pub struct Status {
     pub availability: Option<RouteAvailability>,
     pub error: Option<String>,
+}
+
+impl Status {
+    pub(crate) fn retired_claude_route(&self) -> bool {
+        self.availability.as_ref().is_some_and(|availability| {
+            availability
+                .pin
+                .as_ref()
+                .and_then(|pin| pin.resolved_endpoint_profile.as_ref())
+                .is_some_and(|profile| is_retired_claude_subscription(&wire_name(profile)))
+                || (!availability.available
+                    && availability
+                        .blocked_reason_codes
+                        .0
+                        .iter()
+                        .any(|reason| is_retirement_reason(&reason.0)))
+        })
+    }
+}
+
+pub(crate) const CLAUDE_RETIREMENT_RECOVERY: &str = "The direct Claude subscription route was retired. Choose a specific available model, or open Project Chat to use Claude Code.";
+
+fn replacement_model(model: &RouteCatalogModel) -> bool {
+    model.available == Some(true)
+        && selectable(model)
+        && can_replace_retired_claude_pin(&intent_of(model))
+}
+
+pub(crate) fn replacement_options(catalog: &[RouteCatalogModel]) -> Vec<(String, RouteIntent)> {
+    catalog
+        .iter()
+        .filter(|model| replacement_model(model))
+        .map(|model| (model.display_name.0.clone(), intent_of(model)))
+        .collect()
+}
+
+pub(crate) fn retirement_replacement(catalog: &[RouteCatalogModel], intent: &RouteIntent) -> bool {
+    if !can_replace_retired_claude_pin(intent) {
+        return false;
+    }
+    let RouteIntent::Model { model_id } = intent else {
+        return false;
+    };
+    catalog
+        .iter()
+        .any(|model| &model.id == model_id && replacement_model(model))
+}
+
+fn is_retirement_reason(code: &str) -> bool {
+    matches!(
+        code,
+        CLAUDE_SUBSCRIPTION_RETIRED | CLAUDE_SUBSCRIPTION_RETIRED_TARGET
+    )
 }
 
 #[derive(Default)]
@@ -125,7 +182,8 @@ pub fn is_latest(m: &RouteCatalogModel) -> bool {
 }
 
 pub fn selectable(m: &RouteCatalogModel) -> bool {
-    is_latest(m) || (m.enabled && (is_open_router_auto(m) || m.available != Some(false)))
+    !is_retired_claude_subscription(&wire_name(&m.endpoint_profile))
+        && (is_latest(m) || (m.enabled && (is_open_router_auto(m) || m.available != Some(false))))
 }
 
 /// Whether a catalog model is an automatic route at OpenRouter.
@@ -232,6 +290,7 @@ pub fn efforts(catalog: &[RouteCatalogModel], intent: &RouteIntent) -> Vec<Effor
     ];
     let declared: Vec<String> = catalog
         .iter()
+        .filter(|m| !is_retired_claude_subscription(&wire_name(&m.endpoint_profile)))
         .filter(|m| match intent {
             RouteIntent::Tier { tier } => m
                 .tier_memberships
@@ -267,6 +326,9 @@ pub fn effort_label(e: &EffortName) -> String {
 /// A blocker code in words.
 pub fn reason(code: &str) -> &'static str {
     match code {
+        CLAUDE_SUBSCRIPTION_RETIRED | CLAUDE_SUBSCRIPTION_RETIRED_TARGET => {
+            "direct Claude subscription retired"
+        }
         "NoConnection" => "no provider connection (add one in Settings)",
         "NotAllowed" | "Excluded" => "excluded by its connection's model constraints",
         "CredentialsRequired" => "sign-in required",
@@ -306,6 +368,13 @@ pub fn status_line(
     let Some(a) = &status.availability else {
         return format!("{route} · {effort} · checking availability…");
     };
+    if status.retired_claude_route() {
+        let prior = a
+            .pin
+            .as_ref()
+            .map_or_else(|| route.clone(), |pin| model_label(pin));
+        return format!("{prior} · {CLAUDE_RETIREMENT_RECOVERY}");
+    }
     if let (Some(pin), Some(true)) = (&a.pin, a.pin_eligible) {
         return format!("{route} · Pinned: {} · {effort}", model_label(pin));
     }
@@ -377,6 +446,54 @@ mod tests {
             "imageInput": false, "tools": true, "revision": "1"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn retired_subscription_stays_in_history_and_its_logical_pin_has_recovery() {
+        let mut retired = model("legacy-claude");
+        retired.endpoint_profile =
+            serde_json::from_value(serde_json::json!("ClaudeSubscriptionMessages")).unwrap();
+        let mut api = model("anthropic-api");
+        api.endpoint_profile =
+            serde_json::from_value(serde_json::json!("AnthropicMessages")).unwrap();
+        api.available = Some(true);
+        let catalog = [retired, api];
+        let choices = options(&catalog);
+        assert!(choices.iter().any(|(label, _)| label == "anthropic-api"));
+        assert!(!choices.iter().any(|(label, _)| label == "legacy-claude"));
+        let selection = Selection::default();
+        assert!(!retirement_replacement(&catalog, &selection.intent));
+        assert!(!retirement_replacement(&catalog, &intent_of(&catalog[0])));
+        assert!(retirement_replacement(&catalog, &intent_of(&catalog[1])));
+        let availability: RouteAvailability = serde_json::from_value(serde_json::json!({
+            "intent": selection.intent,
+            "available": false,
+            "eligibleModelIds": [],
+            "blockedReasonCodes": [CLAUDE_SUBSCRIPTION_RETIRED],
+            "pinEligible": false,
+            "pin": {
+                "modelId":"legacy-claude",
+                "connectionId":"legacy-connection",
+                "intent":selection.intent,
+                "requestedEffort":"Default",
+                "effectiveEffort":"Default",
+                "pinId":"legacy-pin",
+                "pinRevision":"4"
+            }
+        }))
+        .unwrap();
+        let status = Status {
+            availability: Some(availability),
+            error: None,
+        };
+        assert!(status.retired_claude_route());
+        let guidance = status_line(&catalog, &selection, Some(&status));
+        assert!(guidance.contains("legacy-claude"));
+        assert!(guidance.contains("Project Chat"));
+        assert_eq!(
+            reason(CLAUDE_SUBSCRIPTION_RETIRED_TARGET),
+            reason(CLAUDE_SUBSCRIPTION_RETIRED)
+        );
     }
 
     #[test]

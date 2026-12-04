@@ -3,7 +3,8 @@
 //! (`Codex/CodexModelList.cs`, `Claude/ClaudeModelList.cs`, `OpenRouter/OpenRouterModelList.cs`,
 //! `Local/LocalHealth.cs`). A partial list is a failed fetch, never a shorter list: models
 //! missing from it would wrongly become ineligible.
-use super::profiles::{ANTHROPIC_VERSION, AuthEndpoints, CLAUDE_OAUTH_BETA, CODEX_ORIGINATOR};
+use super::profiles::{ANTHROPIC_VERSION, AuthEndpoints, CODEX_ORIGINATOR};
+use super::{CLAUDE_SUBSCRIPTION_RETIRED_TARGET, is_retired_claude_subscription};
 use crate::ports::http::{HttpRequest, HttpResponse, HttpTransport, percent};
 use crate::ports::secrets::Secret;
 use crate::ports::storage::DiscoveredModel;
@@ -22,8 +23,6 @@ pub enum Auth<'a> {
     AnthropicKey(&'a Secret),
     /// The Codex backend: bearer token plus the ChatGPT account it acts for.
     Codex(&'a Secret, &'a str),
-    /// The Claude subscription: bearer token plus the OAuth beta flag.
-    ClaudeSubscription(&'a Secret),
 }
 
 /// Extra per-model facts reported by the provider, applied to catalog models.
@@ -82,13 +81,6 @@ fn authorize(r: HttpRequest, auth: &Auth<'_>) -> HttpRequest {
             .header("ChatGPT-Account-ID", account)
             .header("originator", CODEX_ORIGINATOR)
             .header("User-Agent", CODEX_ORIGINATOR),
-        Auth::ClaudeSubscription(t) => r
-            .secret_header(
-                "Authorization",
-                Secret::new(format!("Bearer {}", t.expose())),
-            )
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .header("anthropic-beta", CLAUDE_OAUTH_BETA),
     }
 }
 
@@ -239,6 +231,11 @@ pub fn list(
     endpoint: &str,
     auth: &Auth<'_>,
 ) -> Result<Discovery, ListFailure> {
+    if is_retired_claude_subscription(profile) {
+        return Err(ListFailure::Unreachable(
+            CLAUDE_SUBSCRIPTION_RETIRED_TARGET.into(),
+        ));
+    }
     let discovered = list_inner(http, ep, profile, endpoint, auth)?;
     let mut seen = BTreeSet::new();
     if discovered.models.iter().any(|m| !seen.insert(&m.id)) {
@@ -285,7 +282,7 @@ fn list_inner(
             }
             Ok(out)
         }
-        "ClaudeSubscriptionMessages" | "AnthropicMessages" => {
+        "AnthropicMessages" => {
             let mut models = Vec::new();
             let mut reported = Vec::new();
             let mut after: Option<String> = None;
@@ -510,7 +507,7 @@ mod tests {
             ("SystemOne", "data", "id"),
             ("OpenRouterChat", "data", "id"),
             ("AnthropicMessages", "data", "id"),
-            ("ClaudeSubscriptionMessages", "data", "id"),
+            ("AnthropicMessages", "data", "id"),
         ] {
             for invalid in [
                 json!({}),

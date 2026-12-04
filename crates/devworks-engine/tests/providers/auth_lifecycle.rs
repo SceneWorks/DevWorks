@@ -82,7 +82,16 @@ fn due(f: &Fx, secrets: &dyn SecretStore) {
         )
         .unwrap();
 }
-const RESPONSE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg\",\"model\":\"fixture-model\",\"usage\":{\"input_tokens\":10}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+fn response(output: Vec<Value>) -> String {
+    let completed = json!({
+        "type":"response.completed",
+        "response":{
+            "id":"response-fixture", "model":"fixture-model", "status":"completed",
+            "output":output, "usage":{"input_tokens":10,"output_tokens":2}
+        }
+    });
+    format!("event: response.completed\ndata: {completed}\n\n")
+}
 #[test]
 fn due_oauth_refresh_before_admission_requotes_exact_connection_and_sends_once() {
     runtime().block_on(async {
@@ -92,8 +101,8 @@ fn due_oauth_refresh_before_admission_requotes_exact_connection_and_sends_once()
             calls: AtomicUsize::new(0),
         });
         let f = Fx::with_access(
-            "ClaudeSubscriptionMessages",
-            Script::sse(RESPONSE),
+            "CodexSubscriptionResponses",
+            Script::sse(&response(vec![])),
             false,
             http.clone(),
             secrets.clone(),
@@ -146,8 +155,8 @@ fn close_during_http_or_external_secret_write_preserves_exact_unknown_custody_an
                 calls: AtomicUsize::new(0),
             });
             let f = Arc::new(Fx::with_access(
-                "ClaudeSubscriptionMessages",
-                Script::sse(RESPONSE),
+                "CodexSubscriptionResponses",
+                Script::sse(&response(vec![])),
                 false,
                 http.clone(),
                 secrets.clone(),
@@ -157,7 +166,9 @@ fn close_during_http_or_external_secret_write_preserves_exact_unknown_custody_an
             let request = f.generation(vec![]);
             let owner = f.clone();
             let task = tokio::spawn(async move { owner.produce(request).await });
-            gate.entered.notified().await;
+            tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
+                .await
+                .expect("refresh reached the controlled effect");
             let current = read(f.store.as_ref(), |s| {
                 s.router().connection(&id("connection"))
             })
@@ -224,7 +235,7 @@ fn bearer_401_refreshes_current_owner_once_without_replaying_failed_inference() 
             Script::aggregate(r#"{"error":{"type":"authentication_error","message":"expired"}}"#);
         script.status = 401;
         let f = Fx::with_access(
-            "ClaudeSubscriptionMessages",
+            "CodexSubscriptionResponses",
             script,
             false,
             http.clone(),
@@ -258,8 +269,8 @@ fn successful_remote_refresh_with_ambiguous_secret_write_never_retries_spent_old
             calls: AtomicUsize::new(0),
         });
         let f = Fx::with_access(
-            "ClaudeSubscriptionMessages",
-            Script::sse(RESPONSE),
+            "CodexSubscriptionResponses",
+            Script::sse(&response(vec![])),
             false,
             http.clone(),
             secrets.clone(),
@@ -302,9 +313,87 @@ fn successful_remote_refresh_with_ambiguous_secret_write_never_retries_spent_old
 }
 #[test]
 fn actual_native_continuation_survives_same_account_oauth_rotation() {
-    runtime().block_on(async{
-let secrets=Arc::new(SessionSecrets::new());let http=Arc::new(RefreshHttp{gate:None,calls:AtomicUsize::new(0)});let first="event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"actual-msg\",\"model\":\"fixture-model\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"actual retained thinking\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"actual-native-signature\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
-let f=Fx::with_access("ClaudeSubscriptionMessages",Script::sse(first),false,http.clone(),secrets);assert_eq!(f.produce(f.generation(vec![])).await.unwrap().result.outcome,Some(AttemptEnd::Completed));let rows=f.transcript();let native=rows.iter().find(|r|r.kind=="NativeItem").expect("actual signed continuation");let binding:NativeBinding=serde_json::from_value(native.body["binding"].clone()).unwrap();let artifact:ArtifactRef=serde_json::from_value(native.body["artifact"].clone()).unwrap();
-f.h.advance(86_400_000);f.http.lock().unwrap().body=VecDeque::from([RESPONSE.as_bytes().to_vec()]);let c=ProviderContext{version:1,instructions:vec![],instruction_stamps:vec![],skill_stamp:None,lesson_stamp:None,messages:vec![Message{role:MessageRole::Assistant,content:vec![ContentBlock::Native{binding:binding.clone(),artifact}]}],parameters:Default::default()};let mut request=f.request(InferenceInput::Generation{session_id:id("session"),context:f.bytes(&serde_json::to_vec(&c).unwrap()),context_epoch:Counter::new(0).unwrap(),tools:vec![],response_headroom_tokens:Revision::new(10).unwrap(),requires_images:false,requires_parallel_tools:false});request.request_id=id("after-ordinary-rotation");assert_eq!(f.produce(request).await.unwrap().result.outcome,Some(AttemptEnd::Completed));let current=read(f.store.as_ref(),|s|s.router().connection(&id("connection"))).unwrap();assert_eq!(current.credential_revision,2);assert_eq!(current.account_revision,binding.account_revision.get());assert_eq!(http.calls.load(Ordering::SeqCst),1);assert_eq!(f.http.lock().unwrap().requests.lock().unwrap().len(),2);
-});
+    runtime().block_on(async {
+        let secrets = Arc::new(SessionSecrets::new());
+        let http = Arc::new(RefreshHttp {
+            gate: None,
+            calls: AtomicUsize::new(0),
+        });
+        let item = json!({
+            "id":"reasoning-fixture", "type":"reasoning",
+            "encrypted_content":"opaque-native-reasoning", "summary":[]
+        });
+        let first = response(vec![item]);
+        let f = Fx::with_access(
+            "CodexSubscriptionResponses",
+            Script::sse(&first),
+            false,
+            http.clone(),
+            secrets,
+        );
+        assert_eq!(
+            f.produce(f.generation(vec![]))
+                .await
+                .unwrap()
+                .result
+                .outcome,
+            Some(AttemptEnd::Completed)
+        );
+        let rows = f.transcript();
+        let native = rows
+            .iter()
+            .find(|row| row.kind == "NativeItem")
+            .expect("opaque continuation");
+        let binding: NativeBinding =
+            serde_json::from_value(native.body["binding"].clone()).unwrap();
+        let artifact: ArtifactRef =
+            serde_json::from_value(native.body["artifact"].clone()).unwrap();
+
+        f.h.advance(86_400_000);
+        f.http.lock().unwrap().body = VecDeque::from([response(vec![]).into_bytes()]);
+        let context = ProviderContext {
+            version: 1,
+            instructions: vec![],
+            instruction_stamps: vec![],
+            skill_stamp: None,
+            lesson_stamp: None,
+            messages: vec![Message {
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::Native {
+                    binding: binding.clone(),
+                    artifact,
+                }],
+            }],
+            parameters: Default::default(),
+        };
+        let mut request = f.request(InferenceInput::Generation {
+            session_id: id("session"),
+            context: f.bytes(&serde_json::to_vec(&context).unwrap()),
+            context_epoch: Counter::new(0).unwrap(),
+            tools: vec![],
+            response_headroom_tokens: Revision::new(10).unwrap(),
+            requires_images: false,
+            requires_parallel_tools: false,
+        });
+        request.request_id = id("after-ordinary-rotation");
+        assert_eq!(
+            f.produce(request).await.unwrap().result.outcome,
+            Some(AttemptEnd::Completed)
+        );
+        let current = read(f.store.as_ref(), |s| {
+            s.router().connection(&id("connection"))
+        })
+        .unwrap();
+        assert_eq!(current.credential_revision, 2);
+        assert_eq!(current.account_revision, binding.account_revision.get());
+        assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+        let transport = f.http.lock().unwrap();
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let sent: Value = serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            sent["input"][0]["encrypted_content"],
+            "opaque-native-reasoning"
+        );
+    });
 }

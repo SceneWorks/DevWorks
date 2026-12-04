@@ -400,7 +400,7 @@ Implement the recorded strict input/result/error schemas and selected-operation/
 
 **Integrate provider authentication and native secret storage** · Feature · Planned; implementation not authorized or started.
 
-Native subscription/API/compatible connections preserve sign-in, refresh, reauthentication, credential revisions, removal/discovery/health and safe redaction. Prove target SecretStore/signing flows; no external agent CLI or old router server. Deliver distinct ClaudeSubscriptionMessages and AnthropicMessages connections. Subscription is disabled until exact-notice human risk acceptance; retain direct simple-router PKCE/token refresh without a Claude CLI. API-key replacement/removal and pricing remain independent; revoke risk acceptance on notice/profile/account changes and restore. No automatic billing crossover.
+Native subscription, API and compatible connections preserve sign-in, refresh, reauthentication, credential revisions, removal, discovery, health and safe redaction. Prove target SecretStore and signing flows. DW-F25 supersedes the AD72 direct ClaudeSubscriptionMessages route with hosted Claude Code. Preserve historical direct-subscription records and keep AnthropicMessages API-key replacement, removal and pricing independent.
 
 Implement the recorded strict input/result/error schemas and selected-operation/mode binding, current authority, durable receipt/effect/cancellation/recovery behavior, and meaningful native success/fault cases. Expose the same domain service to native UI and applicable agent tools; no parallel business implementation. Preserve source arguments/results/quirks traced here. Do not advertise unqualified targets or infer product acceptance from fixture tests.
 
@@ -416,7 +416,7 @@ Implement the recorded strict input/result/error schemas and selected-operation/
 
 **Implement native provider transports and streaming codecs** · Chore · Planned; implementation not authorized or started.
 
-Qualify every retained access/profile: Messages, Responses, Chat Completions, OpenRouter and local/custom variants, generation and embedding. Script SSE fragmentation, terminal/partial/tool/image/cache/native continuation errors; never flatten calls or omit unsupported images. Preserve simple-router subscription bearer/beta/identity behavior in the opt-in adapter only; the Anthropic API adapter uses its documented versioned key-auth profile without subscription identity injection. Pin and qualify both; known external restrictions remain visible.
+Qualify Messages, Responses, Chat Completions, OpenRouter and local or custom generation and embedding profiles. Exercise SSE fragmentation, terminal and partial responses, tool and image inputs, caches and native continuation. Anthropic API uses its versioned key-auth profile. DW-F25 qualifies hosted Claude Code for subscriptions and retires direct subscription dispatch.
 
 Implement the recorded strict input/result/error schemas and selected-operation/mode binding, current authority, durable receipt/effect/cancellation/recovery behavior, and meaningful native success/fault cases. Expose the same domain service to native UI and applicable agent tools; no parallel business implementation. Preserve source arguments/results/quirks traced here. Do not advertise unqualified targets or infer product acceptance from fixture tests.
 

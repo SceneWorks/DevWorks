@@ -252,50 +252,52 @@ fn press(h: &mut egui_kittest::Harness<'_, Panel>, label: &str) -> serde_json::V
     }
 }
 
-/// A Claude subscription signed in earlier whose risk acceptance was withdrawn.
-fn withdrawn_claude() -> ConnectionRecord {
+/// The cutover retains the old connection and credential handle as history.
+fn retired_claude() -> ConnectionRecord {
     record(
         serde_json::json!({"id": "claude", "revision": "4", "name": "Claude",
         "profile": "ClaudeSubscriptionMessages", "state": "Disabled", "credentialRef": "h-claude",
-        "subscriptionRiskAccepted": false, "endpoint": "https://api.anthropic.com",
-        "lifecycle": "Disabled", "credentialRevision": "1"}),
+        "subscriptionRiskAccepted": true, "endpoint": "https://api.anthropic.com",
+        "lifecycle": "Disabled", "enabled": false, "credentialRevision": "1"}),
     )
 }
 
 #[test]
-fn an_unaccepted_risk_notice_gates_only_what_reaches_the_provider() {
-    let mut h = panel(vec![withdrawn_claude()], None);
-    // Nothing that contacts the provider.
-    for gated in [
+fn retired_claude_stays_visible_without_connection_actions() {
+    let mut h = panel(vec![retired_claude()], None);
+    h.get_by_label("Retired");
+    show_details(&mut h, "Claude");
+    h.get_by_label("This connection and its model records are kept for history.");
+    for absent in [
+        "Add Claude subscription",
+        "Accept and enable",
         "Sign in",
         "Sign in again",
         "Test connection",
         "Refresh models",
+        "Edit",
+        "Turn on",
+        "Remove connection",
+        "Sign out",
     ] {
-        assert!(
-            !button(&h, gated),
-            "{gated} is shown before the notice is accepted"
-        );
+        assert!(!button(&h, absent), "{absent} is shown");
     }
-    assert!(button(&h, "Accept and enable"));
-    // Local edits, turning it off, removal and deleting the credential stay available.
-    for local in ["Edit", "Turn off", "Remove connection", "Sign out"] {
-        assert!(button(&h, local), "{local} is hidden by the risk notice");
-    }
-    let signed_out = press(&mut h, "Sign out");
-    assert_eq!(signed_out["kind"], "SignIn");
-    assert_eq!(signed_out["action"], "Disconnect");
-    let removed = press(&mut h, "Remove connection");
-    assert_eq!(removed["kind"], "RemoveConnection");
-    assert_eq!(removed["expectedRevision"], "4");
-    h.get_by_role_and_label(Role::Button, "Edit").click();
-    h.run();
-    assert!(button(&h, "Save connection"));
+    assert!(
+        h.query_all_by_label_contains("Prepare project worktree")
+            .next()
+            .is_some()
+    );
+    assert!(button(&h, "Add Anthropic API key"));
+    assert!(h.state().actions.is_empty());
 }
 
 #[test]
 fn connection_removal_confirms_the_discovered_count_and_cancels_without_a_command() {
-    let mut reviewed = serde_json::to_value(withdrawn_claude()).unwrap();
+    let mut reviewed = serde_json::json!({
+        "id": "openrouter", "revision": "4", "name": "OpenRouter", "profile": "OpenRouterChat",
+        "state": "Enabled", "lifecycle": "Connected", "healthy": false,
+        "subscriptionRiskAccepted": false, "endpoint": "https://openrouter.ai/api/v1"
+    });
     reviewed["removalPreview"] = serde_json::json!({
         "discoveredModelCount": "11", "protectedModelCount": "0", "bindingDigest": "d".repeat(64)
     });
@@ -315,7 +317,7 @@ fn connection_removal_confirms_the_discovered_count_and_cancels_without_a_comman
     h.run();
     let sent = press(&mut h, "Remove connection and models");
     assert_eq!(sent["kind"], "RemoveConnectionWithDiscoveredModels");
-    assert_eq!(sent["connectionId"], "claude");
+    assert_eq!(sent["connectionId"], "openrouter");
     assert_eq!(sent["expectedRevision"], "4");
     assert_eq!(sent["bindingDigest"], "d".repeat(64));
 }
@@ -477,16 +479,16 @@ fn a_key_hidden_by_another_kind_is_never_sent_to_the_secret_store() {
         "sk-typed-then-hidden",
     );
     // A subscription takes no key: the field is hidden and its text discarded.
-    add_kind(&mut h, "Claude subscription");
+    add_kind(&mut h, "Codex subscription");
     assert!(
         h.query_by_role_and_label(Role::TextInput, NEW_KEY_LABEL)
             .is_none()
     );
-    type_in(&mut h, Role::TextInput, NEW_NAME_LABEL, "Claude");
+    type_in(&mut h, Role::TextInput, NEW_NAME_LABEL, "Codex");
     match press_any(&mut h, ADD_LABEL) {
         ConnectionAction::Configure { action, key, .. } => {
             let action = serde_json::to_value(action).unwrap();
-            assert_eq!(action["profile"], "ClaudeSubscriptionMessages");
+            assert_eq!(action["profile"], "CodexSubscriptionResponses");
             assert!(key.is_none(), "the hidden key is never staged");
         }
         other => panic!("{other:?}"),
@@ -761,7 +763,7 @@ fn models_that_can_be_used_come_first_and_the_others_start_folded() {
             .is_some()
     );
     for reason in [
-        "claude-opus · 1,000,000 tokens of context · needs a connection: Claude subscription",
+        "claude-opus · 1,000,000 tokens of context · direct Claude subscription retired",
         "retired-upstream · 8,192 tokens of context · not offered by its connection",
     ] {
         assert!(h.query_by_label(reason).is_some(), "{reason}");
@@ -773,6 +775,10 @@ fn models_that_can_be_used_come_first_and_the_others_start_folded() {
     );
     assert!(
         h.query_by_role_and_label(Role::CheckBox, "Astra Latest enabled")
+            .is_none()
+    );
+    assert!(
+        h.query_by_role_and_label(Role::CheckBox, "Opus enabled")
             .is_none()
     );
     show_details(&mut h, "Retired version");

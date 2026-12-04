@@ -184,6 +184,9 @@ pub(super) fn scoped_versions(
 
     let mut scopes: BTreeMap<_, BTreeMap<&str, Candidate<'_>>> = BTreeMap::new();
     for model in models.values() {
+        if super::is_retired_claude_subscription(&model.endpoint_profile) {
+            continue;
+        }
         let Some(parsed) = parse(&model.upstream_model_id).filter(|p| p.family == family) else {
             continue;
         };

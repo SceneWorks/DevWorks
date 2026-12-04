@@ -772,7 +772,9 @@ impl ChatCtl<'_, '_> {
             self.chat.hosted_menu.probing = true;
             self.chat.hosted_menu.probe_error = None;
             self.chat.hosted_menu.models.retain(|offer| {
-                offer.chat_checkout().is_none_or(|(id, _)| id != &probed_worktree)
+                offer
+                    .chat_checkout()
+                    .is_none_or(|(id, _)| id != &probed_worktree)
             });
         }
     }
@@ -1039,9 +1041,19 @@ impl ChatCtl<'_, '_> {
     fn select_route(&mut self, sel: crate::routing::Selection) {
         let key = self.chat.draft_key();
         let managed = self.chat.managed();
+        let retired_claude = self.chat.retired_claude_for(&key);
         if !self.chat.native_routing()
             || self.chat.input_block().is_some()
+            || (retired_claude
+                && (!crate::routing::retirement_replacement(
+                    &self.chat.routing.catalog.items,
+                    &sel.intent,
+                ) || !matches!(
+                    sel.effort,
+                    devworks_core::protocol::records::EffortName::Default
+                )))
             || (self.chat.selection() == sel
+                && !retired_claude
                 && (!managed
                     || self.chat.managed_route_ready()
                         && self.chat.routing.selections.contains_key(&key)))
@@ -1225,7 +1237,11 @@ impl ChatCtl<'_, '_> {
         let Some(draft) = self.chat.drafts.get(&id) else {
             return;
         };
-        if self.chat.sending.is_some() || draft.is_empty() || draft.busy() {
+        if self.chat.sending.is_some()
+            || self.chat.retired_claude_for(&id)
+            || draft.is_empty()
+            || draft.busy()
+        {
             return;
         }
         let hosted = self.chat.hosted_state(&id);

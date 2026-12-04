@@ -13,6 +13,14 @@ pub(super) fn configure_model(
         return Err(invalid("reserved_latest_alias"));
     }
     let profile_name = wire(&model.endpoint_profile);
+    let current = tx.router().route_model(&model.id)?;
+    if is_retired_claude_subscription(&profile_name)
+        || current
+            .as_ref()
+            .is_some_and(|m| is_retired_claude_subscription(&m.endpoint_profile))
+    {
+        return Err(refuse_retired(Some(&model.id)));
+    }
     if profile_name == "SystemOne" {
         return Err(invalid("endpoint_profile"));
     }
@@ -83,7 +91,6 @@ pub(super) fn configure_model(
             return Err(invalid("tier_memberships"));
         }
     }
-    let current = tx.router().route_model(&model.id)?;
     let now = tx.now_ms();
     let position = match (&current, expected) {
         (Some(_), None) => {
@@ -196,13 +203,23 @@ pub(super) fn configure_tier(
         .find(|(t, _)| *t == name)
         .ok_or_else(|| invalid("tier"))?;
     let mut seen = BTreeSet::new();
+    let prior = tier_members(tx.configuration())?;
+    let prior_members = prior.get(name.as_str());
     for id in members {
         if !seen.insert(id.as_str()) {
             return Err(invalid("member_ids"));
         }
-        if latest::alias_family(id.as_str()).is_none() && tx.router().route_model(id)?.is_none() {
-            // Decision models are never tier members; unknown models cannot be pooled.
-            return Err(refuse(DomainErrorCode::NotFound, MODEL_AGGREGATE, Some(id)));
+        if latest::alias_family(id.as_str()).is_none() {
+            // Historical members may survive edits to the tier, but cannot be newly added.
+            let model = tx
+                .router()
+                .route_model(id)?
+                .ok_or_else(|| refuse(DomainErrorCode::NotFound, MODEL_AGGREGATE, Some(id)))?;
+            if is_retired_claude_subscription(&model.endpoint_profile)
+                && prior_members.is_none_or(|members| !members.contains(id))
+            {
+                return Err(refuse_retired(Some(id)));
+            }
         }
     }
     let ids: Vec<&str> = members.iter().map(Id::as_str).collect();

@@ -91,10 +91,10 @@ impl ConnectionService {
         c: &StoredConnection,
         testing: bool,
     ) -> Result<&'static Profile, AccessError> {
-        let p = profile(&c.profile).ok_or(AccessError::NotFound)?;
-        if p.risk_gated && !risk_effective(c, self.restore_epoch()) {
+        if is_retired_claude_subscription(&c.profile) {
             return Err(AccessError::Disabled);
         }
+        let p = profile(&c.profile).ok_or(AccessError::NotFound)?;
         if !c.enabled && !testing {
             return Err(AccessError::Disabled);
         }
@@ -169,6 +169,11 @@ impl ConnectionService {
         }
         match credential {
             Credential::ApiKey(k) => Ok(Some(base(AccessCredential::ApiKey(k)))),
+            Credential::OAuth(_) if c.profile != "CodexSubscriptionResponses" => {
+                Err(AccessError::ReauthenticationRequired(
+                    "the stored credential is not valid for this connection".into(),
+                ))
+            }
             Credential::OAuth(t) => {
                 let fresh = t.expires_at_ms > self.now() + auth::REFRESH_SKEW_MS
                     && rejected.is_none_or(|r| r != &t.access);
@@ -192,6 +197,9 @@ impl ConnectionService {
         c: &StoredConnection,
         handle: &Id,
     ) -> Result<Option<Credential>, AccessError> {
+        if is_retired_claude_subscription(&c.profile) {
+            return Err(AccessError::Disabled);
+        }
         let why = match self.noted(self.secrets.get(&self.key(handle))) {
             Ok(Some(s)) => match Credential::parse(&s) {
                 Some(credential) => {
@@ -225,7 +233,10 @@ impl ConnectionService {
             let Some(mut cur) = tx.router().connection(&id)? else {
                 return Ok(());
             };
-            if cur.credential_revision != seen || cur.lifecycle == lifecycle {
+            if is_retired_claude_subscription(&cur.profile)
+                || cur.credential_revision != seen
+                || cur.lifecycle == lifecycle
+            {
                 return Ok(());
             }
             let expected = cur.revision;
@@ -264,6 +275,11 @@ impl ConnectionService {
             .map_err(|e| AccessError::Unavailable(format!("{e:?}")))?
             .ok_or(AccessError::NotFound)?;
         self.usable(&c, testing)?;
+        if c.profile != "CodexSubscriptionResponses" {
+            return Err(AccessError::ReauthenticationRequired(
+                "the stored credential is not valid for this connection".into(),
+            ));
+        }
         let Some(handle) = c.credential_ref.clone() else {
             return Err(AccessError::Disconnected);
         };
@@ -310,12 +326,7 @@ impl ConnectionService {
             .begin_refresh(&c)
             .map_err(|e| AccessError::Unavailable(format!("refresh custody: {e:?}")))?;
         let now = self.now();
-        let outcome = match c.profile.as_str() {
-            "CodexSubscriptionResponses" => {
-                auth::codex_refresh(&*self.http, &self.endpoints, &tokens, now)
-            }
-            _ => auth::claude_refresh(&*self.http, &self.endpoints, &tokens, now),
-        };
+        let outcome = auth::codex_refresh(&*self.http, &self.endpoints, &tokens, now);
         match outcome {
             Ok(rotated) => {
                 register_credential(&Credential::OAuth(rotated.clone()));
@@ -460,7 +471,8 @@ impl ConnectionService {
             let Some(mut c) = tx.router().connection(&id)? else {
                 return Ok(None);
             };
-            if c.credential_ref != old_ref
+            if is_retired_claude_subscription(&c.profile)
+                || c.credential_ref != old_ref
                 || c.credential_revision != old_rev
                 || c.refresh_operation_id.as_ref() != Some(&owner.operation)
                 || c.account_revision != owner.account_revision

@@ -117,6 +117,11 @@ impl InferenceRouter {
         selection: &AttemptSelection,
         query: &crate::ports::usage::PriceQuery,
     ) -> Result<Option<String>, StorageError> {
+        if is_retired_claude_subscription(&query.endpoint_profile)
+            || session_has_retired_claude_pin(tx.router(), session)?
+        {
+            return Ok(Some(CLAUDE_SUBSCRIPTION_RETIRED_TARGET.into()));
+        }
         let connections = self.connections.connections(tx.router())?;
         if let AttemptSelection::NativeGeneration {
             route,
@@ -372,6 +377,16 @@ impl InferenceRouter {
             .ok_or_else(|| {
                 StorageError::InvalidRecord("missing logical inference request".into())
             })?;
+        // A retry may use another eligible route, but cannot change the billing lane of
+        // a request originally recorded for the retired subscription.
+        if is_retired_claude_subscription(&request.query.endpoint_profile)
+            || retired_claude_route(tx.router(), &route.model_id, &route.connection_id)?
+            || session_has_retired_claude_pin(tx.router(), route.session_id.as_ref())?
+        {
+            return Ok(Admission::SourceChanged(
+                CLAUDE_SUBSCRIPTION_RETIRED_TARGET.into(),
+            ));
+        }
         if (route.purpose == "Embedding")
             != matches!(
                 request.selection.route(),
