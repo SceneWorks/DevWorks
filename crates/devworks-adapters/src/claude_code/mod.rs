@@ -4,11 +4,17 @@
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod binary;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod macos;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use binary::PinnedClaudeBinary;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use macos::MacClaudeProcessHost;
 mod protocol;
+mod sdk_tools;
 mod transport;
 pub use protocol::{ClaudeEvent, ClaudePermission, ClaudeRateLimit, ClaudeResult, ClaudeUsage};
 use protocol::{Conversation, account_plan};
+pub use sdk_tools::ClaudeSdkTool;
 use transport::Pipes;
 
 use devworks_core::context::InvocationContext;
@@ -17,7 +23,7 @@ use devworks_core::services::process::{
     LaunchPolicy, LaunchRefusal, LaunchRequest, OwnedProcess, ProcessScope, ProcessSupervisor,
     ScopedCheckout, StopOutcome,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,6 +40,8 @@ pub struct ClaudeSessionOptions {
     pub resume: bool,
     /// Built-in tool names the trusted host can confine and DevWorks can approve.
     pub tools: Vec<String>,
+    /// Tools executed by the DevWorks owner, never by a process launched by Claude Code.
+    pub sdk_tools: Vec<ClaudeSdkTool>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -85,8 +93,8 @@ pub trait ClaudeCodeHost: Send + Sync {
     fn verify_stop(&self, options: &ClaudeSessionOptions, process: &OwnedProcess) -> bool;
 }
 
-// A trusted launcher still cannot accidentally inherit a developer's provider overrides or
-// install a proxy, NODE_OPTIONS, login token or dynamic loader using its child environment.
+// A trusted launcher cannot accidentally inherit provider overrides, tokens, dynamic loaders
+// or an external proxy. A native sandbox can use its own literal loopback proxy.
 fn clean_environment(spec: &ProcessSpec) -> bool {
     spec.clear_env
         && spec.env.iter().any(|(k, v)| k == "CI" && v == "1")
@@ -94,6 +102,16 @@ fn clean_environment(spec: &ProcessSpec) -> bool {
             "HOME" | "USER" | "USERPROFILE" | "APPDATA" | "LOCALAPPDATA" | "SystemRoot"
             | "SYSTEMROOT" | "PATH" | "TMP" | "TEMP" | "TMPDIR" | "XDG_CONFIG_HOME"
             | "CLAUDE_CONFIG_DIR" | "LANG" | "LC_ALL" => true,
+            "CLAUDE_CODE_TMPDIR" => std::path::Path::new(value).is_absolute(),
+            "HTTPS_PROXY" | "HTTP_PROXY" => value
+                .strip_prefix("http://127.0.0.1:")
+                .and_then(|port| {
+                    port.parse::<u16>()
+                        .ok()
+                        .filter(|value| *value != 0)
+                        .map(|value| (port, value))
+                })
+                .is_some_and(|(port, parsed)| port == parsed.to_string()),
             "CI"
             | "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
             | "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL"
@@ -128,6 +146,12 @@ impl ClaudeSessionOptions {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
             || self.tools.len() > 64
+            || (!self.sdk_tools.is_empty() && !self.tools.is_empty())
+            || self
+                .sdk_tools
+                .iter()
+                .enumerate()
+                .any(|(index, tool)| self.sdk_tools[..index].contains(tool))
             || self.tools.iter().any(|t| {
                 t.is_empty()
                     || t.len() > 128
@@ -136,8 +160,24 @@ impl ClaudeSessionOptions {
         {
             return Err(ClaudeError::InvalidOptions);
         }
-        let settings = json!({"permissions": {"ask": self.tools}, "disableAllHooks":true});
-        Ok([
+        let (settings, mcp_config, allowed) = if self.sdk_tools.is_empty() {
+            (
+                json!({"permissions":{"ask":self.tools},"disableAllHooks":true,"disableClaudeAiConnectors":true}),
+                json!({"mcpServers":{}}),
+                String::new(),
+            )
+        } else {
+            (
+                json!({"permissions":{"deny":["ToolSearch"]},"disableAllHooks":true,"disableClaudeAiConnectors":true}),
+                json!({"mcpServers":{(sdk_tools::SERVER):{"type":"sdk","name":sdk_tools::SERVER}}}),
+                self.sdk_tools
+                    .iter()
+                    .map(|tool| tool.wire_name())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+        };
+        let mut args = [
             "-p",
             "--safe-mode",
             "--restricted",
@@ -147,7 +187,7 @@ impl ClaudeSessionOptions {
             "",
             "--strict-mcp-config",
             "--mcp-config",
-            r#"{"mcpServers":{}}"#,
+            &mcp_config.to_string(),
             "--tools",
             &self.tools.join(","),
             "--settings",
@@ -175,7 +215,11 @@ impl ClaudeSessionOptions {
         ]
         .into_iter()
         .map(str::to_owned)
-        .collect())
+        .collect::<Vec<_>>();
+        if !allowed.is_empty() {
+            args.extend(["--allowedTools".into(), allowed]);
+        }
+        Ok(args)
     }
 }
 
@@ -187,6 +231,8 @@ pub struct ClaudeCodeSession {
     pipes: Option<Pipes>,
     plan: &'static str,
     conversation: Conversation,
+    sdk: sdk_tools::SdkTools,
+    effective_sdk_tools_verified: bool,
     stopped: Option<StopOutcome>,
 }
 
@@ -235,6 +281,7 @@ impl ClaudeCodeSession {
                 LaunchRefusal::LateStopUnverified(process) => ClaudeError::StartUncertain(process),
                 _ => ClaudeError::LaunchRefused,
             })?;
+        let sdk = sdk_tools::SdkTools::new(options.sdk_tools.clone());
         let mut session = Self {
             host,
             options,
@@ -243,6 +290,8 @@ impl ClaudeCodeSession {
             pipes: None,
             plan: "",
             conversation: Conversation::default(),
+            sdk,
+            effective_sdk_tools_verified: false,
             stopped: None,
         };
         if let Err(error) = session.initialize() {
@@ -259,19 +308,68 @@ impl ClaudeCodeSession {
     fn initialize(&mut self) -> Result<(), ClaudeError> {
         self.pipes = Some(Pipes::attach(&self.supervisor, &self.process)?);
         let pipes = self.pipes.as_ref().ok_or(ClaudeError::Transport)?;
-        pipes.write(&json!({"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}))?;
+        let mut request = json!({"subtype":"initialize"});
+        if self.sdk.is_configured() {
+            request["sdkMcpServers"] = json!([sdk_tools::SERVER]);
+        }
+        pipes.write(&json!({"type":"control_request","request_id":"init","request":request}))?;
         let deadline = Instant::now() + CONTROL_TIMEOUT;
         loop {
             if Instant::now() >= deadline {
                 return Err(ClaudeError::Timeout);
             }
             let frame = pipes.read(deadline)?.ok_or(ClaudeError::Timeout)?;
+            if self.sdk_request(&frame) {
+                let sdk_tools::Message::Reply(reply) = self.sdk.message(&frame, false)? else {
+                    return Err(ClaudeError::Protocol);
+                };
+                pipes.write(&reply)?;
+                continue;
+            }
             if frame["type"] == "system" {
                 continue;
             }
             self.plan = account_plan(&frame)?;
+            break;
+        }
+        if !self.sdk.is_configured() {
             return Ok(());
         }
+        let mut next = 0;
+        while Instant::now() < deadline {
+            let id = format!("sdk-status-{next}");
+            next += 1;
+            pipes.write(&json!({"type":"control_request","request_id":id,"request":{"subtype":"mcp_status"}}))?;
+            loop {
+                let frame = pipes.read(deadline)?.ok_or(ClaudeError::Timeout)?;
+                if self.sdk_request(&frame) {
+                    let sdk_tools::Message::Reply(reply) = self.sdk.message(&frame, false)? else {
+                        return Err(ClaudeError::Protocol);
+                    };
+                    pipes.write(&reply)?;
+                } else if frame["type"] != "system" {
+                    let response = &frame["response"];
+                    if frame["type"] != "control_response"
+                        || response["request_id"] != id
+                        || response["subtype"] != "success"
+                    {
+                        return Err(ClaudeError::Protocol);
+                    }
+                    if self.sdk.verify_inventory(&response["response"])? {
+                        return Ok(());
+                    }
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(ClaudeError::Timeout)
+    }
+
+    fn sdk_request(&self, frame: &Value) -> bool {
+        self.sdk.is_configured()
+            && frame["type"] == "control_request"
+            && frame["request"]["subtype"] == "mcp_message"
     }
 
     pub fn process(&self) -> &OwnedProcess {
@@ -320,7 +418,7 @@ impl ClaudeCodeSession {
         {
             return Err(self.fail(error));
         }
-        let frame = json!({"type":"user","uuid":id,"session_id":self.options.session_id,"parent_tool_use_id":null,
+        let frame = json!({"type":"user","uuid":id,"session_id":self.options.session_id,"parent_tool_use_id":null,"client_composed":true,
             "message":{"role":"user","content":text}});
         authorize()?;
         if let Err(error) = pipes.write(&frame) {
@@ -343,6 +441,47 @@ impl ClaudeCodeSession {
                 Ok(None) => return Ok(None),
                 Err(e) => return Err(self.fail(e)),
             };
+            if self.sdk.is_configured() {
+                if !frame["session_id"].is_null() && frame["session_id"] != self.options.session_id
+                {
+                    return Err(self.fail(ClaudeError::Protocol));
+                }
+                if frame["type"] == "system" && frame["subtype"] == "init" {
+                    if frame["session_id"] != self.options.session_id
+                        || !self.sdk.accepts_effective_tools(&frame)
+                    {
+                        return Err(self.fail(ClaudeError::Protocol));
+                    }
+                    self.effective_sdk_tools_verified = true;
+                    continue;
+                }
+                if frame["type"] == "result" && !self.effective_sdk_tools_verified {
+                    return Err(self.fail(ClaudeError::Protocol));
+                }
+                if self.sdk_request(&frame) {
+                    let active = self.effective_sdk_tools_verified
+                        && self.conversation.active_message.is_some();
+                    match self.sdk.message(&frame, active) {
+                        Ok(sdk_tools::Message::Call(call)) => {
+                            return Ok(Some(ClaudeEvent::SdkTool(call)));
+                        }
+                        Ok(sdk_tools::Message::Reply(reply)) => {
+                            if let Err(error) = pipes.write(&reply) {
+                                return Err(self.fail(error));
+                            }
+                            continue;
+                        }
+                        Err(error) => return Err(self.fail(error)),
+                    }
+                }
+                if frame["type"] == "control_cancel_request"
+                    && let Some(id) = frame["request_id"]
+                        .as_str()
+                        .and_then(|envelope| self.sdk.cancel(envelope))
+                {
+                    return Ok(Some(ClaudeEvent::PermissionCancelled(id)));
+                }
+            }
             match self.conversation.frame(frame, &self.options) {
                 Ok(Some(event)) => return Ok(Some(event)),
                 Ok(None) if Instant::now() >= deadline => return Ok(None),
@@ -350,6 +489,29 @@ impl ClaudeCodeSession {
                 Err(e) => return Err(self.fail(e)),
             }
         }
+    }
+
+    /// Check funding against the exact process before the desktop owner executes an SDK effect.
+    pub fn authorize_sdk_tool(&self, id: u64) -> Result<(), ClaudeError> {
+        if !self.sdk.has_call(id) {
+            return Err(ClaudeError::StalePermission);
+        }
+        self.host
+            .admit_turn(&self.options, &self.process, self.plan)
+    }
+
+    pub fn reply_sdk_tool(
+        &mut self,
+        id: u64,
+        text: String,
+        is_error: bool,
+    ) -> Result<(), ClaudeError> {
+        let frame = self.sdk.finish(id, text, is_error)?;
+        let pipes = self.pipes.as_ref().ok_or(ClaudeError::Interrupted)?;
+        if let Err(error) = pipes.write(&frame) {
+            return Err(self.fail(error));
+        }
+        Ok(())
     }
 
     /// The id belongs to one request on this child. Approving reuses the precise input the CLI

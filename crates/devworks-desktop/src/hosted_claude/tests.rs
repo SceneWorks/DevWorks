@@ -448,6 +448,7 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
         },
         fixture,
         ClaudeSessionOptions {
+            sdk_tools: Vec::new(),
             checkout: Some(ScopedCheckout {
                 id: worktree.id.clone(),
                 revision: 1,
@@ -651,6 +652,7 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
         native_session: SESSION,
         native_message: MESSAGE,
         worktree: &worktree,
+        hosted_checkout: None,
         stopped: &stopped,
         record: &events,
     }

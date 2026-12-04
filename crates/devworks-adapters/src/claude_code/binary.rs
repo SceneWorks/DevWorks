@@ -17,7 +17,7 @@ pub struct PinnedClaudeBinary {
 
 impl PinnedClaudeBinary {
     pub fn stage(source: &Path, private_parent: &Path) -> Result<Self, ClaudeError> {
-        const SIZE: u64 = 312_806_400;
+        const SIZE: u64 = 410_002_496;
         const SHA256: &str = "5ff7d132ea6b4c7bed79e6d51d617585a7e3dd24b69bec55904fbed685e47772";
         if !source.is_file() {
             return Err(ClaudeError::Unavailable);

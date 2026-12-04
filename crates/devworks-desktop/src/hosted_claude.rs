@@ -1,10 +1,13 @@
 //! Composition of the native Claude Code protocol with the owning DevWorks turn.
 //! An installation may advertise a model only through its qualified platform host.
 use devworks_adapters::claude_code::{
-    ClaudeCodeHost, ClaudeCodeSession, ClaudeError, ClaudeEvent, ClaudeSessionOptions,
+    ClaudeCodeHost, ClaudeCodeSession, ClaudeError, ClaudeEvent, ClaudeSdkTool,
+    ClaudeSessionOptions,
 };
 use devworks_adapters::fs::NativeFilesystem;
+use devworks_adapters::fs::hosted_checkout::{CheckoutError, HostedCheckout};
 use devworks_core::authority::destructive::ProtectedRoots;
+use devworks_core::authority::reads::ReadRoot;
 use devworks_core::context::InvocationContext;
 use devworks_core::ports::storage::{
     ApplicationStore, ReadOptions, StorageError, StoredGitWorktree, StoredHostedNativeSession,
@@ -41,6 +44,7 @@ pub struct ClaudeLaunch {
     /// The host binds the actual child's credentials and history to that profile.
     pub login_binding: Digest,
     pub tools: Vec<String>,
+    pub sdk_tools: Vec<ClaudeSdkTool>,
     pub roots: ProtectedRoots,
     pub protected_branches: Vec<String>,
     pub deadline: Instant,
@@ -239,6 +243,12 @@ impl Driver {
             id: tree.id.clone(),
             revision: tree.revision,
         };
+        let hosted_checkout = (!grant.sdk_tools.is_empty()).then(|| {
+            HostedCheckout::new(ReadRoot {
+                location: grant.worktree.clone(),
+                identity: tree.location.as_ref().map(|location| location.root),
+            })
+        });
         let worktree = hosted_permission::Worktree::from(tree);
         if self.stopped() || Instant::now() >= grant.deadline {
             return interrupted();
@@ -253,6 +263,7 @@ impl Driver {
             session_id: self.turn.native_session_id.clone(),
             resume: self.turn.resume,
             tools: grant.tools,
+            sdk_tools: grant.sdk_tools,
         };
         let fs = NativeFilesystem::default();
         let policy = LaunchPolicy {
@@ -287,6 +298,7 @@ impl Driver {
             native_session: &self.turn.native_session_id,
             native_message: &self.turn.native_message_id,
             worktree: &worktree,
+            hosted_checkout: hosted_checkout.as_ref(),
             stopped: &stopped,
             record: &record,
         }
@@ -336,6 +348,7 @@ struct ActiveTurn<'a> {
     native_session: &'a str,
     native_message: &'a str,
     worktree: &'a hosted_permission::Worktree,
+    hosted_checkout: Option<&'a HostedCheckout>,
     stopped: &'a dyn Fn() -> bool,
     record: &'a dyn Fn(HostedEvent) -> Result<(), HostedTurnEnd>,
 }
@@ -445,7 +458,7 @@ impl ActiveTurn<'_> {
                 .map_err(|_| ambiguous())?;
             match event {
                 Some(ClaudeEvent::TextDelta(text)) => (self.record)(HostedEvent::TextDelta(text))?,
-                Some(ClaudeEvent::Permission(request)) => {
+                Some(ClaudeEvent::Permission(request) | ClaudeEvent::SdkTool(request)) => {
                     let id = request.id;
                     let p = pending.entry(id).or_insert_with(|| Pending {
                         request: hosted_permission::Request {
@@ -501,6 +514,9 @@ impl ActiveTurn<'_> {
                     }
                 }
                 Some(ClaudeEvent::Result(result)) => {
+                    if !pending.is_empty() {
+                        return Err(ambiguous());
+                    }
                     let u = result.usage;
                     (self.record)(HostedEvent::Usage {
                         input_tokens: u.input_tokens,
@@ -539,22 +555,13 @@ impl ActiveTurn<'_> {
                         break;
                     }
                     let p = &pending[&id];
-                    let allow = match session.reply_permission(id, approved, || {
-                        self.ensure_running(deadline)?;
-                        let (ctx, turn, request) = (
-                            self.context.clone(),
-                            self.permission_turn.clone(),
-                            p.request.clone(),
-                        );
-                        let allow = run_write(
-                            &*self.installation.store,
-                            WriteOptions::host_state(),
-                            move |tx| hosted_permission::consume(tx, &ctx, &turn, &request),
-                        )
-                        .map_err(|_| ClaudeError::LaunchRefused)?;
-                        self.ensure_running(deadline)?;
-                        Ok(allow)
-                    }) {
+                    let result = if let Some(checkout) = self.hosted_checkout {
+                        self.reply_sdk_tool(session, checkout, p, approved, deadline)
+                    } else {
+                        session
+                            .reply_permission(id, approved, || self.consume_approval(p, deadline))
+                    };
+                    let allow = match result {
                         Ok(allow) => allow,
                         Err(ClaudeError::Interrupted) => return Ok(interrupted()),
                         Err(_) => return Err(ambiguous()),
@@ -573,6 +580,68 @@ impl ActiveTurn<'_> {
                 }
             }
         }
+    }
+
+    fn consume_approval(&self, pending: &Pending, deadline: Instant) -> Result<bool, ClaudeError> {
+        self.ensure_running(deadline)?;
+        let (ctx, turn, request) = (
+            self.context.clone(),
+            self.permission_turn.clone(),
+            pending.request.clone(),
+        );
+        let allow = run_write(
+            &*self.installation.store,
+            WriteOptions::host_state(),
+            move |tx| hosted_permission::consume(tx, &ctx, &turn, &request),
+        )
+        .map_err(|_| ClaudeError::LaunchRefused)?;
+        self.ensure_running(deadline)?;
+        Ok(allow)
+    }
+
+    fn reply_sdk_tool(
+        &self,
+        session: &mut ClaudeCodeSession,
+        checkout: &HostedCheckout,
+        pending: &Pending,
+        approved: bool,
+        deadline: Instant,
+    ) -> Result<bool, ClaudeError> {
+        let id = pending.request.ordinal;
+        if approved {
+            session.authorize_sdk_tool(id)?;
+        }
+        if !approved || !self.consume_approval(pending, deadline)? {
+            session.reply_sdk_tool(id, "DevWorks denied this action.".into(), true)?;
+            return Ok(false);
+        }
+        let process = session.process().id.clone();
+        let still_current =
+            || self.ensure_running(deadline).is_ok() && self.authorize_dispatch(&process).is_ok();
+        let result = checkout_effect(
+            checkout,
+            &pending.request.tool,
+            &pending.request.input,
+            still_current,
+        );
+        if matches!(result, Err(CheckoutError::Uncertain)) {
+            return Err(ClaudeError::UncertainStop);
+        }
+        if !still_current() {
+            return Err(
+                if result.is_ok() && pending.request.tool == ClaudeSdkTool::WriteFile.name() {
+                    ClaudeError::UncertainStop
+                } else {
+                    ClaudeError::Interrupted
+                },
+            );
+        }
+        let (text, failed) = match result {
+            Ok(text) => (text, false),
+            Err(_) => ("DevWorks refused the checkout operation.".into(), true),
+        };
+        session.reply_sdk_tool(id, text, failed)?;
+        Ok(!failed)
     }
 
     fn permission_event(
@@ -631,6 +700,40 @@ impl ActiveTurn<'_> {
             }
             Ok(ready)
         })
+    }
+}
+
+fn checkout_effect(
+    checkout: &HostedCheckout,
+    tool: &str,
+    input: &serde_json::Value,
+    before_publish: impl FnOnce() -> bool,
+) -> Result<String, CheckoutError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Read {
+        path: String,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Write {
+        path: String,
+        content: String,
+    }
+    match tool {
+        name if name == ClaudeSdkTool::ReadFile.name() => {
+            let request: Read =
+                serde_json::from_value(input.clone()).map_err(|_| CheckoutError::OutsideScope)?;
+            String::from_utf8(checkout.read(&request.path)?)
+                .map_err(|_| CheckoutError::OutsideScope)
+        }
+        name if name == ClaudeSdkTool::WriteFile.name() => {
+            let request: Write =
+                serde_json::from_value(input.clone()).map_err(|_| CheckoutError::OutsideScope)?;
+            checkout.write_checked(&request.path, request.content.as_bytes(), before_publish)?;
+            Ok("DevWorks wrote the checkout file.".into())
+        }
+        _ => Err(CheckoutError::OutsideScope),
     }
 }
 

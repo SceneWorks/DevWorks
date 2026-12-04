@@ -70,6 +70,12 @@ impl Lifetime {
 }
 
 impl EgressProxy {
+    /// Stop admitting connections and shut down existing relays without waiting for accept.
+    /// Drop also wakes the listener so its worker can exit.
+    pub(crate) fn seal(&self) {
+        self.lifetime.stop();
+    }
+
     /// Starts a proxy that admits connections through `policy`.
     pub fn start(policy: Arc<dyn ConnectPolicy>) -> Result<Self, BrowserFault> {
         Self::start_with(
@@ -126,7 +132,7 @@ impl RunningProxy for EgressProxy {
 
 impl Drop for EgressProxy {
     fn drop(&mut self) {
-        self.lifetime.stop();
+        self.seal();
         // Wakes the accept loop so it sees the stop and closes the listener.
         let _ = TcpStream::connect_timeout(&self.address, Duration::from_secs(1));
     }

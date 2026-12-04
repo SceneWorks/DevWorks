@@ -37,6 +37,7 @@ pub struct ClaudeRateLimit {
 pub enum ClaudeEvent {
     TextDelta(String),
     Permission(ClaudePermission),
+    SdkTool(ClaudePermission),
     PermissionCancelled(u64),
     InterruptAcknowledged,
     RateLimit(ClaudeRateLimit),
@@ -79,12 +80,12 @@ pub(super) struct Conversation {
     results: HashSet<String>,
 }
 
-fn handle() -> Result<u64, ClaudeError> {
+pub(super) fn handle() -> Result<u64, ClaudeError> {
     NEXT_HANDLE
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .map_err(|_| ClaudeError::Protocol)
 }
-fn required_text<'a>(object: &'a Value, key: &str) -> Result<&'a str, ClaudeError> {
+pub(super) fn required_text<'a>(object: &'a Value, key: &str) -> Result<&'a str, ClaudeError> {
     object[key]
         .as_str()
         .filter(|s| !s.is_empty())

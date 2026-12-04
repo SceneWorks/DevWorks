@@ -3,8 +3,8 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use devworks_adapters::claude_code::{
-    ClaudeCodeHost, ClaudeCodeSession, ClaudeError, ClaudeEvent, ClaudeSessionOptions,
-    PinnedClaudeBinary,
+    ClaudeCodeHost, ClaudeCodeSession, ClaudeError, ClaudeEvent, ClaudeSdkTool,
+    ClaudeSessionOptions, PinnedClaudeBinary,
 };
 use devworks_adapters::fs::NativeFilesystem;
 use devworks_adapters::process::NativeProcessHost;
@@ -26,6 +26,7 @@ use std::time::Duration;
 struct Offline {
     binary: PinnedClaudeBinary,
     scratch: PathBuf,
+    profile: Option<PathBuf>,
 }
 impl ClaudeCodeHost for Offline {
     fn prepare(
@@ -56,6 +57,7 @@ impl ClaudeCodeHost for Offline {
         spec.env = vec![
             ("CI".into(), "1".into()),
             ("TMPDIR".into(), scratch.into()),
+            ("CLAUDE_CODE_TMPDIR".into(), scratch.into()),
             ("HOME".into(), std::env::var("HOME").unwrap()),
             ("USER".into(), std::env::var("USER").unwrap()),
             ("PATH".into(), "/usr/bin:/bin".into()),
@@ -64,6 +66,10 @@ impl ClaudeCodeHost for Offline {
                 "1".into(),
             ),
         ];
+        if let Some(profile) = &self.profile {
+            spec.env
+                .push(("CLAUDE_CONFIG_DIR".into(), profile.to_str().unwrap().into()));
+        }
         Ok(spec)
     }
     fn admit_turn(
@@ -94,6 +100,7 @@ fn supervised_native_controls_and_denied_turn() {
     let host = Arc::new(Offline {
         binary,
         scratch: work.clone(),
+        profile: std::env::var_os("DEVWORKS_TEST_CLAUDE_PROFILE").map(PathBuf::from),
     });
     let clock = Arc::new(FixedClock);
     let ids = Arc::new(TestIds::new());
@@ -123,6 +130,7 @@ fn supervised_native_controls_and_denied_turn() {
     let roots = ProtectedRoots::new(Vec::new(), Vec::new(), None);
     let fs = NativeFilesystem::default();
     let options = ClaudeSessionOptions {
+        sdk_tools: vec![ClaudeSdkTool::ReadFile, ClaudeSdkTool::WriteFile],
         checkout: None,
         worktree: work,
         model: "haiku".into(),
