@@ -12,7 +12,7 @@ Compatible Chat and Embedding accept configured local or remote endpoints, inclu
 
 ## Claude Code and Antigravity accounts
 
-On Apple silicon, open **Settings → Provider connections → CLI accounts** to check either account. Choose **Sign in or repair**, copy the command, and run it in Terminal. Claude Code signs in to its DevWorks profile. Antigravity signs in through Google's CLI with a personal Google account. Select **Check account** after you finish. Install Claude Code 2.1.336 or the supported Antigravity CLI if DevWorks reports the installation is unavailable, then restart DevWorks.
+On Apple silicon, open **Provider connections** in **Settings** and go to **CLI accounts** to check either account. Choose **Sign in or repair**, copy the command, and run it in Terminal. Claude Code signs in to its DevWorks profile. Antigravity signs in through Google's CLI with a personal Google account. Select **Check account** after you finish. Install Claude Code 2.1.336 or the supported Antigravity CLI if DevWorks reports the installation is unavailable, then restart DevWorks.
 
 Turn off **Usage credits** in Claude to use the included plan. DevWorks checks that setting before each hosted Claude prompt. The Antigravity account check verifies the plan reported by Google's CLI. Project Chat checks that the account can be used for the selected worktree.
 
