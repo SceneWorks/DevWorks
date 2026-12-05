@@ -1331,7 +1331,7 @@ fn entry_block(
         TranscriptBody::HostNotice { .. } => ("DevWorks", theme::PANEL),
         _ => return,
     };
-    let bubble = |ui: &mut Ui| {
+    let mut bubble = |ui: &mut Ui| {
         egui::Frame::new()
             .fill(fill)
             .stroke(theme::soft_line())

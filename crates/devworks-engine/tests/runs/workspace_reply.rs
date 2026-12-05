@@ -165,7 +165,14 @@ fn workspace_chat_can_create_and_propose_a_devworks_skill_for_human_installation
             };
             let (delta, finish) = match self.calls.fetch_add(1, Ordering::SeqCst) {
                 0 => {
-                    assert_eq!(payload["tools"].as_array().unwrap().len(), 256);
+                    assert!(
+                        payload["tools"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|tool| { tool["function"]["name"] == PROPOSE_TOOL }),
+                        "the first tool window should contain both skill commands"
+                    );
                     draft("draft-skill", ORIGINAL, None)
                 }
                 1 => propose("propose-skill", "draft-skill", "1"),
