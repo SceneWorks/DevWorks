@@ -121,6 +121,11 @@ pub struct StoredGithubIssueIntake {
     pub operation_id: Option<OperationId>,
     pub last_triaged_revision: Option<String>,
 }
+/// A queued or triaging issue with its current observation's rank, if eligible for admission.
+pub struct GithubTriageIssue {
+    pub issue: StoredGithubIssueIntake,
+    pub eligible_observed_at_ms: Option<i64>,
+}
 #[derive(Clone, Debug, Default)]
 pub struct GithubIntakeFilter {
     pub scope: GithubScope,
@@ -351,6 +356,37 @@ pub trait GithubRead {
         after: Option<&GithubIssueKey>,
         limit: u16,
     ) -> Result<Vec<StoredGithubIssueIntake>, StorageError>;
+    /// Scan queued and triaging issues. Pass the last returned key to continue.
+    /// Keep ineligible observations in the page so recovery can settle older admissions.
+    fn github_triage_issues(
+        &self,
+        scope: &GithubScope,
+        after: Option<&GithubIssueKey>,
+        limit: u16,
+    ) -> Result<Vec<GithubTriageIssue>, StorageError> {
+        self.github_issues(
+            &GithubIntakeFilter {
+                scope: scope.clone(),
+                states: vec!["Queued".into(), "Triaging".into()],
+            },
+            after,
+            limit,
+        )?
+        .into_iter()
+        .map(|issue| {
+            let eligible_observed_at_ms = self
+                .github_observation(&issue.observation_id, scope)?
+                .filter(|observation| {
+                    issue.work_id.is_some() || observation.payload["state"] == "open"
+                })
+                .map(|observation| observation.observed_at_ms);
+            Ok(GithubTriageIssue {
+                issue,
+                eligible_observed_at_ms,
+            })
+        })
+        .collect()
+    }
     /// Implicit initial revision one, interval1800, no accumulated credits.
     fn github_intake_clock(&self) -> Result<GithubIntakeClock, StorageError>;
     /// Current issues linked to one work item in the already-authorized canonical repository.

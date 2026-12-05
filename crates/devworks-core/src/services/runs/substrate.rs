@@ -1567,11 +1567,23 @@ impl ControlService {
         tx: &mut dyn WriteTransaction,
         root: &RootId,
     ) -> Result<bool, StorageError> {
-        let Some(root) = work_root(tx, root)? else {
+        let root = tx.sessions().work_root(root)?;
+        self.root_permits_dispatch_for(tx.runs(), root)
+    }
+
+    pub(crate) fn root_permits_dispatch_for(
+        &self,
+        runs: &dyn RunRead,
+        root: Option<WorkRoot>,
+    ) -> Result<bool, StorageError> {
+        let Some(root) = root else {
             return Ok(false);
         };
+        if !is_run_root(&root) && runs.root_control(&root.id)?.is_none() {
+            return Ok(false);
+        }
         Ok(self
-            .evaluate(tx.runs(), &root, &Target::Root, ActivationPurpose::Resume)?
+            .evaluate(runs, &root, &Target::Root, ActivationPurpose::Resume)?
             .eligible)
     }
 
