@@ -23,7 +23,7 @@ use devworks_core::protocol::{DomainErrorCode, Id, ProjectId};
 use devworks_engine::hosted_agent::ChatStop;
 use eframe::egui::{self, Align, Event, Frame, Layout, Panel, RichText, Ui};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 controller!(ChatCtl, chat: Chat);
 
@@ -539,8 +539,8 @@ impl Chat {
     pub(crate) fn attach_pasted_image(&mut self, cx: &mut Cx, image: &egui::ColorImage) {
         ChatCtl { chat: self, cx }.attach_pasted_image(image);
     }
-    pub(crate) fn frame(&mut self, cx: &mut Cx, ctx: &egui::Context) {
-        ChatCtl { chat: self, cx }.poll_live_text(ctx);
+    pub(crate) fn frame(&mut self, cx: &mut Cx) {
+        ChatCtl { chat: self, cx }.refresh_live_text();
     }
     pub(crate) fn route_status_due(&mut self, cx: &mut Cx, ctx: &egui::Context) {
         ChatCtl { chat: self, cx }.route_status_due(ctx);
@@ -2132,40 +2132,34 @@ impl ChatCtl<'_, '_> {
         }
     }
 
-    fn poll_live_text(&mut self, ctx: &egui::Context) {
+    fn refresh_live_text(&mut self) {
         let target = (self.route == Route::Chat || self.chat.coordinator_open)
             .then(|| self.chat.selected.clone())
             .flatten();
         if target != self.chat.preview_target {
             self.chat.preview_target = target.clone();
             self.chat.preview_generation = self.chat.preview_generation.wrapping_add(1);
-            self.chat.last_preview_poll = None;
+            self.chat.preview_revisions = [0; 2];
             self.chat.text_preview = None;
         }
         self.chat.reconcile_text_preview();
         let Some(id) = target else { return };
-        let interval = if self.chat.text_preview.is_some() {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_millis(500)
-        };
-        ctx.request_repaint_after(interval);
         let slot = ChatSlot::TextPreview(id.clone(), self.chat.preview_generation);
-        if self.pending(&slot)
-            || self
-                .chat
-                .last_preview_poll
-                .is_some_and(|t| t.elapsed() < interval)
-            || self.client.is_none()
-        {
+        if self.cx.pending(&slot) {
             return;
         }
-        self.chat.last_preview_poll = Some(Instant::now());
-        if let Some(client) = &mut self.client {
-            client.task(slot.into(), "Reading the live response", move |b| {
+        let Some(backend) = self.cx.backend() else {
+            return;
+        };
+        let revisions = backend.text_preview_revisions(&id);
+        // The runtime wakes the frame loop on changes. One read gets all text received so far.
+        if revisions != self.chat.preview_revisions
+            && self.cx.task(slot, "Reading the live response", move |b| {
                 b.text_preview(&devworks_core::protocol::Id::try_from(id).map_err(str::to_owned)?)
                     .map(TaskOutput::TextPreview)
-            });
+            })
+        {
+            self.chat.preview_revisions = revisions;
         }
     }
 

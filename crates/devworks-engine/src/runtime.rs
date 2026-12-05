@@ -3062,6 +3062,19 @@ impl Runtime {
     pub fn turn_engine(&self) -> &crate::turn_engine::TurnEngine {
         &self.turn
     }
+    /// Volatile Chat changes can wake the desktop without invalidating its durable views.
+    pub fn live_text_changes(&self) -> impl Iterator<Item = watch::Receiver<u64>> {
+        std::iter::once(self.turn.hosted_chat_text.subscribe())
+            .chain(self.providers().map(|providers| providers.live.subscribe()))
+    }
+    /// Cheap change check for the visible Chat. The host must authorize the actual text read.
+    pub fn live_text_revisions(&self, session: &str) -> [u64; 2] {
+        [
+            self.turn.hosted_chat_text.revision(session),
+            self.providers()
+                .map_or(0, |providers| providers.live.revision(session)),
+        ]
+    }
     pub fn mcp_service(&self) -> Option<Arc<devworks_core::services::mcp::McpClientService>> {
         self.use_cases.mcp_service()
     }

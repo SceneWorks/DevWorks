@@ -6,6 +6,7 @@ use devworks_core::{
     protocol::{AttemptId, Id},
 };
 use std::{collections::BTreeMap, sync::Mutex};
+use tokio::sync::watch;
 
 const MAX_TURNS: usize = 128;
 const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
@@ -23,13 +24,30 @@ pub struct LiveTurn {
 }
 
 #[derive(Default)]
-pub(crate) struct LiveTurns(Mutex<BTreeMap<String, LiveTurn>>);
+pub(crate) struct LiveTurns {
+    turns: Mutex<BTreeMap<String, LiveTurn>>,
+    // Revisions are unique across attempts within this registry.
+    changes: watch::Sender<u64>,
+}
 impl LiveTurns {
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+    pub fn revision(&self, session: &str) -> u64 {
+        self.turns
+            .locked()
+            .get(session)
+            .map_or(0, |turn| turn.revision)
+    }
     pub fn clear(&self) {
-        self.0.locked().clear();
+        let mut turns = self.turns.locked();
+        if !turns.is_empty() {
+            turns.clear();
+            self.changes.send_modify(|revision| *revision += 1);
+        }
     }
     pub fn snapshot(&self, session: &Id) -> Option<LiveTurn> {
-        self.0.locked().get(session.as_str()).cloned()
+        self.turns.locked().get(session.as_str()).cloned()
     }
     pub fn text(
         &self,
@@ -38,7 +56,7 @@ impl LiveTurns {
         epoch: i64,
         text: &str,
     ) -> Result<(), StorageError> {
-        let mut turns = self.0.locked();
+        let mut turns = self.turns.locked();
         if let Some(turn) = turns.get(session.as_str())
             && ((turn.attempt_id != *attempt && turn.finalized_through.is_none())
                 || (turn.attempt_id == *attempt
@@ -107,24 +125,31 @@ impl LiveTurns {
             return Err(StorageError::ScopeDenied);
         }
         turn.text.push_str(text);
-        turn.revision += 1;
+        self.changes.send_modify(|revision| {
+            *revision += 1;
+            turn.revision = *revision;
+        });
         Ok(())
     }
     pub fn finalize(&self, session: &Id, attempt: &AttemptId, sequence: i64) {
-        if let Some(turn) = self.0.locked().get_mut(session.as_str())
+        if let Some(turn) = self.turns.locked().get_mut(session.as_str())
             && turn.attempt_id == *attempt
         {
             turn.finalized_through = Some(sequence);
-            turn.revision += 1;
+            self.changes.send_modify(|revision| {
+                *revision += 1;
+                turn.revision = *revision;
+            });
         }
     }
     pub fn discard(&self, session: &Id, attempt: &AttemptId) {
-        let mut turns = self.0.locked();
+        let mut turns = self.turns.locked();
         if turns
             .get(session.as_str())
             .is_some_and(|turn| turn.attempt_id == *attempt && turn.finalized_through.is_none())
         {
             turns.remove(session.as_str());
+            self.changes.send_modify(|revision| *revision += 1);
         }
     }
 }
@@ -134,6 +159,41 @@ mod tests {
     use super::*;
     fn id(value: &str) -> Id {
         Id::new(value).unwrap()
+    }
+    #[test]
+    fn change_notifications_coalesce_chunks_and_cover_removal() {
+        let live = LiveTurns::default();
+        let mut changes = live.subscribe();
+        let session = id("session");
+        let other = id("other");
+        let attempt = AttemptId(id("attempt"));
+        assert!(!changes.has_changed().unwrap());
+        live.text(&session, &attempt, 0, "first").unwrap();
+        assert!(changes.has_changed().unwrap());
+        let first = *changes.borrow_and_update();
+        assert_eq!(live.revision(session.as_str()), first);
+
+        live.text(&session, &attempt, 0, " second").unwrap();
+        live.text(&session, &attempt, 0, " third").unwrap();
+        assert!(changes.has_changed().unwrap());
+        let latest = *changes.borrow_and_update();
+        assert_eq!(live.revision(session.as_str()), latest);
+        assert_eq!(live.snapshot(&session).unwrap().text, "first second third");
+        assert!(!changes.has_changed().unwrap());
+
+        live.text(&other, &attempt, 0, "other").unwrap();
+        assert_eq!(live.revision(session.as_str()), latest);
+        changes.borrow_and_update();
+        live.finalize(&other, &attempt, 1);
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        live.discard(&session, &attempt);
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(live.revision(session.as_str()), 0);
+        changes.borrow_and_update();
+        live.clear();
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(live.revision(other.as_str()), 0);
     }
     #[test]
     fn previews_are_owned_bounded_and_late_clear_cannot_remove_the_next_turn() {

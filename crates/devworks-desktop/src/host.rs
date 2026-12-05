@@ -1279,20 +1279,26 @@ impl Engine {
                     };
                     // "Queue state may have changed" hints wake the UI; a missed hint is repaired
                     // by the shell's durable re-query, never by replay.
-                    let mut hints = host.runtime.dispatcher().subscribe();
-                    let waker = host.waker.clone();
-                    let forward = tokio::spawn(async move {
-                        while hints.changed().await.is_ok() {
-                            if let Some(w) = waker.locked().as_ref() {
-                                w();
-                            }
-                        }
-                    });
+                    let forwards: Vec<_> = std::iter::once(host.runtime.dispatcher().subscribe())
+                        .chain(host.runtime.live_text_changes())
+                        .map(|mut hints| {
+                            let waker = host.waker.clone();
+                            tokio::spawn(async move {
+                                while hints.changed().await.is_ok() {
+                                    if let Some(w) = waker.locked().as_ref() {
+                                        w();
+                                    }
+                                }
+                            })
+                        })
+                        .collect();
                     let _ = booted_tx.send(Ok(host.clone()));
                     let _ = stop_rx.await;
                     host.incoming_mcp.close();
                     let processes = host.runtime.shutdown().await;
-                    forward.abort();
+                    for forward in forwards {
+                        forward.abort();
+                    }
                     let restart = host.restart.locked().take();
                     if let Some(Restart::Restore(proposal)) = restart.as_ref()
                         && let Err(error) = arm_workspace_restore(&host, proposal)
@@ -2588,6 +2594,9 @@ impl Backend for DesktopBackend {
                 turn.session_id == record.id && turn.context_epoch == record.context_epoch.get()
             })
         }))
+    }
+    fn text_preview_revisions(&self, session: &str) -> [u64; 2] {
+        self.host.runtime.live_text_revisions(session)
     }
     fn set_application_focus(&self, focused: Option<bool>) {
         self.host.runtime.set_notification_focus(focused);

@@ -31,41 +31,57 @@ use std::{
 fn id(s: &str) -> Id {
     s.to_owned().try_into().unwrap()
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum StreamPoint {
+    #[default]
+    Start,
+    AfterFirstChunk,
+    Close,
+}
 #[derive(Default)]
 struct Gate {
-    state: Mutex<(bool, bool)>,
+    state: Mutex<(StreamPoint, StreamPoint)>,
     wake: Condvar,
 }
 impl Gate {
-    fn release(&self) {
-        self.state.lock().unwrap().1 = true;
+    fn release(&self, point: StreamPoint) {
+        self.state.lock().unwrap().1 = point;
         self.wake.notify_all();
     }
-    fn wait_close(&self) {
+    fn wait_until(&self, point: StreamPoint) {
         let until = Instant::now() + Duration::from_secs(10);
         let mut state = self.state.lock().unwrap();
-        while !state.0 {
+        while state.0 < point {
             let remaining = until.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "producer reaches physical close");
+            assert!(!remaining.is_zero(), "producer reaches {point:?}");
             state = self.wake.wait_timeout(state, remaining).unwrap().0;
+        }
+    }
+    fn pause(&self, point: StreamPoint) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = point;
+        self.wake.notify_all();
+        while state.1 < point {
+            state = self.wake.wait(state).unwrap();
         }
     }
 }
 struct Release(Arc<Gate>);
 impl Drop for Release {
     fn drop(&mut self) {
-        self.0.release();
+        self.0.release(StreamPoint::Close);
     }
 }
 struct Http(Arc<Gate>);
 struct Stream {
     gate: Arc<Gate>,
     head: ResponseHead,
+    first: std::io::Cursor<&'static [u8]>,
     bytes: std::io::Cursor<Vec<u8>>,
 }
 impl StreamCloser for Gate {
     fn close(&self) -> Result<(), TransportError> {
-        self.release();
+        self.release(StreamPoint::Close);
         Ok(())
     }
 }
@@ -78,8 +94,10 @@ impl StreamingHttp for Http {
     ) -> Result<Box<dyn HttpStream>, TransportError> {
         assert_eq!(request.url, "http://localhost:11434/v1/chat/completions");
         Ok(Box::new(Stream { gate: self.0.clone(), head: ResponseHead { status: 200, headers: vec![("content-type".into(), "text/event-stream".into())] },
+            first: std::io::Cursor::new(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"**Visible\"},\"finish_reason\":null}]}\n\n"),
             bytes: std::io::Cursor::new(concat!(
-                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"**Visible before physical close**\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" before\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" physical close**\"},\"finish_reason\":null}]}\n\n",
                 "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n",
                 "data: [DONE]\n\n").as_bytes().to_vec()) }))
     }
@@ -92,15 +110,15 @@ impl HttpStream for Stream {
         &self.head
     }
     fn read(&mut self, out: &mut [u8], _: &Cancellation) -> Result<usize, TransportError> {
+        let first = std::io::Read::read(&mut self.first, out).unwrap();
+        if first > 0 {
+            return Ok(first);
+        }
+        self.gate.pause(StreamPoint::AfterFirstChunk);
         Ok(std::io::Read::read(&mut self.bytes, out).unwrap())
     }
     fn close(&mut self) -> Result<(), TransportError> {
-        let mut state = self.gate.state.lock().unwrap();
-        state.0 = true;
-        self.gate.wake.notify_all();
-        while !state.1 {
-            state = self.gate.wake.wait(state).unwrap();
-        }
+        self.gate.pause(StreamPoint::Close);
         Ok(())
     }
 }
@@ -420,7 +438,11 @@ fn native_stream_is_visible_before_close_and_replaced_once_by_canonical_history(
     let mut h = harness(s, 1200.0, 900.0);
     settle(&mut h);
     let producer = start_producer(&engine, session.clone());
-    gate.wait_close();
+    gate.wait_until(StreamPoint::AfterFirstChunk);
+    until(&mut h, |h| has_text(h, "Visible"));
+    assert!(has_text(&h, "Streaming response"));
+    gate.release(StreamPoint::AfterFirstChunk);
+    gate.wait_until(StreamPoint::Close);
     assert!(
         ops::transcript_page(b.query(
             "sessions.transcript",
@@ -433,6 +455,7 @@ fn native_stream_is_visible_before_close_and_replaced_once_by_canonical_history(
     until(&mut h, |h| has_text(h, "Visible before physical close"));
     assert!(!has_text(&h, "**Visible before physical close**"));
     assert!(has_text(&h, "Streaming response"));
+    assert!(h.query_all_by_label("Visible before").next().is_none());
     assert!(
         b.text_preview(&id("missing-session")).is_err(),
         "normal session authorization remains required"
@@ -442,7 +465,7 @@ fn native_stream_is_visible_before_close_and_replaced_once_by_canonical_history(
     assert!(!has_text(&h, "Visible before physical close"));
     h.state_mut().chat.selected = Some(session.as_str().into());
     until(&mut h, |h| has_text(h, "Visible before physical close"));
-    gate.release();
+    gate.release(StreamPoint::Close);
     producer.join().unwrap();
     until(&mut h, |h| {
         let count = h
