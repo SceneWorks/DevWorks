@@ -126,7 +126,7 @@ pub enum Effect {
     /// Opens the permanent purge review of a deleted project.
     ReviewPurge(ProjectRecord),
     /// Opens a repository's graph (its ID and name).
-    OpenGraph(String, String),
+    OpenGraph(String, String, usize),
     OpenFleetAnalysis,
     /// Opens a repository's graph on the detail of one of its nodes.
     OpenGraphNode {

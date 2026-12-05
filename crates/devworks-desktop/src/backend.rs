@@ -1049,6 +1049,7 @@ struct Pending {
     ticket: u64,
     label: String,
     started: Instant,
+    show_activity: bool,
     /// A command's operation and exact frame, kept until its outcome is known.
     command: Option<(&'static str, Vec<u8>, CommandDispatch)>,
     query: Option<PendingQuery>,
@@ -1175,11 +1176,13 @@ pub const WORKER_JOIN_BOUND: Duration = Duration::from_secs(15);
 pub struct Activity {
     pub label: String,
     pub elapsed: Duration,
+    pub show_activity: bool,
 }
 
 /// Runs requests on worker threads and returns their replies to the frame loop.
 pub struct Client {
     purge_reviewing: bool,
+    background_refresh: bool,
     backend: Arc<dyn Backend>,
     jobs: Sender<(u64, Job)>,
     /// Network-bound tasks, served by their own workers (see [`Client::network_task`]).
@@ -1263,6 +1266,7 @@ impl Client {
         }
         Self {
             purge_reviewing: false,
+            background_refresh: false,
             backend,
             jobs,
             network_jobs,
@@ -1332,11 +1336,20 @@ impl Client {
         self.next += 1;
         let ticket = self.next;
         self.latest.insert(slot.clone(), ticket);
+        let chat_poll = matches!(
+            &slot,
+            Slot::Chat(
+                crate::chat::ChatSlot::TextPreview(..)
+                    | crate::chat::ChatSlot::WorkspaceReplyStatus(_)
+            )
+        );
+        let show_activity = command.is_some() || !(self.background_refresh || chat_poll);
         self.pending.push(Pending {
             slot,
             ticket,
             label: label.to_owned(),
             started: Instant::now(),
+            show_activity,
             command,
             query: None,
         });
@@ -1751,7 +1764,12 @@ impl Client {
         self.latest.contains_key(slot)
     }
 
-    /// Requests in flight, oldest first (status surface).
+    /// Marks reads issued during a periodic or change-driven refresh as background work.
+    pub(crate) fn set_background_refresh(&mut self, background_refresh: bool) {
+        self.background_refresh = background_refresh;
+    }
+
+    /// Requests in flight, oldest first (including reads that the status bar omits).
     pub fn activities(&self) -> Vec<Activity> {
         self.pending
             .iter()
@@ -1759,6 +1777,7 @@ impl Client {
             .map(|p| Activity {
                 label: p.label.clone(),
                 elapsed: p.started.elapsed(),
+                show_activity: p.show_activity,
             })
             .collect()
     }
@@ -1947,6 +1966,35 @@ mod human_dispatch_tests {
             Err("unavailable".into())
         }
     }
+    #[test]
+    fn chat_polls_stay_pending_without_showing_in_the_status_bar() {
+        use crate::chat::ChatSlot;
+
+        let mut client = Client::new(Arc::new(NoHuman::default()));
+        for (slot, label) in [
+            (
+                ChatSlot::TextPreview("session-a".into(), 0),
+                "Reading the live response",
+            ),
+            (
+                ChatSlot::WorkspaceReplyStatus("session-a".into()),
+                "Reading the coordinator reply status",
+            ),
+            (ChatSlot::SessionStart, "Starting a new conversation"),
+        ] {
+            assert!(client.task(slot.into(), label, |_| Ok(TaskOutput::Refreshed)));
+        }
+
+        let activities = client.activities();
+        assert_eq!(activities.len(), 3, "polls still count as pending work");
+        let visible: Vec<_> = activities
+            .iter()
+            .filter(|activity| activity.show_activity)
+            .map(|activity| activity.label.as_str())
+            .collect();
+        assert_eq!(visible, ["Starting a new conversation"]);
+    }
+
     #[test]
     fn slow_network_tasks_never_hold_the_worker_a_transcript_read_needs() {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
