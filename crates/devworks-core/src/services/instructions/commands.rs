@@ -34,7 +34,7 @@ pub(crate) struct PreparedRefusal(pub Refusal);
 /// A draft's validated text, staged as a host copy the instruction owns.
 pub(crate) struct PreparedDraft {
     text: String,
-    upload: ArtifactRef,
+    upload: Option<ArtifactRef>,
     staged: Arc<StagedCapture>,
 }
 /// The saved activation a proposal of `revision` asks a person to approve, and its decoding.
@@ -111,18 +111,26 @@ impl InstructionService {
             return Err(invalid("instruction_content"));
         }
         let text = String::from_utf8(bytes).map_err(|_| invalid("instruction_content"))?;
+        self.stage_draft_text(text, Some(content.clone()))
+    }
+
+    pub(crate) fn stage_draft_text(
+        &self,
+        text: String,
+        upload: Option<ArtifactRef>,
+    ) -> Result<Option<Prepared>, Failure> {
         // Retained prompt-editor rule: instruction text is required.
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || text.len() as u64 > super::MAX_TEXT_BYTES {
             return Err(invalid("instruction_content"));
         }
         let capture = super::sync::Capture::text(&text);
         let staged = self.stage_capture(
             &capture,
-            json!({"kind": "InstructionDraft", "upload": content}),
+            json!({"kind": "InstructionDraft", "upload": upload}),
         )?;
         Ok(Some(Prepared::new(PreparedDraft {
             text,
-            upload: content.clone(),
+            upload,
             staged: Arc::new(staged),
         })))
     }

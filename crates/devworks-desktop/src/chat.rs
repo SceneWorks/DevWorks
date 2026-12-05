@@ -26,6 +26,8 @@ use devworks_core::protocol::records::{HostedAgentSelection, SessionRecord};
 use devworks_core::protocol::{Id, ProjectId};
 use devworks_engine::hosted_agent::{ChatState, ChatStop};
 use eframe::egui::{self, Align, Key, Layout, Modifiers, RichText, TextureHandle, Ui};
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -315,6 +317,7 @@ pub(crate) struct HostedChatMenu {
 pub struct Chat {
     /// Verified visible text of host notices, keyed by exact artifact version.
     pub notice_texts: HashMap<String, String>,
+    markdown: CommonMarkCache,
     pub sessions: crate::paged::Paged<SessionRecord>,
     /// Authorized records opened by ID, separate from the workspace conversation list.
     pub(crate) linked_sessions: HashMap<String, SessionRecord>,
@@ -402,6 +405,7 @@ impl Chat {
             drafts: BTreeMap::new(),
             transcripts: HashMap::new(),
             notice_texts: HashMap::new(),
+            markdown: CommonMarkCache::default(),
             text_preview: None,
             starting: None,
             send_after_start: false,
@@ -1161,29 +1165,38 @@ fn transcript_state(
         }
         Some(entry)
     }).collect();
+    let rows: Vec<_> = entries
+        .chunk_by(|left, right| is_activity(&left.body) && is_activity(&right.body))
+        .collect();
     let notice_texts = &chat.notice_texts;
+    let markdown = &mut chat.markdown;
     let width = ui.available_width();
     t.blocks.show(
         ui,
         &mut chat.scrolls,
         &format!("transcript-{}-{id}", surface.salt()),
-        entries.len() + usize::from(preview.is_some()),
+        rows.len() + usize::from(preview.is_some()),
         true,
         |ui, i| {
-            ui.set_width(width - 8.0);
-            if i == entries.len() {
-                if let Some(preview) = preview {
-                    egui::Frame::new()
-                        .fill(theme::PANEL)
-                        .inner_margin(12.0)
-                        .show(ui, |ui| {
-                            widgets::caption(ui, "Streaming response");
-                            ui.label(&preview.text);
-                        });
-                }
-                return;
+            ui.set_width((width - 8.0).max(0.0));
+            if let Some(row) = rows.get(i) {
+                let first = row[0];
+                ui.push_id((surface.salt(), &id, first.sequence.get()), |ui| {
+                    if is_activity(&first.body) {
+                        activity_block(ui, row);
+                    } else {
+                        entry_block(ui, first, notice_texts, markdown);
+                    }
+                });
+            } else if let Some(preview) = preview {
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        widgets::caption(ui, "Streaming response");
+                        assistant_markdown(ui, markdown, &preview.text);
+                    });
             }
-            entry_block(ui, entries[i], notice_texts);
         },
     );
 }
@@ -1219,104 +1232,180 @@ fn other_notice(body: &TranscriptBody) -> bool {
 /// Lines of a watcher notice the transcript shows (its output tail can be long).
 const NOTICE_LINES: usize = 40;
 
-fn entry_block(ui: &mut Ui, entry: &TranscriptEntry, notice_texts: &HashMap<String, String>) {
+fn is_activity(body: &TranscriptBody) -> bool {
+    !matches!(
+        body,
+        TranscriptBody::UserMessage { .. }
+            | TranscriptBody::AssistantAttempt { .. }
+            | TranscriptBody::HostNotice { .. }
+    )
+}
+
+fn activity_block(ui: &mut Ui, entries: &[&TranscriptEntry]) {
+    let count = entries.len();
+    let title = if count == 1 {
+        "Activity · 1 event".to_owned()
+    } else {
+        format!("Activity · {count} events")
+    };
+    egui::CollapsingHeader::new(RichText::new(title).color(theme::MUTED))
+        .id_salt("activity")
+        .default_open(false)
+        .show(ui, |ui| {
+            for entry in entries {
+                let text: Cow<'_, str> = match &entry.body {
+                    TranscriptBody::ToolCallRecorded { .. } => "Tool call recorded".into(),
+                    TranscriptBody::ToolDispatchStarted { .. } => "Tool dispatch started".into(),
+                    TranscriptBody::ToolResponseRecorded { .. } => "Tool result recorded".into(),
+                    TranscriptBody::NativeItem { .. } => "Provider continuation material".into(),
+                    TranscriptBody::ContextEpochChanged { reason, .. } => {
+                        format!("Context changed: {reason:?}").into()
+                    }
+                    TranscriptBody::OperationUpdate { operation_id, .. } => {
+                        format!("Operation {} updated", operation_id.0.as_str()).into()
+                    }
+                    _ => continue,
+                };
+                ui.label(
+                    RichText::new(format!("#{}  {text}", entry.sequence.get())).color(theme::MUTED),
+                );
+            }
+        });
+}
+
+fn assistant_markdown(ui: &mut Ui, cache: &mut CommonMarkCache, text: &str) {
+    let first = ui.ctx().output(|output| output.commands.len());
+    CommonMarkViewer::new().show(ui, cache, text);
+    // Generated content can contain arbitrary URI schemes. Only open web URLs on click.
+    ui.ctx().output_mut(|output| {
+        let mut index = 0;
+        output.commands.retain(|command| {
+            let from_message = index >= first;
+            index += 1;
+            if from_message && let egui::OutputCommand::OpenUrl(link) = command {
+                return link.url.starts_with("https://") || link.url.starts_with("http://");
+            }
+            true
+        });
+    });
+    // Preserve owner/repository links for GitHub URLs mentioned in plain prose.
+    if !text.contains("https://github.com/") {
+        return;
+    }
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let mut in_link = false;
+    let mut in_code_block = false;
+    for event in Parser::new(text) {
+        match event {
+            Event::Start(Tag::Link { .. }) => in_link = true,
+            Event::End(TagEnd::Link) => in_link = false,
+            Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
+            Event::End(TagEnd::CodeBlock) => in_code_block = false,
+            Event::Text(text) if !in_link && !in_code_block => {
+                for (label, url) in widgets::extract_github_links(&text) {
+                    ui.hyperlink_to(label, url);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn entry_block(
+    ui: &mut Ui,
+    entry: &TranscriptEntry,
+    notice_texts: &HashMap<String, String>,
+    markdown: &mut CommonMarkCache,
+) {
     let (who, fill) = match &entry.body {
         TranscriptBody::UserMessage { .. } => ("You", theme::RAISED),
         TranscriptBody::AssistantAttempt { .. } => ("Coordinator", theme::PANEL),
         body if watcher_notice(body) => ("Watcher", theme::RAISED),
         TranscriptBody::HostNotice { .. } => ("DevWorks", theme::PANEL),
-        _ => ("Activity", theme::PANEL),
+        _ => return,
     };
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(theme::soft_line())
-        .corner_radius(theme::radius())
-        .inner_margin(theme::margin(12, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(who).strong());
-                widgets::caption(ui, format!("#{}", entry.sequence.get()));
+    let bubble = |ui: &mut Ui| {
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(theme::soft_line())
+            .corner_radius(theme::radius())
+            .inner_margin(theme::margin(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().max(0.0));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(who).strong());
+                    widgets::caption(ui, format!("#{}", entry.sequence.get()));
+                });
+                match &entry.body {
+                    TranscriptBody::UserMessage { content } => {
+                        for c in content {
+                            match c {
+                                UserContent::Text { text } => {
+                                    widgets::text_with_github_links(ui, text);
+                                }
+                                UserContent::Attachment { artifact } => {
+                                    chip(
+                                        ui,
+                                        format!(
+                                            "Attachment · {} · {}",
+                                            artifact.media_type,
+                                            bytes_label(artifact.byte_length.get())
+                                        ),
+                                        Tone::Accent,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    TranscriptBody::AssistantAttempt {
+                        visible_text,
+                        interrupted,
+                        ..
+                    } => {
+                        assistant_markdown(ui, markdown, visible_text);
+                        if *interrupted {
+                            chip(ui, "Interrupted", Tone::Attention);
+                        }
+                    }
+                    body @ TranscriptBody::HostNotice { artifact, .. } => {
+                        let text = notice_texts.get(artifact.version_id.as_str());
+                        let shown = match text {
+                            Some(text) if watcher_notice(body) => {
+                                let lines: Vec<&str> = text.lines().collect();
+                                let mut shown = lines[..lines.len().min(NOTICE_LINES)].join("\n");
+                                if lines.len() > NOTICE_LINES {
+                                    shown.push_str(&format!(
+                                        "\n… {} more lines",
+                                        lines.len() - NOTICE_LINES
+                                    ));
+                                }
+                                shown
+                            }
+                            Some(text) => text.clone(),
+                            None if watcher_notice(body) => "Watcher event".into(),
+                            None => "Host notice".into(),
+                        };
+                        ui.label(RichText::new(&shown).color(theme::MUTED));
+                        for (label, url) in widgets::extract_github_links(&shown) {
+                            ui.hyperlink_to(label, url);
+                        }
+                    }
+                    _ => {}
+                }
             });
-            match &entry.body {
-                TranscriptBody::UserMessage { content } => {
-                    for c in content {
-                        match c {
-                            UserContent::Text { text } => {
-                                widgets::text_with_github_links(ui, text);
-                            }
-                            UserContent::Attachment { artifact } => {
-                                chip(
-                                    ui,
-                                    format!(
-                                        "Attachment · {} · {}",
-                                        artifact.media_type,
-                                        bytes_label(artifact.byte_length.get())
-                                    ),
-                                    Tone::Accent,
-                                );
-                            }
-                        }
-                    }
-                }
-                TranscriptBody::AssistantAttempt {
-                    visible_text,
-                    interrupted,
-                    ..
-                } => {
-                    widgets::text_with_github_links(ui, visible_text);
-                    if *interrupted {
-                        chip(ui, "Interrupted", Tone::Attention);
-                    }
-                }
-                TranscriptBody::ToolCallRecorded { .. } => {
-                    ui.label(RichText::new("Tool call recorded").color(theme::MUTED));
-                }
-                TranscriptBody::ToolDispatchStarted { .. } => {
-                    ui.label(RichText::new("Tool dispatch started").color(theme::MUTED));
-                }
-                TranscriptBody::ToolResponseRecorded { .. } => {
-                    ui.label(RichText::new("Tool result recorded").color(theme::MUTED));
-                }
-                body @ TranscriptBody::HostNotice { artifact, .. } => {
-                    let text = notice_texts.get(artifact.version_id.as_str());
-                    let shown = match text {
-                        Some(text) if watcher_notice(body) => {
-                            let lines: Vec<&str> = text.lines().collect();
-                            let mut shown = lines[..lines.len().min(NOTICE_LINES)].join("\n");
-                            if lines.len() > NOTICE_LINES {
-                                shown.push_str(&format!(
-                                    "\n… {} more lines",
-                                    lines.len() - NOTICE_LINES
-                                ));
-                            }
-                            shown
-                        }
-                        Some(text) => text.clone(),
-                        None if watcher_notice(body) => "Watcher event".into(),
-                        None => "Host notice".into(),
-                    };
-                    ui.label(RichText::new(&shown).color(theme::MUTED));
-                    for (label, url) in widgets::extract_github_links(&shown) {
-                        ui.hyperlink_to(label, url);
-                    }
-                }
-                TranscriptBody::NativeItem { .. } => {
-                    ui.label(RichText::new("Provider continuation material").color(theme::DIM));
-                }
-                TranscriptBody::ContextEpochChanged { reason, .. } => {
-                    ui.label(
-                        RichText::new(format!("Context changed: {reason:?}")).color(theme::MUTED),
-                    );
-                }
-                TranscriptBody::OperationUpdate { operation_id, .. } => {
-                    ui.label(
-                        RichText::new(format!("Operation {} updated", operation_id.0.as_str()))
-                            .color(theme::MUTED),
-                    );
-                }
-            }
+    };
+    if matches!(&entry.body, TranscriptBody::UserMessage { .. }) {
+        let width = (ui.available_width() * 0.76).min(640.0);
+        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 0.0),
+                Layout::top_down(Align::Min),
+                bubble,
+            );
         });
+    } else {
+        bubble(ui);
+    }
 }
 
 pub fn bytes_label(n: i64) -> String {
