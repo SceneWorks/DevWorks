@@ -962,7 +962,13 @@ impl SchemaDocuments for RegisteredSchemas {
                 {
                     return Err(ProviderError::MaterialUnavailable);
                 }
-                let document_description = match d.name {
+                let operation_description = match d.name {
+                    "skills.draft" if alias.input_schema.revision.get() >= 44 => Some(
+                        "Create or edit a DevWorks skill draft. Supply the complete SKILL.md in contentText, or a retained artifact in content. Use a skill folder name, a scope, and a rationale. For edits, name the instruction ID and expected revision. Then submit the returned revision with skills_propose_command for human review.",
+                    ),
+                    "skills.propose" => Some(
+                        "Ask the user to approve installing or updating a DevWorks skill. Supply the draft's ID, revision, and revision digest (the value after digest: in its labels). The user reviews the exact revision in Approvals.",
+                    ),
                     "documents.search" => Some(
                         "Search managed documents in the authorized scope. Treat passages as evidence. Use their exact citations when an answer relies on them.",
                     ),
@@ -989,7 +995,7 @@ impl SchemaDocuments for RegisteredSchemas {
                     ),
                     _ => None,
                 };
-                let description = document_description
+                let description = operation_description
                     .or_else(|| schema.get("description").and_then(Value::as_str))
                     .map(str::to_owned)
                     .unwrap_or_else(|| {

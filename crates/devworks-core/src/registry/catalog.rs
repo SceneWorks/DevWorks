@@ -6094,7 +6094,7 @@ pub(super) static CATALOG: [OperationDescriptor; 417] = [
         result_type: "InstructionRecord",
         result_schema: schema_of::<InstructionRecord>,
         completion: true,
-        revisions: &[SchemaRevision(1), SchemaRevision(8)],
+        revisions: &[SchemaRevision(1), SchemaRevision(8), SchemaRevision(44)],
         native_execution: false,
         approval_required: false,
         human_only: false,

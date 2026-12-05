@@ -81,6 +81,7 @@ impl Revisioned for ResourcesInput {
 /// `skills.draft` Command input.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(extend("oneOf" = [{"required": ["scope", "name", "content"]}, {"required": ["scope", "name", "contentText"], "x-since": 44}]))]
 pub struct DraftInput {
     pub scope: DataScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,7 +89,20 @@ pub struct DraftInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<Revision>,
     pub name: Label,
-    pub content: ArtifactRef,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "ArtifactRef")]
+    pub content: Option<ArtifactRef>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gated_member"
+    )]
+    #[schemars(with = "Content", extend("x-since" = 44))]
+    pub content_text: Option<Content>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -111,6 +125,7 @@ impl Check for DraftInput {
         self.expected_revision.check()?;
         self.name.check()?;
         self.content.check()?;
+        self.content_text.check()?;
         self.rationale.check()?;
         self.lesson_ids.check()?;
         Ok(())
@@ -118,6 +133,9 @@ impl Check for DraftInput {
 }
 impl Revisioned for DraftInput {
     fn retain_revision(&mut self, revision: u32) {
+        if revision < 44 {
+            self.content_text = None;
+        }
         if revision < 8 {
             self.rationale = None;
         }

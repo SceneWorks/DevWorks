@@ -10778,15 +10778,18 @@
         "instruction_id": "?Id",
         "expected_revision": "?Revision",
         "name": "Label",
-        "content": "ArtifactRef",
+        "content": "?ArtifactRef",
+        "content_text": "?Content",
         "rationale": "?Content",
         "lesson_ids": "?Items<Id>"
       },
       "result": "InstructionRecord",
       "effect": "Local",
       "authority": "Scoped",
-      "rules": "Stage local override or new candidate; shared original untouched and no activation by writing.",
+      "rules": "Stage local override or new candidate; shared original untouched and no activation by writing. Revision 44 accepts exactly one of the retained artifact reference (content) and inline SKILL.md text (contentText).",
+      "exactlyOne": ["content", "content_text"],
       "since": {
+        "content_text": 44,
         "rationale": 8,
         "lesson_ids": 8
       }
@@ -14155,7 +14158,8 @@
     ],
     "skills.draft": [
       1,
-      8
+      8,
+      44
     ],
     "skills.history": [
       1,

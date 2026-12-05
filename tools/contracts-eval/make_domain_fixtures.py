@@ -1562,6 +1562,17 @@ for name in ['skills.draft','roles.draft']:
  case('r8-input-'+name+'-rationale','domain-request.r8',draft_rationale(name))
  case('reject-r1-input-'+name+'-rationale','domain-request',draft_rationale(name,None),False,False)
  case('r8-input-'+name,'domain-request.r8',{**request(name,'Command'),'schemaRevision':8})
+inline_skill = draft_rationale('skills.draft', 44)
+legacy_skill_content = inline_skill['body'].pop('content')
+inline_skill['body']['contentText'] = '# Deploy\nReview the checklist first.'
+case('r44-input-skills.draft-inline','domain-request.r44',inline_skill)
+case('r44-input-skills.draft-artifact','domain-request.r44',draft_rationale('skills.draft',44))
+case('reject-r8-input-skills.draft-inline','domain-request.r8',{**inline_skill,'schemaRevision':8},False,False)
+case('reject-r44-input-skills.draft-both-sources','domain-request.r44',
+     {**inline_skill,'body':{**inline_skill['body'],'content':legacy_skill_content}},False,False)
+no_skill_content = copy.deepcopy(inline_skill)
+no_skill_content['body'].pop('contentText')
+case('reject-r44-input-skills.draft-no-source','domain-request.r44',no_skill_content,False,False)
 for name in ['dreaming.instructions','skills.discover','skills.read','skills.history','skills.rollback','roles.read','roles.history','roles.rollback']:
  for mode in (['Query','Command'] if OPS[name]['mode']=='Hybrid' else [OPS[name]['mode']]):
   case('r8-input-'+name+('-'+mode.lower() if OPS[name]['mode']=='Hybrid' else ''),'domain-request.r8',{**request(name,mode),'schemaRevision':8})
