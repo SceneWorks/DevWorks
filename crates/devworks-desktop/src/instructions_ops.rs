@@ -409,7 +409,13 @@ pub fn query(b: &dyn Backend, input: impl Into<Option<In>>) -> Vec<u8> {
     frame::build(b, Negotiate::Latest, input.into())
 }
 pub fn command(b: &dyn Backend, input: impl Into<Option<In>>) -> Vec<u8> {
-    frame::build(b, Negotiate::Latest, input.into())
+    let input = input.into();
+    let revision = if matches!(&input, Some(In::Skills(skills::Input::Draft(_)))) {
+        Negotiate::pinned(8, "The desktop editor submits an uploaded skill document")
+    } else {
+        Negotiate::Latest
+    };
+    frame::build(b, revision, input)
 }
 
 /// Who made a revision and in which session, as a history row shows it (`None` when the
