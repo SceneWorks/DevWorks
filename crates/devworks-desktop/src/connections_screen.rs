@@ -964,7 +964,7 @@ impl ConnectionsPanel {
                 if widgets::named(
                     ui.add_enabled(!checking, egui::Button::new("Check account")),
                     egui::Role::Button,
-                    &format!("Check {} account", provider.name()),
+                    format!("Check {} account", provider.name()),
                 ).clicked() {
                     actions.push(ConnectionAction::CheckHostedAccount(provider));
                 }
@@ -972,7 +972,7 @@ impl ConnectionsPanel {
                     && widgets::named(
                         ui.button("Sign in or repair"),
                         egui::Role::Button,
-                        &format!("Sign in or repair {}", provider.name()),
+                        format!("Sign in or repair {}", provider.name()),
                     ).clicked();
             });
         }, |ui, _| {
@@ -987,7 +987,7 @@ impl ConnectionsPanel {
                 if widgets::named(
                     ui.button("Copy sign-in command"),
                     egui::Role::Button,
-                    &format!("Copy {} sign-in command", provider.name()),
+                    format!("Copy {} sign-in command", provider.name()),
                 ).clicked() {
                     ui.ctx().copy_text(command.clone());
                 }
