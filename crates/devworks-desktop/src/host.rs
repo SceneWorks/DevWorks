@@ -1554,7 +1554,7 @@ impl Backend for DesktopBackend {
                         guidance: "Install the supported Claude Code 2.1.336 build and restart DevWorks.",
                         sign_in_command: None,
                     },
-                    |host| host.check_account(&self.host.async_runtime),
+                    |host| host.check_account(self.host.runtime.processes(), &self.host.ctx),
                 ),
                 HostedProvider::Antigravity => {
                     let installation = match &self.host.antigravity {

@@ -2,8 +2,8 @@ use super::{ClaudeLaunch, QualifiedClaudeHost};
 use crate::backend::HostedProviderAccount;
 use crate::hosted_antigravity::scoped_hosted_worktree;
 use devworks_adapters::claude_code::{
-    ClaudeCodeSession, ClaudeError, ClaudeSdkTool, ClaudeSessionOptions, MacClaudeProcessHost,
-    PinnedClaudeBinary, new_session_id,
+    ClaudeAccountStatus, ClaudeCodeSession, ClaudeError, ClaudeSdkTool, ClaudeSessionOptions,
+    MacClaudeProcessHost, PinnedClaudeBinary, new_session_id,
 };
 use devworks_adapters::fs::NativeFilesystem;
 use devworks_core::authority::destructive::ProtectedRoots;
@@ -78,10 +78,12 @@ impl NativeClaudeHost {
         })
     }
 
-    pub(crate) fn check_account(&self, runtime: &tokio::runtime::Handle) -> HostedProviderAccount {
+    pub(crate) fn check_account(
+        &self,
+        supervisor: &ProcessSupervisor,
+        context: &InvocationContext,
+    ) -> HostedProviderAccount {
         use crate::host::terminal_path;
-        use std::process::Stdio;
-        use tokio::io::AsyncReadExt;
 
         let Ok(binary) = self.binary() else {
             return HostedProviderAccount {
@@ -95,46 +97,35 @@ impl NativeClaudeHost {
             .map(|(profile, program)| {
                 format!("CLAUDE_CONFIG_DIR={profile} {program} auth login --claudeai")
             });
-        let auth = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                let mut command = tokio::process::Command::new(binary.path());
-                command
-                    .args(["--setting-sources", "", "auth", "status", "--json"])
-                    .current_dir(self.stage.path())
-                    .env_clear()
-                    .env("CLAUDE_CONFIG_DIR", &self.profile)
-                    .env("PATH", "/usr/bin:/bin") // dev-host: allow-path system tool lookup
-                    .env("CI", "1")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true);
-                for name in ["HOME", "USER"] {
-                    command.env(name, std::env::var_os(name)?);
-                }
-                let mut child = command.spawn().ok()?;
-                let mut bytes = Vec::new();
-                child
-                    .stdout
-                    .take()?
-                    .take(16 * 1024 + 1)
-                    .read_to_end(&mut bytes)
-                    .await
-                    .ok()?;
-                if bytes.len() > 16 * 1024 {
-                    return None;
-                }
-                let code = child.wait().await.ok()?.code()?;
-                claude_account_status(code, &bytes, &self.profile)
+        let fs = NativeFilesystem::default();
+        let policy = LaunchPolicy {
+            fs: &fs,
+            roots: &self.roots,
+            protected_branches: &[],
+        };
+        let auth =
+            MacClaudeProcessHost::new(binary, &self.profile, self.stage.path(), |_, _, _| {
+                Err(ClaudeError::UnverifiedFunding)
             })
-            .await
-            .ok()
-            .flatten()
-        });
-        let (status, guidance) = auth.unwrap_or((
-            "Account status unverified",
-            "Check Claude Code sign-in for the DevWorks profile, then check the account again.",
-        ));
+            .and_then(|host| host.check_account(supervisor, context, &policy));
+        let (status, guidance) = match auth {
+            Ok(ClaudeAccountStatus::ClaudeAccount) => (
+                "Claude account signed in",
+                "Turn off Usage credits in Claude to use your included plan in DevWorks.",
+            ),
+            Ok(ClaudeAccountStatus::SignedOut) => (
+                "Signed out",
+                "Sign in to your Claude account for the DevWorks profile.",
+            ),
+            Ok(ClaudeAccountStatus::OtherCredential) => (
+                "Claude subscription sign-in required",
+                "Sign in with your Claude account for subscription access.",
+            ),
+            Err(_) => (
+                "Account status unverified",
+                "Check Claude Code sign-in for the DevWorks profile, then check the account again.",
+            ),
+        };
         HostedProviderAccount {
             status,
             guidance,
@@ -268,36 +259,6 @@ impl NativeClaudeHost {
             },
         )
         .map(Arc::new)
-    }
-}
-
-fn claude_account_status(
-    code: i32,
-    bytes: &[u8],
-    profile: &Path,
-) -> Option<(&'static str, &'static str)> {
-    let status: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    if Path::new(status["configDirectory"].as_str()?) != profile {
-        return None;
-    }
-    match (
-        code,
-        status["loggedIn"].as_bool()?,
-        status["authMethod"].as_str()?,
-    ) {
-        (0, true, "claude.ai") => Some((
-            "Claude account signed in",
-            "Turn off Usage credits in Claude to use included plan usage in DevWorks.",
-        )),
-        (1, false, "none") => Some((
-            "Signed out",
-            "Sign in to your Claude account for the DevWorks profile.",
-        )),
-        (0, true, _) => Some((
-            "Claude subscription sign-in required",
-            "Sign in with your Claude account for subscription access.",
-        )),
-        _ => None,
     }
 }
 
