@@ -16,7 +16,7 @@ use crate::screen::{Cx, Effect, Screen, ScreenContext, ScreenId, controller};
 use crate::theme;
 use crate::virtual_list::Scrolls;
 use crate::widgets::{self, Header, Tone, chip};
-use devworks_core::ports::storage::ProjectPurgeClientScope;
+use devworks_core::ports::storage::{GITHUB_TRIAGE_SESSION_PREFIX, ProjectPurgeClientScope};
 use devworks_core::protocol::provider::ArtifactRef;
 use devworks_core::protocol::records::SessionRecord;
 use devworks_core::protocol::{DomainErrorCode, Id, ProjectId};
@@ -294,17 +294,23 @@ impl Chat {
         chat.routing.first_route = memory.routing_first.clone();
         // The sidebar never reopens on its own on the Home screen (UI-13).
         chat.coordinator_open = memory.coordinator_open && memory.route != Route::Chat;
-        if let Some(session) = &memory.linked_session {
-            chat.selected = Some(session.clone());
+        let conversation = |id: &Option<String>| {
+            id.as_ref()
+                .filter(|id| !id.starts_with(GITHUB_TRIAGE_SESSION_PREFIX))
+                .cloned()
+        };
+        let workspace = conversation(&memory.selected_session);
+        if let Some(session) = conversation(&memory.linked_session) {
+            chat.selected = Some(session);
             chat.linked_selected = true;
-            chat.workspace_selection = memory.selected_session.clone();
+            chat.workspace_selection = workspace;
             chat.selected_hosted_project = memory
                 .linked_hosted_project
                 .as_deref()
                 .and_then(|id| Id::new(id).ok())
                 .map(ProjectId);
         } else {
-            chat.restored_selection = memory.selected_session.clone();
+            chat.restored_selection = workspace;
         }
         chat
     }
@@ -353,6 +359,9 @@ impl Chat {
     }
     /// Shows conversation `id` (the shell then navigates Home).
     pub(crate) fn open_session(&mut self, cx: &mut Cx, id: String) {
+        if id.starts_with(GITHUB_TRIAGE_SESSION_PREFIX) {
+            return;
+        }
         self.select_linked(id.clone());
         self.notice = None;
         let mut ctl = ChatCtl { chat: self, cx };

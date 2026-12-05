@@ -864,6 +864,71 @@ fn host_owned_package_sessions_are_not_listed_for_users() {
 }
 
 #[test]
+fn workspace_history_omits_background_github_triage_sessions_before_paging() {
+    let fx = Fx::new();
+    let user = fx.ctx("user-a", PrincipalKind::Human, None);
+    let older = fx.start(&user, json!({"kind": "Workspace"}), None);
+    let seed_triage = |digit: &str| {
+        let digest = digit.repeat(64);
+        let session = id(&format!("github-triage-session-{digest}"));
+        let agent = fx.store.info().host_actor;
+        let stored_id = session.clone();
+        fx.h.clock.0.fetch_add(1, Ordering::SeqCst);
+        fx.write(move |tx| {
+            let now = tx.now_ms();
+            tx.sessions().insert_session(&StoredSession {
+                id: stored_id,
+                conversation_id: id(&format!("github-triage-conversation-{digest}")),
+                agent_id: agent.clone(),
+                project_id: None,
+                root_id: None,
+                title: "GitHub issue triage".into(),
+                context_epoch: 0,
+                revision: 1,
+                created_by: agent,
+                created_at_ms: now,
+                closed_at_ms: None,
+                closed_by: None,
+                next_sequence: 1,
+                checkpoint_sequence: 0,
+            })
+        });
+        session
+    };
+    let saved_triage = seed_triage("a");
+    fx.h.clock.0.fetch_add(1, Ordering::SeqCst);
+    let OperationResult::SessionsStart { value: newer } = applied(fx.command(
+        &user,
+        "sessions.start",
+        json!({"scope": {"kind": "Workspace"}, "title": "GitHub issue triage"}),
+    )) else {
+        panic!("expected a workspace session");
+    };
+    let list = |cursor: Option<String>| {
+        let mut request = json!({"scope": {"kind": "Workspace"}, "page": {"limit": 1}});
+        if let Some(cursor) = cursor {
+            request["page"]["cursor"] = json!(cursor);
+        }
+        match result(fx.at(&user, "sessions.list", request, Some(2))) {
+            OperationResult::SessionsList { value } => value,
+            other => panic!("{other:?}"),
+        }
+    };
+
+    let first = list(None);
+    assert_eq!(first.items.0[0].id, newer.id);
+    assert_eq!(first.items.0[0].title.0, "GitHub issue triage");
+    let fresh_triage = seed_triage("b");
+    let second = list(Some(first.next_cursor.expect("older conversation").0));
+    assert_eq!(second.items.0[0].id, older.id);
+    assert!(second.next_cursor.is_none());
+    assert_eq!(list(None).items.0[0].id, newer.id);
+    for id in [saved_triage, fresh_triage] {
+        assert_eq!(fx.session(id.as_str()).id, id);
+    }
+}
+
+#[test]
 fn append_message_saves_one_user_message_with_resolved_attachments() {
     let fx = Fx::new();
     let user = fx.user();

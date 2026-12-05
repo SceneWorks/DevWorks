@@ -4,12 +4,14 @@
 mod common;
 
 use common::*;
+use devworks_core::ports::storage::{StoredSession, WriteOptions, run_write};
+use devworks_core::protocol::Id;
 use devworks_core::protocol::records::SessionRecord;
 use devworks_desktop::backend::Backend;
 use devworks_desktop::chat::{
     self, ATTACH_LABEL, AttachState, Chat, ChatAction, DateGroup, date_group,
 };
-use devworks_desktop::memory::SidebarTab;
+use devworks_desktop::memory::{DraftMemory, Memory, SidebarTab};
 use devworks_desktop::ops;
 use eframe::egui::{self, accesskit::Role};
 use egui_kittest::Harness;
@@ -141,6 +143,71 @@ fn the_runtime_reports_session_times_and_new_conversations_appear_under_today() 
             .top()
             > today.top()
     );
+}
+
+#[test]
+fn saved_github_triage_selection_does_not_reopen_as_a_conversation() {
+    let root = Root::new("restore-triage");
+    let engine = start(&root);
+    let ordinary = {
+        let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 900.0);
+        settle(&mut h);
+        click(&mut h, Role::Button, "New Chat");
+        h.state().chat.selected_session().unwrap().id.clone()
+    };
+
+    let digest = "a".repeat(64);
+    let triage = Id::new(format!("github-triage-session-{digest}")).unwrap();
+    let store = engine.host().runtime().store();
+    let host = store.info().host_actor;
+    let session = triage.clone();
+    run_write(&**store, WriteOptions::fixture(), move |tx| {
+        let now = tx.now_ms();
+        tx.sessions().insert_session(&StoredSession {
+            id: session,
+            conversation_id: Id::new(format!("github-triage-conversation-{digest}")).unwrap(),
+            agent_id: host.clone(),
+            project_id: None,
+            root_id: None,
+            title: "GitHub issue triage".into(),
+            context_epoch: 0,
+            revision: 1,
+            created_by: host,
+            created_at_ms: now,
+            closed_at_ms: None,
+            closed_by: None,
+            next_sequence: 1,
+            checkpoint_sequence: 0,
+        })
+    })
+    .unwrap();
+
+    let triage = triage.as_str().to_owned();
+    for linked in [None, Some(triage.clone())] {
+        let mut memory = Memory {
+            selected_session: Some(triage.clone()),
+            linked_session: linked,
+            sidebar_tab: SidebarTab::History,
+            ..Memory::default()
+        };
+        memory.drafts.insert(
+            triage.clone(),
+            DraftMemory {
+                text: "Unsent text".into(),
+                ..DraftMemory::default()
+            },
+        );
+        memory.save(&root.memory()).unwrap();
+
+        let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 900.0);
+        settle(&mut h);
+        assert_eq!(h.state().chat.selected_session().unwrap().id, ordinary);
+        assert!(
+            h.query_by_role_and_label(Role::Button, "GitHub issue triage")
+                .is_none()
+        );
+        assert_eq!(h.state().chat.drafts[&triage].text, "Unsent text");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
