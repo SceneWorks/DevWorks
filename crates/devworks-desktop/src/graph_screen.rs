@@ -659,6 +659,27 @@ impl GraphScreen {
             ),
         ]
     }
+    pub(crate) fn select_tab(&mut self, tab: usize) -> Option<Action> {
+        self.tab = tab;
+        match tab {
+            0 => Some(Action::Read(Read::overview(&self.repository))),
+            1 => Some(Action::Read(self.nodes())),
+            2 => Some(Action::Read(Read::dependencies(&self.repository))),
+            3 => Some(Action::Analysis(crate::analysis_screen::Action::Read(
+                crate::analysis_screen::Query::Health,
+                None,
+            ))),
+            4 => {
+                self.reviews = RepositoryReviews {
+                    loading: true,
+                    ..Default::default()
+                };
+                Some(Action::Reviews { more: false })
+            }
+            _ => None,
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, online: bool, actions: &mut Vec<Action>) {
         let title = self.name.clone();
         widgets::pane(
@@ -699,27 +720,7 @@ impl GraphScreen {
                             return;
                         }
                         if tab != state.tab {
-                            state.tab = tab;
-                            match tab {
-                                0 => actions.push(Action::Read(Read::overview(&state.repository))),
-                                1 => actions.push(Action::Read(state.nodes())),
-                                2 => actions
-                                    .push(Action::Read(Read::dependencies(&state.repository))),
-                                3 => actions.push(Action::Analysis(
-                                    crate::analysis_screen::Action::Read(
-                                        crate::analysis_screen::Query::Health,
-                                        None,
-                                    ),
-                                )),
-                                4 => {
-                                    state.reviews = RepositoryReviews {
-                                        loading: true,
-                                        ..Default::default()
-                                    };
-                                    actions.push(Action::Reviews { more: false });
-                                }
-                                _ => {}
-                            }
+                            actions.extend(state.select_tab(tab));
                         }
                         if tab == 4 {
                             state.reviews.ui(ui, online, actions);

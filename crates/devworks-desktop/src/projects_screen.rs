@@ -183,7 +183,7 @@ pub(crate) enum Action {
     Membership(MembershipForm),
     Lifecycle(LifecycleChange, ProjectRecord),
     Open(String),
-    OpenGraph(String, String),
+    OpenGraph(String, String, usize),
     LoadBase(String),
     CheckDelegation(String, DelegationProvider),
     ChooseBase(String),
@@ -472,10 +472,9 @@ impl ProjectsScreen {
         let online = v.online;
         let project = &v.project;
         let source = &v.source;
-        let tab = mem.tab;
         let mut reload = false;
         let mut link = false;
-        let mut new_tab = tab;
+        let mut tab = 0;
         {
             let mut st = (&mut *self, &mut *mem, &mut *actions, &mut reload, &mut link);
             widgets::with_right_sidebar(
@@ -489,7 +488,7 @@ impl ProjectsScreen {
                             title: screen.title,
                             summary: screen.summary,
                             tabs: screen.subviews,
-                            tab,
+                            tab: 0,
                         },
                         st,
                         |ui, st| {
@@ -502,22 +501,9 @@ impl ProjectsScreen {
                                 *st.3 = true;
                             }
                         },
-                        |ui, st, tab| {
+                        |ui, st, _| {
                             let (projects, mem, actions, reload) =
                                 (&mut *st.0, &mut *st.1, &mut *st.2, &mut *st.3);
-                            if tab != 0 {
-                                let what = screen.subviews.get(tab).copied().unwrap_or("This view");
-                                widgets::state_block(
-                                    ui,
-                                    &ViewState::Unavailable {
-                                        what: format!(
-                                            "{what}: the code graph, health and review history"
-                                        ),
-                                        owner: "DW-28, DW-29".into(),
-                                    },
-                                );
-                                return;
-                            }
                             if let Some((tone, text)) = &projects.message {
                                 chip(ui, text.clone(), *tone);
                                 ui.add_space(6.0);
@@ -603,7 +589,7 @@ impl ProjectsScreen {
                             }
                         },
                     );
-                    new_tab = t;
+                    tab = t;
                 },
                 |ui, st| {
                     // The selected repository's detail sits in the right inner sidebar, beside
@@ -620,7 +606,7 @@ impl ProjectsScreen {
                                     ui,
                                     &ViewState::Empty {
                                         title: "Nothing selected".into(),
-                                        body: "Select a repository to see its texts here.".into(),
+                                        body: "Select a repository to browse its nodes, graph, health, or reviews.".into(),
                                     },
                                 );
                             }
@@ -666,7 +652,16 @@ impl ProjectsScreen {
                 },
             );
         }
-        mem.tab = new_tab;
+        // The list stays on Overview. The other tabs open the selected repository.
+        mem.tab = 0;
+        if tab != 0
+            && online.is_ok()
+            && let Some(id) = mem.selection.as_deref()
+            && !v.removing.contains(id)
+            && let Some(repo) = source.items.iter().find(|r| r.id.as_str() == id)
+        {
+            actions.push(Action::OpenGraph(id.into(), repo.name.0.clone(), tab));
+        }
         (reload, link)
     }
 }
@@ -1369,6 +1364,7 @@ fn repository_detail(
                 actions.push(Action::OpenGraph(
                     r.id.as_str().to_owned(),
                     r.name.0.clone(),
+                    0,
                 ));
             }
             let github = r.remote_url.as_ref().and_then(|url| {
