@@ -327,6 +327,9 @@ fn select(
     cancellation: &Cancellation,
 ) -> Result<Selection, StorageError> {
     let scope = authorized_scope(read.github(), active_repositories(read.projects())?, gate)?;
+    if scope.repositories.is_empty() {
+        return Ok(Selection::default());
+    }
     let mut after = None;
     let mut earliest = None;
     let mut selection = Selection::default();
@@ -335,8 +338,9 @@ fn select(
             .github()
             .github_triage_issues(&scope, after.as_ref(), ISSUE_PAGE)?;
         let more = page.len() == usize::from(ISSUE_PAGE);
-        after = page.last().map(|issue| issue.key.clone());
-        for issue in page {
+        after = page.last().map(|row| row.issue.key.clone());
+        for row in page {
+            let issue = row.issue;
             if cancellation.is_cancelled() {
                 return Err(StorageError::Cancelled);
             }
@@ -354,9 +358,10 @@ fn select(
             {
                 continue;
             }
-            let Some(sort) = eligible_observation(read.github(), &scope, &issue)? else {
+            let Some(observed_at_ms) = row.eligible_observed_at_ms else {
                 continue;
             };
+            let sort = (observed_at_ms, issue.observation_id);
             if earliest
                 .as_ref()
                 .is_none_or(|at: &(i64, Id)| (sort.0, sort.1.as_str()) < (at.0, at.1.as_str()))

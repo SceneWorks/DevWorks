@@ -176,19 +176,22 @@ fn binding_projection(
 const BINDING_NATIVE: &str = "FROM integration_records binding JOIN repositories native ON \
     native.id=binding.repository_id LEFT JOIN repository_details details ON \
     details.repository_id=native.id";
-fn canonical_scope(alias: &str) -> String {
+
+fn canonical_repositories() -> String {
     format!(
-        "{alias} IN(SELECT json_extract(binding.body_json,'$.github_repository_id') \
-            {BINDING_NATIVE} WHERE \
-            binding.kind='GithubRepositoryBinding' AND binding.state='Active' AND \
-            coalesce(details.lifecycle,'Active')!='Deleted' AND \
-            details.remote_url=json_extract(binding.body_json,\
-            '$.registered_remote') AND binding.repository_id IN(SELECT \
-            value FROM json_each(?1)) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM \
-            project_repositories m JOIN projects p ON p.id=m.project_id WHERE \
-            m.repository_id=binding.repository_id AND m.project_id=?2 AND \
-            p.lifecycle!='Deleted')))"
+        "SELECT json_extract(binding.body_json,'$.github_repository_id') \
+         {BINDING_NATIVE} WHERE \
+         binding.kind='GithubRepositoryBinding' AND binding.state='Active' AND \
+         coalesce(details.lifecycle,'Active')!='Deleted' AND \
+         details.remote_url=json_extract(binding.body_json,'$.registered_remote') AND \
+         binding.repository_id IN(SELECT value FROM json_each(?1)) AND \
+         (?2 IS NULL OR EXISTS(SELECT 1 FROM project_repositories m JOIN projects p ON p.id=m.project_id \
+         WHERE m.repository_id=binding.repository_id AND m.project_id=?2 AND p.lifecycle!='Deleted'))"
     )
+}
+
+fn canonical_scope(alias: &str) -> String {
+    format!("{alias} IN({})", canonical_repositories())
 }
 
 fn scope(s: &GithubScope) -> Result<String, StorageError> {
@@ -810,27 +813,48 @@ macro_rules! reads {
                 s: &GithubScope,
                 after: Option<&GithubIssueKey>,
                 limit: u16,
-            ) -> Result<Vec<StoredGithubIssueIntake>, StorageError> {
-                let allowed = canonical_scope("json_extract(r.body_json,'$.key.repository_id')");
-                // Use the existing unique (kind, external_key) index for an internal scan.
-                // Chat and other callers still page by repository and numeric issue number.
+            ) -> Result<Vec<GithubTriageIssue>, StorageError> {
+                let limit = page_limit(limit)?;
+                let after = after.map(key).transpose()?.unwrap_or_default();
+                if s.repositories.is_empty() {
+                    return Ok(Vec::new());
+                }
+                // Resolve the live bindings once. A zero LIMIT skips the intake index when
+                // no bindings match the request. The index orders intake by (kind, external_key).
                 let mut q = db(self.conn.prepare_cached(&format!(
-                    "SELECT r.body_json FROM integration_records r WHERE r.kind='GithubIssueIntake' \
-                     AND r.external_key>?3 AND r.state IN('Queued','Triaging') AND {allowed} \
+                    "WITH canonical(id) AS MATERIALIZED ({}) \
+                     SELECT r.body_json,json_extract(o.body_json,'$.observed_at_ms') \
+                     FROM integration_records r \
+                     LEFT JOIN integration_records o ON o.id=json_extract(r.body_json,'$.observation_id') \
+                         AND o.kind='GithubObservation' \
+                         AND json_extract(o.body_json,'$.repository_id')=json_extract(r.body_json,'$.key.repository_id') \
+                         AND (r.root_id IS NOT NULL OR json_extract(o.body_json,'$.payload.state')='open') \
+                     WHERE r.kind='GithubIssueIntake' \
+                     AND r.external_key>?3 AND r.state IN('Queued','Triaging') \
+                     AND json_extract(r.body_json,'$.key.repository_id') IN(SELECT id FROM canonical) \
                      AND (?2 IS NULL OR r.project_id IS NULL OR r.project_id=?2) \
-                     ORDER BY r.external_key LIMIT ?4"
+                     ORDER BY r.external_key \
+                     LIMIT CASE WHEN EXISTS(SELECT 1 FROM canonical) THEN ?4 ELSE 0 END",
+                    canonical_repositories(),
                 )))?;
                 let rows = db(db(q.query_map(
                     params![
                         scope(s)?,
                         s.project_id.as_ref().map(|p| p.0.as_str()),
-                        after.map(key).transpose()?.unwrap_or_default(),
-                        page_limit(limit)?,
+                        after,
+                        limit,
                     ],
-                    |row| row.get::<_, String>(0),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
                 ))?
                 .collect::<rusqlite::Result<Vec<_>>>())?;
-                rows.into_iter().map(decode).collect()
+                rows.into_iter()
+                    .map(|(body, eligible_observed_at_ms)| {
+                        Ok(GithubTriageIssue {
+                            issue: decode(body)?,
+                            eligible_observed_at_ms,
+                        })
+                    })
+                    .collect()
             }
             fn github_intake_clock(&self) -> Result<GithubIntakeClock, StorageError> {
                 clock(self.conn)
