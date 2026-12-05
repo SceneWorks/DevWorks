@@ -104,7 +104,7 @@ impl Fixture {
         let mut config = common::config(&data.0);
         config.providers = wire;
         config.connection_tick = None;
-        config.use_installed_antigravity = true;
+        config.antigravity_executable = Some(official);
         let engine = Engine::start(config).expect("boot the real desktop runtime");
         let app = engine.host().runtime();
         let person = engine.host().user().principal().clone();

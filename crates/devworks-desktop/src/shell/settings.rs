@@ -4,7 +4,9 @@
 //! known keeps its exact frame (Confirm outcomes, and the next launch, resubmit it). Roles and
 //! skills, and the repository indexing sources, are drawn inside it by their own screens.
 use super::CONNECTION_POLL;
-use crate::backend::{Reply, TaskOutput, Unresolved, is_unknown};
+use crate::backend::{
+    HostedProvider, HostedProviderAccount, Reply, TaskOutput, Unresolved, is_unknown,
+};
 use crate::indexing_screen::{self as indexing, IndexAction};
 use crate::mcp_panel::McpAction;
 use crate::memory::RouteMemory;
@@ -161,6 +163,18 @@ impl Screen for SettingsScreen {
             && ctl.settings.connections.last_load.is_none()
         {
             ctl.load_connections();
+        }
+        if up && ctl.settings.page == SettingsPage::Connections {
+            for provider in HostedProvider::ALL {
+                if !ctl
+                    .settings
+                    .connections
+                    .hosted_accounts
+                    .contains_key(&provider)
+                {
+                    ctl.check_hosted_account(provider);
+                }
+            }
         }
         if up && ctl.settings.searching() {
             let project = ctl.selected_project().map(str::to_owned);
@@ -931,6 +945,7 @@ impl SettingsCtl<'_, '_> {
         match action {
             A::ShowModels => self.settings.show(SettingsPage::Models),
             A::Reload => self.load_connections(),
+            A::CheckHostedAccount(provider) => self.check_hosted_account(provider),
             A::EmbeddingPrice(model) => {
                 self.effects.push(Effect::OpenPrices(model));
             }
@@ -982,6 +997,26 @@ impl SettingsCtl<'_, '_> {
             A::Configure { label, action, key } | A::ConfigureEdit { label, action, key } => {
                 self.configure(label, action, key, saving_editor);
             }
+        }
+    }
+
+    fn check_hosted_account(&mut self, provider: HostedProvider) {
+        let checking = &mut self.settings.connections.checking_hosted_accounts;
+        if checking.contains(&provider) || self.cx.online().is_err() {
+            return;
+        }
+        if let Some(client) = self.cx.client.as_deref_mut()
+            && client.network_task(
+                SettingsSlot::HostedProviderAccount(provider).into(),
+                &format!("Checking {} account", provider.name()),
+                move |backend| {
+                    Ok(TaskOutput::HostedProviderAccount(
+                        backend.hosted_provider_account(provider),
+                    ))
+                },
+            )
+        {
+            checking.insert(provider);
         }
     }
 
@@ -1087,6 +1122,19 @@ impl SettingsCtl<'_, '_> {
     ) -> Option<(SettingsSlot, Reply)> {
         use devworks_core::protocol::results::OperationResult;
         match (slot, reply) {
+            (SettingsSlot::HostedProviderAccount(provider), Reply::Task(result)) => {
+                let panel = &mut self.settings.connections;
+                panel.checking_hosted_accounts.remove(&provider);
+                let account = match result {
+                    Ok(TaskOutput::HostedProviderAccount(account)) => account,
+                    _ => HostedProviderAccount {
+                        status: "Account status unverified",
+                        guidance: "The account check did not finish. Check the account again.",
+                        sign_in_command: None,
+                    },
+                };
+                panel.hosted_accounts.insert(provider, account);
+            }
             (SettingsSlot::GithubAccount, Reply::Query(outcome)) => {
                 self.settings.github_loading = false;
                 if !self.settings.github_busy {

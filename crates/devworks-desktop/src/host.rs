@@ -149,9 +149,9 @@ pub struct DesktopConfig {
     /// The hosted-agent port for network-free desktop integration tests.
     #[cfg(feature = "test-support")]
     pub hosted_agents_fixture: Option<Arc<dyn devworks_engine::hosted_agent::HostedAgentConnector>>,
-    /// Opt in only from a separate live qualification, before booting the installed runtime.
-    #[cfg(feature = "test-support")]
-    pub use_installed_antigravity: bool,
+    /// Exact executable for live qualification. The native pin still applies.
+    #[cfg(all(feature = "test-support", target_os = "macos", target_arch = "aarch64"))]
+    pub antigravity_executable: Option<PathBuf>,
     /// Exact installed executable and isolated native profile for desktop qualification.
     #[cfg(all(feature = "test-support", target_os = "macos", target_arch = "aarch64"))]
     pub claude_code_installation: Option<(PathBuf, PathBuf)>,
@@ -220,8 +220,8 @@ impl DesktopConfig {
             providers: None,
             #[cfg(feature = "test-support")]
             hosted_agents_fixture: None,
-            #[cfg(feature = "test-support")]
-            use_installed_antigravity: false,
+            #[cfg(all(feature = "test-support", target_os = "macos", target_arch = "aarch64"))]
+            antigravity_executable: None,
             #[cfg(all(feature = "test-support", target_os = "macos", target_arch = "aarch64"))]
             claude_code_installation: None,
             connection_tick: Some(CONNECTION_TICK),
@@ -325,6 +325,7 @@ struct AntigravityInstallation {
 fn install_antigravity(
     store: Arc<dyn ApplicationStore>,
     data_root: PathBuf,
+    binary: PathBuf,
     roots: devworks_core::authority::destructive::ProtectedRoots,
 ) -> Result<AntigravityInstallation, devworks_adapters::antigravity::RuntimeFault> {
     use crate::hosted_antigravity::{NativeAntigravityHost, NativeAntigravitySettings};
@@ -335,7 +336,6 @@ fn install_antigravity(
     let home = std::env::var_os("HOME")
         .and_then(|home| PathBuf::from(home).canonicalize().ok())
         .ok_or(RuntimeFault::MissingExecutable)?;
-    let binary = home.join(".local").join("bin").join("agy");
     if !binary.is_file() {
         return Err(RuntimeFault::MissingExecutable);
     }
@@ -631,16 +631,21 @@ async fn compose(
     let antigravity = {
         use devworks_adapters::antigravity::RuntimeFault;
         #[cfg(feature = "test-support")]
-        let discover = config.use_installed_antigravity && config.hosted_agents_fixture.is_none();
+        let locate = config
+            .antigravity_executable
+            .clone()
+            .filter(|_| config.hosted_agents_fixture.is_none());
         #[cfg(not(feature = "test-support"))]
-        let discover = true;
-        if discover {
+        let locate = antigravity_executable();
+        if let Some(binary) = locate {
             let store = store.clone();
             let data_root = config.data_root.clone();
             let roots = protected_roots(config);
-            tokio::task::spawn_blocking(move || install_antigravity(store, data_root, roots))
-                .await
-                .unwrap_or(Err(RuntimeFault::LaunchRefused))
+            tokio::task::spawn_blocking(move || {
+                install_antigravity(store, data_root, binary, roots)
+            })
+            .await
+            .unwrap_or(Err(RuntimeFault::LaunchRefused))
         } else {
             Err(RuntimeFault::MissingExecutable)
         }
@@ -1510,7 +1515,89 @@ impl DesktopBackend {
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn terminal_path(path: &Path) -> Option<String> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let path = path.to_str()?;
+    // Control characters can change how a command pasted into an interactive terminal is read.
+    (!path.chars().any(char::is_control)).then(|| format!("'{}'", path.replace('\'', "'\"'\"'")))
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn antigravity_executable() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/agy"))
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn antigravity_sign_in_command() -> Option<String> {
+    let executable = antigravity_executable().filter(|path| path.is_file())?;
+    Some(format!("{} acp --login", terminal_path(&executable)?))
+}
+
 impl Backend for DesktopBackend {
+    fn hosted_provider_account(
+        &self,
+        provider: crate::backend::HostedProvider,
+    ) -> crate::backend::HostedProviderAccount {
+        use crate::backend::HostedProviderAccount;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use crate::backend::HostedProvider;
+            use devworks_adapters::antigravity::{PersonalPlan, RuntimeFault};
+
+            match provider {
+                HostedProvider::ClaudeCode => self.host.claude_code.as_ref().map_or(
+                    HostedProviderAccount {
+                        status: "Installation unavailable",
+                        guidance: "Install the supported Claude Code 2.1.336 build and restart DevWorks.",
+                        sign_in_command: None,
+                    },
+                    |host| host.check_account(self.host.runtime.processes(), &self.host.ctx),
+                ),
+                HostedProvider::Antigravity => {
+                    let installation = match &self.host.antigravity {
+                        Ok(installation) => installation,
+                        Err(fault) => {
+                            return HostedProviderAccount {
+                                status: "Installation unavailable",
+                                guidance: match fault {
+                                    RuntimeFault::MissingExecutable => "Install the qualified Antigravity CLI 1.5.22 and restart DevWorks.",
+                                    RuntimeFault::UnsupportedConfinement => "DevWorks can check this account on the qualified Antigravity CLI 1.5.22 and macOS build. You can still sign in with Antigravity's CLI.",
+                                    _ => fault.guidance(),
+                                },
+                                sign_in_command: matches!(fault, RuntimeFault::UnsupportedConfinement)
+                                    .then(antigravity_sign_in_command).flatten(),
+                            };
+                        }
+                    };
+                    let result = self.host.async_runtime.block_on(installation.host.check_account(
+                        self.host.runtime.processes().clone(),
+                        self.host.ctx.clone(),
+                    ));
+                    let (status, guidance) = match result {
+                        Ok(Some(PersonalPlan::GoogleAiPro)) => ("Google AI Pro signed in", "Antigravity reported a personal Google AI Pro plan."),
+                        Ok(Some(PersonalPlan::GoogleAiUltra)) => ("Google AI Ultra signed in", "Antigravity reported a personal Google AI Ultra plan."),
+                        Ok(None) => ("Paid plan unverified", "Check your Google AI plan and sign in with the personal Google account that owns it."),
+                        Err(RuntimeFault::SignedOut) => ("Signed out", "Sign in with your personal Google account."),
+                        Err(fault) => ("Account status unverified", fault.guidance()),
+                    };
+                    HostedProviderAccount { status, guidance, sign_in_command: antigravity_sign_in_command() }
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = provider;
+            HostedProviderAccount {
+                status: "Unavailable on this platform",
+                guidance: "DevWorks supports this CLI connection on Apple silicon.",
+                sign_in_command: None,
+            }
+        }
+    }
+
     fn assess_eval_failure(
         &self,
         group: &Id,
@@ -2271,8 +2358,7 @@ impl Backend for DesktopBackend {
             use devworks_core::ports::storage::{ACTIVE, ReadOptions, read_snapshot};
             if self.host.antigravity.is_err() && self.host.claude_code.is_none() {
                 return Err(
-                    "Install a supported Antigravity or Claude Code runtime to use hosted Chat."
-                        .into(),
+                    "Open Provider connections in Settings to check the CLI installations.".into(),
                 );
             }
             let store = self.host.runtime.store();
@@ -2368,31 +2454,26 @@ impl Backend for DesktopBackend {
                 match antigravity {
                     Ok(probe) => probe
                         .await
-                        .map_err(|_| "The Antigravity worktree check was interrupted.".to_owned())?
-                        .map_err(|fault| fault.guidance().to_owned()),
-                    Err(fault) => Err(fault.guidance().to_owned()),
+                        .map_err(|_| devworks_adapters::antigravity::RuntimeFault::Disconnected)?,
+                    Err(fault) => Err(fault),
                 }
+            });
+            use devworks_adapters::antigravity::RuntimeFault;
+            let antigravity = antigravity.map_err(|fault| match fault {
+                RuntimeFault::SignedOut
+                | RuntimeFault::PersonalAccountUnverified
+                | RuntimeFault::SubscriptionUnverified => {
+                    "Open Provider connections in Settings to check your Antigravity account."
+                        .to_owned()
+                }
+                _ => fault.guidance().to_owned(),
             });
             let claude = claude.map(|probe| match self.host.async_runtime.block_on(probe) {
                 Ok(Ok(_)) => Ok(()),
-                Ok(Err(ClaudeError::SignInRequired)) => {
-                    let command = self
-                        .host
-                        .claude_code
-                        .as_ref()
-                        .and_then(|policy| policy.sign_in_command());
-                    Err(command.map_or_else(
-                        || "Sign in to Claude Code, then retry.".into(),
-                        |command| {
-                            format!(
-                                "Sign in to Claude Code from Terminal with `{command}`, then retry."
-                            )
-                        },
-                    ))
-                }
-                Ok(Err(ClaudeError::UsageCreditsEnabled)) => {
-                    Err("Turn off Usage credits in Claude, then retry.".into())
-                }
+                Ok(Err(ClaudeError::SignInRequired | ClaudeError::UsageCreditsEnabled)) => Err(
+                    "Open Provider connections in Settings to check your Claude Code account."
+                        .into(),
+                ),
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(_) => Err("The Claude Code worktree check was interrupted.".into()),
             });
@@ -2404,13 +2485,16 @@ impl Backend for DesktopBackend {
                     .map_err(|e| e.to_string())?;
                 return Ok(crate::backend::HostedChatProbe {
                     offers,
-                    notice: claude.and_then(Result::err),
+                    notice: claude
+                        .and_then(Result::err)
+                        .or_else(|| antigravity.err().filter(|_| self.host.antigravity.is_ok())),
                 });
             }
-            Err(claude
-                .and_then(Result::err)
-                .or_else(|| antigravity.err())
-                .unwrap_or_else(|| "Hosted project Chat is unavailable.".into()))
+            let notices: Vec<_> = [claude.and_then(Result::err), antigravity.err()]
+                .into_iter()
+                .flatten()
+                .collect();
+            Err(notices.join("\n"))
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {

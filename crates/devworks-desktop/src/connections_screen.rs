@@ -3,12 +3,12 @@
 //! compatible endpoints (Ollama, LM Studio), embedding and SystemOne endpoints, plus the
 //! conversational catalog's context windows and connection bindings.
 //!
-//! Everything shown comes from `router.connections` and `router.catalog` and
-//! every change is a `router.configure` command: the panel decides nothing. Secrets never sit in
+//! Router records come from `router.connections` and `router.catalog`, and changes go through
+//! `router.configure`. Hosted CLI account status comes from the native host. Secrets never sit in
 //! this state longer than one submission. An API key is handed to the host intake by the request
 //! that publishes its handle, and the field is cleared at once. Retired Claude subscription
 //! connections remain visible as history.
-use crate::backend::SecretStoreStatus;
+use crate::backend::{HostedProvider, HostedProviderAccount, SecretStoreStatus};
 use crate::edit::{self, Fields, pick};
 use crate::frame;
 use crate::paged::Paged;
@@ -40,7 +40,6 @@ pub const EFFORTS: [&str; 6] = ["Minimal", "Low", "Medium", "High", "XHigh", "Ma
 pub const COST_TIERS: [&str; 6] = ["", "low", "medium", "high", "xhigh", "max"];
 /// The accessible label of the session-only fallback button.
 pub const SESSION_ONLY_LABEL: &str = "Keep credentials for this session only";
-const CLAUDE_CHAT_RECOVERY: &str = "For Claude subscription access, open Project Chat, choose Prepare project worktree, and follow Claude Code's sign-in instructions.";
 
 /// The part of the panel a Settings page shows. All parts share one set of records and drafts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -60,6 +59,7 @@ pub enum ConnectionAction {
     ShowModels,
     /// Reload connections and the catalog.
     Reload,
+    CheckHostedAccount(HostedProvider),
     /// Reads one bounded embedding-space status page.
     EmbeddingSpaces {
         cursor: Option<String>,
@@ -338,6 +338,9 @@ fn decision_field(ui: &mut Ui, label: &str, value: &mut String) {
 
 #[derive(Default)]
 pub struct ConnectionsPanel {
+    pub hosted_accounts: BTreeMap<HostedProvider, HostedProviderAccount>,
+    pub(crate) checking_hosted_accounts: std::collections::BTreeSet<HostedProvider>,
+    hosted_sign_in: Option<HostedProvider>,
     pub embedding_spaces: crate::embedding_spaces_screen::EmbeddingSpacesPanel,
     /// The provider connections and the model catalog: each load gathers every page before it
     /// replaces what is shown.
@@ -859,6 +862,15 @@ impl ConnectionsPanel {
     }
 
     fn connections_ui(&mut self, ui: &mut Ui, now_ms: i64, actions: &mut Vec<ConnectionAction>) {
+        widgets::section_title(ui, "CLI accounts", "");
+        widgets::row_group(ui, |ui| {
+            for (i, provider) in HostedProvider::ALL.into_iter().enumerate() {
+                ui.push_id(provider, |ui| {
+                    self.hosted_account_ui(ui, provider, i > 0, actions)
+                });
+            }
+        });
+        ui.add_space(16.0);
         let stored = match &self.secret_store {
             Some(s) if s.session_only => {
                 format!("Credentials are kept in {} for this session only.", s.name)
@@ -873,10 +885,7 @@ impl ConnectionsPanel {
         if !self.connections.loaded {
             widgets::caption(ui, "Loading provider connections…");
         } else if self.connections.items.is_empty() {
-            widgets::caption(
-                ui,
-                "No provider is connected. Until you add one below, no route is available.",
-            );
+            widgets::caption(ui, "No API, endpoint, or Codex connection has been added.");
         }
         let records = self.connections.items.clone();
         if !records.is_empty() {
@@ -925,6 +934,76 @@ impl ConnectionsPanel {
         }
         self.add_ui(ui, actions);
         self.removal_ui(ui, actions);
+    }
+
+    fn hosted_account_ui(
+        &mut self,
+        ui: &mut Ui,
+        provider: HostedProvider,
+        divided: bool,
+        actions: &mut Vec<ConnectionAction>,
+    ) {
+        let checking = self.checking_hosted_accounts.contains(&provider);
+        let account = self.hosted_accounts.get(&provider);
+        let caption = if checking {
+            "Checking account…"
+        } else {
+            account.map_or("Account status unchecked", |account| account.status)
+        };
+        let open = self.hosted_sign_in == Some(provider);
+        let row = widgets::Row {
+            title: provider.name(),
+            caption,
+            divided,
+            pinned: true,
+            ..Default::default()
+        };
+        let mut toggle = false;
+        row.show(ui, None, &mut toggle, |ui, toggle| {
+            ui.horizontal_wrapped(|ui| {
+                if widgets::named(
+                    ui.add_enabled(!checking, egui::Button::new("Check account")),
+                    egui::Role::Button,
+                    format!("Check {} account", provider.name()),
+                ).clicked() {
+                    actions.push(ConnectionAction::CheckHostedAccount(provider));
+                }
+                *toggle = account.is_some_and(|account| account.sign_in_command.is_some())
+                    && widgets::named(
+                        ui.button("Sign in or repair"),
+                        egui::Role::Button,
+                        format!("Sign in or repair {}", provider.name()),
+                    ).clicked();
+            });
+        }, |ui, _| {
+            if let Some(account) = account {
+                widgets::caption(ui, account.guidance);
+            }
+            if open
+                && let Some(command) = account.and_then(|account| account.sign_in_command.as_ref())
+            {
+                widgets::caption(ui, "Run this command in Terminal. Complete the provider’s sign-in, then select Check account.");
+                ui.label(RichText::new(command).monospace());
+                if widgets::named(
+                    ui.button("Copy sign-in command"),
+                    egui::Role::Button,
+                    format!("Copy {} sign-in command", provider.name()),
+                ).clicked() {
+                    ui.ctx().copy_text(command.clone());
+                }
+                match provider {
+                    HostedProvider::ClaudeCode => {
+                        ui.hyperlink_to("Open Claude usage settings", "https://claude.ai/settings/usage");
+                    }
+                    HostedProvider::Antigravity => {
+                        ui.hyperlink_to("Antigravity account recovery", "https://antigravity.google/docs/cli/install/");
+                    }
+                }
+            }
+        });
+        if toggle {
+            self.hosted_sign_in = (!open).then_some(provider);
+        }
     }
 
     /// Confirms removing a connection together with the models discovered through it.
@@ -1049,7 +1128,10 @@ impl ConnectionsPanel {
                 ui,
                 "This connection and its model records are kept for history.",
             );
-            widgets::caption(ui, CLAUDE_CHAT_RECOVERY);
+            widgets::caption(
+                ui,
+                "Use the Claude Code account above for Claude subscription access.",
+            );
             return;
         }
         let p = profile(&wire_name(&r.profile));
@@ -1739,9 +1821,6 @@ impl ConnectionsPanel {
         for (title, kinds) in KINDS {
             ui.add_space(16.0);
             widgets::section_title(ui, title, "");
-            if kinds.contains(&"CodexSubscriptionResponses") {
-                widgets::caption(ui, CLAUDE_CHAT_RECOVERY);
-            }
             widgets::row_group(ui, |ui| {
                 for (row, name) in kinds.iter().enumerate() {
                     let index = PROFILES.iter().position(|p| p.name == *name);
