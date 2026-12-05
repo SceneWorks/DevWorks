@@ -17,8 +17,8 @@ use serde_json::Value;
 /// The ID prefix of host-owned inference sessions that session listings omit.
 pub const HOST_SESSION_PREFIX: &str = "pkgs-";
 
-/// The stable ID namespace for background GitHub issue triage sessions.
-pub const GITHUB_TRIAGE_SESSION_NAMESPACE: &str = "github-triage-session";
+/// The stable ID prefix for background GitHub issue triage sessions.
+pub const GITHUB_TRIAGE_SESSION_PREFIX: &str = "github-triage-session-";
 
 /// One work item as history and briefings need it (owned by the work item; read-only here).
 #[derive(Clone, Debug, PartialEq, Eq)]
