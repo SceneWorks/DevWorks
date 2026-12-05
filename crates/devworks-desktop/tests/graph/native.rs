@@ -446,15 +446,55 @@ fn native_repository_review_history_keeps_scope_and_exact_sources() {
         }
     }
     let _release = Release(gate.clone());
+    click(&mut h, Role::Button, "Back to repositories");
+    h.state_mut().select_project(Some(owner.0.as_str().into()));
+    graph_tab(&mut h, "Nodes");
+    assert!(!h.state().graph.opened);
+    assert!(has_text(
+        &h,
+        "Select a repository to browse its nodes, graph, health, or reviews."
+    ));
+    h.query_all_by_label_contains("svc  ·")
+        .find(|node| {
+            node.accesskit_node()
+                .label()
+                .is_some_and(|label| label.starts_with("svc  ·"))
+        })
+        .expect("selected project repository row")
+        .click();
+    settle(&mut h);
+    for (label, tab, operation) in [
+        ("Nodes", 1, "repositories.nodes"),
+        ("Graph", 2, "code.repository_dependencies"),
+    ] {
+        graph_tab(&mut h, label);
+        let graph = &h.state().graph;
+        assert!(graph.opened, "{label} opens the selected repository");
+        assert_eq!(graph.repository, selected);
+        assert_eq!(graph.project.as_deref(), Some(owner.0.as_str()));
+        assert_eq!(graph.tab, tab);
+        let read = graph.read.as_ref().expect("tab issued a graph read");
+        assert_eq!(read.operation, operation);
+        assert!(read.page.is_some(), "{label} result: {:?}", graph.error);
+        click(&mut h, Role::Button, "Back to repositories");
+    }
+    click(&mut h, Role::Button, "Open repository");
     assert_eq!(h.state().graph.tab, 0);
+    assert_eq!(h.state().graph.repository, selected);
     assert!(has_text(&h, "Overview"));
+    click(&mut h, Role::Button, "Back to repositories");
     graph_tab(&mut h, "Health");
+    assert_eq!(h.state().graph.tab, 3);
+    assert_eq!(h.state().graph.repository, selected);
     assert!(matches!(
         h.state().graph.analysis.query,
         Some(Query::Health)
     ));
     assert!(h.state().graph.analysis.result.is_some());
+    click(&mut h, Role::Button, "Back to repositories");
     graph_tab(&mut h, "Reviews");
+    assert_eq!(h.state().graph.tab, 4);
+    assert_eq!(h.state().graph.repository, selected);
     assert_eq!(h.query_all_by_label("PR #11").count(), 2);
     for label in [
         "PR #12",

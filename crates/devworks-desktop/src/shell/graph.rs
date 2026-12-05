@@ -58,6 +58,10 @@ impl Shell {
     }
 
     pub fn open_repository_graph(&mut self, repository: &str, name: &str) {
+        self.open_repository_tab(repository, name, 0);
+    }
+
+    pub(super) fn open_repository_tab(&mut self, repository: &str, name: &str, tab: usize) {
         self.route = Route::Repositories;
         self.with_typed(|s: &mut super::indexing::IndexingScreen, cx| {
             s.act(
@@ -66,7 +70,7 @@ impl Shell {
             )
         });
         self.with_typed(|graph: &mut GraphScreen, cx| {
-            GraphCtl { graph, cx }.open(repository, name)
+            GraphCtl { graph, cx }.open(repository, name, tab)
         });
     }
 }
@@ -128,7 +132,7 @@ impl Screen for GraphScreen {
 }
 
 impl GraphCtl<'_, '_> {
-    fn open(&mut self, repository: &str, name: &str) {
+    fn open(&mut self, repository: &str, name: &str, tab: usize) {
         let sequence = self.graph.sequence.wrapping_add(1);
         self.graph.analysis.invalidate();
         let analysis_generation = self.graph.analysis.generation;
@@ -153,7 +157,8 @@ impl GraphCtl<'_, '_> {
             line_end: "200".into(),
             ..Default::default()
         };
-        self.open_graph_read(Read::overview(repository), false);
+        let action = self.graph.select_tab(tab);
+        self.act(action);
     }
     fn open_graph_read(&mut self, read: Read, remember: bool) {
         if remember && let Some(mut old) = self.graph.read.take() {
@@ -529,6 +534,10 @@ impl GraphCtl<'_, '_> {
         let mut actions = Vec::new();
         let online = self.online().is_ok();
         self.graph.ui(ui, online, &mut actions);
+        self.act(actions);
+    }
+
+    fn act(&mut self, actions: impl IntoIterator<Item = Action>) {
         for action in actions {
             match action {
                 Action::Close | Action::Registration => {
@@ -806,7 +815,7 @@ impl GraphCtl<'_, '_> {
                     .cloned()
                     .unwrap_or_else(|| id.to_owned());
                 if self.graph.analysis_fleet {
-                    self.open(id, &name);
+                    self.open(id, &name, 0);
                 } else {
                     self.open_graph_read(Read::overview(id), true);
                     self.graph.repository = id.into();

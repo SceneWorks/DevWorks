@@ -412,7 +412,9 @@ impl ProjectsCtl<'_, '_> {
                         ops::project_lifecycle(b, change, &p)
                     });
                 }
-                Action::OpenGraph(id, name) => self.effects.push(Effect::OpenGraph(id, name)),
+                Action::OpenGraph(id, name, tab) => {
+                    self.effects.push(Effect::OpenGraph(id, name, tab))
+                }
                 Action::Open(id) => {
                     self.effects.push(Effect::SelectProject(Some(id)));
                     self.navigate(Route::Overview);
