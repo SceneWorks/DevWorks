@@ -178,12 +178,12 @@ const BINDING_NATIVE: &str = "FROM integration_records binding JOIN repositories
     details.repository_id=native.id";
 fn canonical_scope(alias: &str) -> String {
     format!(
-        "EXISTS(SELECT 1 {BINDING_NATIVE} WHERE \
+        "{alias} IN(SELECT json_extract(binding.body_json,'$.github_repository_id') \
+            {BINDING_NATIVE} WHERE \
             binding.kind='GithubRepositoryBinding' AND binding.state='Active' AND \
             coalesce(details.lifecycle,'Active')!='Deleted' AND \
             details.remote_url=json_extract(binding.body_json,\
-            '$.registered_remote') AND json_extract(binding.body_json,\
-            '$.github_repository_id')={alias} AND binding.repository_id IN(SELECT \
+            '$.registered_remote') AND binding.repository_id IN(SELECT \
             value FROM json_each(?1)) AND (?2 IS NULL OR EXISTS(SELECT 1 FROM \
             project_repositories m JOIN projects p ON p.id=m.project_id WHERE \
             m.repository_id=binding.repository_id AND m.project_id=?2 AND \
@@ -801,6 +801,33 @@ macro_rules! reads {
                         n
                     ],
                     |r| r.get::<_, String>(0),
+                ))?
+                .collect::<rusqlite::Result<Vec<_>>>())?;
+                rows.into_iter().map(decode).collect()
+            }
+            fn github_triage_issues(
+                &self,
+                s: &GithubScope,
+                after: Option<&GithubIssueKey>,
+                limit: u16,
+            ) -> Result<Vec<StoredGithubIssueIntake>, StorageError> {
+                let allowed = canonical_scope("json_extract(r.body_json,'$.key.repository_id')");
+                // Use the existing unique (kind, external_key) index for an internal scan.
+                // Chat and other callers still page by repository and numeric issue number.
+                let mut q = db(self.conn.prepare_cached(&format!(
+                    "SELECT r.body_json FROM integration_records r WHERE r.kind='GithubIssueIntake' \
+                     AND r.external_key>?3 AND r.state IN('Queued','Triaging') AND {allowed} \
+                     AND (?2 IS NULL OR r.project_id IS NULL OR r.project_id=?2) \
+                     ORDER BY r.external_key LIMIT ?4"
+                )))?;
+                let rows = db(db(q.query_map(
+                    params![
+                        scope(s)?,
+                        s.project_id.as_ref().map(|p| p.0.as_str()),
+                        after.map(key).transpose()?.unwrap_or_default(),
+                        page_limit(limit)?,
+                    ],
+                    |row| row.get::<_, String>(0),
                 ))?
                 .collect::<rusqlite::Result<Vec<_>>>())?;
                 rows.into_iter().map(decode).collect()

@@ -351,6 +351,23 @@ pub trait GithubRead {
         after: Option<&GithubIssueKey>,
         limit: u16,
     ) -> Result<Vec<StoredGithubIssueIntake>, StorageError>;
+    /// Scan queued and triaging issues. Pass the last returned key to continue.
+    /// The storage order need only be stable. The caller ranks the eligible observations.
+    fn github_triage_issues(
+        &self,
+        scope: &GithubScope,
+        after: Option<&GithubIssueKey>,
+        limit: u16,
+    ) -> Result<Vec<StoredGithubIssueIntake>, StorageError> {
+        self.github_issues(
+            &GithubIntakeFilter {
+                scope: scope.clone(),
+                states: vec!["Queued".into(), "Triaging".into()],
+            },
+            after,
+            limit,
+        )
+    }
     /// Implicit initial revision one, interval1800, no accumulated credits.
     fn github_intake_clock(&self) -> Result<GithubIntakeClock, StorageError>;
     /// Current issues linked to one work item in the already-authorized canonical repository.

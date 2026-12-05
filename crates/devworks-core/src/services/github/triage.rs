@@ -4,9 +4,10 @@ use super::credentials;
 use crate::fingerprint::sha256_hex;
 use crate::ports::IdKind;
 use crate::ports::storage::{
-    ConfigScope, GithubAdmission, GithubIntakeFilter, GithubScope, NewEvent, NewOperation,
-    NewQueueEntry, RepositoryFilter, StorageError, StoredGithubIssueIntake, WriteOptions,
-    WriteTransaction, is_terminal, run_write,
+    ConfigScope, GithubAdmission, GithubIssueKey, GithubRead, GithubScope, NewEvent, NewOperation,
+    NewQueueEntry, OperationRead, ProjectRead, ReadOptions, ReadSnapshot, RepositoryFilter,
+    StorageError, StoredGithubIssueIntake, WriteOptions, WriteTransaction, is_terminal,
+    read_snapshot, run_write,
 };
 use crate::protocol::{ActorId, EventId, Id, OperationId};
 use crate::services::runs::ControlService;
@@ -21,6 +22,22 @@ pub const CONSUMER: &str = "github-triage";
 pub(super) const CAPABILITY: &str = "github.triage";
 const INTERVAL: &str = "github.issueTriageIntervalSeconds";
 const PAGE: u16 = 100;
+const ISSUE_PAGE: u16 = 500;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AdmissionGate {
+    credential_revision: i64,
+    permission_revision: i64,
+    clock_revision: i64,
+}
+
+type IssueRevision = (GithubIssueKey, i64);
+
+#[derive(Default)]
+struct Selection {
+    candidate: Option<IssueRevision>,
+    recoveries: Vec<IssueRevision>,
+}
 
 impl GitHubService {
     /// Atomically admit one real observation and enqueue a recoverable triage delivery.
@@ -29,18 +46,62 @@ impl GitHubService {
         &self,
         control: Arc<ControlService>,
     ) -> Result<Option<GithubAdmission>, StorageError> {
+        let Some(gate) = run_write(&*self.store, WriteOptions::host_state(), admission_gate)?
+        else {
+            return Ok(None);
+        };
+
+        // Rank candidates against a coherent read snapshot. The database writer remains
+        // available while this scan checks the backlog and the linked work's eligibility.
+        let selection = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+            select(read, gate, &control)
+        })?;
+        for page in selection.recoveries.chunks(usize::from(PAGE)) {
+            let page = page.to_vec();
+            run_write(&*self.store, WriteOptions::host_state(), move |tx| {
+                if admission_gate(tx)? == Some(gate) {
+                    let scope = current_scope(tx, gate)?;
+                    for (key, revision) in page {
+                        if let Some(issue) = current_issue(tx, &scope, &key, revision)?
+                            && needs_recovery(tx.operations(), &issue)? == Some(true)
+                        {
+                            requeue(tx, issue)?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let Some((key, revision)) = selection.candidate else {
+            return Ok(None);
+        };
         let actor = self.store.info().host_actor;
         run_write(&*self.store, WriteOptions::host_state(), move |tx| {
-            admit(tx, &actor, &control)
+            if admission_gate(tx)? != Some(gate) {
+                return Ok(None);
+            }
+            let scope = current_scope(tx, gate)?;
+            let Some(issue) = current_issue(tx, &scope, &key, revision)? else {
+                return Ok(None);
+            };
+            let Some(recover) = needs_recovery(tx.operations(), &issue)? else {
+                return Ok(None);
+            };
+            if let Some(root) = &issue.work_id
+                && !control.root_permits_dispatch(tx, root)?
+            {
+                return Ok(None);
+            }
+            if eligible_observation(tx.github(), &scope, &issue)?.is_none() {
+                return Ok(None);
+            }
+            let issue = if recover { requeue(tx, issue)? } else { issue };
+            admit(tx, &actor, gate, issue)
         })
     }
 }
 
-fn admit(
-    tx: &mut dyn WriteTransaction,
-    actor: &ActorId,
-    control: &ControlService,
-) -> Result<Option<GithubAdmission>, StorageError> {
+fn admission_gate(tx: &mut dyn WriteTransaction) -> Result<Option<AdmissionGate>, StorageError> {
     let Some(account) = tx.github().github_account()? else {
         return Ok(None);
     };
@@ -55,21 +116,22 @@ fn admit(
             .set_github_intake_interval(clock.revision, interval)?;
     }
     let now = tx.now_ms();
-    if now < clock.next_admission_at_ms || clock.last_admitted_at_ms.is_some_and(|last| now < last)
-    {
-        return Ok(None);
-    }
-    let registrations = authorized_registrations(tx, account.permission_revision)?;
-    let filter = GithubIntakeFilter {
-        scope: GithubScope {
-            project_id: None,
-            repositories: registrations,
-        },
-        states: vec!["Queued".into(), "Triaging".into()],
-    };
-    let Some(issue) = next_eligible(tx, &filter, control)? else {
-        return Ok(None);
-    };
+    Ok((now >= clock.next_admission_at_ms
+        && clock.last_admitted_at_ms.is_none_or(|last| now >= last))
+    .then_some(AdmissionGate {
+        credential_revision: account.credential_revision,
+        permission_revision: account.permission_revision,
+        clock_revision: clock.revision,
+    }))
+}
+
+fn admit(
+    tx: &mut dyn WriteTransaction,
+    actor: &ActorId,
+    gate: AdmissionGate,
+    issue: StoredGithubIssueIntake,
+) -> Result<Option<GithubAdmission>, StorageError> {
+    let now = tx.now_ms();
     let op = OperationId(tx.new_id(IdKind::Operation));
     let payload = json!({
         "repositoryId": issue.key.repository_id,
@@ -78,7 +140,7 @@ fn admit(
         "sourceRevision": issue.remote_revision,
         "projectId": issue.project_id,
         "workId": issue.work_id,
-        "permissionRevision": account.permission_revision,
+        "permissionRevision": gate.permission_revision,
     });
     tx.operations().record_intent(NewOperation {
         id: op.clone(),
@@ -91,7 +153,7 @@ fn admit(
     })?;
     let admission = tx
         .github()
-        .admit_github_issue(&issue.key, issue.revision, clock.revision, &op)?
+        .admit_github_issue(&issue.key, issue.revision, gate.clock_revision, &op)?
         .ok_or(StorageError::Busy)?;
     let event = EventId(tx.new_id(IdKind::Event));
     tx.history().append(NewEvent {
@@ -133,103 +195,162 @@ fn interval_seconds(tx: &mut dyn WriteTransaction) -> Result<i64, StorageError> 
         .ok_or_else(|| StorageError::InvalidRecord("GitHub triage interval is out of range".into()))
 }
 
-fn authorized_registrations(
-    tx: &mut dyn WriteTransaction,
-    permission_revision: i64,
-) -> Result<Vec<Id>, StorageError> {
-    let mut registrations = Vec::new();
+fn active_repositories(projects: &dyn ProjectRead) -> Result<Vec<Id>, StorageError> {
+    let mut repositories = Vec::new();
     let mut after = None;
     loop {
-        let page =
-            tx.projects()
-                .repositories(&RepositoryFilter::default(), after.as_ref(), PAGE)?;
-        for repository in &page {
-            if repository.lifecycle != "Active" {
-                continue;
-            }
-            let Some(binding) = tx
-                .github()
-                .github_repository_binding(&repository.id)?
-                .filter(|binding| binding.state == "Active")
-            else {
-                continue;
-            };
-            if tx
-                .github()
-                .github_discovered_repository(&binding.github_repository_id)?
-                .is_some_and(|remote| remote.permission_revision == permission_revision)
-            {
-                registrations.push(repository.id.clone());
-            }
-        }
+        let page = projects.repositories(&RepositoryFilter::default(), after.as_ref(), PAGE)?;
+        repositories.extend(
+            page.iter()
+                .filter(|repository| repository.lifecycle == "Active")
+                .map(|repository| repository.id.clone()),
+        );
         if page.len() < usize::from(PAGE) {
-            return Ok(registrations);
+            return Ok(repositories);
         }
         after = page.last().map(|repo| repo.id.clone());
     }
 }
 
-fn next_eligible(
+fn authorized_scope(
+    github: &dyn GithubRead,
+    repositories: Vec<Id>,
+    gate: AdmissionGate,
+) -> Result<GithubScope, StorageError> {
+    let mut registrations = Vec::new();
+    for repository in repositories {
+        let Some(binding) = github
+            .github_repository_binding(&repository)?
+            .filter(|binding| binding.state == "Active")
+        else {
+            continue;
+        };
+        if github
+            .github_discovered_repository(&binding.github_repository_id)?
+            .is_some_and(|remote| remote.permission_revision == gate.permission_revision)
+        {
+            registrations.push(repository);
+        }
+    }
+    Ok(GithubScope {
+        project_id: None,
+        repositories: registrations,
+    })
+}
+
+fn current_scope(
     tx: &mut dyn WriteTransaction,
-    filter: &GithubIntakeFilter,
-    control: &ControlService,
+    gate: AdmissionGate,
+) -> Result<GithubScope, StorageError> {
+    let repositories = active_repositories(tx.projects())?;
+    authorized_scope(tx.github(), repositories, gate)
+}
+
+fn current_issue(
+    tx: &mut dyn WriteTransaction,
+    scope: &GithubScope,
+    key: &GithubIssueKey,
+    revision: i64,
 ) -> Result<Option<StoredGithubIssueIntake>, StorageError> {
+    Ok(tx
+        .github()
+        .github_issue(key, scope)?
+        .filter(|issue| issue.revision == revision))
+}
+
+/// None means an ineligible intake state or an earlier operation still in flight.
+fn needs_recovery(
+    operations: &dyn OperationRead,
+    issue: &StoredGithubIssueIntake,
+) -> Result<Option<bool>, StorageError> {
+    let mut superseded = false;
+    if let Some(operation) = &issue.operation_id {
+        let Some(operation) = operations
+            .operation(operation)?
+            .filter(|operation| is_terminal(operation.state))
+        else {
+            return Ok(None);
+        };
+        superseded = operation.payload["sourceRevision"]
+            .as_str()
+            .is_some_and(|source| source != issue.remote_revision);
+    }
+    Ok(match issue.state.as_str() {
+        "Queued" => Some(false),
+        "Triaging" if superseded => Some(true),
+        _ => None,
+    })
+}
+
+fn requeue(
+    tx: &mut dyn WriteTransaction,
+    mut issue: StoredGithubIssueIntake,
+) -> Result<StoredGithubIssueIntake, StorageError> {
+    // Recover a persisted superseded admission written before polling requeued it.
+    let expected = issue.revision;
+    issue.revision += 1;
+    issue.state = "Queued".into();
+    tx.github().put_github_issue(&issue, Some(expected))?;
+    Ok(issue)
+}
+
+fn eligible_observation(
+    github: &dyn GithubRead,
+    scope: &GithubScope,
+    issue: &StoredGithubIssueIntake,
+) -> Result<Option<(i64, Id)>, StorageError> {
+    Ok(github
+        .github_observation(&issue.observation_id, scope)?
+        .filter(|observation| issue.work_id.is_some() || observation.payload["state"] == "open")
+        .map(|observation| (observation.observed_at_ms, observation.id)))
+}
+
+fn select(
+    read: &dyn ReadSnapshot,
+    gate: AdmissionGate,
+    control: &ControlService,
+) -> Result<Selection, StorageError> {
+    let scope = authorized_scope(read.github(), active_repositories(read.projects())?, gate)?;
     let mut after = None;
     let mut earliest = None;
+    let mut selection = Selection::default();
     loop {
-        let page = tx.github().github_issues(filter, after.as_ref(), PAGE)?;
-        let more = page.len() == usize::from(PAGE);
+        let page = read
+            .github()
+            .github_triage_issues(&scope, after.as_ref(), ISSUE_PAGE)?;
+        let more = page.len() == usize::from(ISSUE_PAGE);
         after = page.last().map(|issue| issue.key.clone());
-        for mut issue in page {
-            let mut superseded = false;
-            if let Some(operation) = &issue.operation_id {
-                let Some(operation) = tx
-                    .operations()
-                    .operation(operation)?
-                    .filter(|operation| is_terminal(operation.state))
-                else {
-                    continue;
-                };
-                superseded = operation.payload["sourceRevision"]
-                    .as_str()
-                    .is_some_and(|source| source != issue.remote_revision);
-            }
-            if issue.state == "Triaging" {
-                if !superseded {
-                    continue;
-                }
-                // Recover a persisted superseded admission written before polling requeued it.
-                let expected = issue.revision;
-                issue.revision += 1;
-                issue.state = "Queued".into();
-                tx.github().put_github_issue(&issue, Some(expected))?;
-            }
-            if let Some(root) = &issue.work_id
-                && !control.root_permits_dispatch(tx, root)?
-            {
-                continue;
-            }
-            let Some(observation) = tx
-                .github()
-                .github_observation(&issue.observation_id, &filter.scope)?
-            else {
+        for issue in page {
+            let Some(recover) = needs_recovery(read.operations(), &issue)? else {
                 continue;
             };
-            if issue.work_id.is_none() && observation.payload["state"] != "open" {
+            if recover {
+                selection
+                    .recoveries
+                    .push((issue.key.clone(), issue.revision));
+            }
+            if let Some(root) = &issue.work_id
+                && !control
+                    .root_permits_dispatch_for(read.runs(), read.sessions().work_root(root)?)?
+            {
                 continue;
             }
-            let sort = (observation.observed_at_ms, observation.id);
+            let Some(sort) = eligible_observation(read.github(), &scope, &issue)? else {
+                continue;
+            };
             if earliest
                 .as_ref()
-                .is_none_or(|(at, _): &((i64, Id), StoredGithubIssueIntake)| {
-                    (sort.0, sort.1.as_str()) < (at.0, at.1.as_str())
-                })
+                .is_none_or(|at: &(i64, Id)| (sort.0, sort.1.as_str()) < (at.0, at.1.as_str()))
             {
-                earliest = Some((sort, issue));
+                earliest = Some(sort);
+                selection.candidate = Some((issue.key, issue.revision));
             }
         }
         if !more {
-            return Ok(earliest.map(|(_, issue)| issue));
+            selection
+                .recoveries
+                .retain(|issue| Some(issue) != selection.candidate.as_ref());
+            return Ok(selection);
         }
     }
 }
