@@ -1517,6 +1517,9 @@ impl DesktopBackend {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn terminal_path(path: &Path) -> Option<String> {
+    if !path.is_absolute() {
+        return None;
+    }
     let path = path.to_str()?;
     // Control characters can change how a command pasted into an interactive terminal is read.
     (!path.chars().any(char::is_control)).then(|| format!("'{}'", path.replace('\'', "'\"'\"'")))
