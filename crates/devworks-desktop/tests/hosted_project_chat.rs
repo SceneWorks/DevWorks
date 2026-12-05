@@ -298,9 +298,16 @@ fn project_chat_selects_the_exact_hosted_model_streams_stops_resumes_and_keeps_h
     assert!(!has_text(&h, HOSTED_COMPOSER_LABEL));
     h.get_by_role_and_label(Role::Button, "Project Chat")
         .click_accesskit();
-    h.step();
+    wait_for(&mut h, "the project Chat menu", |h| {
+        h.query_by_role_and_label(Role::Button, "Manage CLI accounts")
+            .is_some()
+    });
     assert!(!has_text(&h, "New Claude Code chat"));
     assert!(!has_text(&h, "Claude Code · chat-fixture"));
+    h.get_by_role_and_label(Role::Button, "Manage CLI accounts")
+        .click_accesskit();
+    settle(&mut h);
+    assert!(has_text(&h, "CLI accounts"));
     drop(h);
     drop(backend);
     engine.shutdown();

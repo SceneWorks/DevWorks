@@ -1807,6 +1807,10 @@ impl ChatCtl<'_, '_> {
                 ChatAction::Attach(paths) => self.attach(paths),
                 ChatAction::Remove(local) => self.remove_attachment(local),
                 ChatAction::OpenInstructions => self.cx.effects.push(Effect::OpenInstructions),
+                ChatAction::OpenHostedProviderConnections => {
+                    self.cx.navigate(Route::Settings);
+                    self.cx.effects.push(Effect::OpenConnections);
+                }
                 ChatAction::ReloadCurrent => self.load_current(),
                 ChatAction::OpenCurrentApproval(id) => {
                     self.routes.entry(Route::Approvals).or_default().tab = 0;
@@ -2801,6 +2805,7 @@ impl ChatCtl<'_, '_> {
                         | TaskOutput::WorkspaceReplyStatus(_)
                         | TaskOutput::HostedChatWorktrees(_)
                         | TaskOutput::HostedChatProbe(_)
+                        | TaskOutput::HostedProviderAccount(_)
                         | TaskOutput::HostedChatModels(_)
                         | TaskOutput::HostedChatHistory(_)
                         | TaskOutput::HostedChatState(_)
@@ -2907,6 +2912,7 @@ impl ChatCtl<'_, '_> {
                             | TaskOutput::WorkspaceReplyStatus(_)
                             | TaskOutput::HostedChatWorktrees(_)
                             | TaskOutput::HostedChatProbe(_)
+                            | TaskOutput::HostedProviderAccount(_)
                             | TaskOutput::HostedChatModels(_)
                             | TaskOutput::HostedChatHistory(_)
                             | TaskOutput::HostedChatState(_)

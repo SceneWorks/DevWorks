@@ -8,7 +8,7 @@ mod macos;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use binary::PinnedClaudeBinary;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use macos::MacClaudeProcessHost;
+pub use macos::{ClaudeAccountStatus, MacClaudeProcessHost};
 mod protocol;
 mod sdk_tools;
 mod transport;
