@@ -2816,6 +2816,12 @@ fn a_hint_burst_reloads_the_visible_list_at_most_once_a_second_and_once_after_it
     h.state_mut().navigate(Route::Artifacts);
     settle(&mut h);
 
+    h.state_mut().refresh_visible();
+    let refresh = h.state().client().unwrap().activities();
+    assert!(!refresh.is_empty());
+    assert!(refresh.iter().all(|activity| !activity.show_activity));
+    settle(&mut h);
+
     // Two and a half seconds of hints, one every frame.
     let before = backend.queries().len();
     let start = Instant::now();
