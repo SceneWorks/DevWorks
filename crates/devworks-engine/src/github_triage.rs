@@ -7,8 +7,8 @@ use crate::turn_engine::TurnEngine;
 use devworks_core::context::{HostIngress, InvocationContext, PrincipalKind};
 use devworks_core::fingerprint::sha256_hex;
 use devworks_core::ports::storage::{
-    ArtifactScope, Cancellation, OperationRecord, ReadOptions, StorageError, StoredSession,
-    WriteOptions, WriteTransaction, read_snapshot, run_write,
+    ArtifactScope, Cancellation, GITHUB_TRIAGE_SESSION_PREFIX, OperationRecord, ReadOptions,
+    StorageError, StoredSession, WriteOptions, WriteTransaction, read_snapshot, run_write,
 };
 use devworks_core::ports::usage::{PriceQuery, PriceResolver};
 use devworks_core::protocol::provider::{
@@ -195,7 +195,7 @@ impl TriageWorker {
         if self.stop.is_cancelled() || abandoned.is_cancelled() {
             return EffectResult::Unknown("GitHub triage stopped".into());
         }
-        let request = identity("github-triage-request", &operation);
+        let request = identity("github-triage-request-", &operation);
         let result = if observe {
             provider.recorded_result(&request, &request)
         } else {
@@ -299,9 +299,9 @@ fn session(
 ) -> Result<InvocationContext, StorageError> {
     let info = engine.store().info();
     let actor = info.host_actor.clone();
-    let session_id = identity("github-triage-session", operation);
+    let session_id = identity(GITHUB_TRIAGE_SESSION_PREFIX, operation);
     let id = session_id.clone();
-    let conversation = identity("github-triage-conversation", operation);
+    let conversation = identity("github-triage-conversation-", operation);
     run_write(
         engine.store().as_ref(),
         WriteOptions::host_state(),
@@ -332,7 +332,7 @@ fn session(
         .context(
             info.host_actor,
             PrincipalKind::Host,
-            identity("github-triage-call", operation),
+            identity("github-triage-call-", operation),
             Id::new("github-triage").expect("static host identity"),
             Counter::new(info.restore_epoch).map_err(|_| invalid())?,
             rev(1),
@@ -534,7 +534,7 @@ fn classification(
 
 fn identity(prefix: &str, operation: &OperationRecord) -> Id {
     Id::new(format!(
-        "{prefix}-{}",
+        "{prefix}{}",
         sha256_hex(operation.id.0.as_str().as_bytes())
     ))
     .expect("stable GitHub triage identity")

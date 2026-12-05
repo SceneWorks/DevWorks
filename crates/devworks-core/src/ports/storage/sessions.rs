@@ -14,9 +14,11 @@ use crate::protocol::records::HostedAgentSelection;
 use crate::protocol::{ActorId, Id, OperationId, ProjectId, RootId};
 use serde_json::Value;
 
-/// The ID prefix of host-owned sessions (a person's package inference session). They carry no
-/// transcript and belong to no user's session list: session listings omit them.
+/// The ID prefix of host-owned inference sessions that session listings omit.
 pub const HOST_SESSION_PREFIX: &str = "pkgs-";
+
+/// The stable ID prefix for background GitHub issue triage sessions.
+pub const GITHUB_TRIAGE_SESSION_PREFIX: &str = "github-triage-session-";
 
 /// One work item as history and briefings need it (owned by the work item; read-only here).
 #[derive(Clone, Debug, PartialEq, Eq)]
