@@ -56,8 +56,42 @@ pub struct HostedChatProbe {
     pub notice: Option<String>,
 }
 
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum HostedProvider {
+    ClaudeCode,
+    Antigravity,
+}
+
+impl HostedProvider {
+    pub const ALL: [Self; 2] = [Self::ClaudeCode, Self::Antigravity];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HostedProviderAccount {
+    pub status: &'static str,
+    pub guidance: &'static str,
+    pub sign_in_command: Option<String>,
+}
+
 /// The application operations the shell may use.
 pub trait Backend: Send + Sync {
+    fn hosted_provider_account(&self, _provider: HostedProvider) -> HostedProviderAccount {
+        HostedProviderAccount {
+            status: "Unavailable",
+            guidance: "This desktop runtime does not support this provider.",
+            sign_in_command: None,
+        }
+    }
+
     fn assess_eval_failure(
         &self,
         _group: &Id,
@@ -794,6 +828,7 @@ pub enum TaskOutput {
     WorkspaceReplyStatus(Option<devworks_engine::WorkspaceReplyStatus>),
     HostedChatWorktrees(Vec<HostedChatWorktree>),
     HostedChatProbe(HostedChatProbe),
+    HostedProviderAccount(HostedProviderAccount),
     HostedChatModels(Vec<devworks_core::protocol::records::HostedAgentSelection>),
     HostedChatHistory(devworks_engine::hosted_agent::ChatPage),
     HostedChatState(Option<devworks_engine::hosted_agent::ChatState>),

@@ -52,6 +52,7 @@ pub enum SettingsSlot {
     IncomingMcpCredential,
     /// A page of `router.connections` for Settings → Provider connections (load generation).
     Connections(u64),
+    HostedProviderAccount(crate::backend::HostedProvider),
     /// A page of the full catalog (disabled models included) for the connections panel.
     ConnectionCatalog(u64),
     DecisionModels(u64),

@@ -8,9 +8,13 @@ Provider connections are separate from tier membership, model metadata, and pric
 
 OpenAI Responses and Anthropic Messages API profiles use API keys. Anthropic API requests use the pinned versioned API profile and are billed separately from your Claude plan. Codex subscription uses device-code sign-in.
 
-On Apple silicon, use Claude Code for subscription-backed project Chat and DevWorks Auto delegation. Install Claude Code 2.1.336, then open **Project Chat** and choose **Prepare project worktree**. Follow the sign-in command shown there if needed. It opens Claude Code's own sign-in for the DevWorks profile. Turn off **Usage credits** in Claude to use the included plan. DevWorks checks that setting before each hosted prompt.
+## Claude Code and Antigravity accounts
 
-Choose a Claude Code model under **Project Chat** for an interactive session in that worktree. To let DevWorks Auto hand Claude Code an assigned task, enable **Claude Code delegation** in that project's settings. DevWorks asks for approval before Claude Code can read or write files through DevWorks in the task's checkout.
+On Apple silicon, open **Settings → Provider connections → CLI accounts** to check either account. Choose **Sign in or repair**, copy the command, and run it in Terminal. Claude Code signs in to its DevWorks profile. Antigravity signs in through Google's CLI with a personal Google account. Select **Check account** after you finish. Install Claude Code 2.1.336 or the supported Antigravity CLI if DevWorks reports the installation is unavailable, then restart DevWorks.
+
+Turn off **Usage credits** in Claude to use the included plan. DevWorks checks that setting before each hosted Claude prompt. The Antigravity account check verifies the plan reported by Google's CLI. Project Chat checks that the account can be used for the selected worktree.
+
+Choose **Prepare project worktree** under **Project Chat**, then choose an available model to start an interactive session in that worktree. Enable delegation for the CLI in the project's settings to let DevWorks Auto hand it an assigned task. Tool permissions apply to the session's checkout.
 
 The former direct Claude subscription connection now shows **Retired**. Its connection and model records, chat history, and usage history remain available. To keep using a conversation that pinned the old connection, choose a different named model. To use your subscription in Claude Code, start a new Project Chat after preparing its worktree.
 

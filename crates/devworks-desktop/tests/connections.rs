@@ -11,7 +11,7 @@ use devworks_core::ports::http::{HttpError, HttpRequest, HttpResponse, HttpTrans
 use devworks_core::ports::secrets::SessionSecrets;
 use devworks_core::protocol::records::ConnectionRecord;
 use devworks_core::protocol::records::{EffortName, RouteIntent};
-use devworks_desktop::backend::SecretStoreStatus;
+use devworks_desktop::backend::{HostedProvider, HostedProviderAccount, SecretStoreStatus};
 use devworks_desktop::connections_screen::{
     ADD_LABEL, ConnectionAction, ConnectionsPanel, ConnectionsView, NEW_KEY_LABEL, NEW_NAME_LABEL,
     SESSION_ONLY_LABEL,
@@ -76,7 +76,10 @@ fn settings_adds_tests_and_routes_an_api_key_connection_without_exposing_the_key
     let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1000.0);
     settle(&mut h);
     open_settings(&mut h, Page::Connections);
-    assert!(has_text(&h, "No provider is connected"));
+    assert!(has_text(
+        &h,
+        "No API, endpoint, or Codex connection has been added."
+    ));
 
     // Choose OpenRouter, name it and type its key.
     click(&mut h, Role::Button, "Add OpenRouter");
@@ -283,12 +286,94 @@ fn retired_claude_stays_visible_without_connection_actions() {
         assert!(!button(&h, absent), "{absent} is shown");
     }
     assert!(
-        h.query_all_by_label_contains("Prepare project worktree")
+        h.query_all_by_label_contains("Use the Claude Code account above")
             .next()
             .is_some()
     );
     assert!(button(&h, "Add Anthropic API key"));
     assert!(h.state().actions.is_empty());
+}
+
+#[test]
+fn hosted_accounts_show_status_and_native_repair_in_provider_connections() {
+    let mut h = panel(Vec::new(), None);
+    for (provider, status, command) in [
+        (
+            HostedProvider::ClaudeCode,
+            "Signed out",
+            "claude auth login --claudeai",
+        ),
+        (
+            HostedProvider::Antigravity,
+            "Google AI Pro signed in",
+            "agy acp --login",
+        ),
+    ] {
+        h.state_mut().panel.hosted_accounts.insert(
+            provider,
+            HostedProviderAccount {
+                status,
+                guidance: "Use the provider account you want DevWorks to use.",
+                sign_in_command: Some(command.into()),
+            },
+        );
+        h.run();
+        h.get_by_label(status);
+        h.get_by_role_and_label(
+            Role::Button,
+            &format!("Sign in or repair {}", provider.name()),
+        )
+        .click();
+        h.run();
+        h.get_by_label(command);
+        assert!(button(
+            &h,
+            &format!("Copy {} sign-in command", provider.name())
+        ));
+        assert!(matches!(
+            press_any(&mut h, &format!("Check {} account", provider.name())),
+            ConnectionAction::CheckHostedAccount(checked) if provider == checked
+        ));
+    }
+    assert!(h.query_by_label("Prepare project worktree").is_none());
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "checks a cached Google AI subscription and a disposable Claude Code profile"]
+fn native_cli_account_status_from_settings_without_a_project() {
+    let root = Root::new("cli-account-settings");
+    let mut config = config(&root.0);
+    config.connection_tick = None;
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    config.antigravity_executable = Some(
+        std::env::var_os("DEVWORKS_TEST_ANTIGRAVITY_BINARY")
+            .map_or_else(|| home.join(".local/bin/agy"), std::path::PathBuf::from),
+    );
+    config.claude_code_installation = Some((
+        home.join(".local/bin/claude"),
+        root.0.join("claude-account"),
+    ));
+    let engine = Engine::start(config).expect("start a desktop workspace with no projects");
+    let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 1000.0);
+    open_settings(&mut h, Page::Connections);
+    let accounts = &h.state().settings.connections.hosted_accounts;
+    let claude = &accounts[&HostedProvider::ClaudeCode];
+    assert_eq!(claude.status, "Signed out", "{}", claude.guidance);
+    let antigravity = &accounts[&HostedProvider::Antigravity];
+    assert!(
+        matches!(
+            antigravity.status,
+            "Google AI Pro signed in" | "Google AI Ultra signed in"
+        ),
+        "{}: {}",
+        antigravity.status,
+        antigravity.guidance
+    );
+    click(&mut h, Role::Button, "Sign in or repair Claude Code");
+    assert!(has_text(&h, "auth login --claudeai"));
+    click(&mut h, Role::Button, "Sign in or repair Antigravity");
+    assert!(has_text(&h, "acp --login"));
 }
 
 #[test]
