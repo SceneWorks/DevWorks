@@ -716,7 +716,7 @@ impl Chat {
                 Some(Queued) => Some((Tone::Neutral, "Project agent reply queued.")),
                 Some(Running) => Some((Tone::Neutral, "Project agent reply in progress.")),
                 Some(Cancelled) => Some((Tone::Neutral, "Project agent reply cancelled.")),
-                Some(Unavailable | BillingLimit) => Some((
+                Some(Unavailable | ProviderRejected | BillingLimit) => Some((
                     Tone::Attention,
                     state
                         .outcome_detail
@@ -745,6 +745,10 @@ impl Chat {
                 self.route_replacement_guidance(id).unwrap_or(
                     "The coordinator could not finish the reply. Check model availability below before sending again.",
                 ),
+            )),
+            ProviderRejected => Some((
+                Tone::Attention,
+                "The selected provider rejected the request (HTTP 400). Try a different model.",
             )),
             BillingLimit => Some((
                 Tone::Attention,
