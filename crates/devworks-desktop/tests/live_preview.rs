@@ -79,7 +79,7 @@ impl StreamingHttp for Http {
         assert_eq!(request.url, "http://localhost:11434/v1/chat/completions");
         Ok(Box::new(Stream { gate: self.0.clone(), head: ResponseHead { status: 200, headers: vec![("content-type".into(), "text/event-stream".into())] },
             bytes: std::io::Cursor::new(concat!(
-                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Visible before physical close\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"**Visible before physical close**\"},\"finish_reason\":null}]}\n\n",
                 "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n",
                 "data: [DONE]\n\n").as_bytes().to_vec()) }))
     }
@@ -431,6 +431,7 @@ fn native_stream_is_visible_before_close_and_replaced_once_by_canonical_history(
         .is_empty()
     );
     until(&mut h, |h| has_text(h, "Visible before physical close"));
+    assert!(!has_text(&h, "**Visible before physical close**"));
     assert!(has_text(&h, "Streaming response"));
     assert!(
         b.text_preview(&id("missing-session")).is_err(),

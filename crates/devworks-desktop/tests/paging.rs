@@ -6,7 +6,11 @@
 mod common;
 
 use common::*;
-use devworks_desktop::chat::{self, Chat, ChatAction};
+use devworks_core::protocol::provider::{
+    ArtifactRef, ContextChangeReason, TranscriptBody, TranscriptEntry, UserContent,
+};
+use devworks_core::protocol::{AttemptId, Counter, Id, OperationId, Revision};
+use devworks_desktop::chat::{self, Chat, ChatAction, Surface, Transcript};
 use devworks_desktop::memory::SidebarTab;
 use devworks_desktop::ops;
 use devworks_desktop::paged::{ListText, Page, Paged, list_body};
@@ -14,6 +18,108 @@ use devworks_desktop::virtual_list::Scrolls;
 use eframe::egui::{self, accesskit::Role};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+
+#[test]
+fn conversations_align_messages_roll_up_activity_and_render_markdown() {
+    let entry = |sequence, body| TranscriptEntry {
+        entry_id: Id::new(format!("entry-{sequence}")).unwrap(),
+        sequence: Revision::new(sequence).unwrap(),
+        body,
+    };
+    let artifact: ArtifactRef = serde_json::from_value(serde_json::json!({
+        "artifactId":"artifact", "versionId":"version", "mediaType":"text/plain",
+        "byteLength":"12", "sha256":"0".repeat(64),
+    }))
+    .unwrap();
+    let assistant = |name, text: &str| TranscriptBody::AssistantAttempt {
+        request_id: Id::new(format!("{name}-request")).unwrap(),
+        attempt_id: AttemptId(Id::new(format!("{name}-attempt")).unwrap()),
+        visible_text: text.into(),
+        interrupted: false,
+    };
+    let entries = vec![
+        entry(
+            1,
+            TranscriptBody::UserMessage {
+                content: vec![UserContent::Text {
+                    text: "Show the changes".into(),
+                }],
+            },
+        ),
+        entry(
+            2,
+            TranscriptBody::ContextEpochChanged {
+                previous_epoch: Counter::new(1).unwrap(),
+                next_epoch: Counter::new(2).unwrap(),
+                reason: ContextChangeReason::InstructionAdoption,
+                context: artifact.clone(),
+            },
+        ),
+        entry(3, assistant("tool-only", "")),
+        entry(
+            4,
+            TranscriptBody::OperationUpdate {
+                operation_id: OperationId(Id::new("check").unwrap()),
+                revision: Revision::new(1).unwrap(),
+                artifact,
+            },
+        ),
+        entry(
+            5,
+            assistant(
+                "answer",
+                "**Verified changes**\n\n| Area | Result |\n| --- | --- |\n| Chat | Passed |",
+            ),
+        ),
+    ];
+    for (surface, width) in [(Surface::Home, 950.0), (Surface::Sidebar, 420.0)] {
+        let mut chat = Chat::new();
+        chat.selected = Some("chat".into());
+        chat.transcripts.insert(
+            "chat".into(),
+            Transcript {
+                entries: entries.clone(),
+                loaded: true,
+                ..Transcript::default()
+            },
+        );
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(width, 720.0))
+            .build_ui_state(
+                move |ui, chat| {
+                    chat::conversation(ui, chat, surface, Ok(()), &mut Vec::new());
+                },
+                chat,
+            );
+        h.run_steps(5);
+        assert!(
+            h.get_by_label("Show the changes").rect().left()
+                > h.get_by_label("Verified changes").rect().left()
+        );
+        assert!(h.query_by_label("Passed").is_some());
+        assert!(h.query_by_label_contains("**Verified changes**").is_none());
+        assert!(
+            h.query_by_label_contains("Operation check updated")
+                .is_none()
+        );
+        h.get_by_label("Activity · 2 events").click();
+        h.run_steps(20);
+        assert!(
+            h.query_by_label_contains("Context changed: InstructionAdoption")
+                .is_some()
+        );
+        assert!(
+            h.query_by_label_contains("Operation check updated")
+                .is_some()
+        );
+        h.get_by_label("Activity · 2 events").click();
+        h.run_steps(20);
+        assert!(
+            h.query_by_label_contains("Operation check updated")
+                .is_none()
+        );
+    }
+}
 
 /// What a bound list's body reported to its caller.
 #[derive(Default)]

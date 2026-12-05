@@ -89,6 +89,246 @@ fn the_native_workspace_coordinator_replies_to_a_saved_home_message() {
 }
 
 #[test]
+fn workspace_chat_can_create_and_propose_a_devworks_skill_for_human_installation() {
+    const NAME: &str = "verify-release-notes";
+    const DRAFT_TOOL: &str = "skills_draft_command";
+    const PROPOSE_TOOL: &str = "skills_propose_command";
+    const ORIGINAL: &str = "---\nname: verify-release-notes\ndescription: Check release notes against the shipped changes.\n---\n# Verify release notes\nCheck each item against the commit history.";
+    const EDIT: &str = "# Verify release notes\nReview the release notes against the tag.";
+    const RATIONALE: &str = "Keep release-note verification repeatable.";
+
+    #[derive(Default)]
+    struct SkillWire {
+        calls: AtomicUsize,
+        pending: Mutex<Vec<Value>>,
+    }
+    impl StreamingHttp for SkillWire {
+        fn open(
+            &self,
+            request: &HttpRequest,
+            _: &StreamLimits,
+            _: &Cancellation,
+        ) -> Result<Box<dyn HttpStream>, TransportError> {
+            let payload: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+            let messages = payload["messages"].as_array().unwrap();
+            let result = |id| {
+                let output = messages
+                    .iter()
+                    .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
+                    .expect("prior tool result");
+                let output: Value =
+                    serde_json::from_str(output["content"].as_str().unwrap()).unwrap();
+                assert_eq!(output["receipt"]["decision"]["kind"], "Applied", "{output}");
+                output["receipt"]["decision"]["result"]["value"].clone()
+            };
+            let tool_call = |id, name, args: Value| {
+                assert!(
+                    payload["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| { tool["function"]["name"] == name }),
+                    "missing {name} from the offered tool window"
+                );
+                (
+                    json!({"tool_calls":[{"index":0,"id":id,"type":"function",
+                    "function":{"name":name,"arguments":args.to_string()}}]}),
+                    "tool_calls",
+                )
+            };
+            let draft = |id, text, previous: Option<Value>| {
+                let mut args = json!({"name":NAME,"scope":{"kind":"Workspace"},
+                    "contentText":text,"rationale":RATIONALE});
+                if let Some(previous) = previous {
+                    args["instructionId"] = previous["targetId"].clone();
+                    args["expectedRevision"] = previous["targetRevision"].clone();
+                }
+                tool_call(id, DRAFT_TOOL, args)
+            };
+            let propose = |call, id, revision| {
+                let record = result(id);
+                assert_eq!(record["state"], "Draft");
+                assert_eq!(record["revision"], revision);
+                assert_eq!(record["approved"], false);
+                let digest = record["applicability"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|label| label.as_str()?.strip_prefix("digest:"))
+                    .unwrap();
+                tool_call(
+                    call,
+                    PROPOSE_TOOL,
+                    json!({"instructionId":record["id"],
+                    "expectedRevision":record["revision"],"contentDigest":digest}),
+                )
+            };
+            let (delta, finish) = match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    assert!(
+                        payload["tools"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|tool| { tool["function"]["name"] == PROPOSE_TOOL }),
+                        "the first tool window should contain both skill commands"
+                    );
+                    draft("draft-skill", ORIGINAL, None)
+                }
+                1 => propose("propose-skill", "draft-skill", "1"),
+                2 => {
+                    self.pending.lock().unwrap().push(result("propose-skill"));
+                    (
+                        json!({"content":"Review the new skill in Approvals."}),
+                        "stop",
+                    )
+                }
+                3 => {
+                    assert!(
+                        messages.iter().any(|message| {
+                            message["role"] == "system"
+                                && message["content"]
+                                    .to_string()
+                                    .contains("verify-release-notes (skills-harness, revision 1")
+                        }),
+                        "the next reply should receive the approved skill"
+                    );
+                    let previous = self.pending.lock().unwrap()[0].clone();
+                    draft("draft-edit", EDIT, Some(previous))
+                }
+                4 => propose("propose-edit", "draft-edit", "2"),
+                5 => {
+                    self.pending.lock().unwrap().push(result("propose-edit"));
+                    (json!({"content":"Review the edit in Approvals."}), "stop")
+                }
+                _ => panic!("unexpected workspace request"),
+            };
+            let frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+            Ok(Box::new(AgentStream {
+                head: ResponseHead {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                },
+                body: Some(format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes()),
+            }))
+        }
+    }
+
+    let _native_case = native_runtime_case();
+    let f = Fx::new();
+    seed_local_route(&f);
+    let harness = f.h.root.join("devworks-skills");
+    let shared = f.h.root.join("shared-skills");
+    std::fs::create_dir_all(&shared).unwrap();
+    let path = harness.join(NAME).join("SKILL.md");
+    let wire = Arc::new(SkillWire::default());
+    let mut ports = workspace_ports(&f, wire.clone());
+    ports.config.instructions = Some(devworks_engine::runtime::InstructionComposition {
+        source: Arc::new(devworks_adapters::index::NativeSourceTree::new()),
+        files: Arc::new(devworks_adapters::fs::skills::NativeSkillFiles::new(
+            &harness,
+        )),
+        roots: devworks_core::services::instructions::SkillRoots {
+            shared: Some(shared.clone()),
+            harness,
+        },
+        suites: None,
+    });
+    runtime().block_on(async {
+        use devworks_core::protocol::results::OperationResult;
+        let app = boot(ports).await.unwrap();
+        let session = open_home(&f, &app);
+        let decide = |proposal: &Value, revision: i64, verdict: &str| {
+            assert_eq!(proposal["state"], "Pending");
+            let inspect = json!({"mode":"Query","protocol":PROTOCOL,"schemaRevision":3,
+                "queryId":f.key(),"body":{"kind":"approvals.inspect","proposalId":proposal["id"]}});
+            let DomainQueryReply::Result {
+                result: OperationResult::ApprovalsInspect { value },
+                ..
+            } = app
+                .query(&f.user, "approvals.inspect", inspect.to_string().as_bytes())
+                .unwrap()
+            else {
+                panic!("expected exact skill review")
+            };
+            let detail = json!(value);
+            let review = &detail["reviewedContent"];
+            assert_eq!(review["revision"], revision);
+            assert_eq!(review["author"], "workspace-coordinator");
+            assert_eq!(review["origin"]["provenance"]["sessionId"], json!(session));
+            assert_eq!(review["origin"]["rationale"], RATIONALE);
+            let evaluation = &review["evaluation"];
+            let reason = devworks_core::services::evals::adoption::decision_reason(
+                evaluation,
+                "Reviewed the exact revision",
+                evaluation["overrideRequired"] == true,
+            )
+            .unwrap();
+            let frame = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":3,
+                "requestKey":f.key(),"body":{"kind":"approvals.record_human_decision",
+                "proposalId":proposal["id"],"expectedRevision":proposal["revision"],
+                "contentDigest":proposal["contentDigest"],"decision":verdict,"rationale":reason}});
+            applied(
+                &app.record_human_decision(&f.user, frame.to_string().as_bytes())
+                    .unwrap(),
+            );
+        };
+        send_workspace(
+            &f,
+            &app,
+            &session,
+            "author-skill",
+            "Create the release notes skill.",
+            "watch-model",
+        );
+        wait_for_replies(&f, 1).await;
+        assert!(!path.exists());
+        assert!(app.effective_skills().unwrap().skills.is_empty());
+        decide(&wire.pending.lock().unwrap()[0], 1, "Approve");
+        app.approval_resumes().tick().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), ORIGINAL);
+        assert_eq!(app.effective_skills().unwrap().skills[0].revision, 1);
+
+        send_workspace(
+            &f,
+            &app,
+            &session,
+            "edit-skill",
+            "Update the release notes skill.",
+            "watch-model",
+        );
+        wait_for_replies(&f, 2).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), ORIGINAL);
+        let proposed = wire.pending.lock().unwrap()[1].clone();
+        decide(&proposed, 2, "Reject");
+        app.approval_resumes().tick().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), ORIGINAL);
+        assert_eq!(std::fs::read_dir(shared).unwrap().count(), 0);
+        let history = json!({"mode":"Query","protocol":PROTOCOL,"schemaRevision":8,
+            "queryId":f.key(),"body":{"kind":"skills.history",
+            "instructionId":proposed["targetId"],"page":{"limit":10}}});
+        let DomainQueryReply::Result {
+            result: OperationResult::SkillsHistory { value },
+            ..
+        } = app
+            .query(&f.user, "skills.history", history.to_string().as_bytes())
+            .unwrap()
+        else {
+            panic!("expected skill history")
+        };
+        let revisions = json!(value);
+        let rejected = &revisions["items"][0];
+        assert_eq!(rejected["revision"], "2");
+        assert_eq!(rejected["approvalOutcome"], "Rejected");
+        assert_eq!(rejected["author"], "workspace-coordinator");
+        assert_eq!(rejected["sessionId"], json!(session));
+        assert_eq!(rejected["rationale"], RATIONALE);
+        assert_eq!(revisions["items"][1]["approvalOutcome"], "Approved");
+        app.shutdown().await;
+    });
+}
+
+#[test]
 fn workspace_coordinator_uses_discovered_codex_tools_and_routes_without_a_model_selection() {
     use devworks_core::ports::http::{HttpError, HttpResponse, HttpTransport};
     use devworks_core::ports::secrets::{Secret, SecretKey, SecretStore, SessionSecrets};

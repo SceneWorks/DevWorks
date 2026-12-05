@@ -1119,6 +1119,12 @@ pub fn record(name: &str, v: &Value) -> Result<(), String> {
     Ok(())
 }
 pub fn input(op: &str, mode: &str, v: &Value) -> Result<(), String> {
+    if op == "skills.draft" {
+        require(
+            present(v, "content") != present(v, "contentText"),
+            "a skill draft needs exactly one of content and contentText",
+        )?;
+    }
     if matches!(op, "reviews.request" | "reviews.readiness") {
         let choices = ["barrier", "localTarget", "candidateRepair"];
         require(

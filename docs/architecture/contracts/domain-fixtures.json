@@ -16065,6 +16065,41 @@
     "schemaValid": true
   },
   {
+    "id": "r44-input-skills.draft-inline",
+    "entry": "domain-request.r44",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"skills.draft\",\"scope\":{\"kind\":\"Workspace\"},\"name\":\"fixture\",\"rationale\":\"Fix the checklist order\",\"contentText\":\"# Deploy\\nReview the checklist first.\"},\"schemaRevision\":44}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r44-input-skills.draft-artifact",
+    "entry": "domain-request.r44",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"skills.draft\",\"scope\":{\"kind\":\"Workspace\"},\"name\":\"fixture\",\"content\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"},\"rationale\":\"Fix the checklist order\"},\"schemaRevision\":44}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-r8-input-skills.draft-inline",
+    "entry": "domain-request.r8",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"skills.draft\",\"scope\":{\"kind\":\"Workspace\"},\"name\":\"fixture\",\"rationale\":\"Fix the checklist order\",\"contentText\":\"# Deploy\\nReview the checklist first.\"},\"schemaRevision\":8}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "reject-r44-input-skills.draft-both-sources",
+    "entry": "domain-request.r44",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"skills.draft\",\"scope\":{\"kind\":\"Workspace\"},\"name\":\"fixture\",\"rationale\":\"Fix the checklist order\",\"contentText\":\"# Deploy\\nReview the checklist first.\",\"content\":{\"artifactId\":\"artifact-a\",\"versionId\":\"version-a\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byteLength\":\"8\",\"mediaType\":\"text/plain\"}},\"schemaRevision\":44}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "reject-r44-input-skills.draft-no-source",
+    "entry": "domain-request.r44",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"skills.draft\",\"scope\":{\"kind\":\"Workspace\"},\"name\":\"fixture\",\"rationale\":\"Fix the checklist order\"},\"schemaRevision\":44}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
     "id": "r8-input-dreaming.instructions-query",
     "entry": "domain-request.r8",
     "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"dreaming.instructions\",\"scope\":{\"kind\":\"Workspace\"}},\"schemaRevision\":8}",
