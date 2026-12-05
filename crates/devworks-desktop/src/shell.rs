@@ -1645,7 +1645,7 @@ impl Shell {
         if self.lifecycle == Lifecycle::Open && !self.purge.frozen {
             self.poll_hints(&ctx);
             self.input(&ctx);
-            self.with_typed(|c: &mut Chat, cx| c.frame(cx, &ctx));
+            self.with_typed(|c: &mut Chat, cx| c.frame(cx));
         }
         if self.lifecycle == Lifecycle::Open {
             self.append_coordinator_context_if_changed();

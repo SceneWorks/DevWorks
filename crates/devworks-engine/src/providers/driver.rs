@@ -133,7 +133,7 @@ pub struct NativeProviders {
     usage: Arc<UsageRuntime>,
     schemas: Arc<RegisteredSchemas>,
     composition: ProviderComposition,
-    live: Arc<super::live::LiveTurns>,
+    pub(crate) live: Arc<super::live::LiveTurns>,
     pub(crate) package_codecs:
         std::sync::OnceLock<std::sync::Weak<crate::package_host::PackageHost>>,
 }

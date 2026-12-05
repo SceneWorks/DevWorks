@@ -30,7 +30,6 @@ use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::time::Instant;
 
 pub(crate) mod current;
 
@@ -372,7 +371,7 @@ pub struct Chat {
     pub coordinator_open: bool,
     /// Last screen context attempted for one selected conversation while the sidebar is open.
     pub(crate) last_coordinator_notice: Option<(String, String)>,
-    pub(crate) last_preview_poll: Option<Instant>,
+    pub(crate) preview_revisions: [u64; 2],
     pub(crate) preview_target: Option<String>,
     pub(crate) preview_generation: u64,
     /// The conversation selected at the last close, chosen once the list arrives.
@@ -425,7 +424,7 @@ impl Chat {
             routing: Routing::default(),
             coordinator_open: false,
             last_coordinator_notice: None,
-            last_preview_poll: None,
+            preview_revisions: [0; 2],
             preview_target: None,
             preview_generation: 0,
             restored_selection: None,

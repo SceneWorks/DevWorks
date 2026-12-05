@@ -501,6 +501,10 @@ pub trait Backend: Send + Sync {
     ) -> Result<Option<devworks_engine::providers::live::LiveTurn>, String> {
         Ok(None)
     }
+    /// In-memory revisions used to coalesce preview reads on the frame loop.
+    fn text_preview_revisions(&self, _session: &str) -> [u64; 2] {
+        [0; 2]
+    }
     /// Native window focus is host input, not an agent-controlled command argument.
     fn set_application_focus(&self, _focused: Option<bool>) {}
     /// Cached permission only; never opens an OS prompt on the frame loop.
