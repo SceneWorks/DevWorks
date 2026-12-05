@@ -210,8 +210,10 @@ fn sessions(
          AND (?6=0 OR (?6=1 AND s.closed_at IS NOT NULL) OR (?6=2 AND s.closed_at IS NULL))
          AND (?2 IS NULL OR s.created_at<?2 OR (s.created_at=?2 AND s.id<?3))
          AND substr(s.id,1,{prefix_len})<>'{HOST_SESSION_PREFIX}'
+         AND substr(s.id,1,{triage_prefix_len})<>'{GITHUB_TRIAGE_SESSION_NAMESPACE}-'
          ORDER BY s.created_at DESC,s.id DESC LIMIT ?4",
-        prefix_len = HOST_SESSION_PREFIX.len()
+        prefix_len = HOST_SESSION_PREFIX.len(),
+        triage_prefix_len = GITHUB_TRIAGE_SESSION_NAMESPACE.len() + 1,
     )))?;
     let rows = db(stmt.query_map(
         params![

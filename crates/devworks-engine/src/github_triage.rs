@@ -7,8 +7,8 @@ use crate::turn_engine::TurnEngine;
 use devworks_core::context::{HostIngress, InvocationContext, PrincipalKind};
 use devworks_core::fingerprint::sha256_hex;
 use devworks_core::ports::storage::{
-    ArtifactScope, Cancellation, OperationRecord, ReadOptions, StorageError, StoredSession,
-    WriteOptions, WriteTransaction, read_snapshot, run_write,
+    ArtifactScope, Cancellation, GITHUB_TRIAGE_SESSION_NAMESPACE, OperationRecord, ReadOptions,
+    StorageError, StoredSession, WriteOptions, WriteTransaction, read_snapshot, run_write,
 };
 use devworks_core::ports::usage::{PriceQuery, PriceResolver};
 use devworks_core::protocol::provider::{
@@ -299,7 +299,7 @@ fn session(
 ) -> Result<InvocationContext, StorageError> {
     let info = engine.store().info();
     let actor = info.host_actor.clone();
-    let session_id = identity("github-triage-session", operation);
+    let session_id = identity(GITHUB_TRIAGE_SESSION_NAMESPACE, operation);
     let id = session_id.clone();
     let conversation = identity("github-triage-conversation", operation);
     run_write(
