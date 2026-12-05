@@ -49,6 +49,47 @@ fn exchange(status: u16, value: Value, headers: &[(&str, &str)]) -> HttpExchange
 
 struct Script(Mutex<VecDeque<Request>>);
 
+struct PauseTriageRead {
+    store: Arc<dyn ApplicationStore>,
+    selected: std::sync::mpsc::Sender<()>,
+    resume: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ApplicationStore for PauseTriageRead {
+    fn info(&self) -> StoreInfo {
+        self.store.info()
+    }
+
+    fn submit_write(
+        &self,
+        options: WriteOptions,
+        job: Box<dyn WriteJob>,
+    ) -> Result<(), StorageError> {
+        self.store.submit_write(options, job)
+    }
+
+    fn read(
+        &self,
+        options: &ReadOptions,
+        work: &mut dyn FnMut(&dyn ReadSnapshot) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        assert!(
+            options.cancellation.is_some(),
+            "triage passes the worker's stop token to SQLite"
+        );
+        self.store.read(options, &mut |snapshot| {
+            work(snapshot)?;
+            self.selected.send(()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("the foreground save finishes while triage holds its read snapshot");
+            Ok(())
+        })
+    }
+}
+
 impl HttpTransport for Script {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
         self.send_with_headers(request)
@@ -353,12 +394,126 @@ fn github_issue_poll_resumes_its_exact_page_and_coalesces_remote_updates_without
     assert_eq!(reopened.state, "Queued");
     assert_eq!(reopened.revision, updated.revision + 1);
     assert!(reopened.operation_id.is_none());
+    // These closed reports sort before issue 42 in the intake index and span the first page.
+    write(store.as_ref(), move |tx| {
+        for number in 1000..1510 {
+            let mut closed = observation.clone();
+            closed.id = id(&format!("closed-intake-{number}"));
+            closed.subject_id = number.to_string();
+            let observed = tx.github().append_github_observation(&closed)?;
+            tx.github().put_github_issue(
+                &StoredGithubIssueIntake {
+                    key: GithubIssueKey {
+                        repository_id: observed.repository_id,
+                        number,
+                    },
+                    revision: 1,
+                    state: "Queued".into(),
+                    remote_revision: observed.id.as_str().into(),
+                    observation_id: observed.id,
+                    project_id: None,
+                    work_id: None,
+                    operation_id: None,
+                    last_triaged_revision: None,
+                },
+                None,
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let sessions = UseCases::new().with_sessions(Arc::new(
+        devworks_core::services::sessions::SessionService::new(h.ids.clone(), store.clone()),
+    ));
+    let authority = HostAuthority {
+        store: store.as_ref(),
+        clock: &*h.clock,
+        protected_branches: &[],
+    };
+    let gateway = Gateway {
+        store: store.as_ref(),
+        authority: &authority,
+        ids: &*h.ids,
+    };
+    let opened = sessions
+        .command(
+            &gateway,
+            &actor,
+            "sessions.start",
+            br#"{"mode":"Command","protocol":"1.0-draft.1","requestKey":"triage-chat","body":{"kind":"sessions.start","scope":{"kind":"Workspace"},"title":"Chat during triage"}}"#,
+        )
+        .unwrap();
+    let CommandReply::Recorded { receipt, .. } = opened else {
+        panic!("start chat must be recorded");
+    };
+    let DomainDecision::Applied {
+        result: OperationResult::SessionsStart { value: session },
+    } = receipt.decision
+    else {
+        panic!("start chat must be applied");
+    };
+    let (selected, observe_selection) = std::sync::mpsc::channel();
+    let (resume, resume_read) = std::sync::mpsc::channel();
+    let probe: Arc<dyn ApplicationStore> = Arc::new(PauseTriageRead {
+        store: store.clone(),
+        selected,
+        resume: Mutex::new(resume_read),
+    });
+    let paused_triage = service(&h, &probe, script.clone());
+    let previous = reopened.clone();
+    let revision = std::thread::scope(|threads| {
+        let control = control.clone();
+        let triage = threads.spawn(move || paused_triage.admit_triage(control));
+        observe_selection
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("triage selects a candidate from a read snapshot");
+        let append = json!({
+            "protocol":"1.0-draft.1","schemaRevision":3,"requestKey":"triage-chat-message",
+            "sessionId":session.id,"expectedSessionRevision":session.revision,
+            "content":[{"kind":"Text","text":"Save while triage is reading."}]
+        });
+        let started = std::time::Instant::now();
+        let saved = sessions
+            .command(
+                &gateway,
+                &actor,
+                "sessions.append_message",
+                append.to_string().as_bytes(),
+            )
+            .unwrap();
+        eprintln!("Chat save during triage snapshot: {:?}", started.elapsed());
+        assert!(matches!(
+            saved,
+            CommandReply::Recorded { receipt, .. }
+                if matches!(receipt.decision, DomainDecision::Applied { .. })
+        ));
+        let revision = write(store.as_ref(), move |tx| {
+            let mut current = previous;
+            let expected = current.revision;
+            current.revision += 1;
+            tx.github().put_github_issue(&current, Some(expected))?;
+            Ok(current)
+        })
+        .unwrap();
+        resume.send(()).unwrap();
+        assert!(
+            triage.join().unwrap().unwrap().is_none(),
+            "stale issue cannot be admitted"
+        );
+        revision
+    });
+    let stop = Cancellation::new();
+    stop.cancel();
+    assert!(matches!(
+        git.admit_triage_cancellable(control.clone(), &stop),
+        Err(StorageError::Cancelled)
+    ));
     let admitted = git.admit_triage(control.clone()).unwrap().unwrap();
     assert_eq!(admitted.issue.key, key);
     assert_eq!(admitted.issue.state, "Triaging");
     assert_eq!(
         admitted.operation.payload["sourceRevision"],
-        reopened.remote_revision
+        revision.remote_revision
     );
     assert_eq!(admitted.clock.last_admitted_at_ms, Some(T0 + 195_000));
     assert_eq!(

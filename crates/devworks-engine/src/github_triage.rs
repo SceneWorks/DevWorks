@@ -106,7 +106,8 @@ impl TriageWorker {
         if engine.providers().is_none() || self.stop.is_cancelled() {
             return Ok(());
         }
-        self.service.admit_triage(engine.runs().service().clone())?;
+        self.service
+            .admit_triage_cancellable(engine.runs().service().clone(), &self.stop)?;
         Ok(())
     }
 

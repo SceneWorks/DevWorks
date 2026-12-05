@@ -218,6 +218,51 @@ fn task(tx: &mut dyn WriteTransaction, name: &str, project: &str) -> Result<Root
     Ok(RootId(w.id))
 }
 #[test]
+fn triage_scope_without_live_bindings_skips_the_intake_queue() {
+    let h = Harness::tuned(|config| config.work_probe = Some(Arc::new(WorkProbe::default())));
+    let store = h.store();
+    run_write(&store, WriteOptions::fixture(), |tx| {
+        setup(tx)?;
+        for number in 1..=250 {
+            incoming(tx, "shared", number, &format!("triage-issue-{number}"))?;
+        }
+        incoming(tx, "private", 1, "private-triage-issue")?;
+        Ok(())
+    })
+    .unwrap();
+
+    let page = read(&store, |snapshot| {
+        snapshot
+            .github()
+            .github_triage_issues(&scope(Some("a")), None, 500)
+    });
+    assert_eq!(page.len(), 250);
+    assert!(
+        page.iter()
+            .all(|issue| issue.issue.key.repository_id == id("github-shared")
+                && issue.eligible_observed_at_ms == Some(T0))
+    );
+
+    let probe = store.work_probe.as_ref().unwrap();
+    for repositories in [vec![], vec![id("unbound")]] {
+        let scope = GithubScope {
+            repositories,
+            project_id: None,
+        };
+        let before = probe.read_steps();
+        let page = read(&store, |snapshot| {
+            snapshot.github().github_triage_issues(&scope, None, 500)
+        });
+        assert!(page.is_empty());
+        let steps = probe.read_steps() - before;
+        assert!(
+            steps < 250,
+            "scope check visited the intake queue: {steps} SQLite steps"
+        );
+    }
+}
+
+#[test]
 fn github_discovery_scoped_facts_full_bodies_and_endpoint_cursors_survive_reopen() {
     let h = Harness::new();
     let store = h.store();
