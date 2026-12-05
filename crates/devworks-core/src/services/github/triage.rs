@@ -4,10 +4,10 @@ use super::credentials;
 use crate::fingerprint::sha256_hex;
 use crate::ports::IdKind;
 use crate::ports::storage::{
-    ConfigScope, GithubAdmission, GithubIssueKey, GithubRead, GithubScope, NewEvent, NewOperation,
-    NewQueueEntry, OperationRead, ProjectRead, ReadOptions, ReadSnapshot, RepositoryFilter,
-    StorageError, StoredGithubIssueIntake, WriteOptions, WriteTransaction, is_terminal,
-    read_snapshot, run_write,
+    Cancellation, ConfigScope, GithubAdmission, GithubIssueKey, GithubRead, GithubScope, NewEvent,
+    NewOperation, NewQueueEntry, OperationRead, ProjectRead, ReadOptions, ReadSnapshot,
+    RepositoryFilter, StorageError, StoredGithubIssueIntake, WriteOptions, WriteTransaction,
+    is_terminal, read_snapshot, run_write,
 };
 use crate::protocol::{ActorId, EventId, Id, OperationId};
 use crate::services::runs::ControlService;
@@ -46,19 +46,34 @@ impl GitHubService {
         &self,
         control: Arc<ControlService>,
     ) -> Result<Option<GithubAdmission>, StorageError> {
-        let Some(gate) = run_write(&*self.store, WriteOptions::host_state(), admission_gate)?
-        else {
+        self.admit_triage_cancellable(control, &Cancellation::new())
+    }
+
+    pub fn admit_triage_cancellable(
+        &self,
+        control: Arc<ControlService>,
+        cancellation: &Cancellation,
+    ) -> Result<Option<GithubAdmission>, StorageError> {
+        let write = WriteOptions {
+            cancellation: Some(cancellation.clone()),
+            ..WriteOptions::host_state()
+        };
+        let Some(gate) = run_write(&*self.store, write.clone(), admission_gate)? else {
             return Ok(None);
         };
 
         // Rank candidates against a coherent read snapshot. The database writer remains
         // available while this scan checks the backlog and the linked work's eligibility.
-        let selection = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
-            select(read, gate, &control)
+        let read = ReadOptions {
+            cancellation: Some(cancellation.clone()),
+            ..ReadOptions::default()
+        };
+        let selection = read_snapshot(&*self.store, &read, |snapshot| {
+            select(snapshot, gate, &control, cancellation)
         })?;
         for page in selection.recoveries.chunks(usize::from(PAGE)) {
             let page = page.to_vec();
-            run_write(&*self.store, WriteOptions::host_state(), move |tx| {
+            run_write(&*self.store, write.clone(), move |tx| {
                 if admission_gate(tx)? == Some(gate) {
                     let scope = current_scope(tx, gate)?;
                     for (key, revision) in page {
@@ -76,7 +91,7 @@ impl GitHubService {
             return Ok(None);
         };
         let actor = self.store.info().host_actor;
-        run_write(&*self.store, WriteOptions::host_state(), move |tx| {
+        run_write(&*self.store, write, move |tx| {
             if admission_gate(tx)? != Some(gate) {
                 return Ok(None);
             }
@@ -309,6 +324,7 @@ fn select(
     read: &dyn ReadSnapshot,
     gate: AdmissionGate,
     control: &ControlService,
+    cancellation: &Cancellation,
 ) -> Result<Selection, StorageError> {
     let scope = authorized_scope(read.github(), active_repositories(read.projects())?, gate)?;
     let mut after = None;
@@ -321,6 +337,9 @@ fn select(
         let more = page.len() == usize::from(ISSUE_PAGE);
         after = page.last().map(|issue| issue.key.clone());
         for issue in page {
+            if cancellation.is_cancelled() {
+                return Err(StorageError::Cancelled);
+            }
             let Some(recover) = needs_recovery(read.operations(), &issue)? else {
                 continue;
             };

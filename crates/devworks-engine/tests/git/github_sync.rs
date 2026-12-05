@@ -73,6 +73,10 @@ impl ApplicationStore for PauseTriageRead {
         options: &ReadOptions,
         work: &mut dyn FnMut(&dyn ReadSnapshot) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
+        assert!(
+            options.cancellation.is_some(),
+            "triage passes the worker's stop token to SQLite"
+        );
         self.store.read(options, &mut |snapshot| {
             work(snapshot)?;
             self.selected.send(()).unwrap();
@@ -498,6 +502,12 @@ fn github_issue_poll_resumes_its_exact_page_and_coalesces_remote_updates_without
         );
         revision
     });
+    let stop = Cancellation::new();
+    stop.cancel();
+    assert!(matches!(
+        git.admit_triage_cancellable(control.clone(), &stop),
+        Err(StorageError::Cancelled)
+    ));
     let admitted = git.admit_triage(control.clone()).unwrap().unwrap();
     assert_eq!(admitted.issue.key, key);
     assert_eq!(admitted.issue.state, "Triaging");
