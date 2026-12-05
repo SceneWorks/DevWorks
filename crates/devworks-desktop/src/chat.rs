@@ -1158,6 +1158,13 @@ fn transcript_state(
             return None;
         }
         if matches!(
+            &entry.body,
+            TranscriptBody::AssistantAttempt { visible_text, interrupted: false, .. }
+                if visible_text.trim().is_empty()
+        ) {
+            return None;
+        }
+        if matches!(
             (&entry.body, preview),
             (TranscriptBody::AssistantAttempt { attempt_id, .. }, Some(p)) if *attempt_id == p.attempt_id
         ) {

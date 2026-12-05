@@ -31,6 +31,12 @@ fn conversations_align_messages_roll_up_activity_and_render_markdown() {
         "byteLength":"12", "sha256":"0".repeat(64),
     }))
     .unwrap();
+    let assistant = |name, text: &str| TranscriptBody::AssistantAttempt {
+        request_id: Id::new(format!("{name}-request")).unwrap(),
+        attempt_id: AttemptId(Id::new(format!("{name}-attempt")).unwrap()),
+        visible_text: text.into(),
+        interrupted: false,
+    };
     let entries = vec![
         entry(
             1,
@@ -49,8 +55,9 @@ fn conversations_align_messages_roll_up_activity_and_render_markdown() {
                 context: artifact.clone(),
             },
         ),
+        entry(3, assistant("tool-only", "")),
         entry(
-            3,
+            4,
             TranscriptBody::OperationUpdate {
                 operation_id: OperationId(Id::new("check").unwrap()),
                 revision: Revision::new(1).unwrap(),
@@ -58,15 +65,11 @@ fn conversations_align_messages_roll_up_activity_and_render_markdown() {
             },
         ),
         entry(
-            4,
-            TranscriptBody::AssistantAttempt {
-                request_id: Id::new("request").unwrap(),
-                attempt_id: AttemptId(Id::new("attempt").unwrap()),
-                visible_text:
-                    "**Verified changes**\n\n| Area | Result |\n| --- | --- |\n| Chat | Passed |"
-                        .into(),
-                interrupted: false,
-            },
+            5,
+            assistant(
+                "answer",
+                "**Verified changes**\n\n| Area | Result |\n| --- | --- |\n| Chat | Passed |",
+            ),
         ),
     ];
     for (surface, width) in [(Surface::Home, 950.0), (Surface::Sidebar, 420.0)] {
