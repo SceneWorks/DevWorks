@@ -29,6 +29,7 @@ pub enum WorkspaceReplyStatus {
     Running,
     NeedsReconciliation,
     Unavailable,
+    ProviderRejected,
     BillingLimit,
     Cancelled,
 }
@@ -157,6 +158,8 @@ pub(crate) fn status_detail_in(
                         .is_some_and(|detail| detail.starts_with("Billing:"))
                     {
                         BillingLimit
+                    } else if settlement["detail"] == "Provider:http_400" {
+                        ProviderRejected
                     } else {
                         Unavailable
                     };

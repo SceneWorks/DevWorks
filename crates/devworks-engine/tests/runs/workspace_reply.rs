@@ -321,7 +321,7 @@ fn workspace_coordinator_uses_discovered_codex_tools_and_routes_without_a_model_
 }
 
 #[test]
-fn workspace_anthropic_reply_sends_compatible_tools_and_reports_a_confirmed_billing_limit() {
+fn workspace_anthropic_reply_sends_compatible_tools_and_distinguishes_provider_refusals() {
     use devworks_core::ports::secrets::{Secret, SecretKey, SecretStore, SessionSecrets};
     use devworks_core::services::router::connections::auth::Credential;
     use devworks_engine::WorkspaceReplyStatus;
@@ -354,7 +354,8 @@ fn workspace_anthropic_reply_sends_compatible_tools_and_reports_a_confirmed_bill
                     .as_str()
                     .is_some_and(|text| text.contains("Input variant rules"))
             }));
-            let (status, content_type, response) = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            let call = self.0.fetch_add(1, Ordering::SeqCst);
+            let (status, content_type, response) = if call == 0 {
                 let events = [
                     json!({"type":"message_start","message":{"id":"msg_fixture","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":0}}}),
                     json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
@@ -368,6 +369,14 @@ fn workspace_anthropic_reply_sends_compatible_tools_and_reports_a_confirmed_bill
                     .map(|event| format!("data: {event}\n\n"))
                     .collect::<String>();
                 (200, "text/event-stream", response)
+            } else if call == 1 {
+                (
+                    400,
+                    "application/json",
+                    json!({"type":"error","error":{"type":"invalid_request_error",
+                    "message":"The request is invalid."}})
+                    .to_string(),
+                )
             } else {
                 (
                     400,
@@ -440,6 +449,25 @@ fn workspace_anthropic_reply_sends_compatible_tools_and_reports_a_confirmed_bill
             &f,
             &app,
             &session,
+            "provider-refusal",
+            "Hello",
+            "anthropic-model",
+        );
+        within(
+            "workspace coordinator reports the provider rejection",
+            async {
+                while app.workspace_reply_status(&f.user, &session).unwrap()
+                    != Some(WorkspaceReplyStatus::ProviderRejected)
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            },
+        )
+        .await;
+        send_workspace(
+            &f,
+            &app,
+            &session,
             "billing-limit",
             "Hello",
             "anthropic-model",
@@ -456,7 +484,7 @@ fn workspace_anthropic_reply_sends_compatible_tools_and_reports_a_confirmed_bill
             }
         })
         .await;
-        assert_eq!(wire.0.load(Ordering::SeqCst), 2);
+        assert_eq!(wire.0.load(Ordering::SeqCst), 3);
         assert!(read(&*f.store, |r| r.router().cooldowns()).is_empty());
         app.shutdown().await;
     });

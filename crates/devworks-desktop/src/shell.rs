@@ -1272,10 +1272,16 @@ impl Shell {
         if self.online().is_err() {
             return;
         }
+        if let Some(client) = &mut self.client {
+            client.set_background_refresh(true);
+        }
         self.with_typed(|c: &mut Chat, cx| c.refresh_conversation(cx));
         self.with_typed(|d: &mut decisions::DecisionsUi, cx| d.refresh_decisions(cx));
         let route = self.route;
         self.with_screen(route.screen().owner, |s, cx| s.refresh(cx, route));
+        if let Some(client) = &mut self.client {
+            client.set_background_refresh(false);
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1799,7 +1805,10 @@ impl Shell {
             .client
             .as_ref()
             .map(Client::activities)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|activity| activity.show_activity)
+            .collect::<Vec<_>>();
         let runtime = match (&self.offline, &self.lifecycle) {
             (Some(_), _) => ("Runtime offline", Tone::Attention),
             (None, Lifecycle::Open) => ("Runtime running", Tone::Good),
