@@ -1,8 +1,9 @@
 use super::{ClaudeLaunch, QualifiedClaudeHost};
+use crate::backend::HostedProviderAccount;
 use crate::hosted_antigravity::scoped_hosted_worktree;
 use devworks_adapters::claude_code::{
-    ClaudeCodeSession, ClaudeError, ClaudeSdkTool, ClaudeSessionOptions, MacClaudeProcessHost,
-    PinnedClaudeBinary, new_session_id,
+    ClaudeAccountStatus, ClaudeCodeSession, ClaudeError, ClaudeSdkTool, ClaudeSessionOptions,
+    MacClaudeProcessHost, PinnedClaudeBinary, new_session_id,
 };
 use devworks_adapters::fs::NativeFilesystem;
 use devworks_core::authority::destructive::ProtectedRoots;
@@ -77,16 +78,59 @@ impl NativeClaudeHost {
         })
     }
 
-    pub(crate) fn sign_in_command(&self) -> Option<String> {
-        let quote = |path: &Path| {
-            path.to_str()
-                .map(|path| format!("'{}'", path.replace('\'', "'\"'\"'")))
+    pub(crate) fn check_account(
+        &self,
+        supervisor: &ProcessSupervisor,
+        context: &InvocationContext,
+    ) -> HostedProviderAccount {
+        use crate::host::terminal_path;
+
+        let Ok(binary) = self.binary() else {
+            return HostedProviderAccount {
+                status: "Installation unavailable",
+                guidance: "Install the supported Claude Code 2.1.336 build and restart DevWorks.",
+                sign_in_command: None,
+            };
         };
-        Some(format!(
-            "CLAUDE_CONFIG_DIR={} {} auth login --claudeai",
-            quote(&self.profile)?,
-            quote(self.binary.locked().as_ref()?.path())?
-        ))
+        let sign_in_command = terminal_path(&self.profile)
+            .zip(terminal_path(binary.path()))
+            .map(|(profile, program)| {
+                format!("CLAUDE_CONFIG_DIR={profile} {program} auth login --claudeai")
+            });
+        let fs = NativeFilesystem::default();
+        let policy = LaunchPolicy {
+            fs: &fs,
+            roots: &self.roots,
+            protected_branches: &[],
+        };
+        let auth =
+            MacClaudeProcessHost::new(binary, &self.profile, self.stage.path(), |_, _, _| {
+                Err(ClaudeError::UnverifiedFunding)
+            })
+            .and_then(|host| host.check_account(supervisor, context, &policy));
+        let (status, guidance) = match auth {
+            Ok(ClaudeAccountStatus::ClaudeAccount) => (
+                "Claude account signed in",
+                "Turn off Usage credits in Claude to use your included plan in DevWorks.",
+            ),
+            Ok(ClaudeAccountStatus::SignedOut) => (
+                "Signed out",
+                "Sign in to your Claude account for the DevWorks profile.",
+            ),
+            Ok(ClaudeAccountStatus::OtherCredential) => (
+                "Claude subscription sign-in required",
+                "Sign in with your Claude account for subscription access.",
+            ),
+            Err(_) => (
+                "Account status unverified",
+                "Check Claude Code sign-in for the DevWorks profile, then check the account again.",
+            ),
+        };
+        HostedProviderAccount {
+            status,
+            guidance,
+            sign_in_command,
+        }
     }
 
     fn binary(&self) -> Result<Arc<PinnedClaudeBinary>, ClaudeError> {

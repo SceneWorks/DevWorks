@@ -1769,8 +1769,7 @@ fn native_tied_spans_select_methods_and_complete_overlay_coverage_matches_its_ma
 fn neighbour_work(files: usize, calls: usize) -> (Vec<(&'static str, StoreWork)>, usize) {
     let h = Harness::new();
     let executor = runtime();
-    let counted = h.open_counted();
-    let store = counted.store.clone();
+    let store = h.open();
     let src = sources();
     let repo = src.join("neighbours");
     std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -1793,9 +1792,9 @@ fn neighbour_work(files: usize, calls: usize) -> (Vec<(&'static str, StoreWork)>
     git(&repo, &["init", "-q"]);
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "neighbours"]);
-    let app = executor
-        .block_on(boot(composition(&h, store.clone(), "git")))
-        .unwrap();
+    let setup = composition(&h, store.clone(), "git");
+    let artifact_ports = setup.artifacts.clone();
+    let app = executor.block_on(boot(setup)).unwrap();
     let ctx = principal(&*store, "user", PrincipalKind::Human);
     base_directory(&store, &ctx, &src);
     let repositories = discovered(&app, &ctx);
@@ -1853,13 +1852,19 @@ fn neighbour_work(files: usize, calls: usize) -> (Vec<(&'static str, StoreWork)>
         })
         .unwrap();
     executor.block_on(app.shutdown());
-    // Measured without the runtime, whose background supervision would share the store.
+    drop(app);
+    drop(store);
+    // Bounded shutdown can leave an admitted write finishing on the old store. Reopen the
+    // persisted graph after it releases the lock so the probe counts only the requests below.
+    h.wait_released();
+    let counted = h.open_counted();
+    let store = counted.store.clone();
     let cases = devworks_core::services::UseCases::new().with_graph(Arc::new(
         devworks_core::services::graph::GraphService::new(
             store.clone(),
             h.clock(),
             h.ids.clone(),
-            app.artifacts().clone(),
+            h.artifact_service(&store, &artifact_ports),
         ),
     ));
     let gateway = devworks_core::gateway::Gateway {

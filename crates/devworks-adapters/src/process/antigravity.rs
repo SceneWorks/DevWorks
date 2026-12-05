@@ -478,6 +478,75 @@ pub struct ScopedAntigravityLaunch {
 }
 
 impl ScopedAntigravityLaunch {
+    /// Read account evidence using an empty private directory and the same native account
+    /// as project sessions. This path never exposes a session that can accept prompts.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub async fn check_account(
+        supervisor: Arc<devworks_core::services::process::ProcessSupervisor>,
+        context: devworks_core::context::InvocationContext,
+        pinned: Arc<PinnedAntigravity>,
+        account_home: PathBuf,
+        scratch: PathBuf,
+        roots: devworks_core::authority::destructive::ProtectedRoots,
+        authority: Arc<dyn SessionAuthority>,
+    ) -> Result<Option<crate::antigravity::PersonalPlan>, crate::antigravity::RuntimeFault> {
+        use crate::antigravity::{AntigravitySession, RuntimeFault, SessionOpen};
+        use devworks_core::context::PrincipalKind;
+        use devworks_core::services::process::LaunchPolicy;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        if context.principal_kind() != PrincipalKind::Human || context.project_id().is_some() {
+            return Err(RuntimeFault::StaleScope);
+        }
+        let (launch, _directory) =
+            tokio::task::spawn_blocking(move || -> Result<_, RuntimeFault> {
+                let directory = tempfile::Builder::new()
+                    .prefix("account-")
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir_in(scratch)
+                    .map_err(|_| RuntimeFault::LaunchRefused)?;
+                let subdirectory = |name| -> Result<_, RuntimeFault> {
+                    let path = directory.path().join(name);
+                    std::fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&path)
+                        .map_err(|_| RuntimeFault::LaunchRefused)?;
+                    Ok(path)
+                };
+                let worktree = subdirectory("empty")?;
+                let profile = subdirectory("profile")?;
+                let temp = subdirectory("tmp")?;
+                let paths = AntigravityPaths {
+                    worktree: &worktree,
+                    profile: &profile,
+                    account_home: &account_home,
+                    temp: &temp,
+                };
+                let fs = crate::fs::NativeFilesystem::default();
+                let policy = LaunchPolicy {
+                    fs: &fs,
+                    roots: &roots,
+                    protected_branches: &[],
+                };
+                let launch =
+                    Self::start_owned(supervisor, &context, &policy, &pinned, paths, authority)?;
+                Ok((launch, directory))
+            })
+            .await
+            .map_err(|_| RuntimeFault::StopUnverified { cause: None })??;
+        let (events, mut feed) = tokio::sync::mpsc::channel(16);
+        let drain = tokio::spawn(async move { while feed.recv().await.is_some() {} });
+        let check = async {
+            let session = AntigravitySession::open(launch, SessionOpen::default(), events).await?;
+            let plan = session.info().personal_plan;
+            session.close().await?;
+            Ok(plan)
+        };
+        let result = check.await;
+        drain.abort();
+        result
+    }
+
     /// Start the exact staged runtime through the existing native ownership
     /// service. Only its permission interpreter receives project tool grants.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -490,8 +559,6 @@ impl ScopedAntigravityLaunch {
         authority: Arc<dyn SessionAuthority>,
     ) -> Result<Self, crate::antigravity::RuntimeFault> {
         use crate::antigravity::RuntimeFault;
-        use devworks_core::services::process::{LaunchRefusal, LaunchRequest};
-        use std::os::unix::fs::PermissionsExt;
 
         use devworks_core::context::PrincipalKind;
         let can_discover = matches!(
@@ -501,6 +568,22 @@ impl ScopedAntigravityLaunch {
         if context.project_id().is_none() || (context.session_id().is_none() && !can_discover) {
             return Err(RuntimeFault::StaleScope);
         }
+        Self::start_owned(supervisor, context, policy, pinned, paths, authority)
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn start_owned(
+        supervisor: Arc<devworks_core::services::process::ProcessSupervisor>,
+        context: &devworks_core::context::InvocationContext,
+        policy: &devworks_core::services::process::LaunchPolicy<'_>,
+        pinned: &PinnedAntigravity,
+        paths: AntigravityPaths<'_>,
+        authority: Arc<dyn SessionAuthority>,
+    ) -> Result<Self, crate::antigravity::RuntimeFault> {
+        use crate::antigravity::RuntimeFault;
+        use devworks_core::services::process::{LaunchRefusal, LaunchRequest};
+        use std::os::unix::fs::PermissionsExt;
+
         let generation = authority
             .current_generation()
             .ok_or(RuntimeFault::StaleScope)?;

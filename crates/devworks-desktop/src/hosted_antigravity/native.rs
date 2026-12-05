@@ -39,6 +39,26 @@ impl NativeAntigravityHost {
         }
     }
 
+    pub async fn check_account(
+        &self,
+        supervisor: Arc<ProcessSupervisor>,
+        context: InvocationContext,
+    ) -> Result<Option<devworks_adapters::antigravity::PersonalPlan>, RuntimeFault> {
+        let (_stop, stop) = watch::channel(false);
+        let owner = Arc::new(Authority::new(context.invocation_id().as_str().to_owned()));
+        owner.begin_turn(stop, Instant::now() + Duration::from_secs(30));
+        ScopedAntigravityLaunch::check_account(
+            supervisor,
+            context,
+            self.settings.pinned.clone(),
+            self.settings.account_home.clone(),
+            self.settings.temp.clone(),
+            self.settings.roots.clone(),
+            owner,
+        )
+        .await
+    }
+
     /// Called by the trusted desktop project configuration action. This uses the same isolated
     /// executable, profile, and process owner as hosted turns, through the pre-prompt handshake.
     pub async fn discover_project(

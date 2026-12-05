@@ -969,6 +969,7 @@ pub enum ChatAction {
         worktree: Id,
     },
     RefreshHostedWorktrees(ProjectId),
+    OpenHostedProviderConnections,
     StopHosted(ChatStop),
     SteerHosted(ChatStop),
     InsertHostedCommand(String),
@@ -1890,10 +1891,14 @@ pub(crate) fn project_chat_actions(
             .max_height(360.0)
             .show(ui, |ui| {
                 if menu.probing {
-                    widgets::caption(ui, "Checking hosted sign-in and sandbox…");
+                    widgets::caption(ui, "Checking models and permissions for this worktree…");
                 }
                 if let Some(error) = &menu.probe_error {
                     widgets::caption(ui, error);
+                }
+                if ui.button("Manage CLI accounts").clicked() {
+                    actions.push(ChatAction::OpenHostedProviderConnections);
+                    ui.close();
                 }
                 match &menu.worktrees {
                     Some(Ok(trees)) if !trees.is_empty() => {

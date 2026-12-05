@@ -4,11 +4,16 @@ use super::{ClaudeCodeHost, ClaudeError, ClaudeSessionOptions, PinnedClaudeBinar
 use crate::browser::egress_proxy::EgressProxy;
 use crate::process::NativeProcessHost;
 use crate::web::resolve::SystemResolver;
+use devworks_core::context::{InvocationContext, PrincipalKind};
 use devworks_core::locks::LockExt;
 use devworks_core::ports::browser::{ConnectPolicy, RunningProxy};
 use devworks_core::ports::process::{Probe, ProcessHost, ProcessSpec};
 use devworks_core::ports::web::Resolver;
-use devworks_core::services::process::OwnedProcess;
+use devworks_core::ports::{MonotonicDeadline, SystemMonotonicClock};
+use devworks_core::services::process::{
+    CapturePolicy, CaptureStream, CaptureWait, LaunchPolicy, LaunchRefusal, LaunchRequest,
+    OwnedProcess, ProcessScope, ProcessSupervisor, StopOutcome,
+};
 use devworks_core::services::web::egress::{AddressClass, classify};
 use std::ffi::{CStr, OsString};
 use std::net::IpAddr;
@@ -99,6 +104,13 @@ pub struct MacClaudeProcessHost {
     funding: Box<FundingGuard>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaudeAccountStatus {
+    SignedOut,
+    ClaudeAccount,
+    OtherCredential,
+}
+
 impl MacClaudeProcessHost {
     pub fn new<F>(
         binary: Arc<PinnedClaudeBinary>,
@@ -154,29 +166,122 @@ impl MacClaudeProcessHost {
             funding: Box::new(funding),
         })
     }
-}
 
-impl ClaudeCodeHost for MacClaudeProcessHost {
-    fn prepare(
-        &self,
-        options: &ClaudeSessionOptions,
-        runtime_args: &[String],
-    ) -> Result<ProcessSpec, ClaudeError> {
-        // Native built-in tools would execute in the process that can see the Keychain.
-        if !options.tools.is_empty() || self.sealed.load(Ordering::Acquire) {
-            return Err(ClaudeError::LaunchRefused);
-        }
-        let checkout = canonical(&options.worktree)?;
-        let scratch = self.scratch.path();
-        let binary = self.binary.path();
-        if checkout != options.worktree
-            || !checkout.is_dir()
-            || [binary, scratch, &self.profile, &self.keychain]
-                .iter()
-                .any(|path| path.starts_with(&checkout) || checkout.starts_with(path))
+    /// The read-only account probe uses the pinned CLI's own auth command in its private
+    /// scratch directory. It cannot start a model session or obtain a project checkout.
+    pub fn check_account(
+        self,
+        supervisor: &ProcessSupervisor,
+        context: &InvocationContext,
+        policy: &LaunchPolicy<'_>,
+    ) -> Result<ClaudeAccountStatus, ClaudeError> {
+        if context.principal_kind() != PrincipalKind::Human
+            || context.project_id().is_some()
+            || self.sealed.load(Ordering::Acquire)
         {
             return Err(ClaudeError::LaunchRefused);
         }
+        let mut spec = self.prepare_spec(
+            self.scratch.path(),
+            ["--setting-sources", "", "auth", "status", "--json"]
+                .map(String::from)
+                .as_slice(),
+        )?;
+        spec.capture_output = true;
+        let host = Arc::new(self);
+        let scoped = host.clone();
+        let process = supervisor
+            .launch_scoped(
+                context,
+                LaunchRequest {
+                    spec,
+                    operation_id: None,
+                    lease: None,
+                    approved_hold: false,
+                },
+                policy,
+                ProcessScope {
+                    checkout: None,
+                    verify_empty: Arc::new(move |process| scoped.verify_native_stop(process)),
+                },
+            )
+            .map_err(|error| match error {
+                LaunchRefusal::LateStopUnverified(process) => ClaudeError::StartUncertain(process),
+                _ => ClaudeError::LaunchRefused,
+            })?;
+        let Some(pipes) = supervisor.take_output(&process) else {
+            return match supervisor.cancel(&process, Duration::ZERO, Duration::from_secs(2)) {
+                Ok(StopOutcome::Reaped { .. }) => Err(ClaudeError::Transport),
+                _ => Err(ClaudeError::UncertainStop),
+            };
+        };
+        const MAX_STATUS_BYTES: usize = 16 * 1024;
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let captured = output.clone();
+        let exit = supervisor
+            .run_captured(
+                &process,
+                pipes,
+                [
+                    CaptureStream {
+                        on_chunk: Box::new(move |chunk| {
+                            let mut bytes = captured.locked();
+                            let count = chunk.len().min(MAX_STATUS_BYTES + 1 - bytes.len());
+                            bytes.extend_from_slice(&chunk[..count]);
+                        }),
+                        on_end: None,
+                    },
+                    CaptureStream {
+                        on_chunk: Box::new(|_| {}),
+                        on_end: None,
+                    },
+                ],
+                CapturePolicy {
+                    stop_at: MonotonicDeadline::new(
+                        &SystemMonotonicClock,
+                        Instant::now() + super::CONTROL_TIMEOUT,
+                    ),
+                    term_grace: Duration::from_millis(300),
+                    stop_wait: CaptureWait::For(Duration::from_secs(2)),
+                    drain_wait: CaptureWait::For(Duration::from_secs(1)),
+                    drain_stop_wait: Duration::from_secs(2),
+                },
+            )
+            .map_err(|_| ClaudeError::UncertainStop)?;
+        if exit.timed_out {
+            return Err(ClaudeError::Timeout);
+        }
+        let bytes = output.locked();
+        if bytes.len() > MAX_STATUS_BYTES || exit.signal.is_some() {
+            return Err(ClaudeError::Protocol);
+        }
+        let status: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| ClaudeError::Protocol)?;
+        let config_directory = status["configDirectory"]
+            .as_str()
+            .ok_or(ClaudeError::Protocol)?;
+        if Path::new(config_directory) != host.profile {
+            return Err(ClaudeError::LaunchRefused);
+        }
+        match (
+            exit.exit_code,
+            status["loggedIn"].as_bool(),
+            status["authMethod"].as_str(),
+        ) {
+            (Some(0), Some(true), Some("claude.ai")) => Ok(ClaudeAccountStatus::ClaudeAccount),
+            (Some(1), Some(false), Some("none")) => Ok(ClaudeAccountStatus::SignedOut),
+            (Some(0), Some(true), Some(_)) => Ok(ClaudeAccountStatus::OtherCredential),
+            _ => Err(ClaudeError::Protocol),
+        }
+    }
+
+    fn prepare_spec(
+        &self,
+        checkout: &Path,
+        runtime_args: &[String],
+    ) -> Result<ProcessSpec, ClaudeError> {
+        let scratch = self.scratch.path();
+        let binary = self.binary.path();
         let proxy_port = self.proxy.locked().address().port();
         let mut argv = vec!["/usr/bin/sandbox-exec".into()];
         for (key, value) in [
@@ -184,7 +289,7 @@ impl ClaudeCodeHost for MacClaudeProcessHost {
             ("PROFILE", self.profile.as_path()),
             ("KEYCHAIN", self.keychain.as_path()),
             ("SCRATCH", scratch),
-            ("CHECKOUT", checkout.as_path()),
+            ("CHECKOUT", checkout),
         ] {
             argv.extend(["-D".into(), format!("{key}={}", path_text(value)?)]);
         }
@@ -198,7 +303,7 @@ impl ClaudeCodeHost for MacClaudeProcessHost {
         argv.extend_from_slice(runtime_args);
         let proxy = format!("http://127.0.0.1:{proxy_port}");
         let mut spec = ProcessSpec::new(&argv).ok_or(ClaudeError::InvalidOptions)?;
-        spec.cwd = Some(checkout);
+        spec.cwd = Some(checkout.to_owned());
         spec.clear_env = true;
         spec.env = [
             ("CI", "1".into()),
@@ -228,6 +333,42 @@ impl ClaudeCodeHost for MacClaudeProcessHost {
         Ok(spec)
     }
 
+    fn verify_native_stop(&self, process: &OwnedProcess) -> bool {
+        self.sealed.store(true, Ordering::Release);
+        self.proxy.locked().seal();
+        // The signed CLI's only helper is the system Keychain executable.
+        self.prepared.load(Ordering::Acquire)
+            && process.identity.group == Some(i64::from(process.identity.pid))
+            && NativeProcessHost.probe(&process.identity) == Probe::Gone
+    }
+}
+
+impl ClaudeCodeHost for MacClaudeProcessHost {
+    fn prepare(
+        &self,
+        options: &ClaudeSessionOptions,
+        runtime_args: &[String],
+    ) -> Result<ProcessSpec, ClaudeError> {
+        // Native built-in tools would execute in the process that can see the Keychain.
+        if !options.tools.is_empty() || self.sealed.load(Ordering::Acquire) {
+            return Err(ClaudeError::LaunchRefused);
+        }
+        let checkout = canonical(&options.worktree)?;
+        if !checkout.is_dir()
+            || [
+                self.binary.path(),
+                self.scratch.path(),
+                &self.profile,
+                &self.keychain,
+            ]
+            .iter()
+            .any(|path| path.starts_with(&checkout) || checkout.starts_with(path))
+        {
+            return Err(ClaudeError::LaunchRefused);
+        }
+        self.prepare_spec(&checkout, runtime_args)
+    }
+
     fn requires_live_usage(&self) -> bool {
         true
     }
@@ -249,14 +390,7 @@ impl ClaudeCodeHost for MacClaudeProcessHost {
     }
 
     fn verify_stop(&self, options: &ClaudeSessionOptions, process: &OwnedProcess) -> bool {
-        self.sealed.store(true, Ordering::Release);
-        self.proxy.locked().seal();
-        // No model-controlled command, child tool process or OS launch service was
-        // available. The signed CLI's only helper is the system Keychain executable.
-        self.prepared.load(Ordering::Acquire)
-            && options.tools.is_empty()
-            && process.identity.group == Some(i64::from(process.identity.pid))
-            && NativeProcessHost.probe(&process.identity) == Probe::Gone
+        self.verify_native_stop(process) && options.tools.is_empty()
     }
 }
 
