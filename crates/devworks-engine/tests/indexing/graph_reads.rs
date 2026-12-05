@@ -1854,8 +1854,9 @@ fn neighbour_work(files: usize, calls: usize) -> (Vec<(&'static str, StoreWork)>
     executor.block_on(app.shutdown());
     drop(app);
     drop(store);
-    // Bounded shutdown can leave an admitted write finishing on the old store. Reopen the
-    // persisted graph after it releases the lock so the probe counts only the requests below.
+    // The current-thread runtime cannot drive pending tasks while wait_released blocks.
+    // Cancel those tasks, then let any running blocking work release the store before reopening.
+    executor.shutdown_background();
     h.wait_released();
     let counted = h.open_counted();
     let store = counted.store.clone();
