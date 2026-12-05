@@ -912,7 +912,11 @@ impl CommandHandler for InstructionService {
         }
         let result = match command.input() {
             OperationInput::Skills(skill_ops::Input::Draft(i)) => {
-                self.prepare_draft(ctx, env, &i.content)
+                match (&i.content, &i.content_text) {
+                    (Some(content), None) => self.prepare_draft(ctx, env, content),
+                    (None, Some(text)) => self.stage_draft_text(text.0.clone(), None),
+                    _ => Err(invalid("instruction_content")),
+                }
             }
             OperationInput::Roles(role_ops::Input::Draft(i)) => {
                 self.prepare_draft(ctx, env, &i.content)

@@ -365,7 +365,7 @@ fn shared_operation_fixtures_match_recorded_outcomes() {
 
 #[test]
 fn domain_fixtures_match_recorded_outcomes() {
-    assert_eq!(run("domain-fixtures.json", 2588), 2588);
+    assert_eq!(run("domain-fixtures.json", 2593), 2593);
 }
 
 #[test]
@@ -492,7 +492,8 @@ fn every_catalog_input_has_a_positive_recorded_fixture_admitted_natively() {
     // DW-556 adds router.connections revision 4 and router.configure revision 5.
     // DW-F24 adds sessions.start and agents.delegate at revision 42.
     // DW-F25 adds the revision-43 hosted selection schema to sessions.start and agents.delegate.
-    assert_eq!(admitted.len(), 889);
+    // DW-578 adds skills.draft at revision 44.
+    assert_eq!(admitted.len(), 890);
 }
 
 #[test]

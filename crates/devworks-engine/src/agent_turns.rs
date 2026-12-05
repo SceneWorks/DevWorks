@@ -1712,17 +1712,18 @@ fn offered_tools(
         .ok_or(StorageError::ScopeDenied)?
         .schemas()
         .selected_agent_tools(ctx)?;
-    if ctx.workspace_reply().is_some() {
-        // Keep screen discovery and explicitly selected extensions reachable on the first
-        // workspace turn, even when there are more built-in aliases than provider slots.
-        selected.sort_by_key(|tool| match tool.capability_id.as_str() {
-            "devworks-query/ui.current_screen" => 0,
-            "devworks-query/help.topic_for_screen" => 1,
-            "devworks-query/help.read" => 2,
-            id if crate::providers::schemas::builtin_operation(id).is_none() => 3,
-            _ => 4,
-        });
-    }
+    let workspace = ctx.workspace_reply().is_some();
+    // Keep the skill approval workflow in one tool window. Workspace turns also need
+    // their screen queries and configured extensions in the first window.
+    selected.sort_by_key(|tool| match tool.capability_id.as_str() {
+        "devworks-query/ui.current_screen" if workspace => 0,
+        "devworks-query/help.topic_for_screen" if workspace => 1,
+        "devworks-query/help.read" if workspace => 2,
+        "devworks-command/skills.draft" | "devworks-command/skills.propose" => 3,
+        "devworks-query/skills.discover" | "devworks-query/skills.read" => 4,
+        id if workspace && crate::providers::schemas::builtin_operation(id).is_none() => 5,
+        _ => 6,
+    });
     Ok(tool_window(&selected, window)?.to_vec())
 }
 

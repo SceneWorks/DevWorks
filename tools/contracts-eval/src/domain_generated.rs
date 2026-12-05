@@ -28284,6 +28284,7 @@ pub enum DomainCommand {
         scope: Option<DataScope>,
     },
     #[serde(rename = "skills.draft")]
+    #[schemars(extend("oneOf" = [{"required": ["kind", "scope", "name", "content"]}, {"required": ["kind", "scope", "name", "contentText"], "x-since": 44}]))]
     SkillsDraft {
         scope: DataScope,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -28291,7 +28292,20 @@ pub enum DomainCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_revision: Option<Revision>,
         name: Label,
-        content: ArtifactRef,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "ArtifactRef")]
+        content: Option<ArtifactRef>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "gated_member"
+        )]
+        #[schemars(with = "Content", extend("x-since" = 44))]
+        content_text: Option<Content>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -30702,6 +30716,7 @@ impl Check for DomainCommand {
                 expected_revision,
                 name,
                 content,
+                content_text,
                 rationale,
                 lesson_ids,
             } => {
@@ -30710,6 +30725,7 @@ impl Check for DomainCommand {
                 expected_revision.check()?;
                 name.check()?;
                 content.check()?;
+                content_text.check()?;
                 rationale.check()?;
                 lesson_ids.check()?;
             }
@@ -32228,10 +32244,14 @@ impl Revisioned for DomainCommand {
                 }
             }
             Self::SkillsDraft {
+                content_text,
                 rationale,
                 lesson_ids,
                 ..
             } => {
+                if revision < 44 {
+                    *content_text = None;
+                }
                 if revision < 8 {
                     *rationale = None;
                 }
