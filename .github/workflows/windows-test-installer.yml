@@ -20,6 +20,10 @@ on:
         description: Produce the per-user DevWorks 0.1.0 release candidate
         type: boolean
         default: false
+      local_inference:
+        description: Embed the CUDA LLM runtime on the dedicated Windows x64 qualification lane
+        type: boolean
+        default: false
   pull_request:
     paths:
       - '.github/workflows/windows-test-installer.yml'
@@ -195,6 +199,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
           ARCHITECTURE: ${{ inputs.architecture || 'x64' }}
           MANAGED_RELEASE: ${{ inputs.managed_release }}
+          LOCAL_INFERENCE: ${{ inputs.local_inference }}
           INTEGRATED_RELEASE: f667c0ae13632d6c0141fc08266922502b1a3e12
           ACCEPTED_DW414: 1ae1be523bd7202900904fb9d1b173d1caa07996
           ACCEPTED_DW417: b52af93099e00ff1e9131996cf78a0d3c66450d0
@@ -204,6 +209,10 @@ jobs:
           RECONCILED_F12_TEST: 17aa26e0c978b189293ec20f426abdb2f5a45a4d
         run: |
           set -euo pipefail
+          if [[ "$LOCAL_INFERENCE" == true && "$ARCHITECTURE" != x64 ]]; then
+            echo 'The CUDA LLM runtime requires Windows x64.' >&2
+            exit 1
+          fi
           if [[ "$MANAGED_RELEASE" == true ]]; then
             [[ "$ARCHITECTURE" == x64 || "$ARCHITECTURE" == arm64 ]]
             incoming_mcp=false
@@ -243,7 +252,7 @@ jobs:
   build:
     name: Build the exact native Windows payload and tests
     needs: preflight
-    runs-on: ${{ needs.preflight.outputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-2025' }}
+    runs-on: ${{ inputs.local_inference && fromJSON('["self-hosted", "Windows", "X64", "devworks-cuda"]') || (needs.preflight.outputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-2025') }}
     timeout-minutes: ${{ needs.preflight.outputs.architecture == 'arm64' && 100 || 85 }}
     permissions:
       contents: read
@@ -256,6 +265,7 @@ jobs:
       DEVWORKS_RELEASE_BUILD: ${{ needs.preflight.outputs.source }}
       ARCHITECTURE: ${{ needs.preflight.outputs.architecture }}
       MANAGED_RELEASE: ${{ inputs.managed_release }}
+      LOCAL_INFERENCE: ${{ inputs.local_inference }}
       CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: "3"
       CARGO_PROFILE_RELEASE_STRIP: debuginfo
@@ -304,15 +314,40 @@ jobs:
           $rust = rustc -vV
           $rust | Write-Host
           if ($rust -cnotcontains "host: $($target.rust)") { throw 'Unexpected native toolchain' }
+          $desktopFeatures = @()
+          if ($env:LOCAL_INFERENCE -eq 'true') {
+            $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw 'CUDA candidate metadata failed' }
+            $desktopPackage = $metadata.packages | Where-Object name -ceq 'devworks-desktop'
+            if ($null -eq $desktopPackage.features.PSObject.Properties['local-inference']) {
+              throw 'The approved source does not support the local-inference build'
+            }
+            if (-not $env:CUDA_PATH_V12_9) { throw 'Install NVIDIA CUDA Toolkit 12.9 on the build runner' }
+            $env:CUDA_PATH = $env:CUDA_PATH_V12_9
+            $env:CUDA_COMPUTE_CAP = '80'
+            $env:Path = "$(Join-Path $env:CUDA_PATH 'bin');$env:Path"
+            $nvccVersion = nvcc.exe --version
+            if ($LASTEXITCODE -ne 0 -or -not ($nvccVersion -match 'release 12\.9,')) {
+              throw 'Expected CUDA Toolkit 12.9'
+            }
+            $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+            $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'Install the Microsoft C++ x64 build tools' }
+            Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+            Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+            cargo fetch --locked --target $target.rust
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot fetch the locked CUDA build inputs' }
+            $desktopFeatures = @('--features', 'local-inference')
+          }
           $payload = Join-Path $env:RUNNER_TEMP 'unsigned-input'
           New-Item -ItemType Directory -Path $payload | Out-Null
           New-TestLauncher "$env:GITHUB_WORKSPACE/trusted" $payload $env:ARCHITECTURE
           if ($env:MANAGED_RELEASE -eq 'true') {
             cargo rustc --locked --release -p devworks-desktop --bin devworks-pdf-worker -- -C link-arg=/SUBSYSTEM:WINDOWS -C link-arg=/ENTRY:mainCRTStartup
             if ($LASTEXITCODE -ne 0) { throw 'Windows release PDF worker build failed' }
-            cargo rustc --locked --release -p devworks-desktop --bin devworks-desktop -- -C link-arg=/SUBSYSTEM:WINDOWS -C link-arg=/ENTRY:mainCRTStartup
+            cargo rustc --locked --release -p devworks-desktop --bin devworks-desktop @desktopFeatures -- -C link-arg=/SUBSYSTEM:WINDOWS -C link-arg=/ENTRY:mainCRTStartup
           } else {
-            cargo build --locked --release -p devworks-desktop --bins
+            cargo build --locked --release -p devworks-desktop --bins @desktopFeatures
           }
           if ($LASTEXITCODE -ne 0) { throw 'Windows desktop build failed' }
           $targetDirectory = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
@@ -320,6 +355,23 @@ jobs:
           foreach ($name in @('devworks-desktop.exe','devworks-pdf-worker.exe')) {
             Copy-Item -LiteralPath (Join-Path $targetDirectory "release\$name") -Destination $payload
             Assert-UnsignedTestPe (Join-Path $payload $name) $target.machine
+          }
+          if ($env:LOCAL_INFERENCE -eq 'true') {
+            $proof = Join-Path $env:RUNNER_TEMP 'cuda-build-evidence'
+            New-Item -ItemType Directory -Path $proof | Out-Null
+            dumpbin.exe /DEPENDENTS (Join-Path $payload 'devworks-desktop.exe') |
+              Set-Content -LiteralPath (Join-Path $proof 'native-imports.txt') -Encoding utf8NoBOM
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect native CUDA library imports' }
+            @{
+              source = $env:DEVWORKS_RELEASE_BUILD
+              target = $target.rust
+              lockSha256 = Get-Sha256 'Cargo.lock'
+              executableSha256 = Get-Sha256 (Join-Path $payload 'devworks-desktop.exe')
+              computeCapabilityFloor = $env:CUDA_COMPUTE_CAP
+              cudaToolkit = $nvccVersion
+              rust = $rust
+              windowsBuild = (Get-CimInstance Win32_OperatingSystem).BuildNumber
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $proof 'build.json') -Encoding utf8NoBOM
           }
           if ($env:MANAGED_RELEASE -eq 'true') {
             foreach ($name in @('devworks-desktop.exe','devworks-pdf-worker.exe')) {
@@ -350,6 +402,43 @@ jobs:
           foreach ($name in $script:payloadNames) { $hashes[$name] = Get-Sha256 (Join-Path $payload $name) }
           @{ source = $env:DEVWORKS_RELEASE_BUILD; architecture = $env:ARCHITECTURE; sha256 = $hashes } | ConvertTo-Json -Depth 3 |
             Set-Content -LiteralPath (Join-Path $payload 'unsigned.json') -Encoding utf8NoBOM
+      - name: Generate the locked CUDA package SBOM
+        if: inputs.local_inference
+        working-directory: candidate
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $toolFolder = Join-Path $env:RUNNER_TEMP 'cargo-cyclonedx'
+          $archiveName = 'cargo-cyclonedx-x86_64-pc-windows-msvc.zip'
+          gh release download cargo-cyclonedx-0.5.10 -R CycloneDX/cyclonedx-rust-cargo -p $archiveName -D $toolFolder
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot obtain the pinned SBOM tool' }
+          $archive = Join-Path $toolFolder $archiveName
+          $digest = 'b0cdf58875a4b3c83e13fbea19eb6a85d63498aeab90f50456179173c370b3ce'
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $digest) { throw 'SBOM tool checksum mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $toolFolder 'bin')
+          $tool = @(Get-ChildItem -LiteralPath (Join-Path $toolFolder 'bin') -Recurse -File -Filter cargo-cyclonedx.exe)
+          if ($tool.Count -ne 1) { throw 'Expected one SBOM executable' }
+          $env:CARGO_NET_OFFLINE = 'true'
+          $env:SOURCE_DATE_EPOCH = git show -s --format=%ct HEAD
+          $lockDigest = (Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash
+          & $tool[0].FullName cyclonedx --manifest-path crates/devworks-desktop/Cargo.toml --format json --spec-version 1.6 --features local-inference --target x86_64-pc-windows-msvc --target-in-filename
+          if ($LASTEXITCODE -ne 0) { throw 'CUDA package SBOM generation failed' }
+          if ((Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash -cne $lockDigest) { throw 'SBOM resolution changed Cargo.lock' }
+          $sbom = 'crates/devworks-desktop/devworks-desktop_x86_64-pc-windows-msvc.cdx.json'
+          $packages = (Get-Content -LiteralPath $sbom -Raw -Encoding utf8 | ConvertFrom-Json).components.name
+          if ($packages -cnotcontains 'runtime-cuda' -or $packages -ccontains 'runtime-macos' -or
+              $packages -ccontains 'candle-gen-catalog' -or $packages -ccontains 'candle-audio-catalog') {
+            throw 'SBOM does not describe the LLM-only CUDA package'
+          }
+          $proof = Join-Path $env:RUNNER_TEMP 'cuda-build-evidence'
+          Copy-Item -LiteralPath @($sbom, 'Cargo.lock') -Destination $proof
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: inputs.local_inference
+        with:
+          name: windows-cuda-build-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cuda-build-evidence/
+          if-no-files-found: error
       - name: Exercise fixture process failures and stage installed-package tests
         working-directory: candidate
         shell: pwsh
@@ -560,7 +649,7 @@ jobs:
   smoke:
     name: Verify signed Windows MSI, Start shortcut, PDF and uninstall
     needs: [preflight, build, sign]
-    runs-on: ${{ needs.preflight.outputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-2025' }}
+    runs-on: ${{ inputs.local_inference && fromJSON('["self-hosted", "Windows", "X64", "devworks-cuda"]') || (needs.preflight.outputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-2025') }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -595,6 +684,7 @@ jobs:
           SOURCE_SHA: ${{ needs.preflight.outputs.source }}
           EXPECTED_SCHEMA: ${{ needs.preflight.outputs.schema }}
           PROBE_INCOMING_MCP: ${{ needs.preflight.outputs.incoming_mcp }}
+          LOCAL_INFERENCE: ${{ inputs.local_inference }}
         run: |
           $arguments = @{
             Package = Join-Path $env:RUNNER_TEMP 'package'
@@ -605,6 +695,7 @@ jobs:
             Architecture = $env:ARCHITECTURE
             ProbeIncomingMcp = $env:PROBE_INCOMING_MCP -ceq 'true'
             ManagedRelease = $env:MANAGED_RELEASE -eq 'true'
+            LocalInference = $env:LOCAL_INFERENCE -eq 'true'
           }
           ./tools/ci/test-installed-devworks.ps1 @arguments
       - name: Encrypt the qualified installer for the owner

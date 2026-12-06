@@ -474,7 +474,7 @@ enum Reported {
 /// What the turn found before it began.
 enum Handoff {
     /// The scheduler recorded the handoff: the run's operation, which the turn runs.
-    Recorded(OperationRecord),
+    Recorded(Box<OperationRecord>),
     /// The turn's cancellation was requested first.
     Stopped,
     /// The run is no longer this attempt's, or its handoff never came within [`REPORT_BOUND`].
@@ -511,7 +511,7 @@ impl Reporter {
                         .is_some_and(|latest| latest.attempt_no == attempt) =>
                 {
                     if handed_off(&record) {
-                        return Handoff::Recorded(record);
+                        return Handoff::Recorded(Box::new(record));
                     }
                 }
                 Ok((_, None)) => return Handoff::Unreadable("it is missing".into()),

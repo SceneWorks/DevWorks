@@ -80,10 +80,12 @@ def dependency_notices(target: str, notices: Path) -> None:
     ) + "\n", encoding="utf-8")
 
 
-def stage(binaries: Path, output: Path, target: str) -> Path:
+def stage(binaries: Path, output: Path, target: str, local_inference: bool = False) -> Path:
     system = platform.system()
     windows = system == "Windows"
     macos = system == "Darwin"
+    if local_inference and (not macos or target != "aarch64-apple-darwin"):
+        raise ValueError("MLX packaging requires Apple Silicon macOS")
     package = output / "stage"
     if package.exists():
         raise ValueError(f"qualification staging folder already exists: {package}")
@@ -100,17 +102,17 @@ def stage(binaries: Path, output: Path, target: str) -> Path:
     shutil.copy2("Cargo.lock", notices)
     dependency_notices(target, notices)
     if macos:
+        info = {
+            "CFBundleExecutable": names[0],
+            "CFBundleIdentifier": "com.sceneworks.devworks.pdf-qualification",
+            "CFBundleName": "DevWorks",
+            "CFBundlePackageType": "APPL",
+            "CFBundleVersion": "1",
+        }
+        if local_inference:
+            info["LSMinimumSystemVersion"] = "26.2"
         with (application / "Contents" / "Info.plist").open("wb") as handle:
-            plistlib.dump(
-                {
-                    "CFBundleExecutable": names[0],
-                    "CFBundleIdentifier": "com.sceneworks.devworks.pdf-qualification",
-                    "CFBundleName": "DevWorks",
-                    "CFBundlePackageType": "APPL",
-                    "CFBundleVersion": "1",
-                },
-                handle,
-            )
+            plistlib.dump(info, handle)
         for member in [destination / names[1], application]:
             subprocess.run(["codesign", "--force", "--sign", "-", member], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", application], check=True)
@@ -155,6 +157,29 @@ def stage(binaries: Path, output: Path, target: str) -> Path:
         "lockSha256": digest(notices / "Cargo.lock"),
         "dependencyInventorySha256": digest(notices / "dependencies.json"),
     }
+    if local_inference:
+        release = json.loads(subprocess.check_output(
+            [destination / names[0], "--release-evidence"], encoding="utf-8", timeout=25,
+        ))
+        local = release.get("localInference") or {}
+        catalog = local.get("catalog") or {}
+        if (release.get("target") != target or catalog.get("platform") != "macos"
+                or catalog.get("backend") != "mlx" or not catalog.get("text_llm_ids")
+                or "mlx" not in catalog.get("snapshot_preparer_backends", [])
+                or catalog.get("generator_ids") or catalog.get("audio_backend")):
+            raise ValueError("the installed application does not contain the LLM-only MLX catalog")
+        frame = output / "first-frame.png"
+        with (output / "launch.log").open("w", encoding="utf-8") as log:
+            subprocess.run(
+                [destination / names[0], "--data-dir", output / "profile",
+                 "--screenshot", frame, "--close-after-secs", "8"],
+                stdout=log, stderr=subprocess.STDOUT, check=True, timeout=30,
+            )
+        log = (output / "launch.log").read_text(encoding="utf-8")
+        if (not frame.is_file() or frame.stat().st_size <= 64
+                or "devworks: runtime booted" not in log or "devworks: window closed" not in log):
+            raise ValueError("the installed MLX application did not start and close with an empty profile")
+        evidence["localInference"] = local
     report = json.dumps(evidence, indent=2)
     (output / "qualification.json").write_text(report + "\n", encoding="utf-8")
     print(report)
@@ -170,5 +195,6 @@ if __name__ == "__main__":
     parser.add_argument("--binaries", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--target", required=True)
+    parser.add_argument("--local-inference", action="store_true", help="Require the Apple Silicon MLX catalog")
     args = parser.parse_args()
-    stage(args.binaries.resolve(), args.output.resolve(), args.target)
+    stage(args.binaries.resolve(), args.output.resolve(), args.target, args.local_inference)

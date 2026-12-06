@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][ValidateSet('76', '78', '79', '80', '82', '87')][int]$ExpectedSchema,
     [ValidateSet('x64','arm64')][string]$Architecture = 'x64',
     [switch]$ProbeIncomingMcp,
-    [switch]$ManagedRelease
+    [switch]$ManagedRelease,
+    [switch]$LocalInference
 )
 
 . (Join-Path $PSScriptRoot 'windows-test-installer.ps1')
@@ -14,6 +15,11 @@ $target = Get-TestInstallerTarget $Architecture
 $runtime = [Runtime.InteropServices.RuntimeInformation]
 if ($runtime::OSArchitecture.ToString() -ine $Architecture -or $runtime::ProcessArchitecture.ToString() -ine $Architecture) {
     throw "Expected native $Architecture Windows and PowerShell"
+}
+if ($LocalInference) {
+    if ($Architecture -cne 'x64') { throw 'The CUDA LLM runtime requires Windows x64' }
+    $gpuDriver = @(nvidia-smi.exe --query-gpu=name,driver_version --format=csv,noheader)
+    if ($LASTEXITCODE -ne 0 -or $gpuDriver.Count -eq 0) { throw 'No qualified NVIDIA driver is available' }
 }
 $signTool = Get-TestSignTool $Architecture
 $msiName = if ($ManagedRelease) { "DevWorks-0.1.0-windows-$Architecture.msi" } else {
@@ -130,6 +136,16 @@ $evidence = $evidenceText | ConvertFrom-Json -AsHashtable
 if ($evidence.target -cne $target.rust -or $evidence.build -cne $Source -or
     $evidence.migrations.Count -ne $ExpectedSchema -or
     ($ManagedRelease -and $evidence.version -cne '0.1.0')) { throw 'Unexpected installed build or migration catalogue' }
+if ($LocalInference) {
+    $local = $evidence['localInference']
+    if ($null -eq $local -or $local.Contains('catalogError')) { throw 'Cannot read the installed CUDA LLM catalog' }
+    $catalog = $local['catalog']
+    if ($catalog['platform'] -cne 'cuda' -or $catalog['backend'] -cne 'candle' -or
+        -not $catalog['text_llm_ids'] -or $catalog['snapshot_preparer_backends'] -cnotcontains 'candle' -or
+        $catalog['generator_ids'] -or $catalog['audio_backend']) {
+        throw 'The installed application does not contain the LLM-only CUDA catalog'
+    }
+}
 @'
 import json
 import sqlite3
@@ -237,6 +253,10 @@ $signed.qualification = [ordered]@{
 }
 if ($ProbeIncomingMcp) {
     $signed.qualification.closedDesktopMcpBridge = 'passed'
+}
+if ($LocalInference) {
+    $signed.qualification.localInference = $local
+    $signed.qualification.nvidiaGpuAndDriver = $gpuDriver
 }
 if ($ManagedRelease) {
     Copy-Item -LiteralPath @($imageArchive, $releaseJson) -Destination $Output
