@@ -53,6 +53,7 @@ tempfile = "=3.27.0"
 libc = "=0.2.191"
 
 [features]
+local-inference = ["devworks-adapters/local-inference"]
 # The hand-written request helpers in `frame::fixture`, for tests only. Integration tests reach
 # them through the self dev-dependency below; production builds do not compile them.
 test-support = ["devworks-adapters/test-support"]

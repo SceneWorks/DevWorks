@@ -13,6 +13,7 @@ pub mod fs;
 pub mod git_transport;
 pub mod http;
 pub mod index;
+pub mod local_inference;
 pub mod mcp;
 pub mod mcp_inbound;
 pub mod packages;
