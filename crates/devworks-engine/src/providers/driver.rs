@@ -6,6 +6,7 @@ use super::{
 };
 use crate::usage::UsageRuntime;
 use devworks_core::locks::LockExt;
+use devworks_core::services::approvals::disclosure;
 use devworks_core::{
     context::{InvocationContext, PrincipalKind},
     fingerprint::sha256_hex,
@@ -32,7 +33,7 @@ use devworks_core::{
         },
     },
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "test-support")]
 type FixtureSource = Arc<dyn Fn(&PreparedRequest) -> Box<dyn OwnedInferenceSource> + Send + Sync>;
@@ -209,8 +210,13 @@ pub(crate) struct NativeProduction {
     pub cancellation: Option<Cancellation>,
 }
 pub(crate) struct NativePreparation {
+    disclosure: Option<(disclosure::Request, Arc<OnceLock<Option<Id>>>)>,
     owner: Arc<NativeProviders>,
     request: InferenceRequest,
+}
+pub(crate) enum Preparation {
+    Ready(QuoteRefresh),
+    DisclosureRefused,
 }
 pub(crate) struct QuoteRefresh {
     pub quote: devworks_core::ports::usage::PriceQuote,
@@ -226,7 +232,8 @@ impl NativePreparation {
         ctx: &InvocationContext,
         logical: &RequestAdmission,
         request: &AttemptRequest,
-    ) -> Result<Option<QuoteRefresh>, StorageError> {
+        cancellation: Option<&Cancellation>,
+    ) -> Result<Preparation, StorageError> {
         if ctx.principal() != &request.actor_id
             || logical.request_id != request.request_id
             || logical.connection_id != request.query.connection_id
@@ -274,7 +281,7 @@ impl NativePreparation {
             ))
         })?;
         if let Some(captured) = replay {
-            return Ok(Some(QuoteRefresh {
+            return Ok(Preparation::Ready(QuoteRefresh {
                 connection_revision: captured
                     .quote
                     .connection_revision
@@ -285,6 +292,22 @@ impl NativePreparation {
                 native_effort: None,
                 recorded_selection: Some(captured.selection),
             }));
+        }
+        if let Some((scope, approval)) = &self.disclosure {
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_millis(u64::from(self.request.options.deadline_ms));
+            let id = match disclosure::await_owner(store, ctx, scope, || {
+                cancellation.is_some_and(Cancellation::is_cancelled)
+                    || self.owner.usage.accounting_fence().is_closed()
+                    || std::time::Instant::now() >= deadline
+            }) {
+                Ok(id) => id,
+                Err(StorageError::ScopeDenied | StorageError::Cancelled) => {
+                    return Ok(Preparation::DisclosureRefused);
+                }
+                Err(error) => return Err(error),
+            };
+            approval.set(id).map_err(|_| StorageError::ScopeDenied)?;
         }
         let parameters = match &self.request.input {
             InferenceInput::Generation { context, .. } => {
@@ -382,7 +405,7 @@ impl NativePreparation {
             } else {
                 None
             };
-            Ok(Some(QuoteRefresh {
+            Ok(Preparation::Ready(QuoteRefresh {
                 quote: devworks_core::services::prices::CatalogPriceResolver
                     .quote(s, &request.query)?,
                 price_generation: s.usage().price_revision()?,
@@ -405,6 +428,9 @@ impl NativeProviders {
         schemas: Arc<RegisteredSchemas>,
         composition: ProviderComposition,
     ) -> Arc<Self> {
+        if let Some(runtime) = composition.local_runtime.clone() {
+            connections.install_embedded_catalog(Arc::new(move |id| runtime.profile(id).is_ok()));
+        }
         Arc::new(Self {
             store,
             artifacts,
@@ -1003,7 +1029,33 @@ impl NativeProviders {
         }
         let shared = Arc::new(Mutex::new(None));
         let result = Arc::new(Mutex::new(ProviderResult::default()));
+        let disclosure = context
+            .session_id()
+            .or(logical.session_id.as_ref())
+            .map(|session| {
+                (
+                    disclosure::Request {
+                        session: session.clone(),
+                        destination: disclosure::Destination::Provider {
+                            connection: logical.connection_id.clone(),
+                            model: logical.model_id.clone(),
+                        },
+                        purpose: logical.purpose.as_str().into(),
+                        conversation_intent: attempt.selection.conversation_intent().cloned(),
+                        input_digest: devworks_core::fingerprint::canonical_digest_or_text(
+                            &serde_json::json!([
+                                request.input,
+                                request.options,
+                                request.attribution
+                            ]),
+                        ),
+                        intent: serde_json::json!({"request":logical.request_id,"selection":attempt.selection}),
+                    },
+                    Arc::new(OnceLock::new()),
+                )
+            });
         let source = LazySource {
+            disclosure: disclosure.clone(),
             custody: custody.clone(),
             owner: self.clone(),
             context: context.clone(),
@@ -1058,6 +1110,7 @@ impl NativeProviders {
                 source: Box::new(source),
                 sink: Box::new(sink),
                 preparation: NativePreparation {
+                    disclosure,
                     owner: self.clone(),
                     request,
                 },
@@ -1780,6 +1833,7 @@ impl devworks_core::providers::materialize::SchemaDocuments for DreamMaterialSch
 
 type SharedPrepared = Arc<Mutex<Option<PreparedRequest>>>;
 struct LazySource {
+    disclosure: Option<(disclosure::Request, Arc<OnceLock<Option<Id>>>)>,
     custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     owner: Arc<NativeProviders>,
     context: InvocationContext,
@@ -1815,6 +1869,31 @@ impl OwnedInferenceSource for LazySource {
         } else {
             None
         };
+        if let Some((scope, approval)) = &self.disclosure {
+            if approval.get().is_none() {
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(u64::from(self.request.options.deadline_ms));
+                let id = disclosure::await_owner(
+                    self.owner.store.as_ref(),
+                    &self.context,
+                    scope,
+                    || {
+                        std::time::Instant::now() >= deadline
+                            || cancellation.is_cancelled()
+                            || self.owner.usage.accounting_fence().is_closed()
+                    },
+                )?;
+                approval.set(id).map_err(|_| StorageError::ScopeDenied)?;
+            }
+            let scope = scope.clone();
+            let expected = approval.get().cloned().ok_or(StorageError::ScopeDenied)?;
+            self.owner
+                .usage
+                .accounting_fence()
+                .write(self.owner.store.as_ref(), move |tx| {
+                    disclosure::check_prepared(tx, &scope, expected.as_ref())
+                })?;
+        }
         let (mut prepared, connection, model_revision) = self.owner.prepare(
             &self.context,
             &self.request,
@@ -1825,14 +1904,6 @@ impl OwnedInferenceSource for LazySource {
             u64::try_from(reserved).is_err() || prepared.body.len() as u64 > reserved as u64
         }) {
             return Err(invalid("encoded Dreaming input exceeds its reserved frame"));
-        }
-        #[cfg(feature = "test-support")]
-        if let Some(fixture) = &self.owner.composition.fixture_source {
-            let mut source = fixture(&prepared);
-            *self.shared.locked() = Some(prepared);
-            let result = source.start_cancellable(attempt, cancellation);
-            self.inner = Some(source);
-            return result;
         }
         let owner = self.owner.clone();
         let context = self.context.clone();
@@ -1845,6 +1916,8 @@ impl OwnedInferenceSource for LazySource {
         let instruction_request = self.request.clone();
         let instruction_targets = self.instruction_targets.clone();
         let dream_lease = self.dream_lease.clone();
+        let disclosure = self.disclosure.clone();
+        let cancelled = cancellation.clone();
         let gate = move |local_publication: Option<u64>| {
             use devworks_core::providers::materialize::SchemaDocuments;
             owner.verify_instruction_context(
@@ -1868,6 +1941,8 @@ impl OwnedInferenceSource for LazySource {
             }
             let mcp_selection = registered_schemas.mcp_selection_fence();
             let dream_lease = dream_lease.clone();
+            let disclosure = disclosure.clone();
+            let cancelled = cancelled.clone();
             let context = context.clone();
             let captured = captured.clone();
             let publication = publication.clone();
@@ -2013,9 +2088,29 @@ impl OwnedInferenceSource for LazySource {
                             )?;
                         }
                     }
+                    if cancelled.is_cancelled() { return Err(StorageError::Cancelled); }
+                    if let Some((request, approval)) = &disclosure {
+                        let expected = approval.get().ok_or(StorageError::ScopeDenied)?;
+                        disclosure::dispatch(tx, request, expected.as_ref())?;
+                        if let Some(stamp) =
+                            disclosure::publication_stamp(tx.router(), &request.session)?
+                        {
+                            tx.router()
+                                .record_protected_attempt(&captured.attempt_id, &stamp)?;
+                        }
+                    }
                     Ok(())
                 })
         };
+        #[cfg(feature = "test-support")]
+        if let Some(fixture) = &self.owner.composition.fixture_source {
+            gate(None)?;
+            let mut source = fixture(&prepared);
+            *self.shared.locked() = Some(prepared);
+            let result = source.start_cancellable(attempt, cancellation);
+            self.inner = Some(source);
+            return result;
+        }
         let mut source: Box<dyn OwnedInferenceSource> =
             if prepared.profile == EndpointProfile::EmbeddedLocal {
                 Box::new(super::local::Source {

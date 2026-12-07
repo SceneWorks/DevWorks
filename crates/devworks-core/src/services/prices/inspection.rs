@@ -452,6 +452,9 @@ pub(crate) fn query(
     let mut legacy = 0usize;
     let mut legacy_unsupported = false;
     refresh::models(s.router(), |m| {
+        if schema < 45 && m.endpoint_profile == "EmbeddedLocal" {
+            return Ok(true);
+        }
         if !model_filter.is_empty() && !model_filter.contains(m.id.as_str()) {
             return Ok(true);
         }

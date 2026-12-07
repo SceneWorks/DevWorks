@@ -225,6 +225,7 @@ struct Receipt {
 
 #[derive(Clone)]
 struct LiveDispatch {
+    disclosure: Option<devworks_core::services::approvals::disclosure::HostedClearance>,
     store: Arc<dyn ApplicationStore>,
     context: InvocationContext,
     turn: hosted_permission::Turn,
@@ -320,6 +321,11 @@ impl SessionAuthority for Authority {
                         worktree: &dispatch.worktree,
                         native_session: &native_session,
                     },
+                )?;
+                devworks_core::services::approvals::disclosure::hosted_prompt(
+                    tx,
+                    &dispatch.context,
+                    dispatch.disclosure.as_ref(),
                 )
             })
             .is_ok()
@@ -822,6 +828,7 @@ impl ActiveTurn<'_> {
             .map_err(|_| unsettled())?;
         self.profile.verify().map_err(refused)?;
         *self.driver.owner.dispatch.locked() = Some(LiveDispatch {
+            disclosure: self.driver.turn.disclosure.clone(),
             store: self.driver.store.clone(),
             context: self.driver.context.clone(),
             turn: self.permission_turn.clone(),

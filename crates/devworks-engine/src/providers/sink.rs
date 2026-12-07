@@ -762,6 +762,19 @@ pub(crate) fn validate(
     ctx: &InvocationContext,
     attempt: &StoredInferenceAttempt,
 ) -> Result<(), StorageError> {
+    validate_before_open(tx, ctx, attempt)?;
+    devworks_core::services::approvals::disclosure::validate_publication(
+        tx.router(),
+        ctx.session_id().or(attempt.session_id.as_ref()),
+        &attempt.attempt_id,
+    )
+}
+
+fn validate_before_open(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    attempt: &StoredInferenceAttempt,
+) -> Result<(), StorageError> {
     let bound = accounting::snapshot(attempt)?;
     if &tx.store().store_id != ctx.store_id()
         || tx.store().restore_epoch != ctx.restore_epoch().get()

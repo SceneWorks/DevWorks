@@ -777,6 +777,15 @@ pub(crate) fn admit_attempt(
         created_at_ms: tx.now_ms(),
     };
     tx.usage().insert_inference_attempt(&attempt)?;
+    // Queue refusals, cancellation and failures before the first send still settle this
+    // exact attempt. A later pin or protected transition invalidates its callbacks.
+    if let Some(session) = ctx.session_id().or(attempt.session_id.as_ref())
+        && let Some(stamp) =
+            crate::services::approvals::disclosure::publication_stamp(tx.router(), session)?
+    {
+        tx.router()
+            .record_protected_attempt(&attempt.attempt_id, &stamp)?;
+    }
     let state = BalanceSummary {
         unknown_components: reserved.unknown_components,
         ..Default::default()

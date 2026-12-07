@@ -2188,8 +2188,8 @@ pub(crate) fn route_session_head(
     let frame = serde_json::to_vec(&json!({
         "mode": "Command",
         "protocol": devworks_core::protocol::CONTRACT,
-        "schemaRevision": 3,
-        "requestKey": format!("agent-route-{key}"),
+        "schemaRevision": 45,
+        "requestKey": format!("agent-route-r45-{key}"),
         "body": {
             "kind": "router.route",
             "sessionId": session_id,

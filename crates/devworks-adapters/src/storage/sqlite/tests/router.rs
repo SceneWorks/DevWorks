@@ -86,8 +86,14 @@ struct Fx {
 impl Fx {
     /// A store with Anthropic API and Codex connected, the user, two agents and project sessions.
     fn new() -> Self {
-        let fx = Self::open(
-            Harness::new(),
+        let h = Harness::new();
+        let store = h.store();
+        Self::seed(h, store)
+    }
+    fn seed(h: Harness, store: SqliteStore) -> Self {
+        let fx = Self::with_store(
+            h,
+            store,
             Arc::new(Directory::default()),
             Arc::new(AtomicU64::new(0)),
         );
@@ -152,7 +158,11 @@ impl Fx {
         fx
     }
     fn open(h: Harness, dir: Arc<Directory>, n: Arc<AtomicU64>) -> Self {
-        let store = Arc::new(h.store());
+        let store = h.store();
+        Self::with_store(h, store, dir, n)
+    }
+    fn with_store(h: Harness, store: SqliteStore, dir: Arc<Directory>, n: Arc<AtomicU64>) -> Self {
+        let store = Arc::new(store);
         let router = Arc::new(InferenceRouter::new(
             h.ids.clone(),
             h.clock.clone(),
@@ -2828,3 +2838,180 @@ fn a_cooling_retained_pin_remains_recoverable_after_latest_loses_its_effort() {
 
 #[path = "router_usage.rs"]
 mod accounting_tests;
+
+#[test]
+fn an_old_raw_route_receipt_resumes_across_the_protected_route_upgrade() {
+    let h = Harness::new();
+    let old = SqliteStore::open_with(h.config(), &super::through(94)).unwrap();
+    let fx = Fx::seed(h, old);
+    fx.add_model(versioned(
+        "upgrade-model",
+        "fixture-upgrade-model",
+        CODEX,
+        "conn-codex",
+    ));
+    let body = |rev: &str| {
+        json!({"sessionId":"s1","expectedContextEpoch":"0","expectedPinRevision":rev,
+        "intent":named("upgrade-model"),"effort":"Default","requiredCapabilities":[]})
+    };
+    let key = |pin: usize| {
+        devworks_core::fingerprint::sha256_hex(
+            format!("agent-route:s1:0:{pin}:initial:").as_bytes(),
+        )
+    };
+    let applied_key = format!("agent-route-{}", key(0));
+    let unchanged_key = format!("agent-route-{}", key(1));
+    assert!(chosen(fx.command_keyed_at(&fx.user(), "router.route", &applied_key, body("0"), 3)).1);
+    assert!(
+        !chosen(fx.command_keyed_at(&fx.user(), "router.route", &unchanged_key, body("1"), 3)).1
+    );
+    let original = fx.pin_row("s1").unwrap();
+    let fx = fx.restart();
+    let new_key = format!("agent-route-r45-{}", key(1));
+    assert!(!chosen(fx.command_keyed_at(&fx.user(), "router.route", &new_key, body("1"), 45)).1);
+    assert!(!chosen(fx.command_keyed_at(&fx.user(), "router.route", &new_key, body("1"), 45)).1);
+    let outdated = format!("agent-route-r45-{}", key(0));
+    refused(fx.command_keyed_at(&fx.user(), "router.route", &outdated, body("0"), 45));
+    assert_eq!(fx.pin_row("s1").unwrap(), original);
+}
+
+#[test]
+fn protected_local_route_projects_exact_manifest_and_survives_restart_before_first_token() {
+    let fx = Fx::new();
+    let identity = "c".repeat(64);
+    fx.dir.set(
+        "EmbeddedLocal",
+        "embedded-local",
+        ConnectionState::Connected,
+        Some(&[&identity]),
+    );
+    let register = |fx: &Fx, enabled, state| {
+        let identity = identity.clone();
+        fx.write(move|tx|tx.router().put_local_snapshot(&StoredLocalSnapshot{
+            identity,enabled,state,publication:0,pin:json!({"publisherRepository":"Qwen/Qwen4","build":"q4","backend":"mlx"}),
+            capabilities:json!({"efforts":["Low","High","XHigh"],"imageInput":true,"tools":true,"contextTokens":1048576}),
+        }));
+    };
+    register(&fx, true, LocalSnapshotState::Ready);
+    let fx = fx.restart();
+    assert!(
+        fx.read(|r| r.router().protected_routes(&id("work-a")))
+            .is_empty()
+    );
+    fx.set_members("High", &[&identity, "gpt-6-astra"]);
+    let old = result(fx.query_at(
+        &fx.user(),
+        "router.catalog",
+        json!({"page":{"limit":200},"includeDisabled":true}),
+        Some(4),
+    ));
+    let OperationResult::RouterCatalog { value } = old else {
+        panic!("catalog");
+    };
+    assert!(!value.items.0.iter().any(|m| m.id == id(&identity)));
+    let current = result(fx.query_at(
+        &fx.user(),
+        "router.catalog",
+        json!({"page":{"limit":200},"includeDisabled":false}),
+        Some(45),
+    ));
+    let OperationResult::RouterCatalog { value } = current else {
+        panic!("catalog");
+    };
+    let m = value
+        .items
+        .0
+        .iter()
+        .find(|m| m.id == id(&identity))
+        .expect("registered manifest");
+    assert_eq!(m.upstream_model_id.0, identity);
+    assert!(m.tools && m.image_input);
+    let body = json!({"sessionId":"work-a","expectedContextEpoch":"0","intent":tier("High"),"effort":"High","requiredCapabilities":["tools"]});
+    assert_eq!(
+        model_of(fx.command_keyed_at(&fx.user(), "router.route", "first-local", body.clone(), 45)),
+        identity
+    );
+    let named = json!({"sessionId":"s1","expectedContextEpoch":"0","intent":named(&identity),"effort":"High","requiredCapabilities":["tools"]});
+    assert_eq!(
+        model_of(fx.command_keyed_at(&fx.user(), "router.route", "named-local", named, 45)),
+        identity
+    );
+    let vision = AuxiliaryRequest {
+        purpose: Purpose::Vision,
+        session_id: None,
+        intent: serde_json::from_value(json!({"kind":"Model","modelId":"gpt-6-astra"})).unwrap(),
+        effort: EffortName::Default,
+        required_capabilities: vec!["vision".into()],
+    };
+    let configured =
+        |fx: &Fx| fx.read(|r| fx.router.route_auxiliary_for(r, &vision, Some(&id("s1"))));
+    assert_eq!(configured(&fx).unwrap().model_id, id(&identity));
+    let pin = fx.pin_row("work-a").unwrap();
+    // A process that dies before the pin transaction commits leaves both records absent.
+    let mut interrupted = pin.clone();
+    interrupted.session_id = id("s2");
+    interrupted.pin_id = id("uncommitted-local-pin");
+    let rollback = run_write(&*fx.store, WriteOptions::fixture(), move |tx| {
+        tx.router().put_session_pin(&interrupted, None)?;
+        Err::<(), _>(StorageError::Cancelled)
+    });
+    assert!(matches!(rollback, Err(StorageError::Cancelled)));
+    let fx = fx.restart();
+    assert!(fx.pin_row("s2").is_none());
+    assert!(
+        fx.read(|r| r.router().protected_routes(&id("s2")))
+            .is_empty()
+    );
+    assert_eq!(
+        fx.read(|r| r.router().protected_routes(&id("work-a")))
+            .len(),
+        1
+    );
+    fx.session("auto-local", "agent-a", Some("project-a"));
+    fx.set_members("Low", &[&identity]);
+    let classifier = fx.router.clone();
+    let expected = identity.clone();
+    fx.write(move |tx| {
+        let session = id("auto-local");
+        tx.router().begin_auto_route(&session, &json!({}))?;
+        let candidates = classifier
+            .auto_low_candidates(tx, &session, &[], false, &[])?
+            .expect("local Low classifier");
+        assert_eq!(candidates[0].model_id, id(&expected));
+        assert_eq!(candidates[0].endpoint, "EmbeddedLocal");
+        tx.router()
+            .finish_auto_route(
+                &session,
+                &json!({"tier":"Low","rubricVersion":1,"inputDigest":"fixture",
+            "classifier":"Low","modelId":expected,"requestId":"auto-low"}),
+            )
+            .map(|_| ())
+    });
+    let choice = fx.command_keyed_at(
+        &fx.agent("agent-a", "project-a", "auto-local"),
+        "router.route",
+        "auto-local-route",
+        json!({"sessionId":"auto-local","expectedContextEpoch":"0","intent":{"kind":"DevWorksAuto"},
+            "effort":"Default","requiredCapabilities":["tools"]}),
+        45,
+    );
+    assert_eq!(model_of(choice), identity);
+    assert_eq!(
+        fx.read(|r| r.router().protected_routes(&id("auto-local")))
+            .len(),
+        1
+    );
+    register(&fx, false, LocalSnapshotState::Ready);
+    assert!(configured(&fx).is_err());
+    refused(fx.command_keyed_at(&fx.user(), "router.route", "no-failover", body.clone(), 45));
+    assert_eq!(fx.pin_row("work-a").unwrap(), pin);
+    register(&fx, true, LocalSnapshotState::Missing);
+    refused(fx.command_keyed_at(&fx.user(), "router.route", "missing", body.clone(), 45));
+    register(&fx, true, LocalSnapshotState::Ready);
+    assert_eq!(
+        chosen(fx.command_keyed_at(&fx.user(), "router.route", "repaired", body, 45))
+            .0
+            .pin_id,
+        pin.pin_id
+    );
+}

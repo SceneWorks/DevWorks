@@ -1584,6 +1584,12 @@ impl SessionRepository for Unit<'_> {
         session: &Id,
         selection: &HostedAgentSelection,
     ) -> Result<(), StorageError> {
+        if selection
+            .allows_purpose(devworks_core::services::sessions::hosted::HostedAgentPurpose::Chat)
+            && !self.protected_routes(session)?.is_empty()
+        {
+            return Err(StorageError::ScopeDenied);
+        }
         let raw = serde_json::to_string(selection).map_err(|_| invalid("hosted agent binding"))?;
         let changed = db(self.conn.execute(
             "UPDATE sessions SET hosted_agent_json=?2 WHERE id=?1 AND hosted_agent_json IS NULL

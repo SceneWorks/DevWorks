@@ -353,7 +353,7 @@ fn plan(
     let intent = RouteIntent::Tier {
         tier: TierName::Mid,
     };
-    let (route, query, quote, price_generation, override_revision) =
+    let (route, intent, pin, query, quote, price_generation, override_revision) =
         read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
             let route = router
                 .route_auxiliary(
@@ -374,7 +374,8 @@ fn plan(
             let quote = CatalogPriceResolver.quote(read, &query)?;
             let generation = read.usage().price_revision()?;
             let revision = read.usage().price_override_revision(&route.model_id)?;
-            Ok((route, query, quote, generation, revision))
+            let (intent, pin) = route.selection(read.router(), Some(&session), intent.clone())?;
+            Ok((route, intent, pin, query, quote, generation, revision))
         })?;
     let prompt = serde_json::to_string(input).map_err(|_| invalid())?;
     let context = ProviderContext {
@@ -427,7 +428,7 @@ fn plan(
         root_id: None,
         model_id: route.model_id.clone(),
         connection_id: route.connection_id,
-        pin_id: None,
+        pin_id: route.pin_id.clone(),
         args_digest: String::new(),
     };
     let attempt = AttemptRequest {
@@ -451,7 +452,7 @@ fn plan(
             intent,
             effort: EffortName::Default,
             required_capabilities: Vec::new(),
-            pin: None,
+            pin,
         },
         input_tokens: head.byte_length.get(),
         output_headroom: OUTPUT_TOKENS,

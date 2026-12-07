@@ -784,3 +784,315 @@ fn saved_project_archive_preserves_workspace_agent_scope_and_replays_exact_recei
         "a new authority denial does not erase the prior durable exact applied receipt"
     );
 }
+
+#[test]
+fn protected_context_requires_the_exact_human_decision_at_dispatch() {
+    use devworks_core::services::approvals::disclosure::{self, Admission, Destination, Request};
+    let f = Fx::new();
+    run_write(&f.s, WriteOptions::fixture(), |tx| {
+        tx.sessions().insert_session(&StoredSession {
+            id: id("conversation"),
+            conversation_id: id("thread"),
+            agent_id: actor("agent"),
+            project_id: None,
+            root_id: None,
+            title: "Home".into(),
+            context_epoch: 0,
+            revision: 1,
+            created_by: actor("user"),
+            created_at_ms: T0,
+            closed_at_ms: None,
+            closed_by: None,
+            next_sequence: 1,
+            checkpoint_sequence: 0,
+        })?;
+        tx.router().put_session_pin(
+            &StoredPin {
+                session_id: id("conversation"),
+                pin_id: id("initial-local"),
+                revision: 1,
+                model_id: id(&"a".repeat(64)),
+                connection_id: id("embedded-local"),
+                intent: json!({"kind":"Tier","tier":"High"}).to_string(),
+                requested_effort: "Default".into(),
+                effective_effort: "Default".into(),
+                required_capabilities: vec![],
+                reason: "Initial".into(),
+                replaced_pin_id: None,
+                updated_at_ms: T0,
+                upstream_model_id: Some("a".repeat(64)),
+                endpoint_profile: Some("EmbeddedLocal".into()),
+                identity_origin: "Resolved".into(),
+            },
+            None,
+        )?;
+        for (connection, endpoint) in [("remote", "https://a.test"), ("other", "https://b.test")] {
+            tx.router().put_connection(
+                &StoredConnection {
+                    id: id(connection),
+                    name: connection.into(),
+                    profile: "CompatibleChat".into(),
+                    endpoint: endpoint.into(),
+                    enabled: true,
+                    local_free: false,
+                    open_router: None,
+                    credential_ref: None,
+                    credential_revision: 0,
+                    credential_epoch: None,
+                    lifecycle: "Connected".into(),
+                    state_reason: None,
+                    account_revision: 1,
+                    refresh_operation_id: None,
+                    account_digest: None,
+                    access_expires_at_ms: None,
+                    risk: None,
+                    discovered: None,
+                    discovered_at_ms: None,
+                    healthy: None,
+                    checked_at_ms: None,
+                    revision: 1,
+                    created_at_ms: T0,
+                    updated_at_ms: T0,
+                },
+                None,
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let request = Request {
+        session: id("conversation"),
+        purpose: "Conversation".into(),
+        conversation_intent: Some(devworks_core::protocol::records::RouteIntent::Model {
+            model_id: id("chat"),
+        }),
+        input_digest: "b".repeat(64),
+        destination: Destination::Provider {
+            connection: id("remote"),
+            model: id("chat"),
+        },
+        intent: json!({"kind":"Model","modelId":"chat"}),
+    };
+    let prepare = |r: &Request| {
+        let r = r.clone();
+        let ctx = f.ctx("agent").with_session(id("conversation"));
+        run_write(&f.s, WriteOptions::fixture(), move |tx| {
+            disclosure::prepare(tx, &ctx, &r)
+        })
+    };
+    let dispatch = |r: &Request, approval: Option<&Id>| {
+        let r = r.clone();
+        let approval = approval.cloned();
+        run_write(&f.s, WriteOptions::fixture(), move |tx| {
+            disclosure::dispatch(tx, &r, approval.as_ref())
+        })
+    };
+    let decide = |pid: &Id, decision: &str| {
+        let inspected = proposal(f.query("approvals.inspect", json!({"proposalId":pid})));
+        let input = json!({"proposalId":pid,"expectedRevision":"1","contentDigest":inspected.content_digest,
+            "decision":decision,"rationale":"Reviewed exact destination and session sequence."});
+        let owner = HostIngress::new(&f.s).context(
+            actor("user"),
+            PrincipalKind::Human,
+            id("review"),
+            id("desktop-ui"),
+            Counter::new(f.s.info().restore_epoch).unwrap(),
+            Revision::new(1).unwrap(),
+        );
+        let bound = HostIngress::new(&f.s)
+            .human_decision_context(&owner, &serde_json::from_value(input.clone()).unwrap())
+            .unwrap();
+        assert!(matches!(
+            f.command(&bound, "approvals.record_human_decision", input),
+            DomainDecision::Applied { .. }
+        ));
+    };
+    let select = |connection: &'static str| {
+        run_write(&f.s, WriteOptions::fixture(), move |tx| {
+            let mut pin = tx.router().session_pin(&id("conversation"))?.unwrap();
+            let before = pin.revision;
+            pin.replaced_pin_id = Some(pin.pin_id);
+            pin.pin_id = id(&format!("selected-{connection}-{before}"));
+            pin.revision += 1;
+            pin.model_id = id("chat");
+            pin.upstream_model_id = Some("chat".into());
+            pin.connection_id = id(connection);
+            pin.endpoint_profile = Some("CompatibleChat".into());
+            pin.intent = json!({"kind":"Model","modelId":"chat"}).to_string();
+            pin.reason = "SelectionChanged".into();
+            tx.router().put_session_pin(&pin, Some(before)).map(|_| ())
+        })
+        .unwrap();
+    };
+    assert!(prepare(&request).is_err());
+    assert!(dispatch(&request, None).is_err());
+    select("remote");
+    let mut mismatched = request.clone();
+    mismatched.conversation_intent = Some(devworks_core::protocol::records::RouteIntent::Model {
+        model_id: id("unselected"),
+    });
+    assert!(prepare(&mismatched).is_err());
+    let Admission::Pending(id1) = prepare(&request).unwrap() else {
+        panic!("missing review");
+    };
+    assert!(dispatch(&request, Some(&id1)).is_err());
+    decide(&id1, "Approve");
+    run_write(&f.s,WriteOptions::fixture(),|tx|{
+        let mut s=tx.sessions().session(&id("conversation"))?.unwrap();
+        tx.sessions().insert_entry(&StoredEntry{session_id:s.id.clone(),sequence:s.next_sequence,entry_id:id("later-message"),
+            batch_id:id("later-batch"),context_epoch:s.context_epoch,actor:actor("user"),kind:"UserMessage".into(),
+            created_at_ms:T0,body:json!({"kind":"UserMessage","content":[{"kind":"Text","text":"Later Home input"}]})})?;
+        s.next_sequence+=1;s.revision+=1;tx.sessions().update_session(&s)
+    }).unwrap();
+    assert!(dispatch(&request, Some(&id1)).is_err());
+    let Admission::Pending(id2) = prepare(&request).unwrap() else {
+        panic!("stale approval");
+    };
+    decide(&id2, "Approve");
+    let mut changed = request.clone();
+    changed.input_digest = "d".repeat(64);
+    assert!(dispatch(&changed, Some(&id2)).is_err());
+    changed = request.clone();
+    changed.purpose = "Vision".into();
+    assert!(dispatch(&changed, Some(&id2)).is_err());
+    dispatch(&request, Some(&id2)).unwrap();
+    assert!(dispatch(&request, Some(&id2)).is_err());
+    changed = request.clone();
+    changed.input_digest = "e".repeat(64);
+    assert!(matches!(
+        prepare(&changed).unwrap(),
+        Admission::Allowed(None)
+    ));
+    changed.destination = Destination::Provider {
+        connection: id("other"),
+        model: id("chat"),
+    };
+    assert!(prepare(&changed).is_err());
+    select("other");
+    assert!(dispatch(&request, None).is_err());
+    let Admission::Pending(id3) = prepare(&changed).unwrap() else {
+        panic!("new destination");
+    };
+    decide(&id3, "Reject");
+    assert!(dispatch(&changed, Some(&id3)).is_err());
+    assert!(dispatch(&changed, None).is_err());
+    // An approved auxiliary use never opens a conversational lane or authorizes a replay.
+    let mut vision = request.clone();
+    vision.purpose = "Vision".into();
+    let Admission::Pending(once) = prepare(&vision).unwrap() else {
+        panic!("auxiliary review");
+    };
+    decide(&once, "Approve");
+    dispatch(&vision, Some(&once)).unwrap();
+    assert!(prepare(&vision).is_err());
+    let mut cancelled = vision.clone();
+    cancelled.input_digest = "0".repeat(64);
+    let poll = std::cell::Cell::new(0);
+    assert!(matches!(
+        disclosure::await_owner(&f.s, &f.ctx("agent"), &cancelled, || {
+            poll.set(poll.get() + 1);
+            poll.get() > 1
+        }),
+        Err(StorageError::Cancelled)
+    ));
+    assert!(prepare(&cancelled).is_err());
+
+    // Children get separate source scopes, even when the parent already approved this provider.
+    f.h.raw().execute_batch("INSERT INTO projects(id,title,lifecycle,revision,scope_revision,created_at)
+        VALUES('project','Project','Active',1,1,1);
+        INSERT INTO work_items(id,project_id,kind,title,priority,manual_order,revision,scope_revision,created_at,brief_json)
+        VALUES('work','project','issue','Work',1,0,1,1,1,'{}');
+        INSERT INTO assignments(id,root_id,work_id,parent_id,session_id,state,generation,slot_held,revision,created_at,purpose)
+        VALUES('parent','work','work',NULL,'conversation','Completed',1,0,1,0,'Primary');").unwrap();
+    use devworks_core::protocol::records::HostedAgentSelection;
+    use devworks_core::protocol::{AssignmentId, ProjectId};
+    for (child, connector) in [
+        (
+            "claude-child",
+            HostedAgentSelection::ClaudeCode {
+                model: id("claude"),
+                worktree: None,
+                worktree_revision: None,
+            },
+        ),
+        (
+            "antigravity-child",
+            HostedAgentSelection::Antigravity {
+                model: id("gemini"),
+                thinking: Some(id("high")),
+                worktree: None,
+                worktree_revision: None,
+            },
+        ),
+    ] {
+        let connector_for_db = connector.clone();
+        run_write(&f.s, WriteOptions::fixture(), move |tx| {
+            let mut session = tx.sessions().session(&id("conversation"))?.unwrap();
+            session.id = id(child);
+            session.conversation_id = id(child);
+            session.project_id = Some(ProjectId(id("project")));
+            session.revision = 1;
+            session.next_sequence = 1;
+            tx.sessions().insert_session(&session)?;
+            tx.sessions()
+                .bind_hosted_agent(&session.id, &connector_for_db)
+        })
+        .unwrap();
+        f.h.raw().execute("INSERT INTO assignments(id,root_id,work_id,parent_id,session_id,state,generation,slot_held,revision,created_at,purpose)
+            VALUES(?1,'work','work','parent',?1,'Ready',1,0,1,0,'Child')",[child]).unwrap();
+        let context = f
+            .ctx("agent")
+            .with_lineage(Some(ProjectId(id("project"))), None, None)
+            .with_session(id(child));
+        let mut native = request.clone();
+        native.session = id(child);
+        native.purpose = "Vision".into();
+        let stage = |r: &Request| {
+            let r = r.clone();
+            let ctx = context.clone();
+            run_write(&f.s, WriteOptions::fixture(), move |tx| {
+                disclosure::prepare(tx, &ctx, &r)
+            })
+        };
+        let Admission::Pending(native_id) = stage(&native).unwrap() else {
+            panic!("parent approval leaked");
+        };
+        let hosted = Request {
+            session: id(child),
+            purpose: "HostedDelegation".into(),
+            conversation_intent: None,
+            input_digest: "e".repeat(64),
+            intent: json!({"turn":child}),
+            destination: Destination::Delegation {
+                assignment: AssignmentId(id(child)),
+                connector,
+            },
+        };
+        let Admission::Pending(hosted_id) = stage(&hosted).unwrap() else {
+            panic!("missing hosted review");
+        };
+        assert_ne!(native_id, hosted_id);
+        assert!(dispatch(&hosted, Some(&native_id)).is_err());
+        let prompt = |r: &Request, approval: Option<Id>| {
+            let ctx = context.clone();
+            let r = r.clone();
+            run_write(&f.s, WriteOptions::fixture(), move |tx| {
+                disclosure::hosted_prompt(
+                    tx,
+                    &ctx,
+                    Some(&disclosure::HostedClearance {
+                        request: r,
+                        approval,
+                    }),
+                )
+            })
+        };
+        assert!(prompt(&hosted, None).is_err());
+        decide(&hosted_id, "Approve");
+        let mut changed = hosted.clone();
+        changed.input_digest = "a".repeat(64);
+        assert!(prompt(&changed, Some(hosted_id.clone())).is_err());
+        prompt(&hosted, Some(hosted_id.clone())).unwrap();
+        assert!(prompt(&hosted, Some(hosted_id)).is_err());
+    }
+}

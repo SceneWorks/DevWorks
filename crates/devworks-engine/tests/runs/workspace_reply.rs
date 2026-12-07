@@ -51,6 +51,90 @@ fn open_home_with_key(f: &Fx, app: &devworks_engine::Runtime, key: &str) -> Id {
 }
 
 #[test]
+fn a_protected_home_refusal_settles_and_the_owner_can_send_the_next_turn() {
+    let _native_case = native_runtime_case();
+    let f = Fx::new();
+    seed_local_route(&f);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ports = workspace_ports(&f, Arc::new(AgentWire(calls.clone())));
+    runtime().block_on(async {
+        let app = boot(ports).await.unwrap();
+        let session = open_home(&f, &app);
+        let s = session.clone();
+        let owner = devworks_core::context::HostIngress::new(&*f.store).context(
+            f.user.principal().clone(), PrincipalKind::Human, id("review-protected-home"),
+            id("desktop-ui"), f.user.restore_epoch().clone(), f.user.policy_revision().clone());
+        let actor = owner.principal().clone();
+        f.tx(move |_, tx| {
+            tx.decisions().bind_notification_user(&actor)?;
+            let model = "a".repeat(64);
+            let now = tx.now_ms();
+            tx.router().put_session_pin(&StoredPin {
+                session_id:s, pin_id:id("initial-local-home"), revision:1,
+                model_id:id(&model), connection_id:id("embedded-local"), upstream_model_id:Some(model.clone()),
+                endpoint_profile:Some("EmbeddedLocal".into()),identity_origin:"Resolved".into(),
+                intent:json!({"kind":"Model","modelId":model}).to_string(), requested_effort:"Default".into(),
+                effective_effort:"Default".into(), required_capabilities:vec![], replaced_pin_id:None,
+                reason:"Initial".into(), updated_at_ms:now,
+            },None).map(|_|())
+        });
+        let pick = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":45,"requestKey":f.key(),
+            "body":{"kind":"router.pin","sessionId":session,"expectedPinRevision":"1","intent":{"kind":"Model","modelId":"watch-model"},"effort":"Default"}});
+        applied(&app.command(&owner,"router.pin",pick.to_string().as_bytes()).unwrap());
+        for (i,action) in ["Reject","Stale","Expire","Approve"].into_iter().enumerate() {
+            send_workspace(&f,&app,&session,&f.key(),action,"watch-model");
+            let pending = tokio::time::timeout(Duration::from_secs(15),async {
+                loop {
+                    let rows=read(&*f.store,|r|r.decisions().list_approval_sources(&ApprovalSourceFilter{
+                        scope:ConfigScope::Workspace,state:Some("Pending".into())},None,8));
+                    if let Some(proposal) = rows.iter().find_map(|row|read(&*f.store,|r|r.decisions().approval(&row.id)))
+                        {break proposal;}
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.expect("Home must request owner disclosure approval");
+            assert_eq!(calls.load(Ordering::SeqCst),0);
+            match action {
+                "Stale" => {
+                    let s=session.clone();
+                    f.tx(move |_,tx| {
+                        let mut session=tx.sessions().session(&s)?.unwrap();
+                        tx.sessions().insert_entry(&StoredEntry{session_id:s,sequence:session.next_sequence,
+                            entry_id:id("later-owner-entry"),batch_id:id("later-owner-batch"),context_epoch:session.context_epoch,
+                            actor:ActorId(id("user-a")),kind:"UserMessage".into(),created_at_ms:1,
+                            body:json!({"kind":"UserMessage","content":[{"kind":"Text","text":"Added owner input"}]})})?;
+                        session.revision+=1;session.next_sequence+=1; tx.sessions().update_session(&session)
+                    });
+                }
+                "Expire" => {
+                    f.tx(move |_,tx| {
+                        let mut row=pending;let prior=row.revision;row.revision+=1;row.state="Expired".into();
+                        tx.decisions().put_approval(&row,Some(prior))
+                    });
+                }
+                decision => {
+                    let frame=json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":3,"requestKey":f.key(),
+                        "body":{"kind":"approvals.record_human_decision","proposalId":pending.id,"expectedRevision":pending.revision.to_string(),
+                        "contentDigest":pending.content_digest,"decision":decision,"rationale":"Reviewed this exact Home request."}});
+                    applied(&app.record_human_decision(&owner,frame.to_string().as_bytes()).unwrap());
+                }
+            }
+            let settled=tokio::time::timeout(Duration::from_secs(15),async {
+                loop {
+                    let ops=read(&*f.store,|r|r.operations().operations_for_capability(CAPABILITY,&[OperationState::ObservedComplete],None,10));
+                    if ops.len()==i+1 {break ops;}
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.expect("Home reply must settle on this boot");
+            let refused = settled.iter().filter(|op|op.latest_attempt().unwrap().observations.iter()
+                .any(|v|v["replySettlement"]["kind"]=="WorkspaceReplyUnavailable")).count();
+            assert_eq!(refused,(i+1).min(3));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst),1);
+        app.shutdown().await;
+    });
+}
+
+#[test]
 fn the_native_workspace_coordinator_replies_to_a_saved_home_message() {
     let _native_case = native_runtime_case();
     let f = Fx::new();

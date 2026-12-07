@@ -580,7 +580,6 @@ pub(crate) async fn drive(
                 return TurnEnd::Stopped;
             }
         }
-        sent = true;
         let intermediate = matches!(source, TurnSource::Workspace(_)) && sweep.has_more_windows();
         let progress = match engine
             .produce_and_dispatch_window(request, Some(stopping.clone()), intermediate)
@@ -589,6 +588,17 @@ pub(crate) async fn drive(
             Ok(progress) => progress,
             Err(error) => return TurnEnd::Unknown(error.to_string()),
         };
+        if let DriveOutcome::Refused(Admission::SourceChanged(detail)) =
+            &progress.provider.accounting
+        {
+            if let Err(error) =
+                recover_interruption(engine, ctx.clone(), source.session().clone()).await
+            {
+                return TurnEnd::Unknown(error.to_string());
+            }
+            return unavailable(detail.clone(), sent);
+        }
+        sent = true;
         if let (None, Some(holds), DriveOutcome::Refused(admission)) = (
             &progress.provider.result.outcome,
             holds,

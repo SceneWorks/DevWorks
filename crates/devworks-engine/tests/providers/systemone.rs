@@ -226,6 +226,36 @@ fn explicit_and_pooled_decisions_share_native_transport_replay_and_accounting() 
         let result = completion(&app, &caller, &op).await;
         assert_eq!(result.output.value.0, media_response);
 
+        // The actual send already happened when the pin changes. Its usage still settles,
+        // but the old response can no longer publish an artifact or classifier decision.
+        let store = f.store.clone();
+        f.http.lock().unwrap().after_open = Some(Arc::new(move || {
+            write(store.as_ref(), |tx| {
+                let pin = StoredPin {
+                    session_id:id("session"), pin_id:id("local-while-decision-in-flight"), revision:1,
+                    model_id:id(&"f".repeat(64)), connection_id:id("embedded-local"),
+                    upstream_model_id:Some("f".repeat(64)), endpoint_profile:Some("EmbeddedLocal".into()),
+                    identity_origin:"Resolved".into(), intent:json!({"kind":"Model","modelId":"f".repeat(64)}).to_string(),
+                    requested_effort:"Default".into(), effective_effort:"Default".into(),
+                    required_capabilities:vec![], replaced_pin_id:None, reason:"Initial".into(),updated_at_ms:T0,
+                };
+                tx.router().put_session_pin(&pin,None).map(|_|())
+            }).unwrap();
+        }));
+        f.http.lock().unwrap().repeat_body = Some(RESPONSE.as_bytes().to_vec());
+        let attributed = caller.clone().with_session(id("session"));
+        let stale = accepted(&app,&attributed,&request_frame("systemone-inflight-pin",Some("decision-a")));
+        let completion = terminal(&app,&attributed,&stale).await;
+        assert!(matches!(completion, OperationCompletion::Failed { .. }), "{completion:?}");
+        let old = read(f.store.as_ref(),|r|r.operations().operation(&stale)).unwrap();
+        assert!(!old.latest_attempt().unwrap().observations.iter().any(|note|note.get("decisionResult").is_some()));
+        let charged = read(f.store.as_ref(),|r|r.usage().inference_attempts(&UsageAttemptFilter{
+            session_id:Some(id("session")),purpose:Some("Decision".into()),..Default::default()},None,8));
+        assert_eq!(charged.len(),1);
+        assert_eq!(charged[0].state,AttemptState::Settled);
+        assert!(!read(f.store.as_ref(),|r|r.usage().usage_observations(&charged[0].attempt_id,None,1)).is_empty());
+        f.http.lock().unwrap().after_open = None;
+
         let waiting = {
             let mut script = f.http.lock().unwrap();
             script.wait_for_cancel = true;
@@ -250,7 +280,7 @@ fn explicit_and_pooled_decisions_share_native_transport_replay_and_accounting() 
         app.shutdown().await;
         let requests = f.http.lock().unwrap().requests.clone();
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 12);
+        assert_eq!(requests.len(), 13);
         let mut models = Vec::new();
         for request in requests.iter() {
             assert_eq!(request.url, "https://provider.test/v1/systemone");
@@ -261,7 +291,7 @@ fn explicit_and_pooled_decisions_share_native_transport_replay_and_accounting() 
         }
         assert_eq!(models[..3], ["fixture-model-b", "fixture-model", "fixture-model-b"]);
         models[3..5].sort();
-        assert_eq!(models[3..], ["fixture-model", "fixture-model-b", "fixture-model-b", "fixture-model", "fixture-model-b", "fixture-model", "fixture-model", "fixture-model", "fixture-model"]);
+        assert_eq!(models[3..], ["fixture-model", "fixture-model-b", "fixture-model-b", "fixture-model", "fixture-model-b", "fixture-model", "fixture-model", "fixture-model", "fixture-model", "fixture-model"]);
         let media_body: Value = serde_json::from_slice(requests[10].body.as_ref().unwrap()).unwrap();
         assert_eq!(media_body["questions"]["quality"]["criteria"], json!(["low","high"]));
         assert_eq!(media_body["questions"]["locate"]["instructions"][1]["image_url"]["url"], "data:image/png;base64,YQ==");
