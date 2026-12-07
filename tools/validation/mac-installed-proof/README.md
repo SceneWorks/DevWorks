@@ -4,7 +4,7 @@ Run this procedure for DW-472 on a qualified Apple Silicon host. The controller 
 
 ## Manual workflow
 
-Dispatch the separate `local-mlx-discovery` target with the exact successful native package run and source to establish the runner's Accessibility grant and native app boot. The discovery opens Settings and checks the Local models page. It checks the stopped profile for zero registered snapshots and zero inference attempts. The job requires physical APFS SSD staging and executes under the immutable package runtime's host-global Metal lease. It runs no model. The separate `local-mlx-campaign` target additionally requires a provisioned configuration under `DEVWORKS_MLX_PROOF_CONFIG_DIR`, which is a runner environment setting. Run the learned target only after the exact-package discovery and remaining operator prerequisites pass.
+Dispatch `local-mlx-discovery` with the exact successful native package run and source. The controller opens Settings, presses the native **Models** button, and checks the **Local models** section. It checks the stopped profile for zero registrations and inference attempts. The job requires physical APFS SSD staging and runs under the pinned runtime's host-global Metal lease. The separate `local-mlx-campaign` target requires the package source to include DW-589 Home **JSON reply** and **Thinking off** and DW-471 protected owner routing. Older packages can run discovery. Learned runs require the reviewed `DEVWORKS_MLX_PROOF_CONFIG_DIR` runner configuration.
 
 The configuration belongs in the executing host's `runner` directory under `DEV_HOST_ROOT`. Keep the directory and its files physical and owner-controlled. A `campaign.json` binds the exact approved source and immutable runtime, checksums the synthetic inputs, and explicitly lists campaign steps. For example, a partial configuration can use this structure:
 
@@ -26,18 +26,20 @@ The configuration belongs in the executing host's `runner` directory under `DEV_
 }
 ```
 
-List each used `.json` or `.txt` synthetic input and its digest in `files`. Allowed steps are `session`, `verify-snapshot`, `capture`, `restore`, `fixture-start` and `fixture-stop`. The last step for the mixed fixture must explicitly stop it. `fixture-start` takes `workloads` under `DEV_HOST_ROOT`, `manifestSha256`, and a fixed unprivileged `port`. `capture` can resolve the exact consumed approval using `approvalId: "from-capture-attempts"` in the mixed profile. In the observations map, `attempts` and `effortAttempts` accept either an exact durable ID or the `{"boot":"...","step":"..."}` journal reference shown above. Witness files can come from the approved operator's native measurements during the case. The receipt commands reject missing inputs and fail an incomplete campaign. Never provision a completed observation in advance of running its case.
+List each used `.json` or `.txt` synthetic input and its digest in `files`. Allowed steps are `session`, `verify-snapshot`, `capture`, `restore`, `fixture-start` and `fixture-stop`. The last step for the mixed fixture must explicitly stop it. `fixture-start` takes `workloads` under `DEV_HOST_ROOT`, `manifestSha256`, and a fixed unprivileged `port`. `capture` can resolve the exact consumed approval using `approvalId: "from-capture-attempts"` in the mixed profile. In the observations map, `attempts` and `effortAttempts` accept either an exact durable ID or the `{"boot":"...","step":"..."}` journal reference above. For each observed local model case, add `offlineBoots` with the names of the monitored boots that cover its attempts. The workflow generates the offline witness from those boot journals. Witness files for other observations come from native measurements during the case. The receipt commands fail an incomplete campaign.
 
 The reviewed workflow stages its independently bound package artifact, the exact package source checkout, and the package's pinned inference runtime checkout before invoking:
 
 ```sh
 swiftc -o "$WORK/mlx-controller/ax" "$WORK/mlx-controller/ax.swift"
+clang -Wall -Wextra -Werror -O2 -o "$WORK/mlx-controller/net_observer" "$WORK/mlx-controller/net_observer.c"
 python3.12 -B "$WORK/mlx-controller/native.py" --mode discovery \
   --repo "$GITHUB_WORKSPACE/candidate" --runtime "$GITHUB_WORKSPACE/inference" \
-  --package "$WORK/qualified-package/package-receipt.json" --work "$WORK/mlx-run"
+  --package "$WORK/qualified-package/package-receipt.json" --work "$WORK/mlx-run" \
+  --public "$WORK/public-mlx"
 ```
 
-Use `--mode campaign` only for the learned target. Keep the private profile/input data under `mlx-run/private` and the profile directories. Collect `mlx-run/evidence` for the acceptance record. The workflow supplies no operator command or path via dispatch arguments.
+Use `--mode campaign` only for the learned target. Keep `mlx-run` on the host. The workflow uploads only `public-mlx/report.json`, a fresh projection containing validated package provenance, host admission facts, and case outcomes. It omits witness payloads, raw errors, account and endpoint fields, profile contents and host paths even on failure. The workflow supplies no operator command or path via dispatch arguments.
 
 ## Host and candidate admission
 
@@ -52,14 +54,15 @@ work="$(dirname "$controller")/$(openssl rand -hex 4)"
 cd "$controller"
 swiftc -o ax ax.swift
 swiftc -o ax_fixture ax_fixture.swift
+clang -Wall -Wextra -Werror -O2 -o net_observer net_observer.c
 python3.12 -B -m unittest -v test_protocol.py
 python3.12 -B campaign.py doctor --repo "$repo" --policy-probe
 python3.12 -B campaign.py stage --repo "$repo" --package "$package" --work "$work"
 ```
 
-`doctor` must run under the same process ancestry and owner UID that will launch the installed app. A local terminal's Accessibility grant says nothing about an Actions runner. A trusted process under an active console can drive the AppKit fixture before consuming a Metal slot. `doctor --volume` can sample a specific existing dev-host volume, and `stage` measures the actual work/profile/staging volume. The local Mac check found 128 GiB of unified memory and approximately 8.55 GB on the latest check of free dev-host storage. Other eligible runners need their own measurements.
+`doctor` must run under the same process ancestry and owner UID that will launch the installed app. A trusted process under an active console can drive the AppKit fixture before consuming a Metal slot. `doctor --volume` can sample a specific existing dev-host volume, and `stage` measures the actual work/profile/staging volume.
 
-The installed settings manager writes a temporary directory under the registration root, verifies the manifest, then publishes by rename. Its explicit **Download** control can acquire the official files into one managed copy when staging an additional source copy does not fit. On an approved host, use `acquire` for the offline profile or `acquire-mixed` for the separate mixed profile, with a script limited to Settings. This step needs official network access. Close it before starting the sandboxed proof phase. The two full registrations alone require 90,387,664,263 bytes including the fixed reserve. Direct acquisition of all four registrations plus a separate Q4 mixed registration requires 298,989,968,370 bytes including that reserve. Compare current capacity to each selected case and the actual retained registrations.
+The installed settings manager writes a temporary directory under the registration root, verifies the manifest, then publishes by rename. Its explicit **Download** control acquires one managed copy. Use `acquire` for the offline profile or `acquire-mixed` for the separate mixed profile. These Settings-only sessions use the ordinary official download path. Close them before starting the sandboxed proof phase. The learned preflight checks the greater of the simultaneous full pair and the largest individual snapshot, plus reserve. Each named download rechecks current free SSD space. Retaining all four offline registrations plus a separate mixed Q4 takes 298,989,968,370 bytes including reserve. Account for the files retained on the actual host between phases.
 
 ## Executing a boot
 
@@ -70,7 +73,7 @@ Place a fresh JSON script under `"$work/private"`. Example Settings script for t
   "scope": "acquire",
   "steps": [
     {"op": "press", "label": "Settings"},
-    {"op": "press", "label": "Models"},
+    {"op": "press", "role": "AXButton", "label": "Models"},
     {"op": "watch", "label": "Local models"},
     {"op": "press", "label": "Download", "row": "Qwen4-35B-A3B Q4"},
     {"op": "hold", "name": "q4-file-check-completed", "seconds": 14400}
@@ -92,7 +95,7 @@ python3.12 -B "$controller/campaign.py" verify-snapshot --repo "$repo" --work "$
 
 `acquire` permits network use for normal Settings acquisition. `offline` denies outbound IP network operations in the app process and its descendants using the Seatbelt rule in `egress.sb`. The self-test proves an unconfined same-host listener accepts and the inherited child rejects both its loopback and non-loopback address. `mixed` permits the port of the protected fixture on the same host. Seatbelt's `localhost` matcher includes the host's own non-loopback interface, so the mixed scope is host-local plus exact port. The durable approval still has to bind to the explicitly configured `127.0.0.1` destination. The demo socket controls make no off-device requests.
 
-For the final offline witness retain policy digest and actual PID/timestamps from the boot journals, and record the approved process/descendant network observation over the attempt intervals. The protocol test establishes enforcement and a blocked control. This run has no installed-app packet or per-process interval counters. An empty `nettop` row cannot supply cumulative counters, and no witness should infer them. Keep the case pending if the executing host cannot provide this observation.
+Before each offline boot the native libproc monitor must observe a live synthetic loopback peer and the inherited Seatbelt control must deny a connection to the same host's non-loopback address. The app then runs under that exact Seatbelt deny policy. The monitor reads the installed executable's process identity and samples connected IP sockets for it and its descendants. The witness requires clean samples covering the actual persisted attempt intervals. It records sampled peers and kernel policy enforcement. Cumulative packet totals require a separate measurement. Keep the case pending if the monitor loses coverage, detects a non-loopback peer, or cannot observe the exact app.
 
 ## Model cases
 

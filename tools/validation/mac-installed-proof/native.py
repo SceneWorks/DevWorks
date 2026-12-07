@@ -24,6 +24,12 @@ CONFIG_ENV = "DEVWORKS_MLX_PROOF_CONFIG_DIR"
 SOURCE = re.compile(r"[a-f0-9]{40}\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 RUN_OPERATIONS = {"session", "verify-snapshot", "capture", "restore", "fixture-start", "fixture-stop"}
+LEARNED_SOURCE_GATES = {
+    "DW-589 Home JSON reply and Thinking off": "88d8c8b99a27c8a33b1806709febed699feb0efd",
+    "DW-471 protected owner routing": "5ae57bcd4149166beb1b28d822b7924a3bfa9a5c",
+}
+MODEL_CASES = ("qwen4-q4", "qwen38-bf16", "qwen4-q8", "qwen4-bf16")
+CASE_IDS = (*MODEL_CASES, "device-release", "owner-mixed-route")
 
 
 def host_volume(path):
@@ -47,8 +53,17 @@ def capacity(repo):
     proof = c.verifier(repo)
     cases = proof.case_plan("mlx")["cases"]
     sizes = {case["id"]: case["snapshot"]["total_bytes"] for case in cases if "snapshot" in case}
-    # The current procedure retains all four offline copies plus its separate mixed Q4 copy.
-    return sum(sizes.values()) + sizes["qwen4-q4"] + proof.PACKAGE_RESERVE
+    # Q4 and Qwen3.8 must coexist for the in-process switch. Other cases may be staged in phases.
+    pair = sizes["qwen4-q4"] + sizes["qwen38-bf16"]
+    return max(pair, *sizes.values()) + proof.PACKAGE_RESERVE
+
+
+def admit_source(repo, package, mode):
+    if mode == "campaign":
+        for capability, revision in LEARNED_SOURCE_GATES.items():
+            result = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", revision, package["source"]],
+                                    capture_output=True, timeout=15)
+            c.need(result.returncode == 0, f"package is discovery-only until it includes {capability}")
 
 
 def load_configuration(package, root):
@@ -104,15 +119,60 @@ def approval_for_attempts(work, attempts):
     return rows[0][0]
 
 
+def offline_observation(work, name, case, boots):
+    evidence = work / "evidence"
+    prepared = c.read(work / "campaign.json")
+    capture_path = evidence / case["profile"]
+    c.need(capture_path.resolve(strict=True) == capture_path and capture_path.parent == evidence,
+           "offline witness requires the exact private profile capture")
+    profile = c.read(capture_path)
+    c.need(profile["kind"] == "DW-472InstalledProfile" and profile["planSha256"] == prepared["planSha256"]
+           and profile["desktopSha256"] == prepared["desktopSha256"], "profile capture did not bind this installed plan")
+    attempts = [profile["attempts"][id] for id in [*case["attempts"].values(), *case.get("effortAttempts", [])]]
+    observations = []
+    for boot in boots:
+        journal = c.evidence_file(evidence, boot, ".jsonl")
+        with journal.open(encoding="utf-8") as handle:
+            rows = list(map(json.loads, handle))
+        session = rows[0]
+        [observation] = [row for row in rows if row["kind"] == "offline-observer"]
+        control = session["egressControl"]
+        c.need(session["mode"] == "offline" and session["planSha256"] == prepared["planSha256"]
+               and session["source"] == prepared["source"] and observation["rootPid"] == session["pid"]
+               and control["installedPolicySha256"] == c.digest(c.POLICIES["offline"])
+               and control["kernelLoopbackPositiveControl"] is True
+               and control["controls"]["nonLoopback"] == {"unrestrictedAllowed": True, "inheritingChildAllowed": False}
+               and observation["nonLoopbackPeerSamples"] == observation["failedSamples"] == 0
+               and observation["samples"] >= 2 and 0 <= observation["maxGapMs"] <= 2500
+               and session["atMs"] <= observation["startedMs"] <= observation["endedMs"] <= rows[-1]["atMs"]
+               and rows[-1]["kind"] == "exit" and rows[-1]["cleanExit"] is True,
+               "missing uninterrupted clean offline process observation and kernel controls")
+        observations.append(observation)
+    c.need(bool(attempts) and all(any(check["rootPid"] == attempt["processId"]
+                and check["startedMs"] <= attempt["created_at"] <= attempt["finishedAtMs"] <= check["endedMs"]
+                for check in observations) for attempt in attempts), "offline sampling did not cover every actual attempt interval")
+    filename = name + "-offline.json"
+    c.write(evidence / filename, {"kind": "DW-472Offline", "case": name, "planSha256": prepared["planSha256"],
+           "desktopSha256": prepared["desktopSha256"], "method": "Child Seatbelt IP deny and libproc socket census",
+           "startedMs": min(item["startedMs"] for item in observations), "endedMs": max(item["endedMs"] for item in observations),
+           "processIds": sorted({pid for item in observations for pid in item["processIds"]}),
+           "nonLoopbackAllowed": 0, "blockedProbe": True,
+           "kernelLoopbackPositiveControl": True, "kernelSamples": sum(item["samples"] for item in observations)})
+    return filename
+
+
 def seal_campaign(work, repo, config):
     source = c.input_file(work, config["observations"])
     report = c.read(source)
-    for case in report["cases"].values():
+    for name, case in report["cases"].items():
         if case["state"] != "observed":
             continue
         case["attempts"] = {role: attested_attempt(work, value) for role, value in case["attempts"].items()}
         if "effortAttempts" in case:
             case["effortAttempts"] = [attested_attempt(work, value) for value in case["effortAttempts"]]
+        if name in MODEL_CASES:
+            c.need("offline" not in case["witnesses"], "use native boot observations for the offline witness")
+            case["witnesses"]["offline"] = offline_observation(work, name, case, case.pop("offlineBoots"))
     resolved = work / "private/resolved-observations.json"
     c.write(resolved, report)
     c.compose(SimpleNamespace(work=work, map=str(resolved.relative_to(work)), name="observations"))
@@ -161,7 +221,7 @@ def discovery(args):
     c.write(script, {"scope": "offline", "steps": [
         {"op": "watch", "label": "Notifications"},
         {"op": "press", "label": "Settings"},
-        {"op": "press", "label": "Models"},
+        {"op": "press", "role": "AXButton", "label": "Models"},
         {"op": "watch", "label": "Local models"},
         {"op": "tree", "name": "installed-local-models"},
     ]})
@@ -223,6 +283,85 @@ def campaign(args):
         fixture.close()
 
 
+def public_projection(mode, work, exit_code):
+    result = {"kind": "DW-592MLXPublicReceipt", "schemaVersion": 1, "mode": mode, "passed": False}
+    private = work / "evidence"
+
+    def record(name, kind):
+        path = private / name
+        if not path.exists():
+            return None
+        c.need(path.is_file() and not path.is_symlink(), "private receipt is not a physical file")
+        row = c.read(path)
+        c.need(row["kind"] == kind, "unexpected private receipt kind")
+        return row
+
+    runner = record("runner.json", "DW-592MLXRunner")
+    if runner is None:
+        return result
+    source, revision, tag = runner["source"], runner["runtime"]["commit"], runner["runtime"]["tag"]
+    c.need(runner["mode"] == mode and SOURCE.fullmatch(source) and SOURCE.fullmatch(revision)
+           and re.fullmatch(r"runtime-\d{4}\.\d{2}\.\d+", tag) and DIGEST.fullmatch(runner["packageReceiptSha256"]),
+           "invalid native provenance in private runner receipt")
+    result.update(source=source, runtime={"commit": revision, "tag": tag}, packageReceiptSha256=runner["packageReceiptSha256"])
+    hardware = runner["windowAuthority"]
+    volume = runner["volume"]
+    c.need(hardware["trusted"] is True and hardware["uid"] == hardware["consoleUid"] and hardware["architecture"] == "arm64"
+           and type(hardware["unifiedMemoryBytes"]) is int and hardware["unifiedMemoryBytes"] > 0
+           and type(volume["freeBytes"]) is int and volume["freeBytes"] >= 0
+           and volume["solidState"] is True and volume["filesystem"] == "APFS", "invalid native admission facts")
+    result["host"] = {"architecture": "arm64", "interactiveAxTrusted": True, "unifiedMemoryBytes": hardware["unifiedMemoryBytes"],
+                      "profileVolume": {"solidState": True, "filesystem": "APFS", "freeBytes": volume["freeBytes"]}}
+    if mode == "discovery":
+        discovery = record("discovery.json", "DW-592MLXDiscovery")
+        if discovery is not None:
+            c.need(discovery["passed"] is True and discovery["nativeBoot"] == "Clean"
+                   and type(discovery["learnedAttempts"]) is int and discovery["learnedAttempts"] == 0
+                   and type(discovery["registeredSnapshots"]) is int and discovery["registeredSnapshots"] == 0
+                   and DIGEST.fullmatch(discovery["planSha256"]), "invalid no-weight discovery receipt")
+            result.update(nativeBoot="Clean", learnedAttempts=0, registeredSnapshots=0, planSha256=discovery["planSha256"],
+                          passed=exit_code == 0)
+        return result
+    receipt = record("receipt.json", "DW-472Receipt")
+    if receipt is None:
+        return result
+    c.need(receipt["schemaVersion"] == 1 and receipt["source"] == source and receipt["platform"] == "mlx"
+           and receipt["runtime"] == result["runtime"] and receipt["packageReceiptSha256"] == result["packageReceiptSha256"]
+           and type(receipt["passed"]) is bool and DIGEST.fullmatch(receipt["planSha256"])
+           and set(receipt["cases"]) == set(CASE_IDS), "invalid sealed native receipt provenance")
+    cases = {}
+    for case, row in receipt["cases"].items():
+        status = row["state"]
+        c.need(status in ("verified", "pending", "unverified"), "unknown proof case state")
+        cases[case] = {"state": status}
+        if case in MODEL_CASES and status == "verified":
+            c.need(DIGEST.fullmatch(row["snapshot"]), "invalid installed snapshot identity")
+            cases[case]["snapshot"] = row["snapshot"]
+        if case in ("qwen4-q4", "qwen38-bf16") and status == "verified":
+            capacity = row["capacity"]
+            rendered = capacity["renderedPromptTokens"]
+            reserve = capacity["effectiveOutputReservationTokens"]
+            c.need(type(rendered) is int and rendered > 0 and type(reserve) is int and reserve > 0
+                   and capacity["renderedPlusReservedTokens"] == rendered + reserve >= 16384, "invalid native capacity projection")
+            cases[case].update(renderedPromptTokens=rendered, effectiveOutputReservationTokens=reserve,
+                               renderedPlusReservedTokens=rendered + reserve)
+        if case == "device-release" and status == "verified":
+            device = row["device"]
+            c.need(all(DIGEST.fullmatch(device[key]) for key in ("snapshot", "manifestSha256", "restoredSnapshotSha256")),
+                   "invalid repaired snapshot projection")
+            cases[case].update(snapshot=device["snapshot"], manifestSha256=device["manifestSha256"],
+                               restoredSnapshotSha256=device["restoredSnapshotSha256"])
+        if case == "owner-mixed-route" and status == "verified":
+            mixed = row["mixed"]
+            c.need(DIGEST.fullmatch(mixed["responderTraceSha256"]) and mixed["preApprovalRemoteRequests"] == 0
+                   and mixed["authorizedRemoteRequests"] == 1, "invalid mixed route projection")
+            cases[case].update(responderTraceSha256=mixed["responderTraceSha256"], preApprovalRemoteRequests=0,
+                               authorizedRemoteRequests=1)
+    result.update(cases=cases, planSha256=receipt["planSha256"],
+                  passed=exit_code == 0 and receipt["passed"] and all(row["state"] == "verified" for row in cases.values()))
+    return result
+
+
 def prepared_run(args):
     work = c.owned(args.work)
     root = c.root_path()
@@ -238,6 +377,7 @@ def prepared_run(args):
     proof = c.verifier(args.repo)
     package = proof.checked_package(args.package)
     c.need(package["platform"] == "mlx" and SOURCE.fullmatch(package["source"]), "invalid exact Apple Silicon artifact")
+    admit_source(args.repo, package, args.mode)
     runtime = args.runtime.resolve(strict=True)
     c.need(c.output("git", "-C", runtime, "rev-parse", "HEAD") == package["runtime"]["commit"]
            and not c.output("git", "-C", runtime, "status", "--porcelain", "--untracked-files=no"),
@@ -245,7 +385,7 @@ def prepared_run(args):
     configuration = None
     if args.mode == "campaign":
         configuration = load_configuration(package, root)
-        c.need(volume["freeBytes"] >= capacity(args.repo), "the approved SSD lacks space for the frozen retained case inventory")
+        c.need(volume["freeBytes"] >= capacity(args.repo), "the approved SSD cannot stage the full pair or largest required case")
     c.stage(SimpleNamespace(work=work, repo=args.repo, package=args.package))
     staged_config = None
     if configuration:
@@ -278,16 +418,40 @@ def main():
     parser.add_argument("--mode", choices=("discovery", "campaign"), required=True)
     for name in ("repo", "runtime", "package", "work"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--public", type=Path)
     parser.add_argument("--under-lease", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    public = None
+    code = 2
     try:
         if args.under_lease:
             c.check_lease()
             c.owned(args.work)
             return (discovery if args.mode == "discovery" else campaign)(args)
-        return prepared_run(args)
+        c.need(args.public is not None, "supply a fresh public receipt directory separate from the private campaign")
+        destination = c.owned(args.public)
+        work = c.owned(args.work)
+        c.need(not destination.is_relative_to(work) and not work.is_relative_to(destination),
+               "public receipts must be outside the private campaign")
+        destination.mkdir(mode=0o700)
+        public = destination
+        code = prepared_run(args)
     except (OSError, ValueError, KeyError, TypeError, StopIteration, sqlite3.Error, subprocess.SubprocessError) as error:
-        parser.exit(2, f"DW-592 installed MLX: {error}\n")
+        print(f"DW-592 installed MLX: {error}", file=sys.stderr)
+    if public is not None and public.is_dir():
+        try:
+            result = public_projection(args.mode, args.work, code)
+        except (OSError, TypeError, KeyError, ValueError):
+            code = 2
+            result = {"kind": "DW-592MLXPublicReceipt", "schemaVersion": 1, "mode": args.mode, "passed": False}
+        try:
+            c.write(public / "report.json", result)
+            if code == 0 and not result["passed"]:
+                code = 2
+        except OSError as error:
+            print(f"DW-592 installed MLX public receipt: {error}", file=sys.stderr)
+            return 2
+    return code
 
 
 if __name__ == "__main__":

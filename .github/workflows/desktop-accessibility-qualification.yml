@@ -144,6 +144,7 @@ jobs:
         with:
           ref: ${{ needs.bind_installed_package.outputs.package_source }}
           path: candidate
+          fetch-depth: 0
           persist-credentials: false
       - name: Prepare the native Windows qualification tools
         shell: powershell
@@ -262,6 +263,7 @@ jobs:
         with:
           ref: ${{ needs.bind_installed_package.outputs.package_source }}
           path: candidate
+          fetch-depth: 0
           persist-credentials: false
       - name: Allocate isolated Apple Silicon proof storage
         shell: bash
@@ -306,13 +308,14 @@ jobs:
           controller="$DW472_WORK/mlx-controller"
           cp -R tools/validation/mac-installed-proof "$controller"
           swiftc -o "$controller/ax" "$controller/ax.swift"
+          clang -Wall -Wextra -Werror -O2 -o "$controller/net_observer" "$controller/net_observer.c"
           python3.12 -B "$controller/native.py" --mode "$PROOF_MODE" --repo "$GITHUB_WORKSPACE/candidate" \
             --runtime "$GITHUB_WORKSPACE/inference" --package "$DW472_WORK/qualified-package/package-receipt.json" \
-            --work "$DW472_WORK/mlx-run"
+            --work "$DW472_WORK/mlx-run" --public "$DW472_WORK/public-mlx"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && env.DW472_WORK != ''
         with:
           name: installed-local-mlx-${{ env.PROOF_MODE }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.DW472_WORK }}/mlx-run/evidence/
+          path: ${{ env.DW472_WORK }}/public-mlx/report.json
           if-no-files-found: warn
           retention-days: 30

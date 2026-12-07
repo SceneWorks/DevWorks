@@ -16,16 +16,20 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 HERE = Path(__file__).resolve().parent
 AX = HERE / "ax"
+NET_OBSERVER = HERE / "net_observer"
 SANDBOX = "/usr/bin/sandbox-exec"
 LEASE_ENV = "SCENEWORKS_METAL_EXECUTION_LOCK_FD"
 LEASE = Path("/Users/Shared/SceneWorks/gpu-locks/apple-metal.lock")  # dev-host: allow-path shared inference Metal lease namespace
 POLICIES = {"offline": HERE / "egress.sb", "mixed": HERE / "loopback.sb"}
 PROFILES = {"offline": "offline-profile", "acquire": "offline-profile",
             "mixed": "mixed-profile", "acquire-mixed": "mixed-profile"}
+SNAPSHOT_SETTINGS_ROWS = {"Qwen4-35B-A3B Q4": "qwen4-q4", "Qwen3.8-27B BF16": "qwen38-bf16",
+                          "Qwen4-35B-A3B Q8": "qwen4-q8", "Qwen4-35B-A3B BF16": "qwen4-bf16"}
 SYNTHETIC_SOCKET_PROBE = """import errno,socket,sys
 try:
     with socket.create_connection((sys.argv[1], int(sys.argv[2])), 2): pass
@@ -149,6 +153,79 @@ def verify_policy(mode):
     return {"policyTemplateSha256": digest(POLICIES[mode]), "controls": outcomes, "checkedAtMs": now()}
 
 
+def kernel_peers(pid, executable):
+    processes = json.loads(output(NET_OBSERVER, str(pid), executable, timeout=2))["processes"]
+    need(bool(processes) and processes[0]["pid"] == pid, "network observation lost the exact process")
+    return processes
+
+
+def network_positive_control():
+    # Make a connection only to our own loopback test listener. Keep the socket live until
+    # libproc has positively identified its peer, so zero counts later cannot come from a broken observer.
+    child = "import socket,sys; s=socket.create_connection(('127.0.0.1',int(sys.argv[1])),3); sys.stdin.read(1)"
+    python = Path(sys.executable).resolve(strict=True)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.settimeout(5)
+        listener.listen(1)
+        with subprocess.Popen([python, "-I", "-c", child, str(listener.getsockname()[1])], stdin=subprocess.PIPE) as process:
+            try:
+                connection, _ = listener.accept()
+                with connection:
+                    root = kernel_peers(process.pid, python)[0]
+                    need(root["loopbackPeerSockets"] == 1 and root["nonLoopbackPeerSockets"] == 0,
+                         "kernel observer did not measure the injected loopback control")
+            finally:
+                process.stdin.close()
+    return True
+
+
+class OfflineObserver:
+    def __init__(self, pid, desktop):
+        self.pid = pid
+        self.desktop = desktop
+        self.stopping = threading.Event()
+        self.root = None
+        self.process_ids = set()
+        self.samples = 0
+        self.started = self.ended = None
+        self.max_gap = self.non_loopback = self.failed = 0
+        self.sample()
+        self.worker = threading.Thread(target=self.poll)
+        self.worker.start()
+
+    def sample(self):
+        people = kernel_peers(self.pid, self.desktop)
+        current = now()
+        identity = (people[0]["birthSeconds"], people[0]["birthUseconds"])
+        if self.root is None:
+            self.root = identity
+            self.started = current
+        need(identity == self.root, "installed process changed identity during the offline observation")
+        if self.ended is not None:
+            need(current >= self.ended, "host wall clock moved backward during the offline observation")
+            self.max_gap = max(self.max_gap, current - self.ended)
+        self.ended = current
+        self.samples += 1
+        self.process_ids.update(row["pid"] for row in people)
+        self.non_loopback += sum(row["nonLoopbackPeerSockets"] for row in people)
+
+    def poll(self):
+        while not self.stopping.wait(0.4):
+            try:
+                self.sample()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                self.failed += 1
+
+    def finish(self):
+        self.stopping.set()
+        self.worker.join()
+        self.sample()
+        return {"rootPid": self.pid, "rootBirth": list(self.root), "processIds": sorted(self.process_ids),
+                "startedMs": self.started, "endedMs": self.ended, "maxGapMs": self.max_gap, "samples": self.samples,
+                "nonLoopbackPeerSamples": self.non_loopback, "failedSamples": self.failed}
+
+
 def doctor(args):
     p = verifier(args.repo)
     root = root_path()
@@ -170,6 +247,7 @@ def doctor(args):
                   "sameVolumeImportIndividualReady": {k: free >= 2 * v + p.PACKAGE_RESERVE for k, v in sizes.items()}})
     if args.policy_probe:
         facts["sandboxProbes"] = {mode: verify_policy(mode) for mode in POLICIES}
+        facts["kernelLoopbackPositiveControl"] = network_positive_control()
     print(json.dumps(facts, sort_keys=True, indent=2))
 
 
@@ -236,6 +314,18 @@ def ui_step(work, pid, row):
     if operation == "input":
         return ax(pid, "input", row.get("role", "*"), row["label"], str(input_file(work, row["file"])), timeout=90)
     raise ValueError("unknown UI step; use the frozen operation names")
+
+
+def acquisition_space(work, profile, row):
+    case = SNAPSHOT_SETTINGS_ROWS.get(row.get("row"))
+    need(case is not None, "downloads require an exact official snapshot Settings row")
+    snapshot = next(candidate["snapshot"] for candidate in read(work / "plan/plan.json")["cases"]
+                    if candidate["id"] == case)
+    available = shutil.disk_usage(profile).free
+    # SnapshotManager writes into a same-volume staging directory and then atomically publishes it.
+    required = snapshot["total_bytes"] + 16 * 1024 * 1024
+    need(available >= required, f"official snapshot {case} needs {required} available bytes; found {available}")
+    return {"case": case, "availableBytes": available, "requiredBytes": required}
 
 
 def input_file(work, value):
@@ -345,7 +435,9 @@ def session(args):
     need(profile.resolve(strict=True) == profile, "disposable profile must be physical")
     if args.mode.startswith("acquire"):
         need(all(step["op"] in ("watch", "press", "tree", "hold") and (step["op"] != "press" or step["label"] in
-                 ("Settings", "Models", "Local models", "Download", "Repair by download", "Check files")) for step in script["steps"]),
+                 ("Settings", "Models", "Download", "Repair by download", "Check files"))
+                 and (step["op"] != "press" or step["label"] != "Models" or step.get("role") == "AXButton")
+                 for step in script["steps"]),
              "online acquisition scripts are restricted to the snapshot manager surface")
     policy = verify_policy(args.mode) if args.mode in POLICIES else None
     command = [str(desktop), "--data-dir", str(profile)]
@@ -353,6 +445,8 @@ def session(args):
         port = args.fixture_port if args.mode == "mixed" else None
         policy_source = policy_text(args.mode, port)
         policy["installedPolicySha256"] = hashlib.sha256(policy_source.encode()).hexdigest()
+        if args.mode == "offline":
+            policy["kernelLoopbackPositiveControl"] = network_positive_control()
         command = [SANDBOX, "-p", policy_source, *command]
         if args.mode == "mixed":
             need(args.fixture_trace is not None, "mixed mode requires the live protected-routing fixture trace")
@@ -375,15 +469,20 @@ def session(args):
             log("session", pid=app.pid, source=prepared["source"], planSha256=prepared["planSha256"],
                 mode=args.mode, lease=lease, egressControl=policy)
             cutoff = started
+            observer = None
             try:
                 ax(app.pid, "watch", "AXCheckBox", "Notifications", timeout=40)
                 runtime_log = private_log.read_text(encoding="utf-8", errors="replace")
                 need(any(line.startswith("devworks: runtime booted in ") and f" at {profile} (recovery:" in line
                          for line in runtime_log.splitlines()), "native UI did not boot the exact disposable runtime and profile")
+                if args.mode == "offline":
+                    observer = OfflineObserver(app.pid, desktop)
                 for row in script["steps"]:
                     need(app.poll() is None, "selected installed desktop exited during the procedure")
                     op = row["op"]
                     if op in ("watch", "press", "ensure", "input", "tree"):
+                        if args.mode.startswith("acquire") and op == "press" and row["label"] in ("Download", "Repair by download"):
+                            log("acquisition-space", **acquisition_space(work, profile, row))
                         result = ui_step(work, app.pid, row)
                     elif op == "mark":
                         cutoff, result = now(), None
@@ -412,6 +511,11 @@ def session(args):
                         raise ValueError("unknown procedure op")
                     log("step", op=op, name=row.get("name"), result=result)
             finally:
+                if observer is not None:
+                    try:
+                        log("offline-observer", **observer.finish())
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        log("offline-observer-incomplete")
                 if app.poll() is None:
                     # Do not kill a loaded app to release the host lock. An inaccessible window
                     # needs a real owner close; the pinned launcher keeps tracking this process.

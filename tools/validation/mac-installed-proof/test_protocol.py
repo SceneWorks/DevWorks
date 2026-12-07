@@ -1,7 +1,10 @@
 import json
 from pathlib import Path
+import select
+import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -17,6 +20,38 @@ class Protocol(unittest.TestCase):
         self.assertTrue(c.verify_policy("mixed")["controls"]["loopback"]["inheritingChildAllowed"])
         with self.assertRaisesRegex(ValueError, "exact synthetic fixture port"):
             c.policy_text("mixed", 0)
+
+    def test_kernel_observes_exact_sandboxed_root_and_inheriting_child(self):
+        self.assertTrue(c.network_positive_control())
+        child = "import subprocess,sys; p=subprocess.Popen(sys.argv[1:]); sys.stdin.read(1); p.terminate(); p.wait()"
+        blocked = """import errno,socket,sys,time
+try:
+    with socket.create_connection((sys.argv[1],int(sys.argv[2])),2): print('unexpected',flush=True)
+except OSError as fault:
+    print('blocked' if fault.errno in (errno.EPERM,errno.EACCES) else 'unexpected',flush=True)
+time.sleep(15)
+"""
+        python = Path(sys.executable).resolve(strict=True)
+        with socket.socket() as listener:
+            listener.bind((c.local_listener_address(), 0))
+            listener.listen(1)
+            host, port = listener.getsockname()
+            with subprocess.Popen([c.SANDBOX, "-p", c.policy_text("offline"), python, "-I", "-c", child,
+                                   python, "-I", "-c", blocked, host, str(port)], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, encoding="utf-8") as process:
+                try:
+                    self.assertTrue(select.select([process.stdout], [], [], 5)[0])
+                    self.assertEqual(process.stdout.readline().strip(), "blocked")
+                    rows = c.kernel_peers(process.pid, python)
+                    self.assertEqual(len(rows), 2)
+                    self.assertTrue(all(row["nonLoopbackPeerSockets"] == 0 for row in rows))
+                    monitor = c.OfflineObserver(process.pid, python)
+                    observation = monitor.finish()
+                    self.assertEqual(observation["processIds"], sorted(row["pid"] for row in rows))
+                    self.assertEqual(observation["nonLoopbackPeerSamples"], 0)
+                    self.assertEqual(observation["samples"], 2)
+                finally:
+                    process.stdin.close()
 
     def test_exact_attempt_and_checkout_scratch(self):
         self.assertEqual(c.owned(c.HERE), c.HERE)
@@ -122,6 +157,67 @@ class Protocol(unittest.TestCase):
             self.assertEqual(native.approval_for_attempts(work, ["local", "remote"]), "approved")
             with self.assertRaisesRegex(ValueError, "no unique consumed native approval"):
                 native.approval_for_attempts(work, ["local"])
+
+    def test_prelaunch_source_gate_preserves_weightless_discovery(self):
+        package = {"source": "a" * 40}
+        with patch.object(native.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as run:
+            native.admit_source(c.HERE, package, "discovery")
+            run.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "discovery-only.*Home JSON reply"):
+                native.admit_source(c.HERE, package, "campaign")
+        with patch.object(native.subprocess, "run", side_effect=[SimpleNamespace(returncode=0),
+                                                               SimpleNamespace(returncode=1)]):
+            with self.assertRaisesRegex(ValueError, "protected owner routing"):
+                native.admit_source(c.HERE, package, "campaign")
+
+    def test_public_projection_drops_raw_fields_even_for_failed_campaign(self):
+        with tempfile.TemporaryDirectory(dir=c.HERE) as temporary:
+            work = Path(temporary)
+            private = work / "evidence"
+            private.mkdir()
+            source, runtime, checksum = "a" * 40, {"commit": "b" * 40, "tag": "runtime-2026.12.1"}, "c" * 64
+            c.write(private / "runner.json", {"kind": "DW-592MLXRunner", "mode": "campaign", "source": source,
+                "privateData": "raw runner values", "runtime": {**runtime, "privateData": "raw runtime value"},
+                "packageReceiptSha256": checksum, "windowAuthority": {"trusted": True, "uid": 501, "consoleUid": 501,
+                    "architecture": "arm64", "unifiedMemoryBytes": 137438953472, "privateData": "raw hostname"},
+                "volume": {"solidState": True, "filesystem": "APFS", "freeBytes": 1, "volumePath": "raw path"}})
+            cases = {name: {"state": "unverified", "reason": "raw witness error", "extra": "raw data", "remoteUrl": "raw url"}
+                     for name in native.CASE_IDS}
+            c.write(private / "receipt.json", {"kind": "DW-472Receipt", "schemaVersion": 1, "passed": False, "platform": "mlx",
+                "source": source, "runtime": runtime, "packageReceiptSha256": checksum, "planSha256": "d" * 64,
+                "cases": cases, "privateData": "raw receipt data"})
+            c.write(private / "unreferenced.json", {"privateData": "raw prompt and secret"})
+            report = native.public_projection("campaign", work, 2)
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["cases"]["owner-mixed-route"], {"state": "unverified"})
+            self.assertNotIn("raw", json.dumps(report))
+
+    def test_offlinewitness_checks_each_actual_attempt_interval(self):
+        with tempfile.TemporaryDirectory(dir=c.HERE) as temporary:
+            work = Path(temporary)
+            evidence = work / "evidence"
+            evidence.mkdir()
+            plan, desktop, source = "a" * 64, "b" * 64, "c" * 40
+            c.write(work / "campaign.json", {"planSha256": plan, "desktopSha256": desktop, "source": source})
+            snapshot = {"kind": "DW-472InstalledProfile", "desktopSha256": desktop, "planSha256": plan, "attempts": {
+                "turn": {"processId": 123, "created_at": 110, "finishedAtMs": 150}}}
+            c.write(evidence / "profile.json", snapshot)
+            journal = [{"kind": "session", "mode": "offline", "source": source, "planSha256": plan, "pid": 123, "atMs": 90,
+                        "egressControl": {"installedPolicySha256": c.digest(c.POLICIES["offline"]),
+                            "kernelLoopbackPositiveControl": True, "controls": {"nonLoopback": {
+                                "unrestrictedAllowed": True, "inheritingChildAllowed": False}}}},
+                       {"kind": "offline-observer", "rootPid": 123, "processIds": [123, 321], "startedMs": 100,
+                        "endedMs": 160, "atMs": 161, "maxGapMs": 40, "samples": 4, "nonLoopbackPeerSamples": 0,
+                        "failedSamples": 0}, {"kind": "exit", "atMs": 180, "cleanExit": True}]
+            path = evidence / "boot.jsonl"
+            case = {"profile": "profile.json", "attempts": {"stream": "turn"}}
+            path.write_text("\n".join(map(json.dumps, journal)), encoding="utf-8")
+            result = native.offline_observation(work, "qwen4-q4", case, ["boot"])
+            self.assertEqual(c.read(evidence / result)["processIds"], [123, 321])
+            journal[1]["endedMs"] = 149
+            path.write_text("\n".join(map(json.dumps, journal)), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "every actual attempt interval"):
+                native.offline_observation(work, "qwen4-q8", case, ["boot"])
 
 
 if __name__ == "__main__":
