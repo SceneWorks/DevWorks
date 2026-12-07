@@ -227,6 +227,8 @@ impl Chat {
         for (key, d) in &memory.drafts {
             let mut draft = chat::Draft {
                 text: d.text.clone(),
+                structured_reply: d.structured_reply,
+                thinking_off_model: d.thinking_off_model.clone(),
                 attachments: Vec::new(),
             };
             for a in &d.attachments {
@@ -341,6 +343,8 @@ impl Chat {
             .map(|(k, d)| (k.clone(), d.memory()))
             .filter(|(_, d)| {
                 !d.text.is_empty()
+                    || d.structured_reply
+                    || d.thinking_off_model.is_some()
                     || !d.attachments.is_empty()
                     || !d.unconfirmed.is_empty()
                     || !d.uploads.is_empty()
@@ -1220,6 +1224,7 @@ impl ChatCtl<'_, '_> {
 
     fn send(&mut self) {
         if self.chat.input_block().is_some()
+            || !self.chat.thinking_off_matches_selection()
             || !self.chat.managed_route_ready()
             || self.chat.sending.is_some()
             || self.chat.selected.is_none() && self.chat.starting == Some(StartReason::HostedChat)
@@ -1248,6 +1253,7 @@ impl ChatCtl<'_, '_> {
             return;
         };
         if self.chat.sending.is_some()
+            || !self.chat.thinking_off_matches_selection()
             || self.chat.route_replacement_guidance(&id).is_some()
             || draft.is_empty()
             || draft.busy()
@@ -1256,6 +1262,7 @@ impl ChatCtl<'_, '_> {
         }
         let hosted = self.chat.hosted_state(&id);
         let (text, refs) = (draft.text.clone(), draft.stored());
+        let reply_options = (draft.structured_reply, draft.thinking_off_model.clone());
         if hosted.is_some()
             && self.cx.selected_project() != session.project_id.as_ref().map(|p| p.0.as_str())
         {
@@ -1331,9 +1338,15 @@ impl ChatCtl<'_, '_> {
             "Saving your message",
             "sessions.append_message",
             move |b| match route {
-                Some(route) => {
-                    ops::append_message_with_route(b, &sid, revision, &text, &refs, Some(route))
-                }
+                Some(route) => ops::append_message_with_reply(
+                    b,
+                    &sid,
+                    revision,
+                    &text,
+                    &refs,
+                    Some(route),
+                    reply_options,
+                ),
                 None => ops::append_managed_message(b, &sid, revision, &text, &refs),
             },
         );

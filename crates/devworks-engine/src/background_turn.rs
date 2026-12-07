@@ -1041,9 +1041,24 @@ async fn prepare(
     .map_err(|error| error.to_string())?;
     loop {
         let (worker, ctx, turn) = (engine.clone(), ctx.clone(), source.clone());
-        let result = tokio::task::spawn_blocking(move || prepare_prompt(&worker, &ctx, &turn))
-            .await
-            .map_err(|error| error.to_string())?;
+        let result = tokio::task::spawn_blocking(move || {
+            let generation = prepare_prompt(&worker, &ctx, &turn)?;
+            if let TurnSource::Workspace(reply) = &turn
+                && (reply.output_schema.is_some() || reply.thinking_off_model.is_some())
+            {
+                worker
+                    .providers()
+                    .ok_or(StorageError::ScopeDenied)?
+                    .require_chat_reply_options(
+                        &generation.binding,
+                        reply.output_schema.is_some(),
+                        reply.thinking_off_model.as_ref(),
+                    )?;
+            }
+            Ok(generation)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
         match result {
             Err(crate::turn_error::TurnError::Cooling { until_ms }) => {
                 crate::auto_routing::wait_until(engine, until_ms, cancel)

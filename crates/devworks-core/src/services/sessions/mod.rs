@@ -658,6 +658,42 @@ impl SessionService {
     ) -> Result<(DomainDecision, Option<crate::protocol::OperationId>), Failure> {
         let session = project_session(tx.sessions(), ctx, &input.session_id)?;
         Self::may_act(tx, ctx, &session)?;
+        let reply_options =
+            input.reply_output_schema.is_some() || input.reply_thinking_off_model.is_some();
+        if reply_options {
+            if ctx.principal_kind() != PrincipalKind::Human
+                || ctx.ingress_namespace().as_str() != "desktop-ui"
+                || ctx.principal() != &session.created_by
+                || session.project_id.is_some()
+                || session.root_id.is_some()
+                || tx.sessions().hosted_agent(&session.id)?.is_some()
+            {
+                return Err(StorageError::ScopeDenied.into());
+            }
+            if input
+                .reply_output_schema
+                .as_ref()
+                .is_some_and(|schema| schema != &crate::providers::chat_reply::reference())
+            {
+                return Err(Refusal::new(
+                    DomainErrorCode::InvalidArgument,
+                    "workspace_reply_schema",
+                    Some(session.id),
+                )
+                .into());
+            }
+            if let Some(model) = &input.reply_thinking_off_model
+                && !input.reply_route.as_ref().is_some_and(|route| {
+                    matches!(&route.intent, crate::protocol::records::RouteIntent::Model { model_id } if model_id == model)
+                })
+            {
+                return Err(Refusal::new(
+                    DomainErrorCode::InvalidArgument,
+                    "workspace_reply_thinking_model",
+                    Some(session.id),
+                ).into());
+            }
+        }
         if input.reply_route.is_some()
             && (ctx.principal_kind() != PrincipalKind::Human
                 || ctx.principal() != &session.created_by
@@ -843,7 +879,13 @@ impl SessionService {
             .ok_or_else(|| StorageError::InvalidRecord("session vanished".into()))?;
         let operation_id = if hosted_chat {
             Some(workspace_reply::record(
-                tx, ctx, &session, entry_id, sequence, None,
+                tx,
+                ctx,
+                &session,
+                entry_id,
+                sequence,
+                None,
+                (None, None),
             )?)
         } else if let Some(coordinator) = self.coordinator.as_ref()
             && workspace_reply::prepare(tx, ctx, &session, coordinator)?
@@ -856,7 +898,14 @@ impl SessionService {
                 entry_id,
                 sequence,
                 input.reply_route.clone(),
+                (
+                    input.reply_output_schema.clone(),
+                    input.reply_thinking_off_model.clone(),
+                ),
             )?)
+        } else if reply_options {
+            // The message and its requested reply are one durable operation.
+            return Err(StorageError::ScopeDenied.into());
         } else {
             None
         };

@@ -3211,6 +3211,13 @@ fn plan_request(
     if binding.model_id != route.model_id || binding.connection_id != route.connection_id {
         return Err(StorageError::ScopeDenied);
     }
+    let reply_options = if window.is_some() && root_scope.is_none() && job.is_none() {
+        ctx.workspace_reply()
+    } else {
+        None
+    };
+    let output_schema = reply_options.and_then(|reply| reply.output_schema.clone());
+    let thinking_off = reply_options.is_some_and(|reply| reply.thinking_off_model.is_some());
     let tools = match window {
         Some(window) if crate::code_review::bound(engine, ctx)?.is_none() => {
             offered_tools(engine, ctx, window)?
@@ -3459,7 +3466,12 @@ fn plan_request(
             selection: ModelSelection::Model {
                 model_id: route.model_id.clone(),
             },
-            effort: if effort == "Default" {
+            effort: if thinking_off {
+                Some(EffortOption {
+                    value: Id::new("none").expect("static native effort"),
+                    required: true,
+                })
+            } else if effort == "Default" {
                 None
             } else {
                 Some(EffortOption {
@@ -3467,7 +3479,7 @@ fn plan_request(
                     required: true,
                 })
             },
-            output_schema: None,
+            output_schema,
             deadline_ms: 120_000,
         },
         authority_revision: ctx.policy_revision().clone(),

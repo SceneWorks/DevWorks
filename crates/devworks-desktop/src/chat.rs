@@ -22,7 +22,7 @@ use devworks_core::protocol::helpers::WATCHER_NOTICE_MEDIA_TYPE;
 use devworks_core::protocol::provider::{
     ArtifactRef, TranscriptBody, TranscriptEntry, TranscriptPage, UserContent,
 };
-use devworks_core::protocol::records::{HostedAgentSelection, SessionRecord};
+use devworks_core::protocol::records::{HostedAgentSelection, RouteIntent, SessionRecord};
 use devworks_core::protocol::{Id, ProjectId};
 use devworks_engine::hosted_agent::{ChatState, ChatStop};
 use eframe::egui::{self, Align, Key, Layout, Modifiers, RichText, TextureHandle, Ui};
@@ -132,6 +132,8 @@ impl Attachment {}
 #[derive(Default)]
 pub struct Draft {
     pub text: String,
+    pub structured_reply: bool,
+    pub thinking_off_model: Option<Id>,
     pub attachments: Vec<Attachment>,
 }
 
@@ -160,6 +162,8 @@ impl Draft {
     /// added since stay, and text typed after the submitted text stays. Text that no longer
     /// starts with the submitted text was rewritten by the user and is kept whole.
     pub fn settle_sent(&mut self, sent: &Submitted) {
+        self.structured_reply = false;
+        self.thinking_off_model = None;
         self.attachments.retain(|a| !sent.locals.contains(&a.local));
         if let Some(rest) = self.text.strip_prefix(sent.text.as_str()) {
             self.text = rest.trim_start().to_owned();
@@ -198,6 +202,8 @@ impl Draft {
     pub fn memory(&self) -> DraftMemory {
         DraftMemory {
             text: self.text.clone(),
+            structured_reply: self.structured_reply,
+            thinking_off_model: self.thinking_off_model.clone(),
             attachments: self
                 .attachments
                 .iter()
@@ -793,6 +799,38 @@ impl Chat {
             .cloned()
             .unwrap_or_default()
     }
+    fn thinking_off_model(&self) -> Option<Id> {
+        use devworks_adapters::local_inference::catalog::{Backend, official_snapshots};
+        let RouteIntent::Model { model_id } = self.selection().intent else {
+            return None;
+        };
+        let route = self
+            .routing
+            .catalog
+            .items
+            .iter()
+            .find(|route| route.id == model_id)?;
+        if !route.enabled
+            || devworks_core::protocol::wire_name(&route.endpoint_profile) != "EmbeddedLocal"
+        {
+            return None;
+        }
+        official_snapshots(Backend::for_current_target()?)
+            .ok()?
+            .iter()
+            .any(|snapshot| {
+                snapshot.identity.as_str() == model_id.as_str()
+                    && snapshot.capabilities.thinking_can_be_disabled
+            })
+            .then_some(model_id)
+    }
+
+    pub(crate) fn thinking_off_matches_selection(&self) -> bool {
+        self.draft()
+            .and_then(|draft| draft.thinking_off_model.as_ref())
+            .is_none_or(|expected| self.thinking_off_model().as_ref() == Some(expected))
+    }
+
     /// A saved reply carries the exact route selected when its message was submitted.
     pub(crate) fn route_selection_locked(&self, key: &str) -> bool {
         self.sending.as_deref() == Some(key) || self.routing.selection_locked(key)
@@ -815,6 +853,10 @@ impl Chat {
                 target.text = d.text;
             } else if !d.text.trim().is_empty() {
                 target.text = format!("{}\n\n{}", target.text, d.text);
+            }
+            target.structured_reply |= d.structured_reply;
+            if target.thinking_off_model.is_none() {
+                target.thinking_off_model = d.thinking_off_model;
             }
             target.attachments.extend(d.attachments);
         }
@@ -1527,6 +1569,9 @@ fn composer(
         online.is_ok() && (input_block.is_none() || chat.selected.is_none() || steer.is_some());
     let route_ready = chat.managed_route_ready();
     let enabled = accepts_input && route_ready && chat.sending.is_none();
+    let thinking_matches = chat.thinking_off_matches_selection();
+    let send_enabled = enabled && thinking_matches;
+    let thinking_off_model = chat.thinking_off_model();
     let managed = chat.managed();
     let native_routing = chat.native_routing();
     if let Some(state) = chat
@@ -1554,7 +1599,7 @@ fn composer(
     let input_id = egui::Id::unique(("composer", surface.salt()));
     // The send shortcut is taken before the multiline input can turn it into a newline.
     let focused = ui.ctx().memory(|m| m.has_focus(input_id));
-    if enabled && focused && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+    if send_enabled && focused && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
         actions.push(ChatAction::Send);
     }
     egui::Frame::new()
@@ -1669,6 +1714,24 @@ fn composer(
                 {
                     actions.push(ChatAction::AttachDialog);
                 }
+                if !managed && native_routing {
+                    ui.add_enabled(
+                        enabled,
+                        egui::Checkbox::new(&mut chat.draft_mut().structured_reply, "JSON reply"),
+                    )
+                    .on_hover_text("Request one JSON object with a reply field. Requires a model that supports JSON schema.");
+                    let draft = chat.draft_mut();
+                    if thinking_matches && let Some(model) = &thinking_off_model {
+                        let mut thinking_off = draft.thinking_off_model.is_some();
+                        if ui.add_enabled(enabled, egui::Checkbox::new(&mut thinking_off, "Thinking off")).changed() {
+                            draft.thinking_off_model = thinking_off.then(|| model.clone());
+                        }
+                    } else if draft.thinking_off_model.is_some()
+                        && ui.add_enabled(enabled, egui::Button::new("Clear Thinking off")).clicked()
+                    {
+                        draft.thinking_off_model = None;
+                    }
+                }
                 // A conversation's selection may be its durable pin: it is changed only once
                 // the router said what it is pinned to (never over an unknown pin).
                 let key = chat.draft_key();
@@ -1703,13 +1766,15 @@ fn composer(
                         guidance
                     } else if !route_ready {
                         "Choose a confirmed route before sending."
+                    } else if !thinking_matches {
+                        "Select the original embedded model or clear Thinking off."
                     } else if draft.is_some_and(Draft::busy) {
                         "Waiting for attachments to be stored."
                     } else {
                         "Write a message or attach a file first."
                     };
                     let send = ui
-                        .add_enabled(enabled && ready, egui::Button::new("Send"))
+                        .add_enabled(send_enabled && ready, egui::Button::new("Send"))
                         .on_disabled_hover_text(why)
                         .widget_info_labeled(SEND_LABEL);
                     if send.clicked() {

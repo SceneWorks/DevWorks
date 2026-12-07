@@ -172,6 +172,8 @@ pub struct InvocationContext {
 pub struct WorkspaceReply {
     pub user_sequence: i64,
     pub preference: Option<serde_json::Value>,
+    pub output_schema: Option<crate::protocol::provider::SchemaRef>,
+    pub thinking_off_model: Option<crate::protocol::Id>,
 }
 /// The host's trusted ingress for one store: the only public way to create an
 /// [`InvocationContext`]. It is created from the store itself, so only code the composition
