@@ -221,7 +221,7 @@ def discovery(args):
     c.write(script, {"scope": "offline", "steps": [
         {"op": "watch", "label": "Notifications"},
         {"op": "press", "label": "Settings"},
-        {"op": "press", "role": "AXButton", "label": "Models"},
+        {"op": "press", "role": "AXCheckBox", "label": "Models settings"},
         {"op": "watch", "label": "Local models"},
         {"op": "tree", "name": "installed-local-models"},
     ]})

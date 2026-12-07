@@ -435,8 +435,9 @@ def session(args):
     need(profile.resolve(strict=True) == profile, "disposable profile must be physical")
     if args.mode.startswith("acquire"):
         need(all(step["op"] in ("watch", "press", "tree", "hold") and (step["op"] != "press" or step["label"] in
-                 ("Settings", "Models", "Download", "Repair by download", "Check files"))
-                 and (step["op"] != "press" or step["label"] != "Models" or step.get("role") == "AXButton")
+                 ("Settings", "Models settings", "Download", "Repair by download", "Check files"))
+                 and (step["op"] != "press" or step["label"] != "Models settings"
+                      or step.get("role") == "AXCheckBox")
                  for step in script["steps"]),
              "online acquisition scripts are restricted to the snapshot manager surface")
     policy = verify_policy(args.mode) if args.mode in POLICIES else None

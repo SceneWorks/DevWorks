@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 CHAT_PATH = "crates/devworks-desktop/src/chat.rs"
 SAFETY = runpy.run_path(str(HERE / "windows-safety.py"))
 REQUIRED_CAMPAIGN_COMMITS = ("88d8c8b99a27c8a33b1806709febed699feb0efd", "5ae57bcd4149166beb1b28d822b7924a3bfa9a5c")
-PROBE_BUTTONS = {"Settings", "Connections settings", "Chat", "Edit", "Close editor", "New connection",
+PROBE_BUTTONS = {"Settings", "Provider connections settings", "Chat", "Edit", "Close editor", "New connection",
                  "Add connection", "Save connection", "Test connection", "Remove connection",
                  "Remove connection and models", "Cancel", "Add OpenAI-compatible endpoint", "OpenAI-compatible endpoint"}
 MIGRATIONS = "crates/devworks-adapters/src/storage/sqlite/migrations"

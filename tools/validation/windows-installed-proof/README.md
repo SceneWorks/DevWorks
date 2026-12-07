@@ -85,7 +85,7 @@ read access to the Security log must already be active. Preserve log
 retention over the entire job. The procedure queries the effective policy
 and logs, and performs no Firewall, auditing, or system network changes.
 
-Each new desktop boot uses normal **Settings → Connections → Add
+Each new desktop boot uses normal **Settings → Provider connections → Add
 OpenAI-compatible endpoint**, then **New connection name**, **New connection
 endpoint**, **Add connection**, and the exact row's **Test connection**.
 Use the two synthetic names `DW-472 blocked control` and `DW-472 loopback control`.

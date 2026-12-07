@@ -73,7 +73,7 @@ Place a fresh JSON script under `"$work/private"`. Example Settings script for t
   "scope": "acquire",
   "steps": [
     {"op": "press", "label": "Settings"},
-    {"op": "press", "role": "AXButton", "label": "Models"},
+    {"op": "press", "role": "AXCheckBox", "label": "Models settings"},
     {"op": "watch", "label": "Local models"},
     {"op": "press", "label": "Download", "row": "Qwen4-35B-A3B Q4"},
     {"op": "hold", "name": "q4-file-check-completed", "seconds": 14400}

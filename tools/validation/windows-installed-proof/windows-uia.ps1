@@ -118,9 +118,12 @@ switch ($mode) {
             $pattern.Invoke()
         } elseif ($element.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
             $pattern.Select()
+        } elseif ($element.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+            # DevWorks Settings navigation exposes its selected state through Toggle.
+            $pattern.Toggle()
         } elseif ($element.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
             $pattern.Expand()
-        } else { throw 'The control has no Invoke, SelectionItem or ExpandCollapse pattern.' }
+        } else { throw 'The control has no Invoke, SelectionItem, Toggle or ExpandCollapse pattern.' }
         break
     }
     'set' {
