@@ -6,7 +6,7 @@ from contextlib import closing
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import re
 import runpy
@@ -19,6 +19,11 @@ import time
 
 HERE = Path(__file__).resolve().parent
 CHAT_PATH = "crates/devworks-desktop/src/chat.rs"
+SAFETY = runpy.run_path(str(HERE / "windows-safety.py"))
+REQUIRED_CAMPAIGN_COMMITS = ("88d8c8b99a27c8a33b1806709febed699feb0efd", "5ae57bcd4149166beb1b28d822b7924a3bfa9a5c")
+PROBE_BUTTONS = {"Settings", "Connections settings", "Chat", "Edit", "Close editor", "New connection",
+                 "Add connection", "Save connection", "Test connection", "Remove connection",
+                 "Remove connection and models", "Cancel", "Add OpenAI-compatible endpoint", "OpenAI-compatible endpoint"}
 MIGRATIONS = "crates/devworks-adapters/src/storage/sqlite/migrations"
 LOOPBACK = re.compile(r"http://127\.0\.0\.1:[1-9]\d{0,4}/v1\Z")
 
@@ -146,12 +151,23 @@ def inside(args):
     require(args.shortcut.suffix.lower() == ".lnk" and args.shortcut.stem + " Data" == args.profile.name
             and args.desktop.parent.name == args.shortcut.stem, "shortcut, install and profile identities differ")
     mode = config["mode"]
+    custody = None
     if mode == "campaign":
-        require(all(gates(args.checkout).values()), "this package lacks the required owner controls")
+        require(all(gates(args.checkout).values()) and all(
+            subprocess.run(["git", "merge-base", "--is-ancestor", revision, source], cwd=args.checkout).returncode == 0
+            for revision in REQUIRED_CAMPAIGN_COMMITS), "this package lacks the integrated owner controls")
         require(config["runtimeCommit"] == receipt["runtime"]["commit"], "campaign configuration runtime differs from the package")
         require(config["kind"] == "DW-592WindowsPhase" and config["schemaVersion"] == 1, "unexpected campaign procedure schema")
-        require(config.get("syntheticCaseOnly") is True, "confirm that data and project are synthetic")
-        require(Path(config["approvedContainmentEvidence"]).is_file(), "record the existing process-scoped containment first")
+        require(config.get("syntheticCaseOnly") is True and args.custody is not None,
+                "the approved synthetic campaign requires staged Windows custody")
+        custody = read(args.custody)
+        require((custody["kind"], custody["schemaVersion"], custody["source"], custody["runtimeCommit"],
+                 custody["desktopSha256"], custody["packageReceiptSha256"], custody["profileName"], custody["ownerApproved"]) ==
+                ("DW-592WindowsCustody", 1, source, receipt["runtime"]["commit"], receipt["desktop"]["sha256"],
+                 sha256(args.package_receipt), args.profile.name, True),
+                "egress custody did not approve this exact package, installed desktop and disposable profile")
+        probes = custody["mixedProbeSteps" if args.prepared_plan else "offlineProbeSteps"]
+        require(isinstance(probes, list) and 0 < len(probes) <= 40, "expected a bounded set of approved connection probes")
     steps = config["steps"]
     require(isinstance(steps, list) and 0 < len(steps) <= 1000, "expected a bounded, explicit desktop procedure")
     allowed_discovery = {"prepare", "launch", "close", "ui"}
@@ -162,8 +178,8 @@ def inside(args):
     input_dir.mkdir()
     profile = args.profile.resolve()
     tools = args.checkout / "tools/validation/installed_local_proof.py"
-    plan = Path(config["preparedPlan"]).resolve() if config.get("preparedPlan") else evidence / "prepared" / "plan.json"
-    if config.get("preparedPlan"):
+    plan = args.prepared_plan.resolve(strict=True) if args.prepared_plan else evidence / "prepared" / "plan.json"
+    if args.prepared_plan:
         external = read(plan)
         execution = read(evidence / "execution-host.json")
         require((external["source"], external["platform"], external["packageReceiptSha256"],
@@ -179,8 +195,17 @@ def inside(args):
     process_ids = []
     observers = {}
     picker_invocations = {}
+    active_egress = None
+    egress_history = []
+    probe_port = None
+    probe_active = False
+    disturbance = None
+    verified_shard = None
+    repaired_at = None
     # Windows command paths are passed via environment rather than PowerShell expression interpolation.
     env = {**os.environ, "DW472_EXACT_EXE": str(args.desktop), "DW472_EXACT_LINK": str(args.shortcut)}
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env.pop(key, None)
     host_expr = ("$p=Get-Process -Name devworks-desktop -ErrorAction SilentlyContinue | "
                  "Where-Object {$_.Path -ieq $env:DW472_EXACT_EXE -and "
                  "$_.SessionId -eq (Get-Process -Id $PID).SessionId -and $_.MainWindowTitle -eq 'DevWorks'}; "
@@ -201,8 +226,60 @@ def inside(args):
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name), "expected a simple evidence filename")
         return evidence / name
 
+    def windows_egress(kind, pid=None, record=None, started=None):
+        call = [*powershell, "-File", HERE / "windows-egress.ps1", "-Mode", kind, "-Desktop", args.desktop,
+                "-Profile", profile, "-DesktopSha", receipt["desktop"]["sha256"], "-RuleName", custody["firewallRule"]]
+        if pid is not None:
+            call.extend(["-AppPid", pid])
+        if record is not None:
+            call.extend(["-BeforeRecord", record, "-StartedMs", started])
+        result = json.loads(run(call))
+        SAFETY["verify_addresses"](result["addresses"])
+        return result
+
+    def run_connection_controls(record, started, number):
+        nonlocal probe_active, probe_port
+        windows_egress("process", desktop_pid)
+        with SAFETY["control_responder"]() as (port, hit):
+            probe_active = True
+            probe_port = port
+            try:
+                for index, instruction in enumerate(probes, 1):
+                    require(instruction["op"] == "ui", "connection probes use ordinary native UI controls only")
+                    kind = instruction["action"]
+                    require(kind in {"wait", "inventory"}
+                            or (kind == "invoke" and instruction["selector"]["name"] in PROBE_BUTTONS)
+                            or (kind == "set" and instruction["value"] in
+                                {"$controlBlocked", "$controlLoopback", "DW-472 blocked control", "DW-472 loopback control"}),
+                            "connection probe cannot import, send or change arbitrary settings")
+                    action(instruction, f"{number}-probe-{index}")
+                def observed():
+                    data = windows_egress("audit", desktop_pid, record, started)
+                    return SAFETY["verify_audit"](data["events"], port) and hit.is_set()
+                poll(observed, 30, "the installed PID did not produce both blocked non-loopback and permitted loopback controls")
+            finally:
+                probe_active = False
+                probe_port = None
+        return {"pid": desktop_pid, "record": record, "startedMs": started, "positivePort": port}
+
+    def close_egress():
+        data = windows_egress("audit", active_egress["pid"], active_egress["record"], active_egress["startedMs"])
+        require(SAFETY["verify_audit"](data["events"], active_egress["positivePort"]),
+                "the final Windows audit did not retain both installed-process controls")
+        result = {**active_egress, "endedMs": epoch_ms(), "lastRecord": data["lastRecord"],
+                  "nonLoopbackAllowed": 0, "blockedProbe": True, "loopbackProbe": True}
+        egress_history.append(result)
+        write(output(f"egress-boot-{len(egress_history)}.json"), {
+            **result, "desktopSha256": receipt["desktop"]["sha256"], "profileSha256": hashlib.sha256(
+                str(profile).encode("utf-8")
+            ).hexdigest()
+        })
+
     def selector_text(instruction):
         value = instruction.get("value")
+        if value in ("$controlBlocked", "$controlLoopback"):
+            require(probe_active and probe_port, "the egress probe controls are not active")
+            return SAFETY["NEGATIVE_URL"] if value == "$controlBlocked" else f"http://127.0.0.1:{probe_port}/v1"
         if value == "$loopback":
             require(endpoint and LOOPBACK.fullmatch(endpoint), "start the protected loopback fixture first")
             return endpoint
@@ -230,9 +307,36 @@ def inside(args):
             require(value == endpoint, "the only writable URL is the exact running loopback fixture")
         return value
 
+    def pinned_shard(case):
+        proof = runpy.run_path(str(tools))
+        catalogue = read(proof["CATALOG_PATH"])
+        [row] = [row for row in catalogue["snapshots"] if row["identity"] == case["snapshot"]["identity"]]
+        artifact = catalogue["artifacts"][row["artifact"]]
+        member = custody["positionTableShard"]
+        [pin] = [file for file in artifact["files"] if str(PurePosixPath(file[0]).relative_to(artifact["subfolder"])) == member]
+        return SAFETY["selected_shard"](profile, row["identity"], member), pin[1], pin[2]
+
+    def fingerprint(path):
+        info = path.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def observed_attempt(identity, after):
+        # Read the live WAL through SQLite, without opening it for writes or persisting any prompt.
+        database = profile / "workspace.sqlite"
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
+            attempts = connection.execute("""
+                SELECT attempt_id, created_at FROM usage_attempts
+                WHERE catalog_model_id=? AND endpoint_profile='EmbeddedLocal' AND state='Dispatched'
+                  AND created_at>=?
+            """, (identity, after)).fetchall()
+        require(len(attempts) == 1, "the exact installed snapshot does not have one visibly running native attempt")
+        return attempts[0]
+
     def action(instruction, number):
-        nonlocal desktop_pid, responder, endpoint
+        nonlocal desktop_pid, responder, endpoint, active_egress, disturbance, verified_shard, repaired_at
         op = instruction["op"]
+        if mode == "campaign" and desktop_pid is not None and not probe_active:
+            require(active_egress is not None, "the exact installed process did not pass egress admission")
         if mode == "discovery":
             require(op in allowed_discovery and (op != "ui" or instruction["action"] in {"wait", "inventory"}
                                               or instruction.get("selector", {}).get("name") in
@@ -242,7 +346,7 @@ def inside(args):
             uuid = os.environ["DEVWORKS_PROOF_CUDA_GPU"]
             require(uuid == os.environ["CUDA_VISIBLE_DEVICES"],
                     "the exact CUDA lease does not own this process")
-            require(not config.get("preparedPlan"), "a second isolated profile must reuse the sealed plan bytes")
+            require(not args.prepared_plan, "a second isolated profile must reuse the sealed plan bytes")
             volume = profile.parent
             local_tool("prepare", "--package-receipt", args.package_receipt, "--output", plan.parent,
                        "--profile-volume", volume, "--weights-volume", volume,
@@ -260,13 +364,29 @@ def inside(args):
                     "if(!$p.CloseMainWindow() -or !$p.WaitForExit(60000) -or $p.ExitCode -ne 0)"
                     "{throw 'The normal close did not settle cleanly'}")
                 subprocess.run([*powershell, "-Command", close], env=env, check=True)
+                if mode == "campaign":
+                    close_egress()
+                    active_egress = None
                 desktop_pid = None
             if op in {"launch", "restart"}:
                 require(desktop_pid is None and not app_window(), "the exact installed desktop is already open")
+                record = windows_egress("policy")["record"] if mode == "campaign" else None
+                started = epoch_ms()
                 subprocess.run([*powershell, "-Command", "Start-Process -FilePath $env:DW472_EXACT_LINK"],
                                env=env, check=True)
                 desktop_pid = poll(app_window, 90, "ordinary CUDA Start shortcut did not become interactive")
-                process_ids.append({"pid": desktop_pid, "startedMs": epoch_ms()})
+                process_ids.append({"pid": desktop_pid, "startedMs": started})
+                if mode == "campaign":
+                    active_egress = run_connection_controls(record, started, number)
+        elif op == "egressWitness":
+            require(mode == "campaign" and not desktop_pid and egress_history, "close all audited campaign boots first")
+            write(output(instruction["file"]), {
+                "kind": "DW-472Offline", "case": instruction["case"], "method": "Windows Firewall/WFP",
+                "planSha256": sha256(plan), "desktopSha256": receipt["desktop"]["sha256"],
+                "processIds": list(dict.fromkeys(boot["pid"] for boot in egress_history)),
+                "startedMs": egress_history[0]["startedMs"], "endedMs": egress_history[-1]["endedMs"],
+                "nonLoopbackAllowed": 0, "blockedProbe": True,
+            })
         elif op == "ui":
             require(desktop_pid is not None, "no previously verified DevWorks window")
             request = {key: val for key, val in instruction.items() if key not in {"op", "tag"}}
@@ -337,8 +457,72 @@ def inside(args):
             require(proc.wait(timeout=20) == 0, "UI observer did not capture its bounded trace")
         elif op == "verify":
             [case] = [item for item in read(plan)["cases"] if item["id"] == instruction["case"] and "snapshot" in item]
+            target = output(instruction["file"])
             local_tool("verify-snapshot", *bound_plan(), "--case", case["id"], "--snapshot",
-                       profile / "model-snapshots" / case["snapshot"]["identity"], "--output", output(instruction["file"]))
+                       profile / "model-snapshots" / case["snapshot"]["identity"], "--output", target)
+            if case["id"] == "qwen4-q4" and mode == "campaign" and not args.prepared_plan and disturbance is None:
+                shard, size, digest = pinned_shard(case)
+                require(shard.stat().st_size == size, "verified managed position table changed")
+                verified_shard = (fingerprint(shard), digest)
+        elif op == "disturbPositionTable":
+            require(mode == "campaign" and not args.prepared_plan and desktop_pid and verified_shard and disturbance is None,
+                    "the position-table check needs a freshly verified running offline Qwen 4 Q4 installation")
+            action({"op": "ui", "action": "wait", "selector": {"name": "Streaming response", "type": "Text"}},
+                   f"{number}-stream")
+            [case] = [item for item in read(plan)["cases"] if item["id"] == "qwen4-q4"]
+            identity = case["snapshot"]["identity"]
+            attempt, created = observed_attempt(identity, marks[instruction["startedMark"]])
+            shard, _, digest = pinned_shard(case)
+            require((fingerprint(shard), digest) == verified_shard, "managed position table changed since full verification")
+            quarantine = profile / ".dw472-position-table"
+            quarantine.mkdir()
+            # A rename preserves the original bytes inside this disposable profile. A sharing
+            # violation fails the witness instead of changing the shared source or truncating a live file.
+            shard.rename(quarantine / shard.name)
+            disturbance = {"attemptId": attempt, "generationStartedMs": created, "disturbedMs": epoch_ms(),
+                           "disturbedFileSha256": digest, "snapshot": identity, "pid": desktop_pid}
+            write(output("position-table-disturbance.json"), disturbance)
+        elif op == "recordRepair":
+            require(disturbance and desktop_pid and desktop_pid != disturbance["pid"] and repaired_at is None,
+                    "repair must use the same disposable profile in a new clean boot")
+            missing = output(instruction["missingProfile"])
+            captured = read(missing)
+            failed = captured["attempts"][disturbance["attemptId"]]
+            require((captured["kind"], captured["planSha256"], captured["desktopSha256"]) ==
+                    ("DW-472InstalledProfile", sha256(plan), receipt["desktop"]["sha256"])
+                    and captured["snapshotStates"][disturbance["snapshot"]]["state"] == "missing"
+                    and failed["outcome"] == "Failed"
+                    and any(fault.endswith(":LocalSnapshotUnreadable") for fault in failed["faults"]),
+                    "normal close must have captured the same snapshot's positioned fault and Missing state")
+            # The owner UI must have completed Repair by import from the pinned external source.
+            repaired_at = epoch_ms()
+            verified = output(instruction["verifiedFile"])
+            local_tool("verify-snapshot", *bound_plan(), "--case", "qwen4-q4", "--snapshot",
+                       profile / "model-snapshots" / disturbance["snapshot"], "--output", verified)
+            common = {"kind": "DW-472Observation", "case": "device-release", "planSha256": sha256(plan),
+                      "desktopSha256": receipt["desktop"]["sha256"]}
+            write(output(instruction["unreadableWitness"]), {
+                **common, "check": "snapshotUnreadable", "attemptId": disturbance["attemptId"],
+                "generationStartedMs": disturbance["generationStartedMs"], "disturbedMs": disturbance["disturbedMs"],
+                "disturbedFileSha256": disturbance["disturbedFileSha256"],
+                "missingProfile": {"file": missing.name, "sha256": sha256(missing)},
+            })
+            disturbance["verifiedSnapshot"] = {"file": verified.name, "sha256": sha256(verified)}
+        elif op == "repairWitness":
+            require(disturbance and repaired_at and desktop_pid is None, "capture the repaired profile after a clean close")
+            restored_profile = output(instruction["restoredProfile"])
+            captured = read(restored_profile)
+            roles = read(output(restored_profile.name + ".roles"))
+            attempt = roles[instruction["attemptRole"]]
+            restored = captured["attempts"][attempt]
+            require(captured["snapshotStates"][disturbance["snapshot"]]["state"] == "ready"
+                    and restored["catalog_model_id"] == disturbance["snapshot"]
+                    and restored["outcome"] == "Completed" and restored["created_at"] >= repaired_at,
+                    "the same exact snapshot did not settle successfully after native repair")
+            write(output(instruction["file"]), {"kind": "DW-472Observation", "case": "device-release",
+                 "check": "snapshotRepaired", "attemptId": attempt, "restoredMs": repaired_at,
+                 "verifiedSnapshot": disturbance["verifiedSnapshot"], "planSha256": sha256(plan),
+                 "desktopSha256": receipt["desktop"]["sha256"]})
         elif op == "inventory":
             require(desktop_pid is None and not app_window(), "inventory requires the stopped profile")
             write(output(instruction["file"]), inventory(profile, marks))
@@ -375,7 +559,8 @@ def inside(args):
             require(observed.is_file() and observed.resolve() == observed and observed.stat().st_size <= 4 * 1024**2,
                     "missing reviewed native witness")
             witness = read(observed)
-            require(witness["kind"] in {"DW-472Observation", "DW-472Offline"}
+            require(witness["kind"] == "DW-472Observation"
+                    and witness["check"] not in {"snapshotUnreadable", "snapshotRepaired"}
                     and witness["planSha256"] == sha256(plan)
                     and witness["desktopSha256"] == receipt["desktop"]["sha256"],
                     "native witness did not bind this exact installed run")
@@ -404,10 +589,21 @@ def inside(args):
         else:
             raise ValueError(f"unsupported qualification step: {op}")
 
+    def record_discovery_readiness():
+        result = json.loads(run([*powershell, "-File", HERE / "windows-egress.ps1", "-Mode", "readiness",
+                                 "-Desktop", args.desktop, "-Profile", profile, "-DesktopSha", receipt["desktop"]["sha256"]]))
+        names = {"interactive", "baseFilteringEngine", "firewallService", "firewallProfiles",
+                 "connectionAuditSuccessAndFailure", "securityLogReadable"}
+        require(set(result) == names and all(type(item) is bool for item in result.values()),
+                "Windows readiness returned unexpected data")
+        write(output("wfp-readiness.json"), result)
+
     completed = False
     empty_profile = None
     index = 0
     try:
+        if mode == "discovery":
+            record_discovery_readiness()
         for index, instruction in enumerate(steps, 1):
             action(instruction, index)
         require(desktop_pid is None and not picker_invocations, "join native pickers and close the installed desktop normally")
@@ -457,6 +653,8 @@ def main():
     for name in ("desktop", "shortcut", "profile", "package-receipt", "evidence"):
         execute.add_argument("--" + name, type=Path, required=True)
     execute.add_argument("--config", type=Path)
+    execute.add_argument("--custody", type=Path)
+    execute.add_argument("--prepared-plan", type=Path)
     execute.add_argument("--mode", choices=("discovery", "campaign"), required=True)
     loopback = sub.add_parser("fixture")
     loopback.set_defaults(handler=fixture)

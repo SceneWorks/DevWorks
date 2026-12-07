@@ -56,3 +56,68 @@ On package sources predating the JSON reply, explicit Thinking off, and durable
 protected-route controls, use discovery. The learned controller checks those
 requirements before launching the app. Neither workflow branch dispatches a
 model run as part of ordinary CI or installer preparation.
+
+## Windows campaign custody and controls
+
+Discovery includes a boolean-only readiness receipt for the interactive desktop,
+Base Filtering Engine, Windows Firewall, active profile coverage, WFP success and
+failure auditing, and Security-log readability. Discovery does not exercise
+network controls or load an installed model.
+
+For a learned dispatch, place the reviewed `custody.json` beside the offline,
+mixed, and observations files and add its SHA-256 to `manifest.json`.
+The controller stages those four files and the manifest into a fresh owner-only
+DACL directory, records the actual staged digests, and consumes only those copies.
+`custody.json` contains `kind: "DW-592WindowsCustody"`,
+`schemaVersion: 1`, `source`, `runtimeCommit`, `desktopSha256`,
+`packageReceiptSha256`, the exact unsigned qualification `profileName`
+(`DevWorks CUDA Qualification <package run ID>-<attempt> Data`),
+`ownerApproved: true`, `firewallRule`, `offlineProbeSteps`,
+`mixedProbeSteps`, and the approved `positionTableShard` filename from the
+exact CUDA Qwen 4 Q4 catalogue.
+
+The runner owner pre-provisions an enabled Windows Firewall rule named
+`DevWorks-DW472-<reviewed identifier>` for the specific run/attempt MSI's
+`devworks-desktop.exe` path. Use outbound Block on every profile, interface,
+protocol, and port. Its remote addresses must cover all non-loopback IPv4
+and IPv6. Filtering Platform Connection success and failure auditing and
+read access to the Security log must already be active. Preserve log
+retention over the entire job. The procedure queries the effective policy
+and logs, and performs no Firewall, auditing, or system network changes.
+
+Each new desktop boot uses normal **Settings → Connections → Add
+OpenAI-compatible endpoint**, then **New connection name**, **New connection
+endpoint**, **Add connection**, and the exact row's **Test connection**.
+Use the two synthetic names `DW-472 blocked control` and `DW-472 loopback control`.
+Use `$controlBlocked` and `$controlLoopback` as the exact text values for
+the two endpoints. On restart, use the existing disposable probe rows.
+The button's credential-free account inspection performs GET
+`<endpoint>/models`. The negative target is the reserved TEST-NET address
+`192.0.2.1` at a fixed unused port. The positive target is the controller's
+loopback HTTP metadata responder. The installed PID, exact executable
+device path and approved data-directory argument must match. The procedure
+observes a native WFP Block for the negative target and a native Permit plus
+actual responder hit for loopback before proceeding. An allowed non-loopback
+event or missing audit boundary fails the campaign. For each offline case use
+`egressWitness` after the last clean close to write that case's scope receipt
+from the observed interval. The capture proof checks attempt times and PIDs.
+
+For the device case, use `verify` for Qwen 4 Q4 before the fault turn. Mark
+the attempt's start and use `disturbPositionTable` with `startedMark` while that
+same installed model shows **Streaming response**. The controller confirms
+one live native dispatched attempt and renames just the approved, verified,
+non-reparse, single-link shard within the disposable profile. The native fault
+must settle, and a normal close and `capture` must show the same registration
+as Missing. Restart the same profile, use **Repair by import** with the
+original independently staged source and wait for Ready. `recordRepair`
+takes `missingProfile`, `verifiedFile`, and `unreadableWitness` and checks
+all restored bytes through the existing verifier. Complete a fresh turn,
+close and capture, then call `repairWitness` with `restoredProfile`,
+`attemptRole`, and `file`. The device case seal validates publication order and
+identity. If Windows will not rename the active file or that turn does not
+touch it, the proof cannot claim the fault; choose a real observed suitable
+turn on the dedicated host. The procedure leaves the shared snapshot
+source untouched.
+
+The native log format is documented in Microsoft's
+[Windows Filtering Platform audit reference](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/audit-filtering-platform-connection).

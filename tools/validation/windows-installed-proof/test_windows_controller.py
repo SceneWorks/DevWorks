@@ -1,7 +1,10 @@
+import json
 import os
 from pathlib import Path
 import runpy
+import tempfile
 import unittest
+from urllib.request import ProxyHandler, build_opener
 from unittest.mock import patch
 
 controller = runpy.run_path(Path(__file__).with_name("windows-controller.py"))
@@ -31,6 +34,55 @@ class WindowsInstalledDiscovery(unittest.TestCase):
         self.assertTrue(regex.fullmatch("http://127.0.0.1:48888/v1"))
         self.assertFalse(regex.fullmatch("http://127.0.0.1.example:48888/v1"))
         self.assertFalse(regex.fullmatch("https://127.0.0.1:48888/v1"))
+
+
+class WindowsCampaignSafety(unittest.TestCase):
+    safety = controller["SAFETY"]
+
+    def test_firewall_rule_must_cover_ipv4_and_ipv6_except_loopback(self):
+        addresses = ["0.0.0.0-126.255.255.255", "128.0.0.0/1",
+                     "::/128", "::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"]
+        self.safety["verify_addresses"](addresses)
+        for incomplete in (addresses[:-1], addresses + ["127.0.0.1"], ["Any"], ["0.0.0.0/0", "::/0"]):
+            with self.assertRaises(ValueError):
+                self.safety["verify_addresses"](incomplete)
+
+    def test_audit_demands_both_controls_and_no_non_loopback_permit(self):
+        block = {"id": 5157, "address": self.safety["NEGATIVE_HOST"], "port": self.safety["NEGATIVE_PORT"]}
+        allow = {"id": 5156, "address": "127.0.0.1", "port": 45678}
+        for controls in ([block], [allow], [{**block, "port": 2}, allow], [block, {**allow, "port": 1}]):
+            self.assertFalse(self.safety["verify_audit"](controls, 45678))
+        self.assertTrue(self.safety["verify_audit"]([block, allow], 45678))
+        with self.assertRaises(ValueError):
+            self.safety["verify_audit"]([block, allow, {"id": 5156, "address": "203.0.113.2", "port": 443}], 45678)
+
+    def test_positive_control_serves_only_local_synthetic_model_metadata(self):
+        with self.safety["control_responder"]() as (port, hit):
+            opener = build_opener(ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{port}/v1/models", timeout=3) as response:
+                self.assertEqual(json.load(response)["data"][0]["id"], "dw472-egress-control")
+            self.assertTrue(hit.wait(timeout=3))
+
+    def test_position_table_selection_rejects_links_and_path_traversal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            profile = Path(temp).resolve()
+            identity = "a" * 64
+            member = "ngram-table-00001-of-00003.safetensors"
+            model = profile / "model-snapshots" / identity
+            model.mkdir(parents=True)
+            shard = model / member
+            shard.write_bytes(b"synthetic inventory")
+            self.assertEqual(self.safety["selected_shard"](profile, identity, member), shard)
+            with self.assertRaises(ValueError):
+                self.safety["selected_shard"](profile, identity, "../" + member)
+            shared = profile / "shared-model"
+            os.link(shard, shared)
+            with self.assertRaises(ValueError):
+                self.safety["selected_shard"](profile, identity, member)
+            shard.unlink()
+            shard.symlink_to(shared)
+            with self.assertRaises(ValueError):
+                self.safety["selected_shard"](profile, identity, member)
 
 
 if __name__ == "__main__":
