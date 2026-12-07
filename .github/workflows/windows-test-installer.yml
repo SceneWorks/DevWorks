@@ -62,7 +62,7 @@ jobs:
         run: |
           $tokens = $null
           $errors = $null
-          foreach ($name in @('test-installed-devworks.ps1', 'setup-windows-cuda-tools.ps1')) {
+          foreach ($name in @('test-installed-devworks.ps1', 'setup-windows-cuda-tools.ps1', 'windows-test-installer.ps1')) {
             $script = (Resolve-Path "tools/ci/$name").Path
             $null = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
             if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
@@ -84,6 +84,54 @@ jobs:
           $null = Confirm-TestInstallScope $fixture $layout
           New-Item -ItemType Directory -Path $layout.profile | Out-Null
           'profile before update' | Set-Content -LiteralPath (Join-Path $layout.profile 'retain.txt')
+      - name: Verify the isolated CUDA MSI alongside the original Test MSI
+        shell: pwsh
+        run: |
+          . ./tools/ci/windows-test-installer.ps1
+          $identity = Get-CudaQualificationIdentity
+          $nextRun = Get-CudaQualificationIdentity ([string]([decimal]$identity.runId + 1)) $identity.runAttempt
+          $nextAttempt = Get-CudaQualificationIdentity $identity.runId ([string]([decimal]$identity.runAttempt + 1))
+          $regularMsi = Join-Path $env:RUNNER_TEMP 'previous.msi'
+          $regularLayout = Get-TestInstallLayout
+          $regularCode = Confirm-TestInstallScope $regularMsi $regularLayout
+          $regularLauncher = Get-Sha256 (Join-Path $regularLayout.installed $regularLayout.launcher)
+          $regularProfile = Get-Sha256 (Join-Path $regularLayout.profile 'retain.txt')
+          foreach ($key in @('name', 'productCode', 'upgradeCode', 'payloadComponent', 'shortcutComponent')) {
+            if ($identity[$key] -eq $nextRun[$key] -or $identity[$key] -eq $nextAttempt[$key]) {
+              throw "CUDA MSI $key must change with the run and attempt"
+            }
+          }
+          if (@($identity.productCode, $identity.upgradeCode, $identity.payloadComponent, $identity.shortcutComponent |
+              Sort-Object -Unique).Count -ne 4) { throw 'CUDA MSI GUIDs must distinguish products and components' }
+          $receipt = @{
+            runId = $identity.runId
+            runAttempt = $identity.runAttempt
+            workflowRevision = $env:GITHUB_SHA
+          }
+          Assert-CudaQualificationRun $receipt $identity
+          $rejected = $false
+          try { Assert-CudaQualificationRun $receipt $nextAttempt } catch { $rejected = $true }
+          if (-not $rejected) { throw 'Accepted a CUDA MSI receipt from a different attempt' }
+          $payload = Join-Path $env:RUNNER_TEMP 'previous-payload'
+          $msi = Join-Path $env:RUNNER_TEMP 'cuda-recipe.msi'
+          $null = New-TestInstaller $env:GITHUB_WORKSPACE $payload $msi -CudaQualification $identity
+          $layout = Get-TestInstallLayout -CudaQualification $identity
+          Assert-CleanCudaQualification $identity $layout
+          Invoke-TestMsi $msi '/i' (Join-Path $env:RUNNER_TEMP 'cuda-recipe-install.log')
+          $code = Confirm-TestInstallScope $msi $layout
+          if ($code -cne $identity.productCode -or $code -eq $regularCode) { throw 'Unexpected CUDA MSI product code' }
+          $rejected = $false
+          try { Assert-CleanCudaQualification $identity $layout } catch { $rejected = $true }
+          if (-not $rejected) { throw 'Accepted existing state for the same CUDA qualification identity' }
+          $null = Confirm-TestInstallScope $regularMsi $regularLayout
+          Invoke-TestMsi $msi '/x' (Join-Path $env:RUNNER_TEMP 'cuda-recipe-uninstall.log')
+          Assert-TestInstallRemoved $layout $code
+          Assert-CleanCudaQualification $identity $layout
+          $null = Confirm-TestInstallScope $regularMsi $regularLayout
+          if ((Get-Sha256 (Join-Path $regularLayout.installed $regularLayout.launcher)) -cne $regularLauncher -or
+              (Get-Sha256 (Join-Path $regularLayout.profile 'retain.txt')) -cne $regularProfile) {
+            throw 'CUDA MSI qualification changed the original Test MSI installation or profile'
+          }
       - name: Upgrade the fixture MSI, run its Start shortcut and uninstall
         shell: pwsh
         run: |
@@ -367,6 +415,20 @@ jobs:
             }
             "WIX=$wix" >> $env:GITHUB_ENV
           }
+      - name: Check isolated CUDA MSI metadata before the native build
+        if: inputs.unsigned_cuda_qualification
+        shell: pwsh
+        run: |
+          . ./trusted/tools/ci/windows-test-installer.ps1
+          $identity = Get-CudaQualificationIdentity
+          $layout = Get-TestInstallLayout -CudaQualification $identity
+          Assert-CleanCudaQualification $identity $layout
+          $fixture = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'cuda-recipe-fixture')
+          foreach ($name in $script:payloadNames) {
+            'Passive package fixture' | Set-Content -LiteralPath (Join-Path $fixture.FullName $name) -Encoding ascii
+          }
+          $msi = Join-Path $env:RUNNER_TEMP 'cuda-metadata-only.msi'
+          $null = New-TestInstaller (Join-Path $env:GITHUB_WORKSPACE 'trusted') $fixture.FullName $msi -CudaQualification $identity
       - name: Build production executables and stage the approved inputs
         working-directory: candidate
         shell: pwsh
@@ -489,7 +551,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Building PDF dependency notices failed' }
           $hashes = [ordered]@{}
           foreach ($name in $script:payloadNames) { $hashes[$name] = Get-Sha256 (Join-Path $payload $name) }
-          @{ source = $env:DEVWORKS_RELEASE_BUILD; architecture = $env:ARCHITECTURE; sha256 = $hashes } | ConvertTo-Json -Depth 3 |
+          $receipt = @{ source = $env:DEVWORKS_RELEASE_BUILD; architecture = $env:ARCHITECTURE; sha256 = $hashes }
+          if ($env:UNSIGNED_CUDA_QUALIFICATION -eq 'true') {
+            $receipt.runId = $env:GITHUB_RUN_ID
+            $receipt.runAttempt = $env:GITHUB_RUN_ATTEMPT
+            $receipt.workflowRevision = $env:GITHUB_SHA
+          }
+          $receipt | ConvertTo-Json -Depth 3 |
             Set-Content -LiteralPath (Join-Path $payload 'unsigned.json') -Encoding utf8NoBOM
       - name: Generate the locked CUDA package SBOM
         if: inputs.local_inference
@@ -599,25 +667,32 @@ jobs:
           $payload = Join-Path $temp 'unsigned-input'
           $receiptPath = Join-Path $payload 'unsigned.json'
           $receipt = Get-Content -LiteralPath $receiptPath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+          $identity = Get-CudaQualificationIdentity
+          $layout = Get-TestInstallLayout -CudaQualification $identity
+          Assert-CudaQualificationRun $receipt $identity
+          if ($receipt.source -cne $env:DEVWORKS_RELEASE_BUILD -or $receipt.architecture -cne $env:ARCHITECTURE) {
+            throw 'The CUDA qualification payload differs from the approved build'
+          }
+          Assert-CleanCudaQualification $identity $layout
           Remove-Item -LiteralPath $receiptPath
           $package = New-Item -ItemType Directory -Path (Join-Path $temp 'unsigned-package')
           $msi = Join-Path $package.FullName 'DevWorks-Test-windows-x64.msi'
-          $null = New-TestInstaller (Join-Path $env:GITHUB_WORKSPACE 'trusted') $payload $msi
+          $null = New-TestInstaller (Join-Path $env:GITHUB_WORKSPACE 'trusted') $payload $msi -CudaQualification $identity
           @{
             source = $receipt.source
             architecture = $receipt.architecture
-            workflowRevision = $env:GITHUB_SHA
+            workflowRevision = $receipt.workflowRevision
+            runId = $receipt.runId
+            runAttempt = $receipt.runAttempt
             signing = 'unsigned'
             payload = $receipt.sha256
-            installer = @{ sha256 = Get-Sha256 $msi }
+            installer = @{
+              sha256 = Get-Sha256 $msi
+              productCode = $identity.productCode
+              upgradeCode = $identity.upgradeCode
+            }
           } | ConvertTo-Json -Depth 7 |
             Set-Content -LiteralPath (Join-Path $package.FullName 'unsigned.json') -Encoding utf8NoBOM
-          $layout = Get-TestInstallLayout
-          $clean = $layout.machine + $layout.installed + $layout.shortcut + $layout.profile + $layout.currentUser
-          $product = Get-TestProductCode $msi
-          if ((Test-Path -LiteralPath $clean) -contains $true -or @(Get-TestProductContexts $product).Count) {
-            throw 'The CUDA runner already has DevWorks test state'
-          }
           try {
             $arguments = @{
               Package = $package.FullName
@@ -630,12 +705,23 @@ jobs:
             }
             ./trusted/tools/ci/test-installed-devworks.ps1 @arguments
           } finally {
-            if (@(Get-TestProductContexts $product).Count) {
-              Invoke-TestMsi $msi '/x' (Join-Path $temp 'cuda-cleanup.log')
+            try {
+              $desktop = Join-Path $layout.installed 'devworks-desktop.exe'
+              $processes = @(Get-Process -Name 'devworks-desktop' -ErrorAction SilentlyContinue |
+                Where-Object Path -eq $desktop)
+              if ($processes.Count) {
+                $processes | Stop-Process -ErrorAction SilentlyContinue
+                $processes | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
+              }
+              if (@(Get-TestProductContexts $identity.productCode).Count) {
+                Invoke-TestMsi $msi '/x' (Join-Path $temp 'cuda-cleanup.log')
+              }
+            } finally {
+              if (Test-Path -LiteralPath $layout.profile) {
+                Remove-Item -LiteralPath $layout.profile -Recurse -Force
+              }
             }
-            if (Test-Path -LiteralPath $layout.profile) {
-              Remove-Item -LiteralPath $layout.profile -Recurse -Force
-            }
+            Assert-CleanCudaQualification $identity $layout
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: inputs.unsigned_cuda_qualification

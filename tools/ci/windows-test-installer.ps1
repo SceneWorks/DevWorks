@@ -151,11 +151,104 @@ function Assert-TestMsiArchitecture($Database, [string]$Architecture) {
     }
 }
 
-function New-TestInstaller([string]$Root, [string]$Payload, [string]$Installer, [ValidateSet('x64','arm64')][string]$Architecture = 'x64', [switch]$ManagedRelease) {
+function Get-CudaQualificationIdentity([string]$RunId = $env:GITHUB_RUN_ID, [string]$RunAttempt = $env:GITHUB_RUN_ATTEMPT) {
+    if ($RunId -cnotmatch '\A[1-9][0-9]{0,19}\z' -or $RunAttempt -cnotmatch '\A[1-9][0-9]{0,19}\z') {
+        throw 'CUDA qualification requires a GitHub run ID and attempt'
+    }
+    $identity = @{ runId = $RunId; runAttempt = $RunAttempt; name = "DevWorks CUDA Qualification $RunId-$RunAttempt" }
+    # Windows Installer tracks components independently of products. Give each scoped
+    # component its own GUID so the shared test installation never owns these resources.
+    foreach ($key in @('productCode', 'upgradeCode', 'payloadComponent', 'shortcutComponent')) {
+        $bytes = [Text.Encoding]::ASCII.GetBytes("SceneWorks/DevWorks/cuda-qualification/$RunId/$RunAttempt/$key")
+        $digest = [Security.Cryptography.SHA256]::HashData($bytes)
+        $guidBytes = [byte[]]$digest[0..15]
+        # Set the UUID version (custom version 8) and RFC variant in .NET's byte order.
+        $guidBytes[7] = ($guidBytes[7] -band 0x0f) -bor 0x80
+        $guidBytes[8] = ($guidBytes[8] -band 0x3f) -bor 0x80
+        $identity[$key] = [guid]::new($guidBytes).ToString('B').ToUpperInvariant()
+    }
+    $identity
+}
+
+function Assert-CudaQualificationRun([System.Collections.IDictionary]$Receipt, [hashtable]$Identity) {
+    if ($Receipt['runId'] -cne $Identity.runId -or $Receipt['runAttempt'] -cne $Identity.runAttempt -or
+        $Receipt['workflowRevision'] -cne $env:GITHUB_SHA) {
+        throw 'The CUDA qualification receipt comes from a different workflow run, attempt, or revision'
+    }
+}
+
+function Get-TestMsiRow($Database, [string]$Query, [int]$FieldCount) {
+    $view = $Database.OpenView($Query)
+    try {
+        $null = $view.Execute()
+        $record = $view.Fetch()
+        if (-not $record) { return }
+        for ($field = 1; $field -le $FieldCount; $field++) {
+            $record.StringData($field)
+        }
+        if ($view.Fetch()) { throw "Unexpected MSI table rows for $Query" }
+    } finally {
+        $null = $view.Close()
+    }
+}
+
+function Assert-CudaQualificationMsi($Database, [hashtable]$Identity) {
+    $checks = @{
+        'SELECT `Value` FROM `Property` WHERE `Property`=''ProductCode''' = $Identity.productCode
+        'SELECT `Value` FROM `Property` WHERE `Property`=''UpgradeCode''' = $Identity.upgradeCode
+        'SELECT `Value` FROM `Property` WHERE `Property`=''ProductName''' = $Identity.name
+        'SELECT `ComponentId` FROM `Component` WHERE `Component`=''TestPayload''' = $Identity.payloadComponent
+        'SELECT `ComponentId` FROM `Component` WHERE `Component`=''TestShortcut''' = $Identity.shortcutComponent
+        'SELECT `Root`, `Key`, `Component_` FROM `Registry` WHERE `Name`=''Installed''' =
+            @('1', "Software\SceneWorks\$($Identity.name)", 'TestPayload')
+        'SELECT `Root`, `Key`, `Component_` FROM `Registry` WHERE `Name`=''Shortcut''' =
+            @('1', "Software\SceneWorks\$($Identity.name)", 'TestShortcut')
+    }
+    foreach ($query in $checks.Keys) {
+        $expected = @($checks[$query])
+        $actual = @(Get-TestMsiRow $Database $query $expected.Count)
+        if ($actual.Count -ne $expected.Count) { throw "Missing CUDA MSI metadata for $query" }
+        for ($index = 0; $index -lt $expected.Count; $index++) {
+            if ($actual[$index] -cne $expected[$index]) { throw "Unexpected CUDA MSI metadata for $query" }
+        }
+    }
+    $directory = @(Get-TestMsiRow $Database 'SELECT `Directory_Parent`, `DefaultDir` FROM `Directory` WHERE `Directory`=''INSTALLFOLDER''' 2)
+    if ($directory.Count -ne 2 -or $directory[0] -cne 'LocalAppDataFolder' -or
+        ($directory[1] -split '\|')[-1] -cne $Identity.name) {
+        throw 'Unexpected CUDA MSI install directory'
+    }
+    $shortcut = @(Get-TestMsiRow $Database 'SELECT `Directory_`, `Name`, `Target`, `WkDir`, `Arguments` FROM `Shortcut` WHERE `Shortcut`=''StartMenu''' 5)
+    if ($shortcut.Count -ne 5 -or $shortcut[0] -cne 'ProgramMenuFolder' -or
+        ($shortcut[1] -split '\|')[-1] -cne $Identity.name -or
+        $shortcut[2] -cne '[INSTALLFOLDER]devworks-test-launcher.exe' -or $shortcut[3] -cne 'INSTALLFOLDER' -or
+        $shortcut[4] -cne ('--data-dir "[LocalAppDataFolder]{0} Data"' -f $Identity.name)) {
+        throw 'Unexpected CUDA MSI Start shortcut or profile'
+    }
+    if ((Get-TestMsiRow $Database 'SELECT `Name` FROM `_Tables` WHERE `Name`=''Upgrade''' 1) -and
+        (Get-TestMsiRow $Database 'SELECT `UpgradeCode` FROM `Upgrade`' 1)) {
+        throw 'The isolated CUDA MSI must have no upgrade targets'
+    }
+}
+
+function New-TestInstaller(
+    [string]$Root, [string]$Payload, [string]$Installer,
+    [ValidateSet('x64','arm64')][string]$Architecture = 'x64', [switch]$ManagedRelease,
+    [hashtable]$CudaQualification
+) {
     Assert-ExactFiles $Payload $script:payloadNames
     $recipe = Join-Path $Root 'packaging\windows\devworks-test.wxs'
     $namesExpected = $script:payloadNames
     $definitions = @("-dPayload=$Payload")
+    if ($CudaQualification) {
+        if ($ManagedRelease -or $Architecture -cne 'x64') { throw 'Expected an x64 CUDA test installer' }
+        $definitions += @(
+            "-dQualificationName=$($CudaQualification.name)"
+            "-dTestProductCode=$($CudaQualification.productCode)"
+            "-dTestUpgradeCode=$($CudaQualification.upgradeCode)"
+            "-dTestPayloadComponent=$($CudaQualification.payloadComponent)"
+            "-dTestShortcutComponent=$($CudaQualification.shortcutComponent)"
+        )
+    }
     if ($ManagedRelease) {
         $recipe = Join-Path $Root 'packaging\windows\devworks-release.wxs'
         $namesExpected = @('DevWorks.exe', 'current', 'devworks-desktop.exe', 'devworks-pdf-worker.exe', 'pdf-notices.zip')
@@ -173,6 +266,7 @@ function New-TestInstaller([string]$Root, [string]$Payload, [string]$Installer, 
     $installerApi = New-Object -ComObject WindowsInstaller.Installer
     $database = $installerApi.OpenDatabase($Installer, 0)
     Assert-TestMsiArchitecture $database $Architecture
+    if ($CudaQualification) { Assert-CudaQualificationMsi $database $CudaQualification }
     $files = $database.OpenView('SELECT FileName FROM File')
     $null = $files.Execute()
     $names = @()
@@ -202,13 +296,15 @@ function New-TestInstaller([string]$Root, [string]$Payload, [string]$Installer, 
     $cabinetCount
 }
 
-function Get-TestInstallLayout([switch]$ManagedRelease) {
-    $product = if ($ManagedRelease) { 'DevWorks' } else { 'DevWorks Test' }
+function Get-TestInstallLayout([switch]$ManagedRelease, [hashtable]$CudaQualification) {
+    $product = if ($ManagedRelease) { 'DevWorks' } elseif ($CudaQualification) {
+        $CudaQualification.name
+    } else { 'DevWorks Test' }
     $installed = if ($ManagedRelease) {
         Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\DevWorks'
     } else { Join-Path $env:LOCALAPPDATA $product }
     $profile = if ($ManagedRelease) { Join-Path $env:APPDATA $product } else {
-        Join-Path $env:LOCALAPPDATA 'DevWorks Test Data'
+        Join-Path $env:LOCALAPPDATA "$product Data"
     }
     @{
         managed = $ManagedRelease.IsPresent
@@ -222,6 +318,13 @@ function Get-TestInstallLayout([switch]$ManagedRelease) {
             "HKLM:\Software\SceneWorks\$product",
             "HKLM:\Software\WOW6432Node\SceneWorks\$product"
         )
+    }
+}
+
+function Assert-CleanCudaQualification([hashtable]$Identity, [hashtable]$Layout) {
+    $paths = $Layout.machine + $Layout.installed + $Layout.shortcut + $Layout.profile + $Layout.currentUser
+    if ((Test-Path -LiteralPath $paths) -contains $true -or @(Get-TestProductContexts $Identity.productCode).Count) {
+        throw "The CUDA runner already has state for $($Identity.name)"
     }
 }
 

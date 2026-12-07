@@ -32,7 +32,14 @@ $msiName = if ($ManagedRelease) { "DevWorks-0.1.0-windows-$Architecture.msi" } e
 $msi = Join-Path $Package $msiName
 $receiptName = if ($UnsignedQualification) { 'unsigned.json' } else { 'signed.json' }
 $receipt = Get-Content -LiteralPath (Join-Path $Package $receiptName) -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+$cudaIdentity = $null
 $msiHash = if ($UnsignedQualification) {
+    $cudaIdentity = Get-CudaQualificationIdentity
+    Assert-CudaQualificationRun $receipt $cudaIdentity
+    if ($receipt.installer.productCode -cne $cudaIdentity.productCode -or
+        $receipt.installer.upgradeCode -cne $cudaIdentity.upgradeCode) {
+        throw 'Unexpected CUDA qualification installer identity in the receipt'
+    }
     if ($receipt.signing -cne 'unsigned' -or (Get-AuthenticodeSignature -LiteralPath $msi).Status -ne 'NotSigned') {
         throw 'Expected an unsigned qualification MSI'
     }
@@ -46,16 +53,21 @@ $installerApi = New-Object -ComObject WindowsInstaller.Installer
 $database = $installerApi.OpenDatabase($msi, 0)
 try {
     Assert-TestMsiArchitecture $database $Architecture
+    if ($cudaIdentity) { Assert-CudaQualificationMsi $database $cudaIdentity }
 } finally {
     $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($database)
 }
 
-$layout = Get-TestInstallLayout -ManagedRelease:$ManagedRelease
+$layout = Get-TestInstallLayout -ManagedRelease:$ManagedRelease -CudaQualification $cudaIdentity
 $profile = $layout.profile
-$clean = $layout.machine + $layout.installed + $layout.shortcut + $profile + $layout.currentUser
-if ($ManagedRelease) { $clean += Join-Path (Split-Path -Parent $layout.installed) '.DevWorks-updates' }
-if ((Test-Path -LiteralPath $clean) -contains $true) {
-    throw 'Expected a clean Windows user profile for MSI qualification'
+if ($cudaIdentity) {
+    Assert-CleanCudaQualification $cudaIdentity $layout
+} else {
+    $clean = $layout.machine + $layout.installed + $layout.shortcut + $profile + $layout.currentUser
+    if ($ManagedRelease) { $clean += Join-Path (Split-Path -Parent $layout.installed) '.DevWorks-updates' }
+    if ((Test-Path -LiteralPath $clean) -contains $true) {
+        throw 'Expected a clean Windows user profile for MSI qualification'
+    }
 }
 $work = Split-Path -Parent $Output
 if ($ManagedRelease) {
