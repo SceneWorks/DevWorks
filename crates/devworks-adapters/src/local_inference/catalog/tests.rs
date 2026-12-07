@@ -100,6 +100,19 @@ fn official_inventory_and_model_order_are_exact_for_each_backend() {
 }
 
 #[test]
+fn model_evidence_uses_its_own_immutable_origin() {
+    let commit = EvidenceSource::GitCommit("d8c63bc1c47a01dd8ca035d9b72250de6ef4b7ba");
+    assert_eq!(Model::Qwen4.manifest().source, commit);
+    assert_eq!(Model::Qwen38.manifest().source, commit);
+    assert_eq!(MemorySource::Qwen38Mlx.evidence().source, commit);
+    assert_eq!(MemorySource::Qwen38Cuda.evidence().source, commit);
+    assert_eq!(
+        MemorySource::Qwen4Matrix.evidence().source,
+        EvidenceSource::ReleaseTag("runtime-2026.12.0")
+    );
+}
+
+#[test]
 fn measured_qualification_and_estimated_load_floor_have_distinct_scopes() {
     let mlx = official_snapshots(Backend::Mlx).unwrap();
     let cuda = official_snapshots(Backend::Candle).unwrap();

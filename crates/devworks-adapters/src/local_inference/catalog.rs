@@ -19,6 +19,8 @@ use sha2::{Digest, Sha256};
 
 pub const RUNTIME_TAG: &str = "runtime-2026.12.0";
 pub const RUNTIME_COMMIT: &str = "d8c63bc1c47a01dd8ca035d9b72250de6ef4b7ba";
+const MODEL_EVIDENCE_TAG: &str = "runtime-2026.12.0";
+const MODEL_EVIDENCE_COMMIT: &str = "d8c63bc1c47a01dd8ca035d9b72250de6ef4b7ba";
 const DATA: &str = include_str!("official_snapshots.json");
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -91,10 +93,12 @@ impl Model {
     pub const fn manifest(self) -> Evidence {
         match self {
             Self::Qwen4 => Evidence {
+                source: EvidenceSource::GitCommit(MODEL_EVIDENCE_COMMIT),
                 path: "release/qwen4-official-manifest.json",
                 sha256: "0fca49385ed766fdd94bd9931a1bed52c2759439d184b1c6d4048f3ca8eca81b",
             },
             Self::Qwen38 => Evidence {
+                source: EvidenceSource::GitCommit(MODEL_EVIDENCE_COMMIT),
                 path: "release/qwen38-bonsai-artifacts.json",
                 sha256: "bb6f9fad8023775686573a70396480bec0d001e88efa96318f74d8265180dbdb",
             },
@@ -120,9 +124,16 @@ impl Build {
     }
 }
 
-/// An inference repository path at RUNTIME_COMMIT, or an asset basename at RUNTIME_TAG.
+/// The repository revision or release holding the frozen model evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvidenceSource {
+    GitCommit(&'static str),
+    ReleaseTag(&'static str),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Evidence {
+    pub source: EvidenceSource,
     pub path: &'static str,
     pub sha256: &'static str,
 }
@@ -233,14 +244,17 @@ impl MemorySource {
     pub const fn evidence(self) -> Evidence {
         match self {
             Self::Qwen4Matrix => Evidence {
+                source: EvidenceSource::ReleaseTag(MODEL_EVIDENCE_TAG),
                 path: "qwen4-lora-matrix.json",
                 sha256: "4935851dbc4b635e93105e3927aeb0f7ce6d394350a7e18b4284ee29d0b7d002",
             },
             Self::Qwen38Mlx => Evidence {
+                source: EvidenceSource::GitCommit(MODEL_EVIDENCE_COMMIT),
                 path: "docs/reference/qwen38/native-memory-admission.md",
                 sha256: "e98ddee3840684413fc0d69e2678c32614be756c6a6e6fd959d7fd94f21c7d4e",
             },
             Self::Qwen38Cuda => Evidence {
+                source: EvidenceSource::GitCommit(MODEL_EVIDENCE_COMMIT),
                 path: "docs/migration/evidence/sc-24140/final/admission/load-residency-qwen38-27b-bf16.json",
                 sha256: "096a3be6158a00c721a023f7efd8e0b2115d9d90dfbaf594f40152b82fc50166",
             },
@@ -321,6 +335,7 @@ impl Snapshot {
         match self.model {
             Model::Qwen4 => self.model.manifest(),
             Model::Qwen38 => Evidence {
+                source: EvidenceSource::GitCommit(MODEL_EVIDENCE_COMMIT),
                 path: "release/model-weight-licenses-qwen38-lora.json",
                 sha256: "e9b9c5e312498ad7fba6c7f403e40d86ac70d10dec246f7cd3ff8d3bd5fade5f",
             },
