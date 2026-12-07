@@ -880,7 +880,29 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$DEVWORKS_RELEASE_BUILD"
+          local_bin="$HOME/.local/bin" # dev-host: allow-path installed dev-host and Python tool folder
+          cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin" # dev-host: allow-path installed rustup tool folder
+          # Actions runs a non-login shell. Expose the tools here and in later job steps.
+          export PATH="$local_bin:$cargo_bin:$PATH"
+          printf '%s\n' "$cargo_bin" "$local_bin" >> "$GITHUB_PATH"
+          for tool in dev-host python3.12 rustup rustc cargo swift codesign ditto; do
+            if ! command -v "$tool" >/dev/null; then
+              printf '::error::The self-hosted Apple Silicon runner is missing %s\n' "$tool"
+              exit 1
+            fi
+          done
+          : "${DEV_HOST_ROOT:?The self-hosted Apple Silicon runner must configure DEV_HOST_ROOT}"
           dev-host check
+          python3.12 -I - <<'PY'
+          import platform
+          import sqlite3
+          import sys
+          import tomllib
+
+          if sys.version_info[:2] != (3, 12) or (platform.system(), platform.machine()) != ("Darwin", "arm64"):
+              sys.exit("Expected native Apple Silicon Python 3.12")
+          PY
+          rustup --version
           dev-host env --format github --project devworks --worktree "$PWD" --target aarch64-apple-darwin \
             --session "devworks-mlx-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
           runtime="$(python3.12 -I tools/ci/installed-local-package.py runtime-commit --platform mlx)"
