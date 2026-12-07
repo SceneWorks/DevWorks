@@ -223,9 +223,8 @@ impl local::Loaded for Loaded {
             native.speculative = Some(llm::Speculative::Auto);
         }
         self.model.validate(&native).map_err(runtime_fault)?;
-        let output = self
-            .model
-            .generate(&native, &mut |observed| match observed {
+        let (output, tool_completion) =
+            generate_native(&*self.model, &native, &mut |observed| match observed {
                 llm::StreamEvent::Token { channel, text, .. } if !text.is_empty() => {
                     event(match channel {
                         llm::Channel::Content => local::Delta::Text(text),
@@ -242,7 +241,7 @@ impl local::Loaded for Loaded {
             .map_err(|error| {
                 snapshot_runtime_fault(&self.snapshots, &self.identity, self.publication, error)
             })?;
-        finish_generation(&native, output, event)
+        finish_generation(&native, output, tool_completion, event)
     }
 
     fn synchronize(&self) -> Result<(), local::Fault> {
@@ -252,9 +251,23 @@ impl local::Loaded for Loaded {
     }
 }
 
+fn generate_native(
+    model: &dyn llm::TextLlm,
+    request: &llm::TextLlmRequest,
+    event: &mut dyn FnMut(llm::StreamEvent),
+) -> llm::Result<(llm::TextLlmOutput, Option<llm::ToolCallCompletion>)> {
+    if request.tools.is_empty() {
+        model.generate(request, event).map(|output| (output, None))
+    } else {
+        let strict = model.generate_with_strict_tool_completion(request, event)?;
+        Ok((strict.output, Some(strict.tool_completion)))
+    }
+}
+
 fn finish_generation(
     request: &llm::TextLlmRequest,
     output: llm::TextLlmOutput,
+    tool_completion: Option<llm::ToolCallCompletion>,
     event: &mut dyn FnMut(local::Delta),
 ) -> Result<local::Output, local::Fault> {
     let usage = local::Usage {
@@ -264,12 +277,23 @@ fn finish_generation(
     };
     // Rejecting the terminal output does not erase actual backend measurements.
     event(local::Delta::Usage(usage));
+    if tool_completion == Some(llm::ToolCallCompletion::Incomplete)
+        && output.finish_reason != Some(llm::FinishReason::Cancelled)
+    {
+        return Err(fault(
+            "LocalIncompleteToolCall",
+            "The embedded runtime reported an unfinished or malformed tool call.",
+        ));
+    }
     let finish = match output.finish_reason {
         Some(llm::FinishReason::Stop) => {
-            if !output.tool_calls.is_empty() {
+            if !output.tool_calls.is_empty()
+                && (request.tools.is_empty()
+                    || tool_completion != Some(llm::ToolCallCompletion::Complete))
+            {
                 return Err(fault(
                     "LocalUnverifiedToolCall",
-                    "This runtime does not verify that the model closed its tool call.",
+                    "The embedded runtime returned a tool call without strict completion evidence.",
                 ));
             }
             if let Some(llm::Constraint::JsonSchema(schema)) = &request.constraint
@@ -292,9 +316,21 @@ fn finish_generation(
             ));
         }
     };
+    let tools = if matches!(finish, local::Finish::Stop) {
+        output
+            .tool_calls
+            .into_iter()
+            .map(|call| local::ToolCall {
+                name: call.name,
+                arguments: call.arguments,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(local::Output {
         finish,
-        tools: Vec::new(),
+        tools,
         reasoning: output.thinking,
         usage,
     })
@@ -601,7 +637,7 @@ mod tests {
             }
         };
         assert!(matches!(
-            finish_generation(&native, fixture(r#"{"color":"red"}"#), &mut event),
+            finish_generation(&native, fixture(r#"{"color":"red"}"#), None, &mut event),
             Ok(local::Output {
                 finish: local::Finish::Stop,
                 ..
@@ -609,7 +645,7 @@ mod tests {
         ));
         for output in ["{", "", r#"{"color":1}"#] {
             assert!(matches!(
-                finish_generation(&native, fixture(output), &mut event),
+                finish_generation(&native, fixture(output), None, &mut event),
                 Err(local::Fault {
                     code: "LocalConstrainedOutputIncomplete",
                     ..
@@ -634,6 +670,141 @@ mod tests {
         ));
     }
 
+    struct ScriptedToolModel {
+        descriptor: llm::TextLlmDescriptor,
+        output: llm::TextLlmOutput,
+        completion: llm::ToolCallCompletion,
+        strict_calls: std::cell::Cell<usize>,
+        ordinary_calls: std::cell::Cell<usize>,
+    }
+
+    impl llm::TextLlm for ScriptedToolModel {
+        fn descriptor(&self) -> &llm::TextLlmDescriptor {
+            &self.descriptor
+        }
+
+        fn validate(&self, _: &llm::TextLlmRequest) -> llm::Result<()> {
+            Ok(())
+        }
+
+        fn generate(
+            &self,
+            _: &llm::TextLlmRequest,
+            _: &mut dyn FnMut(llm::StreamEvent),
+        ) -> llm::Result<llm::TextLlmOutput> {
+            self.ordinary_calls.set(self.ordinary_calls.get() + 1);
+            Ok(self.output.clone())
+        }
+
+        fn generate_with_strict_tool_completion(
+            &self,
+            _: &llm::TextLlmRequest,
+            _: &mut dyn FnMut(llm::StreamEvent),
+        ) -> llm::Result<llm::StrictTextLlmOutput> {
+            self.strict_calls.set(self.strict_calls.get() + 1);
+            Ok(llm::StrictTextLlmOutput {
+                output: self.output.clone(),
+                tool_completion: self.completion,
+            })
+        }
+    }
+
+    #[test]
+    fn offered_tools_require_strict_stop_and_terminal_usage_is_kept() {
+        let mut request = llm::TextLlmRequest::new(vec![llm::Message::user("fixture")], 12);
+        let model = ScriptedToolModel {
+            descriptor: llm::TextLlmDescriptor {
+                id: "fixture".into(),
+                family: "fixture".into(),
+                backend: "fixture".into(),
+                capabilities: Default::default(),
+            },
+            output: llm::TextLlmOutput {
+                finish_reason: Some(llm::FinishReason::Stop),
+                usage: llm::Usage {
+                    prompt_tokens: 9,
+                    generated_tokens: 7,
+                },
+                ..Default::default()
+            },
+            completion: llm::ToolCallCompletion::Complete,
+            strict_calls: std::cell::Cell::new(0),
+            ordinary_calls: std::cell::Cell::new(0),
+        };
+        let (plain, completion) = generate_native(&model, &request, &mut |_| {}).unwrap();
+        assert!(completion.is_none());
+        assert!(finish_generation(&request, plain, completion, &mut |_| {}).is_ok());
+        assert_eq!(model.ordinary_calls.get(), 1);
+        assert_eq!(model.strict_calls.get(), 0);
+
+        request.tools.push(llm::ToolSpec::new(
+            "lookup",
+            "Look up a record",
+            serde_json::json!({"type":"object"}),
+        ));
+        let arguments = serde_json::from_value(serde_json::json!({"id": 7})).unwrap();
+        let mut model = model;
+        model.output.tool_calls = vec![llm::ToolCall::new("lookup", arguments)];
+        let (complete, completion) = generate_native(&model, &request, &mut |_| {}).unwrap();
+        let complete = finish_generation(&request, complete, completion, &mut |_| {}).unwrap();
+        assert!(matches!(complete.finish, local::Finish::Stop));
+        assert_eq!(complete.tools.len(), 1);
+        assert_eq!(complete.tools[0].name, "lookup");
+        assert_eq!(complete.tools[0].arguments["id"], 7);
+        assert_eq!(model.ordinary_calls.get(), 1);
+        assert_eq!(model.strict_calls.get(), 1);
+
+        for reason in [
+            llm::FinishReason::Length,
+            llm::FinishReason::ContentFilter,
+            llm::FinishReason::Cancelled,
+        ] {
+            let mut output = model.output.clone();
+            output.finish_reason = Some(reason);
+            let completed = finish_generation(&request, output, completion, &mut |_| {}).unwrap();
+            assert!(completed.tools.is_empty(), "{reason:?}");
+        }
+
+        // The runtime may suppress all parsed calls on malformed output. The typed
+        // completion proves whether an empty call list represents a valid reply.
+        model.output.tool_calls.clear();
+        model.completion = llm::ToolCallCompletion::Incomplete;
+        for reason in [
+            llm::FinishReason::Stop,
+            llm::FinishReason::Length,
+            llm::FinishReason::Cancelled,
+        ] {
+            model.output.finish_reason = Some(reason);
+            let (partial, completion) = generate_native(&model, &request, &mut |_| {}).unwrap();
+            let mut observed = None;
+            let result = finish_generation(&request, partial, completion, &mut |delta| {
+                if let local::Delta::Usage(usage) = delta {
+                    observed = Some(usage);
+                }
+            });
+            if reason == llm::FinishReason::Cancelled {
+                assert!(
+                    matches!(result, Ok(local::Output {finish: local::Finish::Cancelled, tools, ..}) if tools.is_empty())
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(local::Fault {
+                        code: "LocalIncompleteToolCall",
+                        ..
+                    })
+                ));
+            }
+            let observed = observed.unwrap();
+            assert_eq!(
+                (observed.prompt_tokens, observed.generated_tokens),
+                (Some(9), Some(7))
+            );
+        }
+        assert_eq!(model.ordinary_calls.get(), 1);
+        assert_eq!(model.strict_calls.get(), 4);
+    }
+
     #[test]
     fn a_parsed_tool_without_documented_closure_proof_stays_private() {
         let request = llm::TextLlmRequest::new(vec![llm::Message::user("fixture")], 12);
@@ -643,7 +814,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            finish_generation(&request, fixture, &mut |_| {}),
+            finish_generation(&request, fixture, None, &mut |_| {}),
             Err(local::Fault {
                 code: "LocalUnverifiedToolCall",
                 ..

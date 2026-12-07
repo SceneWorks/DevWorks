@@ -688,6 +688,7 @@ fn fault_frame(fault: local::Fault) -> DecodedFrame {
         | "LocalParallelToolsUnsupported"
         | "LocalConstrainedOutputIncomplete"
         | "LocalConstrainedStopUnsupported"
+        | "LocalIncompleteToolCall"
         | "LocalUnverifiedToolCall" => DecodeErrorKind::Refusal,
         "LocalInvalidTool" => DecodeErrorKind::InvalidToolCall,
         _ => DecodeErrorKind::Provider,
