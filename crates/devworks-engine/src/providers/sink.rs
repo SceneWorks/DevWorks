@@ -45,6 +45,8 @@ pub struct ProviderResult {
     pub outcome: Option<AttemptEnd>,
     pub faults: Vec<String>,
     pub retry_at_ms: Option<i64>,
+    /// Effective output cap from the encoded embedded-local request.
+    pub effective_output_reservation_tokens: Option<u32>,
 }
 impl ProviderResult {
     pub(super) fn refuse_local(
@@ -74,7 +76,7 @@ impl ProviderResult {
     }
 
     pub(super) fn receipt_payload(&self, attempt: &StoredInferenceAttempt) -> Value {
-        json!({
+        let mut payload = json!({
             "outcome": self.outcome.map(|o| o.label()),
             "attemptId": self.attempt_id,
             "sessionId": attempt.session_id,
@@ -86,7 +88,11 @@ impl ProviderResult {
             "resultArtifact": self.result_artifact,
             "faults": self.faults,
             "retryAtMs": self.retry_at_ms
-        })
+        });
+        if let Some(tokens) = self.effective_output_reservation_tokens {
+            payload["effectiveOutputReservationTokens"] = json!(tokens);
+        }
+        payload
     }
 }
 
@@ -1125,6 +1131,11 @@ impl OwnedInferenceSink for ProviderSink {
             result.turn_start_sequence = self.turn_start_sequence;
             result.source_context = self.source_context.clone();
             result.instruction_targets = self.instruction_targets.clone();
+            result.effective_output_reservation_tokens = self
+                .prepared
+                .local
+                .as_ref()
+                .map(|request| request.max_new_tokens);
             result.clone()
         };
         let context = self.context.clone();

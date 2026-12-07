@@ -284,7 +284,17 @@ fn embedded_generation_uses_the_owned_broker_and_replays_its_result() {
             ProviderComposition::new(f.http.clone()).with_local_runtime(Arc::new(local.clone())),
         );
         let app = devworks_engine::boot(app).await.unwrap();
-        let request = f.generation(vec![tool(&f)]);
+        let mut request = f.generation(vec![tool(&f)]);
+        let InferenceInput::Generation { context, .. } = &mut request.input else {
+            unreachable!()
+        };
+        let (bytes, _) = f
+            .artifacts
+            .read_exact(f.store.as_ref(), &f.context, context, 64 * 1024)
+            .unwrap();
+        let mut material: ProviderContext = serde_json::from_slice(&bytes).unwrap();
+        material.parameters.max_output_tokens = Some(7);
+        *context = f.bytes(&serde_json::to_vec(&material).unwrap());
         let progress = app
             .produce_and_dispatch_native_turn(invocation(&f, request.clone()), None)
             .await
@@ -301,6 +311,31 @@ fn embedded_generation_uses_the_owned_broker_and_replays_its_result() {
             progress.tool_dispatches[0].call.native_call_id,
             format!("{}-1", attempt.0.as_str())
         );
+        assert_eq!(
+            progress.provider.result.effective_output_reservation_tokens,
+            Some(7)
+        );
+        let receipts = read(f.store.as_ref(), |s| {
+            s.history().page(
+                &EventFilter::Aggregate {
+                    kind: "provider_result".into(),
+                    id: attempt.0.as_str().into(),
+                },
+                0,
+                1,
+            )
+        });
+        assert_eq!(receipts.events[0].kind, "ProviderResultRecorded");
+        assert_eq!(receipts.events[0].payload["attemptId"], json!(attempt));
+        assert_eq!(
+            receipts.events[0].payload["effectiveOutputReservationTokens"],
+            json!(7)
+        );
+        let usage = read(f.store.as_ref(), |s| {
+            s.usage().usage_observations(&attempt.0, None, 8)
+        });
+        assert_eq!(usage[0].attempt_id, attempt.0);
+        assert_eq!(usage[0].observation_key, "embedded-local-final");
         let continuation = progress.continuation.unwrap();
         let replay = app
             .produce_and_dispatch_native_turn(invocation(&f, request.clone()), None)
@@ -311,6 +346,10 @@ fn embedded_generation_uses_the_owned_broker_and_replays_its_result() {
             DriveOutcome::AlreadyDispatched
         ));
         assert!(replay.tool_dispatches.is_empty());
+        assert_eq!(
+            replay.provider.result.effective_output_reservation_tokens,
+            Some(7)
+        );
 
         let mut next = request;
         next.request_id = id("local-next-request");

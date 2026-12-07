@@ -1210,6 +1210,10 @@ impl NativeProviders {
                 faults: serde_json::from_value(body["faults"].clone())
                     .map_err(|_| invalid("stored provider fault"))?,
                 retry_at_ms: body["retryAtMs"].as_i64(),
+                effective_output_reservation_tokens: serde_json::from_value(
+                    body["effectiveOutputReservationTokens"].clone(),
+                )
+                .map_err(|_| invalid("stored local output reservation"))?,
             });
         }
 
