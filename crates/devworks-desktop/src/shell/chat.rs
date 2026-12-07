@@ -3022,6 +3022,11 @@ mod tests {
             context_epoch: 0,
             revision,
             text: format!("response {revision}"),
+            reasoning: if finalized_through.is_none() {
+                format!("reasoning {revision}")
+            } else {
+                String::new()
+            },
             finalized_through,
         }
     }
@@ -3062,7 +3067,9 @@ mod tests {
             2,
             Err("old authorization refusal".into()),
         );
-        assert_eq!(shell.chat.text_preview.as_ref().unwrap().revision, 2);
+        let preview = shell.chat.text_preview.as_ref().unwrap();
+        assert_eq!(preview.revision, 2);
+        assert_eq!(preview.reasoning, "reasoning 2");
         live(
             &mut shell,
             "current",

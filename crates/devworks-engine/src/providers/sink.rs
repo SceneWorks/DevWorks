@@ -1,4 +1,5 @@
 //! Trusted native output persistence. Provider bytes are data, never a storage callback.
+use super::live::{LiveTurns, PreviewDelta};
 use devworks_core::locks::LockExt;
 use devworks_core::{
     context::InvocationContext,
@@ -93,8 +94,9 @@ pub struct ProviderSink {
     content_items: usize,
     vision_output_limit: bool,
     delegate_calls: usize,
-    live: Option<Arc<super::live::LiveTurns>>,
+    live: Option<Arc<LiveTurns>>,
     live_session: Option<devworks_core::protocol::Id>,
+    reasoning_cancel: Option<CancellationRegistration>,
     last_sequence: Option<i64>,
     turn_start_sequence: Option<i64>,
     source_context: Option<ArtifactRef>,
@@ -147,6 +149,7 @@ impl ProviderSink {
             delegate_calls: 0,
             live: None,
             live_session: None,
+            reasoning_cancel: None,
             last_sequence: None,
             turn_start_sequence: None,
             source_context: source.context,
@@ -199,9 +202,41 @@ impl ProviderSink {
         self.turn_start_sequence = sequence;
         self
     }
-    pub(crate) fn with_live(mut self, live: Arc<super::live::LiveTurns>) -> Self {
+    pub(crate) fn with_live(mut self, live: Arc<LiveTurns>) -> Self {
         self.live = Some(live);
         self
+    }
+
+    fn accept_preview_delta(
+        &mut self,
+        attempt: &StoredInferenceAttempt,
+        delta: PreviewDelta<'_>,
+        fence: &WriteFence,
+        cancellation: &Cancellation,
+    ) -> Result<(), StorageError> {
+        let (Some(live), Some(session)) = (&self.live, &attempt.session_id) else {
+            return cancellation.while_active(|| Ok(()));
+        };
+        let should_watch = matches!(&delta, PreviewDelta::Reasoning(text) if !text.is_empty());
+        let context = self.context.clone();
+        let current = attempt.clone();
+        let binding = self.prepared.identity.binding.clone();
+        let epoch = binding.context_epoch.get();
+        let attempt_id = &self.prepared.identity.attempt_id;
+        fence.publication(|| {
+            run_write(self.store.as_ref(), WriteOptions::observed(), move |tx| {
+                validate(tx, &context, &current)?;
+                validate_binding(tx, &binding)
+            })?;
+            // Validation can wait on the writer. Let Stop win if the delta has yet to commit.
+            cancellation.while_active(|| live.append(session, attempt_id, epoch, delta))
+        })?;
+        self.live_session = Some(session.clone());
+        if should_watch && self.reasoning_cancel.is_none() {
+            self.reasoning_cancel =
+                Some(live.watch_reasoning_cancellation(session, attempt_id, cancellation));
+        }
+        Ok(())
     }
 
     /// A later window still needs to check its tools before Chat publishes a terminal answer.
@@ -761,6 +796,7 @@ impl OwnedInferenceSink for ProviderSink {
         attempt: &StoredInferenceAttempt,
         frame: DecodedFrame,
         fence: &WriteFence,
+        cancellation: &Cancellation,
     ) -> Result<(), StorageError> {
         match frame {
             DecodedFrame::TextDelta {
@@ -771,6 +807,13 @@ impl OwnedInferenceSink for ProviderSink {
                 if self.embedding.is_some() {
                     return Err(invalid("embedding response contains generation text"));
                 }
+                // Only accepted answer text can enter canonical replay.
+                self.accept_preview_delta(
+                    attempt,
+                    PreviewDelta::Answer(&text),
+                    fence,
+                    cancellation,
+                )?;
                 let position = self.position(block_index, content_index, 1);
                 for chunk in turn::chunks(&text) {
                     if let Some(frames) = &mut self.managed {
@@ -798,30 +841,17 @@ impl OwnedInferenceSink for ProviderSink {
                         },
                     )?;
                 }
-                if let (Some(live), Some(session)) = (&self.live, &attempt.session_id) {
-                    let store = self.store.clone();
-                    let context = self.context.clone();
-                    let current = attempt.clone();
-                    let live = live.clone();
-                    let session = session.clone();
-                    let preview = text.clone();
-                    let binding = self.prepared.identity.binding.clone();
-                    let epoch = binding.context_epoch.get();
-                    fence.publication(|| {
-                        run_write(store.as_ref(), WriteOptions::observed(), move |tx| {
-                            validate(tx, &context, &current)?;
-                            validate_binding(tx, &binding)?;
-                            Ok(())
-                        })?;
-                        live.text(
-                            &session,
-                            &self.prepared.identity.attempt_id,
-                            epoch,
-                            &preview,
-                        )
-                    })?;
-                    self.live_session = attempt.session_id.clone();
+            }
+            DecodedFrame::ReasoningDelta { text } => {
+                if self.embedding.is_some() {
+                    return Err(invalid("embedding response contains generation reasoning"));
                 }
+                self.accept_preview_delta(
+                    attempt,
+                    PreviewDelta::Reasoning(&text),
+                    fence,
+                    cancellation,
+                )?;
             }
             DecodedFrame::ToolCallComplete { call } => self.call(attempt, call, fence)?,
             DecodedFrame::Native { observation } => {

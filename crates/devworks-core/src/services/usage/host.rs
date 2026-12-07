@@ -56,7 +56,9 @@ pub trait OwnedInferenceSink: Send {
         attempt: &StoredInferenceAttempt,
         frame: crate::providers::decode::DecodedFrame,
         fence: &WriteFence,
+        cancellation: &Cancellation,
     ) -> Result<(), StorageError>;
+
     /// Called only after physical source closure, including an interrupted/error tail.
     fn finish(
         &mut self,
@@ -384,15 +386,30 @@ impl AttemptHost {
                         }
                     }
                     Ok(Some(InferenceFrame::Output(frame))) => {
+                        // A producer may already have pulled a delta when cancellation won the
+                        // race. Keep any previously accepted partial answer, but reject this delta.
+                        if cancellation.is_cancelled()
+                            && matches!(
+                                frame,
+                                crate::providers::decode::DecodedFrame::TextDelta { .. }
+                                    | crate::providers::decode::DecodedFrame::ReasoningDelta { .. }
+                            )
+                        {
+                            break;
+                        }
                         let result = match sink.as_mut() {
-                            Some(sink) => sink.accept(&attempt, frame, &self.fence),
+                            Some(sink) => sink.accept(&attempt, frame, &self.fence, &cancellation),
                             None => Err(StorageError::InvalidRecord(
                                 "provider output has no trusted sink".into(),
                             )),
                         };
                         if let Err(error) = result {
-                            failure = Some(error);
-                            cancellation.cancel();
+                            if !matches!(error, StorageError::Cancelled)
+                                || !cancellation.is_cancelled()
+                            {
+                                failure = Some(error);
+                                cancellation.cancel();
+                            }
                             break;
                         }
                     }
@@ -409,17 +426,22 @@ impl AttemptHost {
                 }
             }
         }
-        if cancellation.is_cancelled() {
-            let current = attempt.clone();
-            if let Err(error) =
-                self.write(move |tx| accounting::note_cancellation_requested(tx, &current))
-            {
-                failure = Some(error);
-            }
+        let cancelled_before_close = cancellation.is_cancelled();
+        if cancelled_before_close && let Err(error) = self.note_cancellation_requested(&attempt) {
+            failure = Some(error);
+        }
+        // Keep the ownership lease until physical closure. A terminal outcome already observed
+        // remains the provider's outcome even if cancellation arrives during close.
+        let closed = source.close();
+        if !cancelled_before_close
+            && cancellation.is_cancelled()
+            && let Err(error) = self.note_cancellation_requested(&attempt)
+        {
+            failure = Some(error);
         }
         // A failed close leaves the reservation and inference quiescence guard in place.
         // A host restart can reconcile it once this process's exclusive data-root owner exits.
-        if let Err(error) = source.close() {
+        if let Err(error) = closed {
             let current = attempt.clone();
             let _ = self.write(move |tx| {
                 accounting::note_unclosed_owner(
@@ -449,6 +471,14 @@ impl AttemptHost {
         }
         Ok(DriveOutcome::Settled(balance))
     }
+    fn note_cancellation_requested(
+        &self,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError> {
+        let current = attempt.clone();
+        self.write(move |tx| accounting::note_cancellation_requested(tx, &current))
+    }
+
     /// Advisory cancellation for the runtime's independently polled owned transport registry.
     /// A failed/panicking driver cannot certify physical closure. Persist that fact through
     /// the same fence, so another call in the same managed turn cannot silently retry it.
