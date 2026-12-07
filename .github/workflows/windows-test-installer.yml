@@ -33,6 +33,10 @@ on:
         type: choice
         options: [none, cuda, mlx]
         default: none
+      configure_interactive_cuda:
+        description: Configure the separately authorized interactive Windows listener
+        type: boolean
+        default: false
   pull_request:
     paths:
       - '.github/workflows/windows-test-installer.yml'
@@ -277,6 +281,7 @@ jobs:
           LOCAL_INFERENCE: ${{ inputs.local_inference }}
           UNSIGNED_CUDA_QUALIFICATION: ${{ inputs.unsigned_cuda_qualification }}
           PROOF_TARGET: ${{ inputs.proof_target }}
+          CONFIGURE_INTERACTIVE_CUDA: ${{ inputs.configure_interactive_cuda }}
           EMBED_UPDATE_KEY: ${{ inputs.embed_update_key }}
           INTEGRATED_RELEASE: f667c0ae13632d6c0141fc08266922502b1a3e12
           ACCEPTED_DW414: 1ae1be523bd7202900904fb9d1b173d1caa07996
@@ -287,6 +292,10 @@ jobs:
           RECONCILED_F12_TEST: 17aa26e0c978b189293ec20f426abdb2f5a45a4d
         run: |
           set -euo pipefail
+          if [[ "$CONFIGURE_INTERACTIVE_CUDA" == true && "$PROOF_TARGET" != cuda ]]; then
+            echo 'Interactive listener setup requires the unsigned CUDA proof target.' >&2
+            exit 1
+          fi
           if [[ "$LOCAL_INFERENCE" == true && "$ARCHITECTURE" != x64 ]]; then
             echo 'The CUDA LLM runtime requires Windows x64.' >&2
             exit 1
@@ -355,10 +364,40 @@ jobs:
             printf 'architecture=%s\n' "$ARCHITECTURE"
           } >> "$GITHUB_OUTPUT"
 
+  configure_interactive_cuda:
+    name: Configure the dedicated Windows desktop listener
+    needs: preflight
+    if: inputs.configure_interactive_cuda && inputs.proof_target == 'cuda' && inputs.unsigned_cuda_qualification
+    runs-on: [self-hosted, Windows, X64, devworks-cuda, cuda-windows]
+    environment: dw-f22-interactive-runner-setup
+    concurrency:
+      group: dw-f22-interactive-runner-setup
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.preflight.outputs.source }}
+          persist-credentials: false
+      - name: Parse the Windows listener setup
+        shell: powershell
+        run: |
+          $tokens = $null
+          $errors = $null
+          $file = (Resolve-Path 'tools/ci/bootstrap-windows-interactive-cuda-runner.ps1').Path
+          $null = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+      - name: Start the registered listener in the signed-in desktop
+        shell: powershell
+        env:
+          ACTIONS_RUNNER_INPUT_TOKEN: ${{ secrets.DW_F22_RUNNER_REGISTRATION_TOKEN }}
+        run: ./tools/ci/bootstrap-windows-interactive-cuda-runner.ps1
+
   build:
     name: Build the exact native Windows payload and tests
     needs: preflight
-    if: inputs.proof_target != 'mlx'
+    if: inputs.proof_target != 'mlx' && !inputs.configure_interactive_cuda
     runs-on: >-
       ${{ inputs.proof_target == 'cuda' &&
           fromJSON('["self-hosted", "Windows", "X64", "devworks-cuda", "real-weights", "devworks-cuda-interactive"]') ||
