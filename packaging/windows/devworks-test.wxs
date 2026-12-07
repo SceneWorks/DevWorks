@@ -1,36 +1,47 @@
 <?xml version="1.0" encoding="utf-8"?>
+<?ifndef QualificationName?>
+  <?define TestName = "DevWorks Test"?>
+  <?define TestProductCode = "*"?>
+  <?define TestUpgradeCode = "BC9A5811-2AB9-4479-9419-7D6C2D85DD26"?>
+  <?define TestPayloadComponent = "31279012-9178-4474-830A-523C5F1D08DA"?>
+  <?define TestShortcutComponent = "618198A9-DB55-450F-974F-4F37726E142A"?>
+<?else?>
+  <?define TestName = "$(var.QualificationName)"?>
+<?endif?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*" Name="DevWorks Test" Language="1033" Version="0.1.1"
-           Manufacturer="SceneWorks" UpgradeCode="BC9A5811-2AB9-4479-9419-7D6C2D85DD26">
+  <Product Id="$(var.TestProductCode)" Name="$(var.TestName)" Language="1033" Version="0.1.1"
+           Manufacturer="SceneWorks" UpgradeCode="$(var.TestUpgradeCode)">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" />
-    <Condition Message="Install DevWorks Test for the current Windows user.">NOT ALLUSERS</Condition>
+    <Condition Message="Install $(var.TestName) for the current Windows user.">NOT ALLUSERS</Condition>
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <?ifndef QualificationName?>
     <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"
                   DowngradeErrorMessage="A newer version of DevWorks Test is already installed." />
+    <?endif?>
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
-        <Directory Id="INSTALLFOLDER" Name="DevWorks Test">
-          <Component Id="TestPayload" Guid="31279012-9178-4474-830A-523C5F1D08DA" Win64="yes">
+        <Directory Id="INSTALLFOLDER" Name="$(var.TestName)">
+          <Component Id="TestPayload" Guid="$(var.TestPayloadComponent)" Win64="yes">
             <File Id="DesktopExe" Source="$(var.Payload)\devworks-desktop.exe" />
             <File Id="LauncherExe" Source="$(var.Payload)\devworks-test-launcher.exe" />
             <File Id="PdfWorkerExe" Source="$(var.Payload)\devworks-pdf-worker.exe" />
             <File Id="PdfNotices" Source="$(var.Payload)\pdf-notices.zip" />
-            <RegistryValue Root="HKCU" Key="Software\SceneWorks\DevWorks Test" Name="Installed"
+            <RegistryValue Root="HKCU" Key="Software\SceneWorks\$(var.TestName)" Name="Installed"
                            Type="integer" Value="1" KeyPath="yes" />
             <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
           </Component>
         </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder">
-        <Component Id="TestShortcut" Guid="618198A9-DB55-450F-974F-4F37726E142A" Win64="yes">
-          <Shortcut Id="StartMenu" Name="DevWorks Test" Target="[INSTALLFOLDER]devworks-test-launcher.exe"
-                    WorkingDirectory="INSTALLFOLDER" Arguments="--data-dir &quot;[LocalAppDataFolder]DevWorks Test Data&quot;" />
-          <RegistryValue Root="HKCU" Key="Software\SceneWorks\DevWorks Test" Name="Shortcut"
+        <Component Id="TestShortcut" Guid="$(var.TestShortcutComponent)" Win64="yes">
+          <Shortcut Id="StartMenu" Name="$(var.TestName)" Target="[INSTALLFOLDER]devworks-test-launcher.exe"
+                    WorkingDirectory="INSTALLFOLDER" Arguments="--data-dir &quot;[LocalAppDataFolder]$(var.TestName) Data&quot;" />
+          <RegistryValue Root="HKCU" Key="Software\SceneWorks\$(var.TestName)" Name="Shortcut"
                          Type="integer" Value="1" KeyPath="yes" />
         </Component>
       </Directory>
     </Directory>
-    <Feature Id="DevWorksTest" Title="DevWorks Test" Level="1">
+    <Feature Id="DevWorksTest" Title="$(var.TestName)" Level="1">
       <ComponentRef Id="TestPayload" />
       <ComponentRef Id="TestShortcut" />
     </Feature>

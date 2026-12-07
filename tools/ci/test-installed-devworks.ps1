@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string]$Tests,
     [Parameter(Mandatory)][string]$Output,
     [Parameter(Mandatory)][string]$Source,
-    [Parameter(Mandatory)][ValidateSet('76', '78', '79', '80', '82', '87', '91')][int]$ExpectedSchema,
+    [Parameter(Mandatory)][ValidateSet('76', '78', '79', '80', '82', '87', '91', '92')][int]$ExpectedSchema,
     [ValidateSet('x64','arm64')][string]$Architecture = 'x64',
     [switch]$ProbeIncomingMcp,
     [switch]$ManagedRelease,
@@ -32,7 +32,14 @@ $msiName = if ($ManagedRelease) { "DevWorks-0.1.0-windows-$Architecture.msi" } e
 $msi = Join-Path $Package $msiName
 $receiptName = if ($UnsignedQualification) { 'unsigned.json' } else { 'signed.json' }
 $receipt = Get-Content -LiteralPath (Join-Path $Package $receiptName) -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+$cudaIdentity = $null
 $msiHash = if ($UnsignedQualification) {
+    $cudaIdentity = Get-CudaQualificationIdentity
+    Assert-CudaQualificationRun $receipt $cudaIdentity
+    if ($receipt.installer.productCode -cne $cudaIdentity.productCode -or
+        $receipt.installer.upgradeCode -cne $cudaIdentity.upgradeCode) {
+        throw 'Unexpected CUDA qualification installer identity in the receipt'
+    }
     if ($receipt.signing -cne 'unsigned' -or (Get-AuthenticodeSignature -LiteralPath $msi).Status -ne 'NotSigned') {
         throw 'Expected an unsigned qualification MSI'
     }
@@ -46,16 +53,21 @@ $installerApi = New-Object -ComObject WindowsInstaller.Installer
 $database = $installerApi.OpenDatabase($msi, 0)
 try {
     Assert-TestMsiArchitecture $database $Architecture
+    if ($cudaIdentity) { Assert-CudaQualificationMsi $database $cudaIdentity }
 } finally {
     $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($database)
 }
 
-$layout = Get-TestInstallLayout -ManagedRelease:$ManagedRelease
+$layout = Get-TestInstallLayout -ManagedRelease:$ManagedRelease -CudaQualification $cudaIdentity
 $profile = $layout.profile
-$clean = $layout.machine + $layout.installed + $layout.shortcut + $profile + $layout.currentUser
-if ($ManagedRelease) { $clean += Join-Path (Split-Path -Parent $layout.installed) '.DevWorks-updates' }
-if ((Test-Path -LiteralPath $clean) -contains $true) {
-    throw 'Expected a clean Windows user profile for MSI qualification'
+if ($cudaIdentity) {
+    Assert-CleanCudaQualification $cudaIdentity $layout
+} else {
+    $clean = $layout.machine + $layout.installed + $layout.shortcut + $profile + $layout.currentUser
+    if ($ManagedRelease) { $clean += Join-Path (Split-Path -Parent $layout.installed) '.DevWorks-updates' }
+    if ((Test-Path -LiteralPath $clean) -contains $true) {
+        throw 'Expected a clean Windows user profile for MSI qualification'
+    }
 }
 $work = Split-Path -Parent $Output
 if ($ManagedRelease) {
@@ -175,8 +187,11 @@ profile, release = (Path(value) for value in sys.argv[1:3])
 schema = int(sys.argv[3])
 expected = json.loads(release.read_text(encoding="utf-8"))["migrations"]
 database = sqlite3.connect((profile / "workspace.sqlite").resolve().as_uri() + "?mode=ro", uri=True)
-reader = {76: 68, 78: 68, 79: 68, 80: 80, 82: 70, 87: 84, 91: 91}[schema]
-assert database.execute("SELECT schema_version, minimum_writer, minimum_reader FROM store_meta").fetchone() == (schema, schema, reader)
+writer, reader = {
+    76: (76, 68), 78: (78, 68), 79: (79, 68), 80: (80, 80),
+    82: (82, 70), 87: (87, 84), 91: (91, 91), 92: (91, 91),
+}[schema]
+assert database.execute("SELECT schema_version, minimum_writer, minimum_reader FROM store_meta").fetchone() == (schema, writer, reader)
 assert database.execute("PRAGMA user_version").fetchone() == (schema,)
 assert database.execute("SELECT version, checksum FROM schema_migrations ORDER BY version").fetchall() == [
     (row["version"], row["checksum"]) for row in expected
