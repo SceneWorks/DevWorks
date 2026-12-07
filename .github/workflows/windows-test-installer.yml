@@ -110,6 +110,14 @@ jobs:
               throw "CUDA MSI $key must change with the run and attempt"
             }
           }
+          $fixtureSid = 'S-1-5-21-1-2-3-1001'
+          $same = Get-CudaQualificationIdentity $identity.runId $identity.runAttempt
+          $mutex = Get-CudaQualificationMutexName $fixtureSid $identity.productCode
+          if ($mutex -cne (Get-CudaQualificationMutexName $fixtureSid $same.productCode) -or
+              $mutex -ceq (Get-CudaQualificationMutexName $fixtureSid $nextAttempt.productCode) -or
+              $mutex -ceq (Get-CudaQualificationMutexName 'S-1-5-21-1-2-3-1002' $identity.productCode)) {
+            throw 'The CUDA MSI execution mutex must scope to one Windows user and product'
+          }
           if (@($identity.productCode, $identity.upgradeCode, $identity.payloadComponent, $identity.shortcutComponent |
               Sort-Object -Unique).Count -ne 4) { throw 'CUDA MSI GUIDs must distinguish products and components' }
           $receipt = @{
@@ -830,6 +838,7 @@ jobs:
             --desktop (Join-Path $env:RUNNER_TEMP 'unsigned-input/devworks-desktop.exe') `
             --qualification (Join-Path $qualified 'qualification.json') `
             --release-evidence (Join-Path $qualified 'release-evidence.json') `
+            --build-evidence (Join-Path $build 'build.json') `
             --sbom (Join-Path $build 'devworks-desktop_x86_64-pc-windows-msvc.cdx.json') `
             --host (Join-Path $env:RUNNER_TEMP 'host.json') --output $output
           if ($LASTEXITCODE -ne 0) { throw 'Cannot seal the qualified CUDA package' }

@@ -25,6 +25,13 @@ if ((git -C $root rev-parse HEAD) -cne $receipt.source -or $receipt.platform -cn
     $receipt.workflow.revision -cne $receipt.source -or $receipt.package.file -cne 'DevWorks-Test-windows-x64.msi') {
     throw 'Expected the exact candidate checkout and prepared CUDA MSI'
 }
+$execution = Get-Content -LiteralPath (Join-Path $evidencePath 'execution-host.json') -Raw -Encoding utf8 |
+    ConvertFrom-Json -AsHashtable
+if ($execution.selectedCudaUuid -cne $env:DEVWORKS_PROOF_CUDA_GPU -or $execution.source -cne $receipt.source -or
+    $execution.runtime.commit -cne $receipt.runtime.commit -or
+    $execution.packageReceiptSha256 -cne (Get-Sha256 $receiptPath)) {
+    throw 'The active CUDA card admission does not match this exact package'
+}
 $identity = Get-CudaQualificationIdentity $receipt.workflow.runId $receipt.workflow.runAttempt
 $layout = Get-TestInstallLayout -CudaQualification $identity
 $msi = Join-Path (Split-Path -Parent $receiptPath) $receipt.package.file
@@ -40,23 +47,54 @@ try {
 } finally {
     $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($database)
 }
-Assert-CleanCudaQualification $identity $layout
+$userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$mutex = [Threading.Mutex]::new($false, (Get-CudaQualificationMutexName $userSid $identity.productCode))
+$ownsMutex = $false
 try {
-    Invoke-TestMsi $msi '/i' (Join-Path $evidencePath 'install.log')
-    $null = Confirm-TestInstallScope $msi $layout
-    $desktop = Join-Path $layout.installed 'devworks-desktop.exe'
-    if ((Get-Sha256 $desktop) -cne $receipt.desktop.sha256) {
-        throw 'The installed CUDA desktop differs from the prepared package'
+    try {
+        $ownsMutex = $mutex.WaitOne(0)
+    } catch [Threading.AbandonedMutexException] {
+        $ownsMutex = $true
     }
-    $arguments = @{
-        Desktop = $desktop
-        Shortcut = $layout.shortcut
-        Profile = $layout.profile
-        PackageReceipt = $receiptPath
-        Evidence = $evidencePath
+    if (-not $ownsMutex) { throw 'This Windows user is already qualifying the same CUDA MSI' }
+    Assert-CleanCudaQualification $identity $layout
+    $proofFailure = $null
+    try {
+        Invoke-TestMsi $msi '/i' (Join-Path $evidencePath 'install.log')
+        $null = Confirm-TestInstallScope $msi $layout
+        $desktop = Join-Path $layout.installed 'devworks-desktop.exe'
+        if ((Get-Sha256 $desktop) -cne $receipt.desktop.sha256) {
+            throw 'The installed CUDA desktop differs from the prepared package'
+        }
+        $releasePath = Join-Path $evidencePath 'execution-release-evidence.json'
+        Invoke-TestDesktopRelease $desktop $releasePath (Join-Path $evidencePath 'execution-release.stderr')
+        if ((Get-Sha256 $releasePath) -cne $receipt.releaseEvidence.sha256) {
+            throw 'The installed CUDA runtime does not report the prepared release evidence on this host'
+        }
+        $arguments = @{
+            Desktop = $desktop
+            Shortcut = $layout.shortcut
+            Profile = $layout.profile
+            PackageReceipt = $receiptPath
+            Evidence = $evidencePath
+        }
+        & $procedurePath @arguments
+        if (-not $?) { throw 'The installed CUDA proof procedure failed' }
+    } catch {
+        $proofFailure = $_
+        throw
+    } finally {
+        try {
+            Remove-CudaQualificationInstall $msi $identity $layout (Join-Path $evidencePath 'uninstall.log')
+        } catch {
+            if (-not $proofFailure) { throw }
+            Write-Warning "CUDA installer cleanup also failed: $_"
+        }
     }
-    & $procedurePath @arguments
-    if (-not $?) { throw 'The installed CUDA proof procedure failed' }
 } finally {
-    Remove-CudaQualificationInstall $msi $identity $layout (Join-Path $evidencePath 'uninstall.log')
+    try {
+        if ($ownsMutex) { $mutex.ReleaseMutex() }
+    } finally {
+        $mutex.Dispose()
+    }
 }

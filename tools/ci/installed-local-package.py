@@ -62,7 +62,7 @@ def latest_migration():
     }
 
 
-def host_receipt(selected, output):
+def native_host(selected, package_volume):
     architecture = platform.machine().lower()
     if selected == "cuda" and platform.system() == "Windows" and architecture in {"amd64", "x86_64"}:
         native = json.loads(command(
@@ -72,13 +72,13 @@ def host_receipt(selected, output):
             "} | ConvertTo-Json -Compress",
         ))
         gpu_csv = command(
-            "nvidia-smi.exe", "--query-gpu=uuid,name,driver_version,memory.total,memory.free",
+            "nvidia-smi.exe", "--query-gpu=uuid,name,driver_version,memory.total,memory.free,compute_cap",
             "--format=csv,noheader,nounits",
         )
         native["gpus"] = [
             {"uuid": uid, "name": name, "driver": driver, "memoryBytes": int(total) << 20,
-             "freeMemoryBytes": int(free) << 20}
-            for uid, name, driver, total, free in csv.reader(gpu_csv.splitlines(), skipinitialspace=True)
+             "freeMemoryBytes": int(free) << 20, "computeCapability": capability}
+            for uid, name, driver, total, free, capability in csv.reader(gpu_csv.splitlines(), skipinitialspace=True)
         ]
         if not native["gpus"] or len({gpu["uuid"] for gpu in native["gpus"]}) != len(native["gpus"]):
             raise ValueError("could not enumerate distinct physical NVIDIA GPUs")
@@ -93,7 +93,7 @@ def host_receipt(selected, output):
                 "swift", "-e", "import ApplicationServices; print(AXIsProcessTrusted())"
             ) == "true",
         }
-        profile_volume = output.parent
+        profile_volume = package_volume
     else:
         raise ValueError(f"{selected} qualification requires its native self-hosted OS and architecture")
     if not native["interactiveSession"]:
@@ -103,15 +103,16 @@ def host_receipt(selected, output):
         raise ValueError("the runner needs its verified DEV_HOST_ROOT")
     weights = dev_host / "weights"
     native.update({
+        "hostname": platform.node(),
         "os": platform.platform(),
         "architecture": ARCHITECTURES[selected],
         "freeBytes": {
-            "package": shutil.disk_usage(output.parent).free,
+            "package": shutil.disk_usage(package_volume).free,
             "profile": shutil.disk_usage(profile_volume).free,
             "weights": shutil.disk_usage(weights if weights.is_dir() else dev_host).free,
         },
     })
-    write_json(output, native)
+    return native
 
 
 def validate_profile(path, migrations):
@@ -125,6 +126,7 @@ def validate_profile(path, migrations):
             or version != (latest["version"],) or shutdown != ("Clean",)
             or ledger != [(row["version"], row["checksum"]) for row in migrations]):
         raise ValueError("the empty-profile launch did not verify its exact migration ledger and shutdown")
+    return shutdown[0]
 
 
 def runtime_pin(selected):
@@ -137,6 +139,41 @@ def runtime_pin(selected):
     if not match:
         raise ValueError("Cargo.lock does not pin an immutable SceneWorks runtime release")
     return {"tag": match[1], "commit": match[2]}
+
+
+def cuda_toolkit_version(report):
+    version = re.search(r"\brelease (\d+\.\d+), V(\d+\.\d+\.\d+)\b", report)
+    if not version or version[1] != "12.9" or not version[2].startswith("12.9."):
+        raise ValueError("expected the NVIDIA CUDA Toolkit 12.9 runtime")
+    return version[2]
+
+
+def cuda_execution_host(package_volume, toolkit_release, minimum_capability, leased_uuid):
+    host = native_host("cuda", package_volume)
+    selected = [gpu for gpu in host["gpus"] if gpu["uuid"] == leased_uuid]
+    if len(selected) != 1:
+        raise ValueError("the leased CUDA UUID is missing from the live execution host inventory")
+
+    def capability(value):
+        match = re.fullmatch(r"(\d+)\.(\d+)", value)
+        if not match:
+            raise ValueError(f"invalid CUDA compute capability: {value}")
+        return int(match[1]), int(match[2])
+
+    if capability(selected[0]["computeCapability"]) < capability(minimum_capability):
+        raise ValueError("the leased CUDA GPU does not meet the package's compute capability floor")
+    toolkit_home = os.environ.get("CUDA_PATH_V12_9")
+    program_files = Path(os.environ["ProgramFiles"])
+    candidates = [Path(toolkit_home)] if toolkit_home else []
+    candidates.append(program_files / "NVIDIA GPU Computing Toolkit" / "CUDA" / "v12.9")
+    for root in candidates:
+        bin_folder = root / "bin"
+        if bin_folder.is_absolute() and (bin_folder / "cudart64_12.dll").is_file():
+            version = cuda_toolkit_version(command(str(bin_folder / "nvcc.exe"), "--version"))
+            if version.rsplit(".", 1)[0] != toolkit_release:
+                raise ValueError("the execution host CUDA toolkit release differs from the package")
+            return host, bin_folder, version
+    raise ValueError("the execution host does not have the pinned CUDA Toolkit runtime")
 
 
 def seal(args):
@@ -157,6 +194,7 @@ def seal(args):
     migrations = release["migrations"]
     runtime = release["localInference"]["catalog"]
     runtime_platform, backend = ("cuda", "candle") if selected == "cuda" else ("macos", "mlx")
+    lockfile = Path("Cargo.lock")
     if (release["build"] != source or release["target"] != native_target
             or migrations[-1] != latest_migration()
             or len(migrations) != migrations[-1]["version"]
@@ -171,13 +209,32 @@ def seal(args):
                 or not accepted["qualification"]["startShortcutOpenedAndClosedCleanly"]
                 or not accepted["qualification"]["uninstallPreservedProfile"]):
             raise ValueError("the isolated MSI and desktop hashes do not match the installed acceptance receipt")
+        build = read_json(args.build_evidence)
+        floor = re.fullmatch(r"(\d+)(\d)", build["computeCapabilityFloor"])
+        if (build["source"] != source or build["target"] != native_target or build["executableSha256"] != desktop
+                or build["lockSha256"] != sha256(lockfile) or not floor or int(floor[1]) == 0):
+            raise ValueError("CUDA build evidence does not match the exact package or compute capability")
+        version = cuda_toolkit_version("\n".join(build["cudaToolkit"]))
+        accepted["cudaBuild"] = {
+            "minimumComputeCapability": f"{floor[1]}.{floor[2]}",
+            "toolkitRelease": version.rsplit(".", 1)[0],
+            "toolkitVersion": version,
+        }
     else:
         if (accepted["target"] != native_target or accepted["macQualificationSigning"] != "ad-hoc"
                 or accepted["archiveSha256"] != package or accepted["desktop"]["sha256"] != desktop):
             raise ValueError("the app archive and desktop hashes do not match the installed acceptance receipt")
-        validate_profile(args.profile, migrations)
+        boot = accepted.get("boot") or {}
+        if (boot.get("runtimeBuild") != source or boot.get("runtimeTarget") != native_target
+                or boot.get("renderedAndClosedCleanly") is not True):
+            raise ValueError("the Apple Silicon package is missing its observed native boot")
+        shutdown = validate_profile(args.profile, migrations)
+        accepted.update({
+            "source": source,
+            "workflow": workflow,
+            "boot": {**boot, "migrations": migrations, "latestBootShutdown": shutdown},
+        })
 
-    lockfile = Path("Cargo.lock")
     pin = runtime_pin(selected)
     sbom = read_json(args.sbom)
     components = {component["name"] for component in sbom["components"]}
@@ -196,7 +253,10 @@ def seal(args):
         ("packageQualification", args.qualification, "qualification.json"),
     ):
         destination = args.output / name
-        shutil.copyfile(path, destination)
+        if key == "packageQualification":
+            write_json(destination, accepted)
+        else:
+            shutil.copyfile(path, destination)
         files[key] = {"file": name, "sha256": sha256(destination)}
     if files["package"]["sha256"] != package:
         raise ValueError("package bytes changed while staging proof")
@@ -230,9 +290,24 @@ def use_cuda(args):
     claim = runpy.run_path(str(inference / guard))["claim_device"]
     device, lease, _ = claim(claim_dir, args.required_free_mib)
     with lease:
-        if device["uuid"] not in {gpu["uuid"] for gpu in receipt["host"]["gpus"]}:
-            raise ValueError("the claimed CUDA card was not present on the qualified package host")
-        environment = {**os.environ, "CUDA_VISIBLE_DEVICES": device["uuid"], "DEVWORKS_PROOF_CUDA_GPU": device["uuid"]}
+        build = read_json(proof.parent / receipt["packageQualification"]["file"])["cudaBuild"]
+        uuid = device["uuid"]
+        host, cuda_bin, version = cuda_execution_host(
+            proof.parent, build["toolkitRelease"], build["minimumComputeCapability"], uuid,
+        )
+        write_json(evidence / "execution-host.json", {
+            "schemaVersion": 1, "platform": "cuda", "source": receipt["source"], "runtime": pin,
+            "packageReceiptSha256": sha256(proof), "selectedCudaUuid": uuid,
+            "minimumComputeCapability": build["minimumComputeCapability"], "cudaToolkitVersion": version,
+            **host,
+        })
+        environment = {
+            **os.environ,
+            "CUDA_VISIBLE_DEVICES": uuid,
+            "DEVWORKS_PROOF_CUDA_GPU": uuid,
+            "CUDA_PATH_V12_9": str(cuda_bin.parent),
+            "PATH": os.pathsep.join((str(cuda_bin), os.environ.get("PATH", ""))),
+        }
         write_json(evidence / "selected-cuda-device.json", device)
         subprocess.run([
             "pwsh.exe", "-NoProfile", "-File", Path(__file__).with_name("with-installed-cuda-proof.ps1"),
@@ -255,6 +330,7 @@ def main():
     for name in ("package", "desktop", "qualification", "release-evidence", "sbom", "host", "output"):
         receipt.add_argument("--" + name, type=Path, required=True)
     receipt.add_argument("--profile", type=Path)
+    receipt.add_argument("--build-evidence", type=Path)
     cuda = sub.add_parser("use-cuda")
     for name in ("package-receipt", "inference-checkout", "procedure", "evidence"):
         cuda.add_argument("--" + name, type=Path, required=True)
@@ -263,7 +339,7 @@ def main():
     if args.action == "schema":
         write_json(args.output, latest_migration())
     elif args.action == "host":
-        host_receipt(args.platform, args.output)
+        write_json(args.output, native_host(args.platform, args.output.parent))
     elif args.action == "runtime-commit":
         print(runtime_pin(args.platform)["commit"])
     elif args.action == "use-cuda":
@@ -271,6 +347,8 @@ def main():
     else:
         if args.platform == "mlx" and not args.profile:
             parser.error("the MLX receipt requires the verified installed profile")
+        if args.platform == "cuda" and not args.build_evidence:
+            parser.error("the CUDA receipt requires the exact native build evidence")
         seal(args)
 
 

@@ -399,6 +399,10 @@ function Assert-CleanCudaQualification([hashtable]$Identity, [hashtable]$Layout)
     }
 }
 
+function Get-CudaQualificationMutexName([string]$UserSid, [guid]$ProductCode) {
+    "Global\DevWorks-CudaQualification-$UserSid-$($ProductCode.ToString('N'))"
+}
+
 function Remove-CudaQualificationInstall([string]$Installer, [hashtable]$Identity, [hashtable]$Layout, [string]$Log) {
     try {
         $desktop = Join-Path $Layout.installed 'devworks-desktop.exe'
