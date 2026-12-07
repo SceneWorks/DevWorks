@@ -116,7 +116,8 @@ def checked_package(path):
             "installed application is missing the expected native LLM-only catalog")
     require(load(paths["sbom"])["bomFormat"] == "CycloneDX", "expected a CycloneDX package SBOM")
     host = receipt["host"]
-    require(bool(host["os"]) and bool(host["architecture"]) and integer(host["memoryBytes"], 1)
+    require(bool(host["os"]) and host["architecture"] == ("arm64" if platform == "mlx" else "x64")
+            and integer(host["memoryBytes"], 1)
             and type(host["interactiveSession"]) is bool
             and all(integer(host["freeBytes"][key]) for key in ("package", "profile", "weights")),
             "missing package host identity")
@@ -519,9 +520,10 @@ def check_case(case, spec, result, plan_sha, desktop_sha, root):
             and (calls[0]["outcome"] == "Completed"
                  or (calls[0]["outcome"] == "OperationAccepted" and calls[0]["operation_id"]))
             and tool["session_id"] == continuation["session_id"] and tool["attempt_id"] != continuation["attempt_id"]
-            and tool["finishedAtMs"] <= continuation["created_at"]
-            and any(digest[0] == calls[0]["bindingSha256"] and hex_id(digest[1])
-                    for digest in continuation["toolResultDigests"]), "missing serial durable tool effect and continuation")
+            and tool["finishedAtMs"] <= continuation["created_at"], "missing serial durable tool effect and continuation")
+    continued_result_digests = {digest for binding, digest in continuation["toolResultDigests"]
+                                if binding == calls[0]["bindingSha256"] and hex_id(digest)}
+    require(bool(continued_result_digests), "continuation did not carry the recorded tool result")
     offline = witnesses["offline"]
     require(offline["kind"] == "DW-472Offline" and offline["desktopSha256"] == desktop_sha
             and offline["case"] == case["id"] and offline["planSha256"] == plan_sha
@@ -546,7 +548,10 @@ def check_case(case, spec, result, plan_sha, desktop_sha, root):
                 and capacity["renderedPromptTokens"] + reserve >= spec["minimumRenderedPlusReservedTokens"],
                 "coordinator turn lacks actual rendered prompt plus effective reserve of at least 16,384")
         require(recovery["session_id"] == tool["session_id"] and recovery["boot"] != tool["boot"]
-                and recovery["boot"] and tool["boot"], "no recovery in a different boot of the same tool session")
+                and recovery["boot"] and tool["boot"] and not recovery["toolCalls"]
+                and any(binding == calls[0]["bindingSha256"] and digest in continued_result_digests
+                        for binding, digest in recovery["toolResultDigests"]),
+                "no recovery of the same recorded tool result in a different boot")
         recorded["capacity"] = {"attemptId": capacity["attempt_id"], "renderedPromptTokens": capacity["renderedPromptTokens"],
                                 "effectiveOutputReservationTokens": reserve,
                                 "renderedPlusReservedTokens": capacity["renderedPromptTokens"] + reserve}

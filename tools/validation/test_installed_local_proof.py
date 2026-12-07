@@ -62,6 +62,16 @@ class InstalledLocalProofTest(unittest.TestCase):
             self.assertEqual(len(report["cases"]), 6)
             snapshot = next(case["snapshot"] for case in report["cases"] if case["id"] == "qwen4-q4")
             self.assertTrue(proof.hex_id(snapshot["identity"]))
+            args = SimpleNamespace(package_receipt=args.package_receipt, output=root / "plan", gpu_uuid=None,
+                                   profile_volume=root, weights_volume=root, staging_volume=root)
+            proof.prepare(args)
+            plan = args.output / "plan.json"
+            manifest_sha = proof.sha256(plan)
+            written(root, "observations.json", {"planSha256": manifest_sha, "cases": {}})
+            empty = SimpleNamespace(plan=plan, plan_sha256=manifest_sha, package_receipt=args.package_receipt,
+                                    observations=root / "observations.json", output=root / "empty-receipt.json")
+            self.assertEqual(proof.seal(empty), 2)
+            self.assertFalse(proof.load(empty.output)["passed"])
             (root / "install.json").write_text("{}")
             with self.assertRaisesRegex(ValueError, "install.json"):
                 proof.checked_package(args.package_receipt)
@@ -144,7 +154,7 @@ class InstalledLocalProofTest(unittest.TestCase):
                 {"native_call_id": "tool-1", "bindingSha256": "d" * 64, "response_seq": 3, "outcome": "Completed"},
             ])
             attempts["continuation"].update(created_at=13, toolResultDigests=[["d" * 64, "e" * 64]])
-            attempts["recovery"].update(boot="second", processId=124)
+            attempts["recovery"].update(boot="second", processId=124, toolResultDigests=[["d" * 64, "e" * 64]])
             attempts["cancel"].update(outcome="Cancelled", cancellationRequested=True, stopOperationIds=["stop"])
             attempts["schema"].update(ownerReply={
                 "schema_id": "devworks.chat/reply", "schema_revision": "1", "schema_sha256": "d" * 64,
@@ -185,6 +195,11 @@ class InstalledLocalProofTest(unittest.TestCase):
                       "attempts": {role: role for role in roles}, "effortAttempts": ["default", "low", "high", "xhigh"]}
             check = proof.check_case(case, spec, result, PLAN_SHA, DESKTOP_SHA, root)
             self.assertEqual(check["capacity"]["renderedPlusReservedTokens"], 16384)
+            attempts["recovery"]["toolResultDigests"] = [["d" * 64, "f" * 64]]
+            result["profile"] = written(root, "changed-result.json", capture)
+            with self.assertRaisesRegex(ValueError, "no recovery of the same recorded tool result"):
+                proof.check_case(case, spec, result, PLAN_SHA, DESKTOP_SHA, root)
+            attempts["recovery"]["toolResultDigests"] = [["d" * 64, "e" * 64]]
             attempts["capacity"]["effectiveOutputReservationTokens"] = None
             result["profile"] = written(root, "missing-cap.json", capture)
             with self.assertRaisesRegex(ValueError, "actual rendered prompt plus effective reserve"):
