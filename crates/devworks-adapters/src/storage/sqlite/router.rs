@@ -361,6 +361,36 @@ fn auto_route(conn: &Connection, session: &Id) -> Result<Option<StoredAutoRoute>
 macro_rules! router_reads {
     ($t:ty) => {
         impl RouterRead for $t {
+            fn local_snapshots(&self) -> Result<Vec<StoredLocalSnapshot>, StorageError> {
+                let mut statement = db(self.conn.prepare(
+                    "SELECT identity, enabled, state, pin_json, capabilities_json FROM local_snapshots ORDER BY identity",
+                ))?;
+                let rows = db(statement.query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                }))?;
+                rows.map(|row| {
+                    let (identity, enabled, state, pin, capabilities) = db(row)?;
+                    Ok(StoredLocalSnapshot {
+                        identity, enabled,
+                        state: match state.as_str() {
+                            "missing" => LocalSnapshotState::Missing,
+                            "invalid" => LocalSnapshotState::Invalid,
+                            "ready" => LocalSnapshotState::Ready,
+                            _ => return Err(corrupt("local snapshot state")),
+                        },
+                        pin: serde_json::from_str(&pin)
+                            .map_err(|_| corrupt("local snapshot pin"))?,
+                        capabilities: serde_json::from_str(&capabilities)
+                            .map_err(|_| corrupt("local snapshot capabilities"))?,
+                    })
+                }).collect()
+            }
             fn route_model(&self, id: &Id) -> Result<Option<StoredRouteModel>, StorageError> {
                 model(self.conn, id)
             }
@@ -454,6 +484,36 @@ router_reads!(Snapshot<'_>);
 router_reads!(Unit<'_>);
 
 impl RouterRepository for Unit<'_> {
+    fn put_local_snapshot(&mut self, snapshot: &StoredLocalSnapshot) -> Result<(), StorageError> {
+        let state = match snapshot.state {
+            LocalSnapshotState::Missing => "missing",
+            LocalSnapshotState::Invalid => "invalid",
+            LocalSnapshotState::Ready => "ready",
+        };
+        let pin = devworks_core::jcs::canonicalize(&snapshot.pin)
+            .map_err(|_| invalid("local snapshot pin"))?;
+        let changed = db(self.conn.execute(
+            "INSERT INTO local_snapshots(identity,enabled,state,pin_json,capabilities_json)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(identity) DO UPDATE SET
+                 enabled=excluded.enabled,state=excluded.state,capabilities_json=excluded.capabilities_json
+             WHERE local_snapshots.pin_json=excluded.pin_json",
+            params![
+                snapshot.identity,
+                snapshot.enabled,
+                state,
+                pin,
+                snapshot.capabilities.to_string(),
+            ],
+        ))?;
+        if changed == 0 {
+            return Err(invalid(
+                "local snapshot pin changed for an existing identity",
+            ));
+        }
+        Ok(())
+    }
+
     fn begin_auto_route(
         &mut self,
         session: &Id,

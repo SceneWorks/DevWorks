@@ -1,6 +1,7 @@
 //! Official local snapshot metadata and the target-specific SceneWorks LLM runtime.
 
 pub mod catalog;
+pub mod snapshots;
 
 #[cfg(all(
     feature = "local-inference",

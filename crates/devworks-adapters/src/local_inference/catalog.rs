@@ -660,3 +660,23 @@ fn snapshot_digest(row: &SnapshotData, artifact: &ArtifactData, files: &[Snapsho
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) fn snapshot_fixture() -> Snapshot {
+    use devworks_core::fingerprint::sha256_hex;
+    let mut model = official_snapshots(Backend::Mlx).unwrap()[0].clone();
+    model.files = [
+        ("config.json", &b"{}"[..]),
+        ("weights/model.safetensors", &b"fixture"[..]),
+    ]
+    .into_iter()
+    .map(|(path, content)| SnapshotFile {
+        repository_path: format!("q4/{path}"),
+        install_path: path.to_owned(),
+        bytes: content.len() as u64,
+        sha256: sha256_hex(content),
+    })
+    .collect();
+    model.total_bytes = model.files.iter().map(|file| file.bytes).sum();
+    model
+}

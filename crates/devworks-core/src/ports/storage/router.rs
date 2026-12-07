@@ -234,7 +234,30 @@ pub struct StoredAutoRoute {
     pub decision: Option<serde_json::Value>,
 }
 
+/// Observed health of a managed local snapshot, independent of owner enablement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalSnapshotState {
+    Missing,
+    Invalid,
+    Ready,
+}
+
+/// The host-local registration. The identity never changes when its files or enablement change.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredLocalSnapshot {
+    pub identity: String,
+    pub enabled: bool,
+    pub state: LocalSnapshotState,
+    /// Immutable source pin for the manifest-bound identity.
+    pub pin: serde_json::Value,
+    /// Currently qualified metadata for the exact same file identity.
+    pub capabilities: serde_json::Value,
+}
+
 pub trait RouterRead: super::EmbeddingRead {
+    fn local_snapshots(&self) -> Result<Vec<StoredLocalSnapshot>, StorageError> {
+        Err(StorageError::ScopeDenied)
+    }
     fn route_model(&self, id: &Id) -> Result<Option<StoredRouteModel>, StorageError>;
     fn connection(&self, id: &Id) -> Result<Option<StoredConnection>, StorageError>;
     /// Last native account identity generation, retained even after a connection is removed.
@@ -284,6 +307,10 @@ pub trait RouterRead: super::EmbeddingRead {
 }
 
 pub trait RouterRepository: RouterRead + super::EmbeddingRepository {
+    /// Updates mutable status and qualified capabilities when the exact source pin is identical.
+    fn put_local_snapshot(&mut self, _: &StoredLocalSnapshot) -> Result<(), StorageError> {
+        Err(StorageError::ScopeDenied)
+    }
     /// Saves the first authoritative source. Replays return the original source.
     fn begin_auto_route(
         &mut self,

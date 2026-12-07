@@ -401,6 +401,7 @@ pub struct Host {
     /// The provider connection service: its host intake (API keys, pasted sign-in codes) is
     /// reached only from the user's native UI; everything else goes through the gateway.
     connections: Arc<ConnectionService>,
+    local_snapshots: Option<Arc<devworks_adapters::local_inference::snapshots::SnapshotManager>>,
     /// The OS secret facility, when the production one is used (switchable to session-only).
     switchable: Option<Arc<SwitchableSecrets>>,
     /// The web tools, stopped first at shutdown so no fetch holds a request thread.
@@ -419,6 +420,12 @@ enum Restart {
 }
 
 impl Host {
+    pub fn local_snapshots(
+        &self,
+    ) -> Option<&Arc<devworks_adapters::local_inference::snapshots::SnapshotManager>> {
+        self.local_snapshots.as_ref()
+    }
+
     /// Qualify the official runtime and model options for the user's selected worktree.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub fn antigravity_models_for_worktree(
@@ -1107,6 +1114,21 @@ async fn compose(
         ids.clone(),
         &config.data_root,
     );
+    let local_snapshots = if cfg!(feature = "local-inference") {
+        devworks_adapters::local_inference::catalog::Backend::for_current_target()
+            .map(|backend| {
+                devworks_adapters::local_inference::snapshots::SnapshotManager::new(
+                    &config.data_root,
+                    store.clone(),
+                    backend,
+                )
+                .map(Arc::new)
+            })
+            .transpose()
+            .map_err(|error| StartError::Thread(error.to_string()))?
+    } else {
+        None
+    };
     Ok(Host {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         antigravity,
@@ -1131,6 +1153,7 @@ async fn compose(
         waker: Arc::new(Mutex::new(None)),
         authority,
         connections,
+        local_snapshots,
         switchable,
         web,
         mcp_clients,
@@ -1385,6 +1408,9 @@ impl Engine {
         // Web requests in flight stop at their next bounded wait; new ones are refused.
         self.host.incoming_mcp.close();
         self.host.web.shutdown();
+        if let Some(snapshots) = self.host.local_snapshots() {
+            snapshots.shutdown();
+        }
         self.host.updates.stop_polls();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -1543,6 +1569,51 @@ fn antigravity_sign_in_command() -> Option<String> {
 }
 
 impl Backend for DesktopBackend {
+    fn local_snapshot_settings(
+        &self,
+        request: crate::settings_screen::local_snapshots::Request,
+        cancellation: devworks_core::ports::storage::Cancellation,
+        progress: Arc<std::sync::atomic::AtomicU64>,
+        received: ControlEpoch,
+    ) -> Result<crate::settings_screen::local_snapshots::View, String> {
+        use crate::settings_screen::local_snapshots::{Request, View};
+        use devworks_adapters::local_inference::snapshots::{self, SnapshotError};
+
+        let Some(manager) = self.host.local_snapshots() else {
+            return Ok(View::Unsupported);
+        };
+        if !matches!(request, Request::Read) && !self.host.runtime.control_quiet_since(received) {
+            return Err("Local snapshot changes require direct desktop input.".into());
+        }
+        let outcome = match request {
+            Request::Read => Ok(()),
+            Request::Check(identity) => manager.check(&identity, &cancellation),
+            Request::Acquire(identity, origin) => manager.acquire(
+                &self.host.ctx,
+                &identity,
+                origin,
+                &cancellation,
+                &mut |bytes| {
+                    progress.store(bytes, std::sync::atomic::Ordering::Relaxed);
+                },
+            ),
+            Request::Enable(identity, enabled) => {
+                manager.set_enabled(&self.host.ctx, &identity, enabled)
+            }
+        };
+        let message = outcome.err().map(|error| match error {
+            SnapshotError::Cancelled => "Snapshot installation canceled.".into(),
+            error => error.to_string(),
+        });
+        let rows = manager.registered().map_err(|error| error.to_string())?;
+        Ok(View::Available {
+            rows,
+            directory: manager.directory().to_path_buf(),
+            capacity: snapshots::memory_capacity(),
+            message,
+        })
+    }
+
     fn hosted_provider_account(
         &self,
         provider: crate::backend::HostedProvider,

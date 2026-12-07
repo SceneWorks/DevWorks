@@ -1858,8 +1858,9 @@ fn claude_cutover_preserves_historical_identity_on_upgrade_and_restore() {
     use crate::fs::workspace_archive::digest_private_file;
 
     let old = Harness::new();
-    let legacy = &MIGRATIONS[..MIGRATIONS.len() - 1];
+    let legacy = &MIGRATIONS[..MIGRATIONS.partition_point(|migration| migration.version <= 90)];
     assert_eq!(legacy.last().unwrap().version, 90);
+    let latest = MIGRATIONS.last().unwrap().version;
     std::fs::create_dir_all(old.root.path()).unwrap();
     let source = old.root.join(DATABASE_FILE);
     let conn = old.raw();
@@ -1958,7 +1959,7 @@ fn claude_cutover_preserves_historical_identity_on_upgrade_and_restore() {
     let prepared = store
         .migrate_checkpoint(&source, &reviewed, &restored, "cutover", &cancel)
         .unwrap();
-    assert_eq!(prepared.schema_version, 91);
+    assert_eq!(prepared.schema_version, latest);
     assert_eq!(prepared.store_id, reviewed.checkpoint.store_id);
     assert!(
         rows(&old.raw(), "direct").0,
@@ -1977,7 +1978,10 @@ fn claude_cutover_preserves_historical_identity_on_upgrade_and_restore() {
     verify(&Connection::open(restored).unwrap());
     for _ in 0..2 {
         let upgraded = old.store();
-        assert_eq!(upgraded.compatibility().unwrap().store_schema_version, 91);
+        assert_eq!(
+            upgraded.compatibility().unwrap().store_schema_version,
+            latest
+        );
         drop(upgraded);
         verify(&old.raw());
     }
@@ -3277,3 +3281,56 @@ fn a_cancelled_read_stops_waiting_promptly() {
 }
 
 mod approval_service;
+
+#[test]
+fn local_snapshot_schema_keeps_predecessor_writer_compatible() {
+    let harness = Harness::new();
+    let at_91 = &MIGRATIONS[..MIGRATIONS.partition_point(|migration| migration.version <= 91)];
+    let at_92 = &MIGRATIONS[..MIGRATIONS.partition_point(|migration| migration.version <= 92)];
+    assert_eq!(at_91.last().unwrap().version, 91);
+    assert_eq!(at_92.last().unwrap().version, 92);
+
+    // Qualify the actual upgrade, a routine write from the predecessor, and re-entry into
+    // the upgraded build. The predecessor never opens the independent local snapshots table.
+    drop(SqliteStore::open_with(harness.config(), at_91).unwrap());
+    let store = SqliteStore::open_with(harness.config(), at_92).unwrap();
+    let registration = StoredLocalSnapshot {
+        identity: "a".repeat(64),
+        enabled: true,
+        state: LocalSnapshotState::Ready,
+        pin: json!({"manifestSha256": "b".repeat(64)}),
+        capabilities: json!({"tools": true}),
+    };
+    let inserted = registration.clone();
+    run_write(&store, WriteOptions::host_state(), move |tx| {
+        tx.router().put_local_snapshot(&inserted)
+    })
+    .unwrap();
+    drop(store);
+
+    let actor = ActorId(Id::new("owner-written-by-predecessor").unwrap());
+    let owner = actor.clone();
+    let predecessor = SqliteStore::open_with(harness.config(), at_91).unwrap();
+    assert_eq!(predecessor.info().access, AccessMode::ReadWrite);
+    run_write(&predecessor, WriteOptions::recovery(), move |tx| {
+        tx.actors().register(
+            &owner,
+            devworks_core::context::PrincipalKind::Human,
+            "Owner",
+        )
+    })
+    .unwrap();
+    drop(predecessor);
+
+    let current = SqliteStore::open_with(harness.config(), at_92).unwrap();
+    assert_eq!(current.compatibility().unwrap().store_schema_version, 92);
+    read_snapshot(&current, &ReadOptions::default(), |tx| {
+        assert_eq!(
+            tx.actors().actor_kind(&actor)?,
+            Some(devworks_core::context::PrincipalKind::Human),
+        );
+        assert_eq!(tx.router().local_snapshots()?, vec![registration.clone()]);
+        Ok(())
+    })
+    .unwrap();
+}

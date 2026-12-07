@@ -134,6 +134,10 @@ pub(super) fn things(panel: Panel) -> &'static [(&'static str, &'static str)] {
                 "Ollama, LM Studio, embeddings or SystemOne.",
             ),
         ],
+        Panel::LocalSnapshots => &[(
+            "Local models",
+            "Download or import verified snapshots for offline use.",
+        )],
         Panel::Router(ConnectionsView::Models) => &[(
             "Add a model by hand",
             "For a model your provider does not list.",

@@ -31,6 +31,7 @@ pub enum Panel {
     Updates,
     Notifications,
     Router(ConnectionsView),
+    LocalSnapshots,
     AutoRubric,
     RolesAndSkills,
     Web,
@@ -254,7 +255,13 @@ impl Page {
                 A
             }
             Self::Models => {
-                const A: &[Section] = &[section("", &[P(Panel::Router(ConnectionsView::Models))])];
+                const A: &[Section] = &[
+                    section("Local models", &[P(Panel::LocalSnapshots)]),
+                    section(
+                        "Provider models",
+                        &[P(Panel::Router(ConnectionsView::Models))],
+                    ),
+                ];
                 A
             }
             Self::Tiers => {

@@ -34,7 +34,7 @@ mod conn;
 mod connections;
 mod conventions;
 mod decisions;
-mod diagnostics;
+pub(crate) mod diagnostics;
 mod documents;
 mod dreaming;
 mod embedding;

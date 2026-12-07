@@ -123,8 +123,10 @@ type Definitions = Vec<(String, String, String, Option<String>)>;
 /// Migration 90 keeps scope verification and an optional checkout witness on the existing
 /// process row. A scoped checkout belongs to the process's recorded project, checked at launch;
 /// the process still follows project_id, and the lookup index adds no ownership.
+/// Migration 92 adds host-owned local model registrations. They reference no project rows,
+/// and project purge preserves them as independent workspace configuration.
 pub(super) const REVIEWED_SCHEMA_SHA256: &str =
-    "70019947692539e3c716d541d046e44e53030c982a5257e96af81d4962187a09";
+    "58a25a2ce09cc921e40ccefb5810889e232d93b55d090903f2ca84d65b6b32e1";
 
 fn definitions(conn: &Connection) -> Result<Definitions, StorageError> {
     let mut statement = db(conn.prepare(
