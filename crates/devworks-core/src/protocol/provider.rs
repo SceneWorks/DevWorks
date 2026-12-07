@@ -96,7 +96,7 @@ impl ArtifactRef {
         Ok(())
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SchemaRef {
     pub schema_id: QualifiedId,
@@ -582,7 +582,23 @@ pub struct SessionCommandRequest {
     )]
     #[schemars(with = "ConversationRoutePreference", extend("x-since" = 3))]
     pub reply_route: Option<ConversationRoutePreference>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::support::gated_member"
+    )]
+    #[schemars(with = "SchemaRef", extend("x-since" = 46))]
+    pub reply_output_schema: Option<SchemaRef>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::support::gated_member"
+    )]
+    #[schemars(with = "Id", extend("x-since" = 46))]
+    pub reply_thinking_off_model: Option<Id>,
 }
+
+pub const CHAT_REPLY_SCHEMA_REVISION: u32 = 46;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -365,7 +365,7 @@ fn shared_operation_fixtures_match_recorded_outcomes() {
 
 #[test]
 fn domain_fixtures_match_recorded_outcomes() {
-    assert_eq!(run("domain-fixtures.json", 2602), 2602);
+    assert_eq!(run("domain-fixtures.json", 2607), 2607);
 }
 
 #[test]
@@ -494,7 +494,8 @@ fn every_catalog_input_has_a_positive_recorded_fixture_admitted_natively() {
     // DW-F25 adds the revision-43 hosted selection schema to sessions.start and agents.delegate.
     // DW-578 adds skills.draft at revision 44.
     // DW-471 adds seven router bindings at revision 45.
-    assert_eq!(admitted.len(), 897);
+    // DW-589 adds sessions.append_message at revision 46.
+    assert_eq!(admitted.len(), 898);
 }
 
 #[test]
@@ -648,7 +649,9 @@ fn every_gated_envelope_member_is_refused_before_its_revision() {
             "index-command-request/unitKey",
             "query-request/newestFirst",
             "query-request/projectId",
-            "session-command-request/replyRoute"
+            "session-command-request/replyOutputSchema",
+            "session-command-request/replyRoute",
+            "session-command-request/replyThinkingOffModel"
         ]
     );
 }

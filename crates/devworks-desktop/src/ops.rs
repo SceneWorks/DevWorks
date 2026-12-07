@@ -9,7 +9,6 @@ use devworks_core::operations::{
     OperationInput as In, artifacts, browser, containers, desktop, git, indexing, jobs, mcp,
     projects, repositories, resources, router, sessions, settings, web, workspace,
 };
-use devworks_core::protocol::OperationId;
 use devworks_core::protocol::ProjectId;
 use devworks_core::protocol::data::{
     ArtifactCommand, ArtifactCommandRequest, ArtifactDeletion, ArtifactDeletionRequest,
@@ -35,6 +34,7 @@ use devworks_core::protocol::records::{
 use devworks_core::protocol::results::{DomainDecision, DomainQueryReply, OperationResult};
 use devworks_core::protocol::support::{BoundedList, BoundedText, DynamicJson};
 use devworks_core::protocol::{CommandReply, DomainFault};
+use devworks_core::protocol::{Id, OperationId};
 use devworks_core::settings::view::SettingsView;
 use serde_json::Value;
 
@@ -675,7 +675,32 @@ pub fn append_message_with_route(
     attachments: &[ArtifactRef],
     route: Option<ConversationRoutePreference>,
 ) -> Vec<u8> {
-    let revision_mode = if route.is_some() {
+    append_message_with_reply(
+        backend,
+        session,
+        revision,
+        text,
+        attachments,
+        route,
+        (false, None),
+    )
+}
+
+pub(crate) fn append_message_with_reply(
+    backend: &dyn Backend,
+    session: &str,
+    revision: i64,
+    text: &str,
+    attachments: &[ArtifactRef],
+    route: Option<ConversationRoutePreference>,
+    options: (bool, Option<Id>),
+) -> Vec<u8> {
+    let revision_mode = if options.0 || options.1.is_some() {
+        Negotiate::pinned(
+            devworks_core::protocol::provider::CHAT_REPLY_SCHEMA_REVISION,
+            "reply options travel with their message",
+        )
+    } else if route.is_some() {
         Negotiate::pinned(3, "the workspace reply route travels with its message")
     } else {
         Negotiate::pinned(2, "message append without workspace routing preferences")
@@ -687,6 +712,7 @@ pub fn append_message_with_route(
         text,
         attachments,
         route,
+        options,
         revision_mode,
     )
 }
@@ -705,6 +731,7 @@ pub(crate) fn append_managed_message(
         text,
         attachments,
         None,
+        (false, None),
         Negotiate::pinned(
             devworks_core::services::sessions::INTERACTIVE_SESSION_REVISION,
             "managed sends check whether the exact assignment still accepts input",
@@ -712,6 +739,7 @@ pub(crate) fn append_managed_message(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_message_frame(
     backend: &dyn Backend,
     session: &str,
@@ -719,6 +747,7 @@ fn append_message_frame(
     text: &str,
     attachments: &[ArtifactRef],
     route: Option<ConversationRoutePreference>,
+    (structured_reply, thinking_off_model): (bool, Option<Id>),
     revision_mode: Negotiate,
 ) -> Vec<u8> {
     frame::with(backend, revision_mode, || {
@@ -739,6 +768,9 @@ fn append_message_frame(
                 expected_session_revision: frame::text(&revision.to_string())?,
                 content,
                 reply_route: route,
+                reply_thinking_off_model: thinking_off_model,
+                reply_output_schema: structured_reply
+                    .then(devworks_core::providers::chat_reply::reference),
             },
         )))
     })

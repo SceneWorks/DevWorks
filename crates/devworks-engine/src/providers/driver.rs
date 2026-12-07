@@ -1404,6 +1404,66 @@ impl NativeProviders {
             },
         ))
     }
+    fn registered_capabilities(&self, binding: &NativeBinding) -> Option<&Capabilities> {
+        self.composition.capabilities.iter().find(|c| {
+            c.binding.connection_id == binding.connection_id
+                && c.binding.account_revision == binding.account_revision
+                && c.binding.model_id == binding.model_id
+                && c.binding.endpoint_profile == binding.endpoint_profile
+        })
+    }
+
+    fn local_profile(
+        &self,
+        model_id: &Id,
+    ) -> Result<devworks_core::providers::local::Profile, StorageError> {
+        self.composition
+            .local_runtime
+            .as_ref()
+            .ok_or_else(|| {
+                StorageError::unavailable(
+                    Unavailable::UnsupportedRuntime,
+                    "embedded local runtime unavailable",
+                )
+            })?
+            .profile(model_id)
+    }
+
+    /// Refuse before reserving an attempt if the current Home pin cannot honor the reply options.
+    /// Provider preparation still qualifies the binding and capability before dispatch.
+    pub(crate) fn require_chat_reply_options(
+        &self,
+        binding: &NativeBinding,
+        structured: bool,
+        thinking_off_model: Option<&Id>,
+    ) -> Result<(), StorageError> {
+        let local = (binding.endpoint_profile == EndpointProfile::EmbeddedLocal)
+            .then(|| self.local_profile(&binding.model_id))
+            .transpose()?;
+        if let Some(expected) = thinking_off_model
+            && (expected != &binding.model_id
+                || !local.as_ref().is_some_and(|profile| profile.thinking))
+        {
+            return Err(invalid(
+                "Thinking off requires the selected embedded model to support it.",
+            ));
+        }
+        if structured {
+            let supported = match local {
+                Some(profile) => profile.structured_output,
+                None => self
+                    .registered_capabilities(binding)
+                    .is_some_and(|capabilities| capabilities.structured_output.supported()),
+            };
+            if !supported {
+                return Err(invalid(
+                    "The selected model does not support JSON schema replies.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn capabilities(
         &self,
         request: &InferenceRequest,
@@ -1414,15 +1474,7 @@ impl NativeProviders {
         selection: &devworks_core::services::router::accounting::AttemptSelection,
     ) -> Result<Capabilities, StorageError> {
         let mut capabilities = self
-            .composition
-            .capabilities
-            .iter()
-            .find(|c| {
-                c.binding.connection_id == binding.connection_id
-                    && c.binding.account_revision == binding.account_revision
-                    && c.binding.model_id == binding.model_id
-                    && c.binding.endpoint_profile == binding.endpoint_profile
-            })
+            .registered_capabilities(binding)
             .cloned()
             .unwrap_or_else(|| Capabilities::unknown(binding.clone()));
         match &request.input {
@@ -1479,13 +1531,7 @@ impl NativeProviders {
                     {
                         return Err(StorageError::ScopeDenied);
                     }
-                    let runtime = self.composition.local_runtime.as_ref().ok_or_else(|| {
-                        StorageError::unavailable(
-                            Unavailable::UnsupportedRuntime,
-                            "embedded local runtime unavailable",
-                        )
-                    })?;
-                    let profile = runtime.profile(&binding.model_id)?;
+                    let profile = self.local_profile(&binding.model_id)?;
                     if profile.snapshot != binding.model_id.as_str()
                         || model.context_tokens != Some(i64::from(profile.context_tokens))
                         || profile.efforts != model.efforts
@@ -1630,6 +1676,20 @@ impl NativeProviders {
             model_id: attempt.catalog_model_id.clone(),
             context_epoch,
         };
+        if matches!(request.purpose, InferencePurpose::Conversation)
+            && let Some(expected) = context
+                .workspace_reply()
+                .and_then(|reply| reply.thinking_off_model.as_ref())
+            && (binding.endpoint_profile != EndpointProfile::EmbeddedLocal
+                || &binding.model_id != expected
+                || !request
+                    .options
+                    .effort
+                    .as_ref()
+                    .is_some_and(|effort| effort.required && effort.value.as_str() == "none"))
+        {
+            return Err(StorageError::ScopeDenied);
+        }
         use devworks_core::services::evals::adoption::routing as eval_routing;
         let mut persistent_routes = vec![(
             connection.id.clone(),

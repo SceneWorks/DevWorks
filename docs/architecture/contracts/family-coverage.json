@@ -5254,6 +5254,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r33.schema.json",
               "completionSchema": "operation-completion.r33.schema.json"
+            },
+            {
+              "revision": 46,
+              "inputSchema": "session-command-request.r46.schema.json",
+              "resultSchema": "operation-result.r45.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r45.schema.json",
+              "completionSchema": "operation-completion.r45.schema.json"
             }
           ],
           "authority": "Existing host authority contract",

@@ -2337,6 +2337,11 @@ impl Backend for DesktopBackend {
     fn workspace_restore_epoch(&self) -> i64 {
         self.host.ctx.restore_epoch().get()
     }
+    fn append_home_reply(&self, frame: &[u8], received: ControlEpoch) -> CommandOutcome {
+        self.host
+            .runtime
+            .append_home_reply_received(&self.host.ctx, frame, received)
+    }
     fn human_decision(&self, frame: &[u8], received: ControlEpoch) -> CommandOutcome {
         self.host
             .runtime

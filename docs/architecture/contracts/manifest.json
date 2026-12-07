@@ -1163,6 +1163,10 @@
       "sha256": "e8373cf4c4588242d3960a0ae22d8da802524f8bb6e40051d2d5bc5fa75eeebd"
     },
     {
+      "file": "session-command-request.r46.schema.json",
+      "sha256": "a234d83acb011a0e03430e245ca97d2f7213e1c0ac1e076cd9a2e8f1cf5d270f"
+    },
+    {
       "file": "session-command-request.schema.json",
       "sha256": "2a9596d63653c6ddae06da13e17592a0c95104eaced405ef295a2710467a5f76"
     },

@@ -1726,6 +1726,23 @@ case('r33-input-sessions.append_screen_context','domain-request.r33',
  {**session_case('input-sessions.append_screen_context-Command'),'schemaRevision':33})
 for name in ['sessions.append_message','sessions.append_screen_context']:
  case(f'r33-result-{name}','operation-result.r33',{'kind':name,'value':project_session33})
+# The owner may request a structured Home reply. The exact schema is bound with the message.
+structured_append={**session_case('r3-input-sessions.append_message'),
+ 'schemaRevision':46,'replyOutputSchema':{
+  'schemaId':'devworks.chat/reply','revision':'1',
+  'sha256':'5cdad67bc2f0f36fb1f12ccfb1a8d1c1cfb9481eb35df179e69d62ab94e778bf'}}
+case('r46-input-sessions.append_message','session-command-request.r46',structured_append)
+thinking_append={**structured_append,
+ 'replyRoute':{'intent':{'kind':'Model','modelId':'embedded-snapshot'},'effort':'High'},
+ 'replyThinkingOffModel':'embedded-snapshot'}
+thinking_append.pop('replyOutputSchema')
+case('r46-input-sessions.append_message-thinking-off','session-command-request.r46',thinking_append)
+case('reject-r33-thinking-off','session-command-request.r3',
+ {**thinking_append,'schemaRevision':33},False,False)
+case('reject-r33-structured-reply','session-command-request.r3',
+ {**structured_append,'schemaRevision':33},False,False)
+case('r46-result-sessions.append_message','operation-result.r41',
+ {'kind':'sessions.append_message','value':session_r2})
 # Retain the raw request and result examples recorded at the source of each older installer.
 # The enclosed revision stays unchanged even when the canonical DTO shape has since moved.
 archive = json.loads(Path(__file__).with_name('installer-wire-fixtures.json').read_text())

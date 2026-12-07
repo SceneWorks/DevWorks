@@ -574,6 +574,20 @@ pub struct SessionCommandRequest {
     )]
     #[schemars(with = "ConversationRoutePreference", extend("x-since" = 3))]
     pub reply_route: Option<ConversationRoutePreference>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::domain_support::gated_member"
+    )]
+    #[schemars(with = "SchemaRef", extend("x-since" = 46))]
+    pub reply_output_schema: Option<SchemaRef>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::domain_support::gated_member"
+    )]
+    #[schemars(with = "Id", extend("x-since" = 46))]
+    pub reply_thinking_off_model: Option<Id>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -603,6 +617,10 @@ impl crate::domain_support::Revisioned for SessionCommandRequest {
     fn retain_revision(&mut self, revision: u32) {
         if revision < 3 {
             self.reply_route = None;
+        }
+        if revision < 46 {
+            self.reply_output_schema = None;
+            self.reply_thinking_off_model = None;
         }
     }
 }

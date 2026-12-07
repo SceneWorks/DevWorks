@@ -653,6 +653,10 @@ impl SpecializedEnvelope for provider::SessionCommandRequest {
         if revision < 3 {
             self.reply_route = None;
         }
+        if revision < provider::CHAT_REPLY_SCHEMA_REVISION {
+            self.reply_output_schema = None;
+            self.reply_thinking_off_model = None;
+        }
     }
 }
 /// Revision 2 adds artifact tags (a set: decoding sorts it, an empty set is no tags).

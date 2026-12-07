@@ -908,6 +908,8 @@ fn home_compaction_carries_a_reminder_appended_during_the_summary() {
         })
         .unwrap();
         let measure = ctx.clone().with_workspace_reply(WorkspaceReply {
+            thinking_off_model: None,
+            output_schema: None,
             user_sequence: current.last_durable_sequence(),
             preference: None,
         });

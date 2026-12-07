@@ -17045,6 +17045,41 @@
     "schemaValid": true
   },
   {
+    "id": "r46-input-sessions.append_message",
+    "entry": "session-command-request.r46",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"sessionId\":\"session-a\",\"expectedSessionRevision\":\"1\",\"content\":[{\"kind\":\"Text\",\"text\":\"Hello\"}],\"schemaRevision\":46,\"replyRoute\":{\"intent\":{\"kind\":\"DevWorksAuto\"},\"effort\":\"Default\"},\"replyOutputSchema\":{\"schemaId\":\"devworks.chat/reply\",\"revision\":\"1\",\"sha256\":\"5cdad67bc2f0f36fb1f12ccfb1a8d1c1cfb9481eb35df179e69d62ab94e778bf\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r46-input-sessions.append_message-thinking-off",
+    "entry": "session-command-request.r46",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"sessionId\":\"session-a\",\"expectedSessionRevision\":\"1\",\"content\":[{\"kind\":\"Text\",\"text\":\"Hello\"}],\"schemaRevision\":46,\"replyRoute\":{\"intent\":{\"kind\":\"Model\",\"modelId\":\"embedded-snapshot\"},\"effort\":\"High\"},\"replyThinkingOffModel\":\"embedded-snapshot\"}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-r33-thinking-off",
+    "entry": "session-command-request.r3",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"sessionId\":\"session-a\",\"expectedSessionRevision\":\"1\",\"content\":[{\"kind\":\"Text\",\"text\":\"Hello\"}],\"schemaRevision\":33,\"replyRoute\":{\"intent\":{\"kind\":\"Model\",\"modelId\":\"embedded-snapshot\"},\"effort\":\"High\"},\"replyThinkingOffModel\":\"embedded-snapshot\"}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "reject-r33-structured-reply",
+    "entry": "session-command-request.r3",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"sessionId\":\"session-a\",\"expectedSessionRevision\":\"1\",\"content\":[{\"kind\":\"Text\",\"text\":\"Hello\"}],\"schemaRevision\":33,\"replyRoute\":{\"intent\":{\"kind\":\"DevWorksAuto\"},\"effort\":\"Default\"},\"replyOutputSchema\":{\"schemaId\":\"devworks.chat/reply\",\"revision\":\"1\",\"sha256\":\"5cdad67bc2f0f36fb1f12ccfb1a8d1c1cfb9481eb35df179e69d62ab94e778bf\"}}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "r46-result-sessions.append_message",
+    "entry": "operation-result.r41",
+    "raw": "{\"kind\":\"sessions.append_message\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"title\":\"fixture\",\"contextEpoch\":\"0\",\"closed\":false,\"createdAtMs\":\"1793570000000\",\"lastActivityMs\":\"1793570060000\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
     "id": "installer-0418d15a7-r9-r9-input-dreaming.run-Command",
     "entry": "domain-request.compat9to24",
     "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"dreaming.run\",\"scope\":{\"kind\":\"Workspace\"},\"expectedSettingsRevision\":\"1\",\"cancelRunId\":\"run-a\"},\"schemaRevision\":9}",

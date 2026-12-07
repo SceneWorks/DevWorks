@@ -623,6 +623,7 @@ fn embedded_generation_qualifies_effort_thinking_schema_and_authorized_image_mat
             (false, "High", false, Some(NativeEffort::High)),
             (true, "Medium", false, Some(NativeEffort::Medium)),
             (false, "XHigh", true, Some(NativeEffort::None)),
+            (false, "none", false, Some(NativeEffort::None)),
         ] {
             let mut f = local_session();
             if qwen38 {
@@ -699,7 +700,7 @@ fn embedded_generation_qualifies_effort_thinking_schema_and_authorized_image_mat
             if let Some(effort) = expected {
                 let result = result.unwrap();
                 assert_eq!(result.result.outcome, Some(AttemptEnd::Completed));
-                if disable {
+                if effort == NativeEffort::None {
                     assert!(!f.transcript().iter().any(|row| row.kind == "NativeItem"));
                 }
                 assert_eq!(

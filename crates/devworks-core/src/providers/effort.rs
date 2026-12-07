@@ -81,7 +81,9 @@ pub fn normalize_effort(
         } else {
             requested_effort(p, options)?
         };
-        if p.thinking.is_some() && !caps.thinking.supported() {
+        if (p.thinking.is_some() || requested == Some(NativeEffort::None))
+            && !caps.thinking.supported()
+        {
             return Err(ProviderError::Unsupported("thinking"));
         }
         if requested.is_some_and(|level| {

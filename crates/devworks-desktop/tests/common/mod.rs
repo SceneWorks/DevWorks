@@ -510,6 +510,13 @@ impl Backend for Gated {
     fn control_epoch(&self) -> devworks_core::services::desktop::ControlEpoch {
         self.inner.control_epoch()
     }
+    fn append_home_reply(
+        &self,
+        frame: &[u8],
+        received: devworks_core::protocol::helpers::ControlEpoch,
+    ) -> devworks_core::gateway::CommandOutcome {
+        self.inner.append_home_reply(frame, received)
+    }
     fn human_decision(
         &self,
         frame: &[u8],

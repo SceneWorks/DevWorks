@@ -2026,6 +2026,7 @@ pub(super) static CATALOG: [OperationDescriptor; 417] = [
             SchemaRevision(2),
             SchemaRevision(3),
             SchemaRevision(33),
+            SchemaRevision(46),
         ],
         native_execution: false,
         approval_required: false,
