@@ -216,35 +216,7 @@ impl local::Loaded for Loaded {
                 _ => {}
             })
             .map_err(runtime_fault)?;
-        let finish = match output.finish_reason {
-            Some(llm::FinishReason::Stop) => local::Finish::Stop,
-            Some(llm::FinishReason::Length) => local::Finish::Length,
-            Some(llm::FinishReason::Cancelled) => local::Finish::Cancelled,
-            Some(llm::FinishReason::ContentFilter) => local::Finish::Filtered,
-            None => {
-                return Err(fault(
-                    "LocalGenerationFailed",
-                    "The runtime returned no terminal state.",
-                ));
-            }
-        };
-        Ok(local::Output {
-            finish,
-            tools: output
-                .tool_calls
-                .into_iter()
-                .map(|call| local::ToolCall {
-                    name: call.name,
-                    arguments: call.arguments,
-                })
-                .collect(),
-            reasoning: output.thinking,
-            usage: local::Usage {
-                prompt_tokens: Some(output.usage.prompt_tokens),
-                generated_tokens: Some(output.usage.generated_tokens),
-                prefix_hit_tokens: output.decode.map(|decode| decode.prefix_hit_tokens),
-            },
-        })
+        finish_generation(&native, output, event)
     }
 
     fn synchronize(&self) -> Result<(), local::Fault> {
@@ -252,6 +224,54 @@ impl local::Loaded for Loaded {
             .synchronize_before_release()
             .map_err(|error| fault("LocalSynchronizationFailed", error.to_string()))
     }
+}
+
+fn finish_generation(
+    request: &llm::TextLlmRequest,
+    output: llm::TextLlmOutput,
+    event: &mut dyn FnMut(local::Delta),
+) -> Result<local::Output, local::Fault> {
+    let usage = local::Usage {
+        prompt_tokens: Some(output.usage.prompt_tokens),
+        generated_tokens: Some(output.usage.generated_tokens),
+        prefix_hit_tokens: output.decode.map(|decode| decode.prefix_hit_tokens),
+    };
+    // Rejecting the terminal output does not erase actual backend measurements.
+    event(local::Delta::Usage(usage));
+    let finish = match output.finish_reason {
+        Some(llm::FinishReason::Stop) => {
+            if !output.tool_calls.is_empty() {
+                return Err(fault(
+                    "LocalUnverifiedToolCall",
+                    "This runtime does not verify that the model closed its tool call.",
+                ));
+            }
+            if let Some(llm::Constraint::JsonSchema(schema)) = &request.constraint
+                && !schema.accepts(&output.text)
+            {
+                return Err(fault(
+                    "LocalConstrainedOutputIncomplete",
+                    "The completed answer is not a full document accepted by the output schema.",
+                ));
+            }
+            local::Finish::Stop
+        }
+        Some(llm::FinishReason::Length) => local::Finish::Length,
+        Some(llm::FinishReason::Cancelled) => local::Finish::Cancelled,
+        Some(llm::FinishReason::ContentFilter) => local::Finish::Filtered,
+        None => {
+            return Err(fault(
+                "LocalGenerationFailed",
+                "The runtime returned no terminal state.",
+            ));
+        }
+    };
+    Ok(local::Output {
+        finish,
+        tools: Vec::new(),
+        reasoning: output.thinking,
+        usage,
+    })
 }
 
 fn cancellation_flag(
@@ -272,6 +292,19 @@ fn materialize(
     request: &local::Request,
     cancel: llm::CancelFlag,
 ) -> Result<llm::TextLlmRequest, local::Fault> {
+    if request.schema.is_some()
+        && request
+            .parameters
+            .stop
+            .as_ref()
+            .is_some_and(|stops| !stops.is_empty())
+    {
+        return Err(fault(
+            "LocalConstrainedStopUnsupported",
+            "Custom stop strings can interrupt constrained JSON and are unsupported with an output schema.",
+        ));
+    }
+
     let mut image_budget = 64 * 1024 * 1024;
     let mut messages = Vec::with_capacity(request.messages.len());
     for message in &request.messages {
@@ -488,6 +521,85 @@ mod tests {
             materialize(&request, llm::CancelFlag::new()),
             Err(local::Fault {
                 code: "LocalUnsupportedSchema",
+                ..
+            })
+        ));
+    }
+    #[test]
+    fn constrained_stop_needs_a_full_document_and_keeps_observed_usage_on_refusal() {
+        let request = local::Request {
+            messages: vec![],
+            parameters: GenerationParameters::default(),
+            effort: None,
+            tools: vec![],
+            schema: Some(
+                serde_json::json!({"type":"object","properties":{"color":{"type":"string"}},"required":["color"],"additionalProperties":false}),
+            ),
+            max_new_tokens: 16,
+            deadline_ms: 1000,
+        };
+        let native = materialize(&request, llm::CancelFlag::new()).unwrap();
+        let fixture = |text: &str| llm::TextLlmOutput {
+            finish_reason: Some(llm::FinishReason::Stop),
+            text: text.into(),
+            usage: llm::Usage {
+                prompt_tokens: 4,
+                generated_tokens: 5,
+            },
+            ..Default::default()
+        };
+        let mut usage = Vec::new();
+        let mut event = |delta| {
+            if let local::Delta::Usage(value) = delta {
+                usage.push(value);
+            }
+        };
+        assert!(matches!(
+            finish_generation(&native, fixture(r#"{"color":"red"}"#), &mut event),
+            Ok(local::Output {
+                finish: local::Finish::Stop,
+                ..
+            })
+        ));
+        for output in ["{", "", r#"{"color":1}"#] {
+            assert!(matches!(
+                finish_generation(&native, fixture(output), &mut event),
+                Err(local::Fault {
+                    code: "LocalConstrainedOutputIncomplete",
+                    ..
+                })
+            ));
+        }
+        assert_eq!(usage.len(), 4);
+        assert!(
+            usage
+                .iter()
+                .all(|usage| usage.prompt_tokens == Some(4) && usage.generated_tokens == Some(5))
+        );
+
+        let mut request = request;
+        request.parameters.stop = Some(vec!["{".into()]);
+        assert!(matches!(
+            materialize(&request, llm::CancelFlag::new()),
+            Err(local::Fault {
+                code: "LocalConstrainedStopUnsupported",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_parsed_tool_without_documented_closure_proof_stays_private() {
+        let request = llm::TextLlmRequest::new(vec![llm::Message::user("fixture")], 12);
+        let fixture = llm::TextLlmOutput {
+            finish_reason: Some(llm::FinishReason::Stop),
+            tool_calls: vec![llm::ToolCall::new("fixture", Default::default())],
+            ..Default::default()
+        };
+        assert!(matches!(
+            finish_generation(&request, fixture, &mut |_| {}),
+            Err(local::Fault {
+                code: "LocalUnverifiedToolCall",
                 ..
             })
         ));

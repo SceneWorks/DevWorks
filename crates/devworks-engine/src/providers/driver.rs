@@ -2149,6 +2149,18 @@ impl OwnedInferenceSink for LazySink {
             None => Ok(()),
         }
     }
+    fn finish_accepted(
+        &mut self,
+        attempt: &StoredInferenceAttempt,
+        outcome: AttemptEnd,
+        fence: &WriteFence,
+        cancellation: &Cancellation,
+    ) -> Result<AttemptEnd, StorageError> {
+        match self.get()? {
+            Some(sink) => sink.finish_accepted(attempt, outcome, fence, cancellation),
+            None => Ok(outcome),
+        }
+    }
 }
 fn invalid(message: impl Into<String>) -> StorageError {
     StorageError::InvalidRecord(message.into())

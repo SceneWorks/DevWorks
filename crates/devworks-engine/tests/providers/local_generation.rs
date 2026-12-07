@@ -1,4 +1,5 @@
 use super::*;
+use devworks_core::protocol::support::RevisionDimension;
 use devworks_core::providers::{effort::NativeEffort, local};
 
 #[derive(Clone)]
@@ -7,6 +8,9 @@ struct LocalFixture {
     finish: ScriptFinish,
     qwen38: bool,
     cancel_at_sync: Arc<Mutex<Option<Cancellation>>>,
+    loads: Arc<AtomicUsize>,
+    synchronized: Arc<AtomicBool>,
+    arm_final_gate: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Copy)]
@@ -15,6 +19,7 @@ enum ScriptFinish {
     Answer,
     Cancel,
     CancelAtSynchronization,
+    ToolWithoutContinuation,
     Fail,
     ParallelCalls,
 }
@@ -34,6 +39,9 @@ impl LocalFixture {
             finish,
             qwen38,
             cancel_at_sync: Arc::new(Mutex::new(None)),
+            loads: Arc::new(AtomicUsize::new(0)),
+            synchronized: Arc::new(AtomicBool::new(false)),
+            arm_final_gate: None,
         }
     }
 }
@@ -64,6 +72,10 @@ impl local::Runtime for LocalFixture {
         _: &Cancellation,
     ) -> Result<Box<dyn local::Loaded>, local::Fault> {
         assert_eq!(snapshot, "a".repeat(64));
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        if let Some(armed) = &self.arm_final_gate {
+            armed.store(true, Ordering::SeqCst);
+        }
         Ok(Box::new(self.clone()))
     }
 }
@@ -133,20 +145,24 @@ impl local::Loaded for LocalFixture {
                     usage,
                 })
             }
-            ScriptFinish::Answer | ScriptFinish::Tool => Ok(local::Output {
-                finish: local::Finish::Stop,
-                tools: if tool_result || matches!(self.finish, ScriptFinish::Answer) {
-                    Vec::new()
-                } else {
-                    vec![calls()]
-                },
-                reasoning: Some("separate".into()),
-                usage,
-            }),
+            ScriptFinish::Answer | ScriptFinish::Tool | ScriptFinish::ToolWithoutContinuation => {
+                Ok(local::Output {
+                    finish: local::Finish::Stop,
+                    tools: if tool_result || matches!(self.finish, ScriptFinish::Answer) {
+                        Vec::new()
+                    } else {
+                        vec![calls()]
+                    },
+                    reasoning: (!matches!(self.finish, ScriptFinish::ToolWithoutContinuation))
+                        .then(|| "separate".into()),
+                    usage,
+                })
+            }
         }
     }
 
     fn synchronize(&self) -> Result<(), local::Fault> {
+        self.synchronized.store(true, Ordering::SeqCst);
         if let Some(cancellation) = self.cancel_at_sync.lock().unwrap().take() {
             cancellation.cancel();
         }
@@ -443,6 +459,219 @@ fn embedded_generation_qualifies_effort_thinking_schema_and_authorized_image_mat
                 assert!(local.runs.lock().unwrap().is_empty());
             }
             assert!(f.http.lock().unwrap().requests.lock().unwrap().is_empty());
+        }
+    });
+}
+
+enum StoreHook {
+    CancelBeforeStart(Cancellation),
+    CancelAtTerminal(Cancellation),
+    RefuseFinalGate {
+        armed: Arc<AtomicBool>,
+        error: Mutex<Option<StorageError>>,
+    },
+}
+
+struct BoundaryStore {
+    inner: Arc<dyn ApplicationStore>,
+    hook: StoreHook,
+    fired: AtomicBool,
+}
+
+impl ApplicationStore for BoundaryStore {
+    fn info(&self) -> StoreInfo {
+        self.inner.info()
+    }
+
+    fn submit_write(
+        &self,
+        options: WriteOptions,
+        job: Box<dyn WriteJob>,
+    ) -> Result<(), StorageError> {
+        if let StoreHook::RefuseFinalGate { armed, error } = &self.hook
+            && armed.swap(false, Ordering::SeqCst)
+            && let Some(error) = error.lock().unwrap().take()
+        {
+            self.fired.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
+        if let StoreHook::CancelAtTerminal(cancellation) = &self.hook
+            && !self.fired.load(Ordering::SeqCst)
+        {
+            let observed = read_snapshot(self.inner.as_ref(), &ReadOptions::default(), |read| {
+                let Some(attempt) = read
+                    .usage()
+                    .inference_attempts(&UsageAttemptFilter::default(), None, 1)?
+                    .into_iter()
+                    .next()
+                else {
+                    return Ok(false);
+                };
+                Ok(!read
+                    .usage()
+                    .usage_observations(&attempt.attempt_id, None, 1)?
+                    .is_empty())
+            })?;
+            if observed && !self.fired.swap(true, Ordering::SeqCst) {
+                cancellation.cancel();
+            }
+        }
+        self.inner.submit_write(options, job)
+    }
+
+    fn read(
+        &self,
+        options: &ReadOptions,
+        work: &mut dyn FnMut(&dyn ReadSnapshot) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        self.inner.read(options, &mut |snapshot| {
+            if let StoreHook::CancelBeforeStart(cancellation) = &self.hook
+                && !self.fired.load(Ordering::SeqCst)
+                && snapshot
+                    .usage()
+                    .inference_attempts(&UsageAttemptFilter::default(), None, 1)?
+                    .iter()
+                    .any(|attempt| attempt.state == AttemptState::Dispatched)
+                && !self.fired.swap(true, Ordering::SeqCst)
+            {
+                cancellation.cancel();
+            }
+            work(snapshot)
+        })
+    }
+}
+
+fn boundary_driver(f: &mut Fx, local: LocalFixture, hook: StoreHook) -> Arc<BoundaryStore> {
+    let store = Arc::new(BoundaryStore {
+        inner: f.store.clone(),
+        hook,
+        fired: AtomicBool::new(false),
+    });
+    f.driver = NativeProviders::new(
+        store.clone(),
+        f.artifacts.clone(),
+        f.connections.clone(),
+        f.usage.clone(),
+        f.driver.schemas().clone(),
+        ProviderComposition::new(f.http.clone()).with_local_runtime(Arc::new(local)),
+    );
+    store
+}
+
+#[test]
+fn embedded_cancellation_after_dispatch_survives_terminal_receipt_replay() {
+    runtime().block_on(async {
+        for before_start in [true, false] {
+            let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+            let local = LocalFixture::new(ScriptFinish::ToolWithoutContinuation, false);
+            let token = Cancellation::new();
+            let hook = if before_start {
+                StoreHook::CancelBeforeStart(token.clone())
+            } else {
+                StoreHook::CancelAtTerminal(token.clone())
+            };
+            let store = boundary_driver(&mut f, local.clone(), hook);
+            let request = f.generation(vec![tool(&f)]);
+            let result = f
+                .driver
+                .produce_cancellable(invocation(&f, request.clone()), Some(token))
+                .await
+                .unwrap();
+            assert!(store.fired.load(Ordering::SeqCst));
+            assert_eq!(
+                local.loads.load(Ordering::SeqCst),
+                usize::from(!before_start)
+            );
+            assert_eq!(result.result.outcome, Some(AttemptEnd::Cancelled));
+            let DriveOutcome::Settled(balance) = result.accounting else {
+                panic!("cancelled attempt was not settled")
+            };
+            assert!(balance.local_quiescent && !balance.unknown_tail);
+            let summary = devworks_core::services::usage::accounting::summary(&balance).unwrap();
+            assert_eq!(
+                summary.meter.quantities.output_tokens,
+                (!before_start).then_some(4)
+            );
+            let rows = f.transcript();
+            assert!(
+                !rows
+                    .iter()
+                    .any(|row| matches!(row.kind.as_str(), "ToolCallRecorded" | "NativeItem"))
+            );
+            assert!(
+                rows.iter().any(|row| {
+                    row.body["interrupted"] == true
+                        && row.body["visibleText"] == if before_start { "" } else { "visible" }
+                }),
+                "{rows:?}"
+            );
+            let replay = f.produce(request).await.unwrap();
+            assert!(matches!(replay.accounting, DriveOutcome::AlreadyDispatched));
+            assert_eq!(replay.result.outcome, Some(AttemptEnd::Cancelled));
+            assert_eq!(replay.result.attempt_id, result.result.attempt_id);
+        }
+    });
+}
+
+#[test]
+fn embedded_final_gate_preserves_typed_error_after_synchronizing_and_settling() {
+    runtime().block_on(async {
+        for conflict in [false, true] {
+            let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+            let mut local = LocalFixture::new(ScriptFinish::Tool, false);
+            let armed = Arc::new(AtomicBool::new(false));
+            local.arm_final_gate = Some(armed.clone());
+            let error = if conflict {
+                StorageError::conflict(
+                    RevisionDimension::Configuration,
+                    "session_route_pin",
+                    id("session"),
+                    Revision::new(1).unwrap(),
+                    Revision::new(2).unwrap(),
+                )
+            } else {
+                StorageError::ScopeDenied
+            };
+            let store = boundary_driver(
+                &mut f,
+                local.clone(),
+                StoreHook::RefuseFinalGate {
+                    armed,
+                    error: Mutex::new(Some(error)),
+                },
+            );
+            let request = f.generation(vec![tool(&f)]);
+            match f.produce(request.clone()).await {
+                Err(StorageError::RevisionConflict(conflict_record)) if conflict => {
+                    assert_eq!(conflict_record.target_kind, "session_route_pin");
+                    assert_eq!(conflict_record.target_id, id("session"));
+                    assert_eq!(conflict_record.current.get(), 2);
+                }
+                Err(StorageError::ScopeDenied) if !conflict => {}
+                Err(error) => panic!("wrong final gate error: {error:?}"),
+                Ok(_) => panic!("gate refusal was hidden"),
+            }
+            assert!(store.fired.load(Ordering::SeqCst));
+            assert!(local.synchronized.load(Ordering::SeqCst));
+            assert!(local.runs.lock().unwrap().is_empty());
+            assert!(
+                !f.transcript()
+                    .iter()
+                    .any(|row| row.kind == "ToolCallRecorded")
+            );
+            let attempts = read(f.store.as_ref(), |read| {
+                read.usage()
+                    .inference_attempts(&UsageAttemptFilter::default(), None, 10)
+            });
+            assert_eq!(attempts.len(), 1);
+            let balance = read(f.store.as_ref(), |read| {
+                read.usage().attempt_balance(&attempts[0].attempt_id)
+            })
+            .unwrap();
+            assert!(balance.local_quiescent && !balance.unknown_tail);
+            let replay = f.produce(request).await.unwrap();
+            assert!(matches!(replay.accounting, DriveOutcome::AlreadyDispatched));
+            assert_eq!(replay.result.outcome, Some(AttemptEnd::Failed));
         }
     });
 }

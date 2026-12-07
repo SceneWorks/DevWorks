@@ -98,6 +98,7 @@ pub struct ProviderSink {
     live_session: Option<devworks_core::protocol::Id>,
     reasoning_cancel: Option<CancellationRegistration>,
     local_cancellation: Option<Cancellation>,
+    local_terminal_cancelled: bool,
     last_sequence: Option<i64>,
     turn_start_sequence: Option<i64>,
     source_context: Option<ArtifactRef>,
@@ -152,6 +153,7 @@ impl ProviderSink {
             live_session: None,
             reasoning_cancel: None,
             local_cancellation: None,
+            local_terminal_cancelled: false,
             last_sequence: None,
             turn_start_sequence: None,
             source_context: source.context,
@@ -367,9 +369,17 @@ impl ProviderSink {
             })
             .map_err(|_| invalid("invalid normalized provider turn"))?;
         let bodies = self.assembler.take();
-        if let Some((before, last)) = self.append(attempt, bodies, fence)? {
+        let cancellation = if self.assembler.terminal().is_some() {
+            self.local_cancellation.take()
+        } else {
+            None
+        };
+        if let Some((before, last, cancelled)) =
+            self.append(attempt, bodies, fence, cancellation)?
+        {
             self.turn_start_sequence.get_or_insert(before);
             self.last_sequence = Some(last);
+            self.local_terminal_cancelled |= cancelled;
         }
         self.sequence = sequence;
         Ok(())
@@ -377,10 +387,11 @@ impl ProviderSink {
     fn append(
         &self,
         attempt: &StoredInferenceAttempt,
-        bodies: Vec<TranscriptBody>,
+        mut bodies: Vec<TranscriptBody>,
         fence: &WriteFence,
-    ) -> Result<Option<(i64, i64)>, StorageError> {
-        if bodies.is_empty() {
+        cancellation: Option<Cancellation>,
+    ) -> Result<Option<(i64, i64, bool)>, StorageError> {
+        if bodies.is_empty() && cancellation.is_none() {
             return Ok(None);
         }
         let store = self.store.clone();
@@ -388,14 +399,6 @@ impl ProviderSink {
         let attempt = attempt.clone();
         let epoch = self.prepared.identity.binding.context_epoch.get();
         let binding = self.prepared.identity.binding.clone();
-        let local_cancellation = self.local_cancellation.clone().filter(|_| {
-            bodies.iter().any(|body| {
-                matches!(
-                    body,
-                    TranscriptBody::ToolCallRecorded { .. } | TranscriptBody::NativeItem { .. }
-                )
-            })
-        });
         let mut turn_boundary = self
             .last_sequence
             .is_none()
@@ -403,10 +406,25 @@ impl ProviderSink {
         fence.write(store.as_ref(), move |tx| {
             validate(tx, &context, &attempt)?;
             validate_binding(tx, &binding)?;
-            if let Some(cancellation) = local_cancellation {
-                // Establish terminal acceptance with the same short gate used by live
-                // publication. Do not keep the cancellation lock across SQLite writes.
-                cancellation.while_active(|| Ok(()))?;
+            // Accept the terminal state before writing its rows. If cancellation already
+            // won, append the accepted answer as interrupted and discard the native items
+            // and calls. None of the broker effects are possible before this transaction.
+            let cancelled = cancellation
+                .is_some_and(|cancellation| cancellation.while_active(|| Ok(())).is_err());
+            if cancelled {
+                bodies.retain(|body| matches!(body, TranscriptBody::AssistantAttempt { .. }));
+                match bodies.last_mut() {
+                    Some(TranscriptBody::AssistantAttempt { interrupted, .. }) => {
+                        *interrupted = true;
+                    }
+                    _ => bodies.push(turn::interruption_marker(
+                        attempt.request_id.clone(),
+                        AttemptId(attempt.attempt_id.clone()),
+                    )),
+                }
+            }
+            if bodies.is_empty() {
+                return Ok(None);
             }
             let session = attempt
                 .session_id
@@ -449,6 +467,7 @@ impl ProviderSink {
                     .session(session)?
                     .ok_or(StorageError::ScopeDenied)?
                     .last_durable_sequence(),
+                cancelled,
             )))
         })
     }
@@ -817,8 +836,6 @@ impl OwnedInferenceSink for ProviderSink {
             if cancellation.is_cancelled() {
                 return Err(StorageError::Cancelled);
             }
-            self.local_cancellation
-                .get_or_insert_with(|| cancellation.clone());
         }
         match frame {
             DecodedFrame::TextDelta {
@@ -1031,6 +1048,11 @@ impl OwnedInferenceSink for ProviderSink {
         fence: &WriteFence,
     ) -> Result<(), StorageError> {
         self.finish_output(attempt, outcome, fence)?;
+        let outcome = if self.local_terminal_cancelled {
+            AttemptEnd::Cancelled
+        } else {
+            outcome
+        };
         let result = {
             let mut result = self.result.locked();
             result.attempt_id = Some(AttemptId(attempt.attempt_id.clone()));
@@ -1120,6 +1142,33 @@ impl OwnedInferenceSink for ProviderSink {
                 })?;
             }
             Ok(())
+        })
+    }
+    fn finish_accepted(
+        &mut self,
+        attempt: &StoredInferenceAttempt,
+        outcome: AttemptEnd,
+        fence: &WriteFence,
+        cancellation: &Cancellation,
+    ) -> Result<AttemptEnd, StorageError> {
+        let mut outcome = outcome;
+        if self.prepared.profile == EndpointProfile::EmbeddedLocal
+            && matches!(outcome, AttemptEnd::Completed | AttemptEnd::ToolCallsReady)
+        {
+            if self.managed.is_some() || self.detached != Detached::No {
+                // Detached results do not append a terminal transcript batch.
+                if cancellation.while_active(|| Ok(())).is_err() {
+                    outcome = AttemptEnd::Cancelled;
+                }
+            } else {
+                self.local_cancellation = Some(cancellation.clone());
+            }
+        }
+        self.finish(attempt, outcome, fence)?;
+        Ok(if self.local_terminal_cancelled {
+            AttemptEnd::Cancelled
+        } else {
+            outcome
         })
     }
 }
@@ -1489,7 +1538,11 @@ impl ProviderSink {
                 Ok(())
             })?;
         }
-        self.result.locked().outcome = Some(outcome);
+        self.result.locked().outcome = Some(if self.local_terminal_cancelled {
+            AttemptEnd::Cancelled
+        } else {
+            outcome
+        });
         Ok(())
     }
 }

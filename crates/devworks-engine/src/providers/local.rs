@@ -52,9 +52,6 @@ impl OwnedInferenceSource for Source {
         attempt: &StoredInferenceAttempt,
         cancellation: &Cancellation,
     ) -> Result<(), StorageError> {
-        if cancellation.is_cancelled() {
-            return Err(StorageError::Cancelled);
-        }
         let identity = &self.prepared.identity;
         if self.state.is_some()
             || identity.attempt_id.0 != attempt.attempt_id
@@ -65,6 +62,11 @@ impl OwnedInferenceSource for Source {
             || identity.binding.endpoint_profile != EndpointProfile::EmbeddedLocal
         {
             return Err(StorageError::ScopeDenied);
+        }
+        if cancellation.is_cancelled() {
+            // Already dispatched durably, but no native work started. The close report
+            // carries cancellation through the normal receipt and settlement path.
+            return Ok(());
         }
         let request = self
             .prepared
@@ -83,6 +85,7 @@ impl OwnedInferenceSource for Source {
             .name("devworks-local-generation".into())
             .spawn(move || {
                 let mut usage = Usage::default();
+                let mut gate_failure = None;
                 let mut send = |frame: DecodedFrame| {
                     // The reader drops its receiver before joining after cancellation, which
                     // releases a callback blocked on backpressure.
@@ -95,10 +98,8 @@ impl OwnedInferenceSource for Source {
                         let result = if cancel.is_cancelled() {
                             Ok(None)
                         } else if let Err(error) = gate() {
-                            Err(local::Fault {
-                                code: "LocalDispatchRefused",
-                                detail: error.to_string(),
-                            })
+                            gate_failure = Some(error);
+                            Ok(None)
                         } else {
                             loaded
                                 .generate(&request, &cancel, &mut |event| match event {
@@ -134,11 +135,14 @@ impl OwnedInferenceSource for Source {
                 {
                     return Err(unavailable(error.detail.clone()));
                 }
+                let failure =
+                    gate_failure.filter(|error| !matches!(error, StorageError::Cancelled));
                 let outcome = match result {
                     Ok(Some(result)) => {
                         usage = result.usage;
                         complete(result, &request, &attempt_id, &mut send)
                     }
+                    Ok(None) if failure.is_some() => AttemptEnd::Failed,
                     Ok(None) => AttemptEnd::Cancelled,
                     Err(fault) if fault.code == "LocalCancelled" => AttemptEnd::Cancelled,
                     Err(fault) => {
@@ -149,6 +153,7 @@ impl OwnedInferenceSource for Source {
                 Ok(CloseReport {
                     outcome,
                     usage: observation(usage, upstream),
+                    failure,
                 })
             })
             .map_err(|error| unavailable(error.to_string()))?;
@@ -187,7 +192,11 @@ impl OwnedInferenceSource for Source {
 
     fn close_with_report(&mut self) -> Result<Option<CloseReport>, StorageError> {
         let Some(Running { events, work, .. }) = self.state.take() else {
-            return Ok(None);
+            return Ok(Some(CloseReport {
+                outcome: AttemptEnd::Cancelled,
+                usage: None,
+                failure: None,
+            }));
         };
         drop(events);
         work.join()
@@ -210,9 +219,12 @@ fn fault_frame(fault: local::Fault) -> DecodedFrame {
             DecodeErrorKind::ModelUnavailable
         }
         "LocalMemoryUnavailable" | "LocalContextLimit" => DecodeErrorKind::ContextLimit,
-        "LocalUnsupportedRequest" | "LocalUnsupportedSchema" | "LocalParallelToolsUnsupported" => {
-            DecodeErrorKind::Refusal
-        }
+        "LocalUnsupportedRequest"
+        | "LocalUnsupportedSchema"
+        | "LocalParallelToolsUnsupported"
+        | "LocalConstrainedOutputIncomplete"
+        | "LocalConstrainedStopUnsupported"
+        | "LocalUnverifiedToolCall" => DecodeErrorKind::Refusal,
         "LocalInvalidTool" => DecodeErrorKind::InvalidToolCall,
         _ => DecodeErrorKind::Provider,
     };

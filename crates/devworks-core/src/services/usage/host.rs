@@ -39,6 +39,8 @@ pub trait OwnedInferenceSource: Send {
 pub struct CloseReport {
     pub outcome: AttemptEnd,
     pub usage: Option<Observation>,
+    /// An execution refusal can survive physical closure without claiming an uncertain owner.
+    pub failure: Option<StorageError>,
 }
 #[derive(Clone, Debug)]
 pub enum InferenceFrame {
@@ -76,6 +78,18 @@ pub trait OwnedInferenceSink: Send {
         outcome: AttemptEnd,
         fence: &WriteFence,
     ) -> Result<(), StorageError>;
+
+    /// Returns the outcome actually accepted at the terminal publication boundary.
+    fn finish_accepted(
+        &mut self,
+        attempt: &StoredInferenceAttempt,
+        outcome: AttemptEnd,
+        fence: &WriteFence,
+        _cancellation: &Cancellation,
+    ) -> Result<AttemptEnd, StorageError> {
+        self.finish(attempt, outcome, fence)?;
+        Ok(outcome)
+    }
 }
 #[derive(Clone, Debug)]
 pub enum DriveOutcome {
@@ -443,8 +457,9 @@ impl AttemptHost {
         // Keep the ownership lease until physical closure. A terminal outcome already observed
         // remains the provider's outcome even if cancellation arrives during close.
         let closed = source.close_with_report();
+        let cancelled_after_close = cancellation.is_cancelled();
         if !cancelled_before_close
-            && cancellation.is_cancelled()
+            && cancelled_after_close
             && let Err(error) = self.note_cancellation_requested(&attempt)
         {
             failure = Some(error);
@@ -463,9 +478,10 @@ impl AttemptHost {
             });
             error
         })?;
-        let local_completion = report.is_some();
+        let mut closed_failure = None;
         if let Some(report) = report {
-            outcome = if failure.is_some() {
+            closed_failure = report.failure;
+            outcome = if closed_failure.is_some() || failure.is_some() {
                 AttemptEnd::Failed
             } else if cancellation.is_cancelled() {
                 AttemptEnd::Cancelled
@@ -482,24 +498,28 @@ impl AttemptHost {
                     outcome = AttemptEnd::Failed;
                 }
             }
-            if cancellation.is_cancelled() && failure.is_none() {
+            if cancellation.is_cancelled() && closed_failure.is_none() && failure.is_none() {
                 outcome = AttemptEnd::Cancelled;
             }
         }
-        if let Some(sink) = sink.as_mut()
-            && let Err(error) = sink.finish(&attempt, outcome, &self.fence)
-        {
-            // A local publication can deliberately refuse late tool output. Accounting still
-            // closes this attempt with observed measurements and no replayable success.
-            if local_completion
-                && matches!(error, StorageError::Cancelled)
-                && cancellation.is_cancelled()
-            {
-                outcome = AttemptEnd::Cancelled;
-            } else {
-                outcome = AttemptEnd::UnknownTail;
-                failure = Some(error);
+        if let Some(sink) = sink.as_mut() {
+            match sink.finish_accepted(&attempt, outcome, &self.fence, &cancellation) {
+                Ok(accepted) => outcome = accepted,
+                Err(error) if closed_failure.is_none() => {
+                    outcome = AttemptEnd::UnknownTail;
+                    failure = Some(error);
+                }
+                // Authority can also refuse result publication after refusing final dispatch.
+                // Return the original typed refusal after settling the known closed attempt.
+                Err(_) => {}
             }
+        }
+        if outcome == AttemptEnd::Cancelled
+            && cancellation.is_cancelled()
+            && !cancelled_after_close
+            && let Err(error) = self.note_cancellation_requested(&attempt)
+        {
+            failure = Some(error);
         }
         let proof = LocalQuiescence {
             attempt_id: id,
@@ -507,7 +527,7 @@ impl AttemptHost {
         };
         let control = self.control.clone();
         let balance = self.write(move |tx| accounting::settle(tx, &control, &proof, outcome))?;
-        if let Some(error) = failure {
+        if let Some(error) = closed_failure.or(failure) {
             return Err(error);
         }
         Ok(DriveOutcome::Settled(balance))
