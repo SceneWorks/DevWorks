@@ -8,6 +8,7 @@ from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import time
 import zipfile
 
 
@@ -80,12 +81,42 @@ def dependency_notices(target: str, notices: Path) -> None:
     ) + "\n", encoding="utf-8")
 
 
-def stage(binaries: Path, output: Path, target: str, local_inference: bool = False) -> Path:
+def launch_mlx(desktop: Path, ax_helper: Path, output: Path) -> None:
+    frame = output / "first-frame.png"
+    log_path = output / "launch.log"
+    with log_path.open("w", encoding="utf-8") as log:
+        with subprocess.Popen(
+            [desktop, "--data-dir", output / "profile", "--screenshot", frame],
+            stdout=log, stderr=subprocess.STDOUT,
+        ) as process:
+            try:
+                deadline = time.monotonic() + 30
+                while not (frame.is_file() and "devworks: screenshot saved" in log_path.read_text(encoding="utf-8")):
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        raise ValueError("the installed MLX application did not render its first frame")
+                    time.sleep(0.1)
+                close = subprocess.check_output(
+                    [ax_helper, "close", str(process.pid)], encoding="utf-8", timeout=15,
+                )
+                if json.loads(close) != {"closedWindow": True} or process.wait(timeout=30) != 0:
+                    raise ValueError("the installed MLX window did not close cleanly")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+    log = log_path.read_text(encoding="utf-8")
+    if (frame.stat().st_size <= 64 or "devworks: runtime booted" not in log
+            or "devworks: window closed" not in log):
+        raise ValueError("the installed MLX application did not start and close with an empty profile")
+
+
+def stage(
+    binaries: Path, output: Path, target: str, local_inference: bool = False, ax_helper: Path | None = None,
+) -> Path:
     system = platform.system()
     windows = system == "Windows"
     macos = system == "Darwin"
-    if local_inference and (not macos or target != "aarch64-apple-darwin"):
-        raise ValueError("MLX packaging requires Apple Silicon macOS")
+    if local_inference and (not macos or target != "aarch64-apple-darwin" or ax_helper is None):
+        raise ValueError("MLX packaging requires Apple Silicon macOS and its native window helper")
     package = output / "stage"
     if package.exists():
         raise ValueError(f"qualification staging folder already exists: {package}")
@@ -168,17 +199,7 @@ def stage(binaries: Path, output: Path, target: str, local_inference: bool = Fal
                 or "mlx" not in catalog.get("snapshot_preparer_backends", [])
                 or catalog.get("generator_ids") or catalog.get("audio_backend")):
             raise ValueError("the installed application does not contain the LLM-only MLX catalog")
-        frame = output / "first-frame.png"
-        with (output / "launch.log").open("w", encoding="utf-8") as log:
-            subprocess.run(
-                [destination / names[0], "--data-dir", output / "profile",
-                 "--screenshot", frame, "--close-after-secs", "8"],
-                stdout=log, stderr=subprocess.STDOUT, check=True, timeout=30,
-            )
-        log = (output / "launch.log").read_text(encoding="utf-8")
-        if (not frame.is_file() or frame.stat().st_size <= 64
-                or "devworks: runtime booted" not in log or "devworks: window closed" not in log):
-            raise ValueError("the installed MLX application did not start and close with an empty profile")
+        launch_mlx(destination / names[0], ax_helper, output)
         evidence["localInference"] = local
         evidence["boot"] = {
             "runtimeBuild": release.get("build"),
@@ -201,5 +222,6 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--target", required=True)
     parser.add_argument("--local-inference", action="store_true", help="Require the Apple Silicon MLX catalog")
+    parser.add_argument("--ax-helper", type=Path, help="Compiled macOS accessibility helper for the installed app")
     args = parser.parse_args()
-    stage(args.binaries.resolve(), args.output.resolve(), args.target, args.local_inference)
+    stage(args.binaries.resolve(), args.output.resolve(), args.target, args.local_inference, args.ax_helper)
