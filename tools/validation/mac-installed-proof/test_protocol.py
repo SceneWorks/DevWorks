@@ -1,0 +1,224 @@
+import json
+from pathlib import Path
+import select
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import campaign as c
+import native
+
+
+class Protocol(unittest.TestCase):
+    def test_defensive_policies_on_synthetic_same_host_sockets(self):
+        self.assertFalse(c.verify_policy("offline")["controls"]["nonLoopback"]["inheritingChildAllowed"])
+        self.assertTrue(c.verify_policy("mixed")["controls"]["loopback"]["inheritingChildAllowed"])
+        with self.assertRaisesRegex(ValueError, "exact synthetic fixture port"):
+            c.policy_text("mixed", 0)
+
+    def test_kernel_observes_exact_sandboxed_root_and_inheriting_child(self):
+        self.assertTrue(c.network_positive_control())
+        child = "import subprocess,sys; p=subprocess.Popen(sys.argv[1:]); sys.stdin.read(1); p.terminate(); p.wait()"
+        blocked = """import errno,socket,sys,time
+try:
+    with socket.create_connection((sys.argv[1],int(sys.argv[2])),2): print('unexpected',flush=True)
+except OSError as fault:
+    print('blocked' if fault.errno in (errno.EPERM,errno.EACCES) else 'unexpected',flush=True)
+time.sleep(15)
+"""
+        python = Path(sys.executable).resolve(strict=True)
+        with socket.socket() as listener:
+            listener.bind((c.local_listener_address(), 0))
+            listener.listen(1)
+            host, port = listener.getsockname()
+            with subprocess.Popen([c.SANDBOX, "-p", c.policy_text("offline"), python, "-I", "-c", child,
+                                   python, "-I", "-c", blocked, host, str(port)], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, encoding="utf-8") as process:
+                try:
+                    self.assertTrue(select.select([process.stdout], [], [], 5)[0])
+                    self.assertEqual(process.stdout.readline().strip(), "blocked")
+                    rows = c.kernel_peers(process.pid, python)
+                    self.assertEqual(len(rows), 2)
+                    self.assertTrue(all(row["nonLoopbackPeerSockets"] == 0 for row in rows))
+                    monitor = c.OfflineObserver(process.pid, python)
+                    observation = monitor.finish()
+                    self.assertEqual(observation["processIds"], sorted(row["pid"] for row in rows))
+                    self.assertEqual(observation["nonLoopbackPeerSamples"], 0)
+                    self.assertEqual(observation["samples"], 2)
+                finally:
+                    process.stdin.close()
+
+    def test_exact_attempt_and_checkout_scratch(self):
+        self.assertEqual(c.owned(c.HERE), c.HERE)
+        with tempfile.TemporaryDirectory(dir=c.HERE) as work:
+            profile = Path(work)
+            with sqlite3.connect(profile / "workspace.sqlite") as cx:
+                cx.executescript("""
+                    CREATE TABLE usage_attempts (attempt_id, session_id, request_id, purpose, endpoint_profile,
+                        catalog_model_id, created_at, state, execution_root_id);
+                    CREATE TABLE usage_attempt_balances(attempt_id, summary_json);
+                    INSERT INTO usage_attempts VALUES ('correct','owner','req','Conversation','EmbeddedLocal','snap',10,'Settled',NULL),
+                        ('other','owner','aux','Title','CompatibleChat','wrong',20,'Settled',NULL);
+                    INSERT INTO usage_attempt_balances VALUES ('correct','{"outcome":"Completed","finished_at_ms":20}'),
+                        ('other','{"outcome":"Completed","finished_at_ms":30}');
+                """)
+            exact = c.await_attempt(profile, {"purpose": "Conversation", "snapshot": "snap", "seconds": 2}, 0)
+            self.assertEqual(exact["attempt_id"], "correct")
+            with self.assertRaisesRegex(ValueError, "multiple durable attempts"):
+                c.await_attempt(profile, {"outcome": "Completed", "seconds": 2}, 0)
+
+    def test_home_recipe_distinguishes_full_and_short_cases(self):
+        with tempfile.TemporaryDirectory(dir=c.HERE) as temporary:
+            work = Path(temporary)
+            (work / "plan").mkdir()
+            (work / "private").mkdir()
+            c.write(work / "plan/plan.json", {"cases": [
+                {"id": "qwen4-q4", "snapshot": {"identity": "a" * 64},
+                 "requiredEfforts": ["Default", "Low", "High", "XHigh"]},
+                {"id": "qwen4-q8", "snapshot": {"identity": "b" * 64}, "requiredEfforts": ["High"]},
+            ]})
+            for case in ("qwen4-q4", "qwen4-q8"):
+                c.recipe(SimpleNamespace(work=work, case=case, phase="home", name=case, model_label="synthetic choice",
+                                         tool_label="read-only synthetic tool"))
+            full = c.read(work / "private/qwen4-q4.json")
+            short = c.read(work / "private/qwen4-q8.json")
+            self.assertIn({"op": "ensure", "label": "Thinking off", "on": True}, full["steps"])
+            self.assertNotIn({"op": "ensure", "label": "Thinking off", "on": True}, short["steps"])
+            self.assertEqual(sum(1 for step in full["steps"] if step.get("label") == "Effort"), 4)
+            self.assertEqual(sum(1 for step in short["steps"] if step.get("label") == "Effort"), 1)
+            self.assertEqual([s["outcome"] for s in full["steps"] if s.get("outcome") == "ToolCallsReady"], ["ToolCallsReady"])
+
+    def test_native_ax_press_input_and_close_on_synthetic_app(self):
+        trusted = json.loads(c.output(c.AX, "trust"))
+        self.assertTrue(trusted["trusted"] and trusted["uid"] == trusted["consoleUid"])
+        with tempfile.TemporaryDirectory(dir=c.HERE) as work:
+            fixture_input = Path(work) / "text.txt"
+            fixture_input.write_text("synthetic test", encoding="utf-8")
+            with subprocess.Popen([c.HERE / "ax_fixture"]) as app:
+                try:
+                    self.assertEqual(c.ax(app.pid, "watch", "AXButton", "Change state")["role"], "AXButton")
+                    self.assertTrue(c.ax(app.pid, "input", "AXTextField", "Synthetic text", fixture_input)["valueSha256"])
+                    c.ax(app.pid, "press", "AXButton", "Change state")
+                    self.assertEqual(c.ax(app.pid, "watch", "AXStaticText", "Confirmed")["role"], "AXStaticText")
+                    c.ax(app.pid, "close")
+                    self.assertEqual(app.wait(timeout=6), 0)
+                finally:
+                    # This cleanup can only target the synthetic fixture constructed here.
+                    if app.poll() is None:
+                        app.terminate()
+
+    def test_runner_configuration_has_exact_source_pin_and_owner_permissions(self):
+        package = {"source": "a" * 40, "runtime": {"commit": "b" * 40}}
+        with tempfile.TemporaryDirectory(dir=c.HERE) as temporary:
+            root = Path(temporary)
+            config_dir = root / "hosts/fixture-host/runner/reviewed"
+            config_dir.mkdir(parents=True)
+            input_path = config_dir / "session.json"
+            c.write(input_path, {"scope": "offline", "steps": []})
+            path = config_dir / "campaign.json"
+            config = {"kind": "DW-592MLXCampaign", "schemaVersion": 1,
+                      "source": package["source"], "runtimeCommit": package["runtime"]["commit"],
+                      "files": [{"file": input_path.name, "sha256": c.digest(input_path)}],
+                      "steps": [{"op": "session", "mode": "offline"}]}
+            c.write(path, config)
+            with patch.dict(native.os.environ, {native.CONFIG_ENV: str(config_dir)}), \
+                    patch.object(native.c, "active_host", return_value="fixture-host"):
+                _, _, files = native.load_configuration(package, root)
+                self.assertEqual(files, [input_path])
+                with self.assertRaisesRegex(ValueError, "different native package"):
+                    native.load_configuration({**package, "source": "c" * 40}, root)
+                input_path.write_text("tampered", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "checksum"):
+                    native.load_configuration(package, root)
+                config_dir.chmod(0o777)
+                with self.assertRaisesRegex(ValueError, "group/other writes"):
+                    native.load_configuration(package, root)
+
+    def test_consumed_approval_is_bound_to_captured_compatible_chat_attempt(self):
+        with tempfile.TemporaryDirectory(dir=c.HERE) as temporary:
+            work = Path(temporary)
+            (work / "mixed-profile").mkdir()
+            with c.closing(sqlite3.connect(work / "mixed-profile/workspace.sqlite")) as cx:
+                cx.executescript("""
+                    CREATE TABLE protected_route_dispatches (approval_id);
+                    CREATE TABLE decision_approvals (id,state,operation_kind,payload_json);
+                    CREATE TABLE usage_attempts (request_id, endpoint_profile, attempt_id);
+                    INSERT INTO decision_approvals VALUES ('approved','Approved','router.disclose_context',
+                        '{"reviewed":{"intent":{"request":"remote-request"}}}');
+                    INSERT INTO usage_attempts VALUES ('remote-request','CompatibleChat','remote'),
+                        ('local-request','EmbeddedLocal','local');
+                    INSERT INTO protected_route_dispatches VALUES ('approved');
+                """)
+            self.assertEqual(native.approval_for_attempts(work, ["local", "remote"]), "approved")
+            with self.assertRaisesRegex(ValueError, "no unique consumed native approval"):
+                native.approval_for_attempts(work, ["local"])
+
+    def test_prelaunch_source_gate_preserves_weightless_discovery(self):
+        package = {"source": "a" * 40}
+        with patch.object(native.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as run:
+            native.admit_source(c.HERE, package, "discovery")
+            run.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "discovery-only.*Home JSON reply"):
+                native.admit_source(c.HERE, package, "campaign")
+        with patch.object(native.subprocess, "run", side_effect=[SimpleNamespace(returncode=0),
+                                                               SimpleNamespace(returncode=1)]):
+            with self.assertRaisesRegex(ValueError, "protected owner routing"):
+                native.admit_source(c.HERE, package, "campaign")
+
+    def test_public_projection_drops_raw_fields_even_for_failed_campaign(self):
+        with tempfile.TemporaryDirectory(dir=c.HERE) as temporary:
+            work = Path(temporary)
+            private = work / "evidence"
+            private.mkdir()
+            source, runtime, checksum = "a" * 40, {"commit": "b" * 40, "tag": "runtime-2026.12.1"}, "c" * 64
+            c.write(private / "runner.json", {"kind": "DW-592MLXRunner", "mode": "campaign", "source": source,
+                "privateData": "raw runner values", "runtime": {**runtime, "privateData": "raw runtime value"},
+                "packageReceiptSha256": checksum, "windowAuthority": {"trusted": True, "uid": 501, "consoleUid": 501,
+                    "architecture": "arm64", "unifiedMemoryBytes": 137438953472, "privateData": "raw hostname"},
+                "volume": {"solidState": True, "filesystem": "APFS", "freeBytes": 1, "volumePath": "raw path"}})
+            cases = {name: {"state": "unverified", "reason": "raw witness error", "extra": "raw data", "remoteUrl": "raw url"}
+                     for name in native.CASE_IDS}
+            c.write(private / "receipt.json", {"kind": "DW-472Receipt", "schemaVersion": 1, "passed": False, "platform": "mlx",
+                "source": source, "runtime": runtime, "packageReceiptSha256": checksum, "planSha256": "d" * 64,
+                "cases": cases, "privateData": "raw receipt data"})
+            c.write(private / "unreferenced.json", {"privateData": "raw prompt and secret"})
+            report = native.public_projection("campaign", work, 2)
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["cases"]["owner-mixed-route"], {"state": "unverified"})
+            self.assertNotIn("raw", json.dumps(report))
+
+    def test_offlinewitness_checks_each_actual_attempt_interval(self):
+        with tempfile.TemporaryDirectory(dir=c.HERE) as temporary:
+            work = Path(temporary)
+            evidence = work / "evidence"
+            evidence.mkdir()
+            plan, desktop, source = "a" * 64, "b" * 64, "c" * 40
+            c.write(work / "campaign.json", {"planSha256": plan, "desktopSha256": desktop, "source": source})
+            snapshot = {"kind": "DW-472InstalledProfile", "desktopSha256": desktop, "planSha256": plan, "attempts": {
+                "turn": {"processId": 123, "created_at": 110, "finishedAtMs": 150}}}
+            c.write(evidence / "profile.json", snapshot)
+            journal = [{"kind": "session", "mode": "offline", "source": source, "planSha256": plan, "pid": 123, "atMs": 90,
+                        "egressControl": {"installedPolicySha256": c.digest(c.POLICIES["offline"]),
+                            "kernelLoopbackPositiveControl": True, "controls": {"nonLoopback": {
+                                "unrestrictedAllowed": True, "inheritingChildAllowed": False}}}},
+                       {"kind": "offline-observer", "rootPid": 123, "processIds": [123, 321], "startedMs": 100,
+                        "endedMs": 160, "atMs": 161, "maxGapMs": 40, "samples": 4, "nonLoopbackPeerSamples": 0,
+                        "failedSamples": 0}, {"kind": "exit", "atMs": 180, "cleanExit": True}]
+            path = evidence / "boot.jsonl"
+            case = {"profile": "profile.json", "attempts": {"stream": "turn"}}
+            path.write_text("\n".join(map(json.dumps, journal)), encoding="utf-8")
+            result = native.offline_observation(work, "qwen4-q4", case, ["boot"])
+            self.assertEqual(c.read(evidence / result)["processIds"], [123, 321])
+            journal[1]["endedMs"] = 149
+            path.write_text("\n".join(map(json.dumps, journal)), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "every actual attempt interval"):
+                native.offline_observation(work, "qwen4-q8", case, ["boot"])
+
+
+if __name__ == "__main__":
+    unittest.main()
