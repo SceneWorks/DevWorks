@@ -14,7 +14,7 @@ publish = false
 schemars = "=1.2.3"
 semver = "=1.0.28"
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 sha2 = "=0.11.1"
 
 # Match the Candle sources patched by the same inference release. Cargo only applies
