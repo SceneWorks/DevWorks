@@ -17,6 +17,11 @@ on:
       cuda_free_mib:
         description: Approved free VRAM requirement in MiB for the CUDA campaign
         type: string
+      mlx_runner:
+        description: Apple Silicon runner labels for installed qualification
+        type: choice
+        options: [rw-llm, cv-validation]
+        default: rw-llm
 
 permissions:
   contents: read
@@ -239,7 +244,7 @@ jobs:
     needs: bind_installed_package
     if: inputs.target == 'local-mlx-discovery' || inputs.target == 'local-mlx-campaign'
     name: Installed Apple Silicon desktop
-    runs-on: [self-hosted, macOS, ARM64, rw-llm]
+    runs-on: ${{ inputs.mlx_runner == 'cv-validation' && fromJSON('["self-hosted", "macOS", "ARM64", "rw-llm", "cv-validation"]') || fromJSON('["self-hosted", "macOS", "ARM64", "rw-llm"]') }}
     timeout-minutes: ${{ inputs.target == 'local-mlx-campaign' && 360 || 30 }}
     concurrency:
       group: devworks-installed-campaign-mlx

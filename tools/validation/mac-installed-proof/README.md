@@ -28,6 +28,8 @@ The configuration belongs in the executing host's `runner` directory under `DEV_
 
 List each used `.json` or `.txt` synthetic input and its digest in `files`. Allowed steps are `session`, `verify-snapshot`, `capture`, `restore`, `fixture-start` and `fixture-stop`. The last step for the mixed fixture must explicitly stop it. `fixture-start` takes `workloads` under `DEV_HOST_ROOT`, `manifestSha256`, and a fixed unprivileged `port`. `capture` can resolve the exact consumed approval using `approvalId: "from-capture-attempts"` in the mixed profile. In the observations map, `attempts` and `effortAttempts` accept either an exact durable ID or the `{"boot":"...","step":"..."}` journal reference above. For each observed local model case, add `offlineBoots` with the names of the monitored boots that cover its attempts. The workflow generates the offline witness from those boot journals. Witness files for other observations come from native measurements during the case. The receipt commands fail an incomplete campaign.
 
+The installed workflow uses the Apple Silicon `rw-llm` pool. Select `mlx_runner=cv-validation` to require its additional runner label when the default job lands on a host that lacks SSD capacity or an accessible desktop. Discovery records both conditions.
+
 The reviewed workflow stages its independently bound package artifact, the exact package source checkout, and the package's pinned inference runtime checkout before invoking:
 
 ```sh
