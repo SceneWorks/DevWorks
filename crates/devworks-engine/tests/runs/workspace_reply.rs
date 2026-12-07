@@ -1067,6 +1067,7 @@ fn a_structured_home_reply_requires_direct_owner_input_and_the_exact_schema() {
         let session = open_home(&f, &app);
         let owner = direct_desktop_owner(&f);
         let frame = structured_message(&f, &session, "structured-home");
+        let received = app.desktop_control_epoch();
         let not_applied = |outcome| {
             !matches!(outcome, Ok(DomainCommandReply::Recorded { receipt, .. })
                 if matches!(receipt.decision, DomainDecision::Applied { .. }))
@@ -1075,6 +1076,44 @@ fn a_structured_home_reply_requires_direct_owner_input_and_the_exact_schema() {
             &f.user,
             "sessions.append_message",
             frame.to_string().as_bytes()
+        )));
+        assert!(not_applied(app.command(
+            &owner,
+            "sessions.append_message",
+            frame.to_string().as_bytes()
+        )));
+        assert!(not_applied(app.append_home_reply_received(
+            &f.user,
+            frame.to_string().as_bytes(),
+            received,
+        )));
+        let decoded = devworks_core::admission::decode(
+            devworks_core::admission::Selection {
+                operation: "sessions.append_message",
+                mode: devworks_core::registry::Mode::Command,
+            },
+            frame.to_string().as_bytes(),
+        )
+        .unwrap();
+        let devworks_core::admission::CallerKey::Command(key) = &decoded.key else {
+            unreachable!();
+        };
+        let bound = devworks_core::context::HostIngress::new(&*f.store)
+            .home_reply_options_context(&owner, key, &decoded.fingerprint, received)
+            .unwrap();
+        let mut changed = frame.clone();
+        changed["requestKey"] = json!("different-home-frame");
+        assert!(not_applied(app.command(
+            &bound,
+            "sessions.append_message",
+            changed.to_string().as_bytes(),
+        )));
+        changed["content"][0]["text"] = json!("Different contents");
+        changed["requestKey"] = frame["requestKey"].clone();
+        assert!(not_applied(app.command(
+            &bound,
+            "sessions.append_message",
+            changed.to_string().as_bytes(),
         )));
         let mut old = frame.clone();
         old["schemaRevision"] = json!(33);
@@ -1086,18 +1125,18 @@ fn a_structured_home_reply_requires_direct_owner_input_and_the_exact_schema() {
         let mut substituted = frame.clone();
         substituted["replyOutputSchema"]["revision"] = json!("2");
         substituted["requestKey"] = json!("unsupported-reply-schema");
-        assert!(not_applied(app.command(
+        assert!(not_applied(app.append_home_reply_received(
             &owner,
-            "sessions.append_message",
-            substituted.to_string().as_bytes()
+            substituted.to_string().as_bytes(),
+            received,
         )));
         assert!(wire.requests.lock().unwrap().is_empty());
 
         applied(
-            &app.command(
+            &app.append_home_reply_received(
                 &owner,
-                "sessions.append_message",
                 frame.to_string().as_bytes(),
+                app.desktop_control_epoch(),
             )
             .unwrap(),
         );
@@ -1161,10 +1200,10 @@ fn an_unsupported_structured_home_route_refuses_without_dispatch_or_holding_the_
                 frame["replyThinkingOffModel"] = json!("watch-model");
             }
             applied(
-                &app.command(
+                &app.append_home_reply_received(
                     &owner,
-                    "sessions.append_message",
                     frame.to_string().as_bytes(),
+                    app.desktop_control_epoch(),
                 )
                 .unwrap(),
             );
@@ -1275,10 +1314,10 @@ fn a_settled_workspace_reply_recovers_after_restart_before_context_publication()
         let session = open_home(&f, &app);
         let frame = structured_message(&f, &session, "unpublished-workspace");
         applied(
-            &app.command(
+            &app.append_home_reply_received(
                 &direct_desktop_owner(&f),
-                "sessions.append_message",
                 frame.to_string().as_bytes(),
+                app.desktop_control_epoch(),
             )
             .unwrap(),
         );

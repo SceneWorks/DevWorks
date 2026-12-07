@@ -18,7 +18,7 @@ use crate::theme;
 use crate::virtual_list::{self, Blocks, Scrolls};
 use crate::widgets::{self, Tone, ViewState, chip};
 use devworks_core::ports::storage::SessionPosition;
-use devworks_core::protocol::helpers::WATCHER_NOTICE_MEDIA_TYPE;
+use devworks_core::protocol::helpers::{ControlEpoch, WATCHER_NOTICE_MEDIA_TYPE};
 use devworks_core::protocol::provider::{
     ArtifactRef, TranscriptBody, TranscriptEntry, TranscriptPage, UserContent,
 };
@@ -145,7 +145,56 @@ pub struct Submitted {
     pub locals: Vec<u64>,
 }
 
+/// Kept only while the original Send waits for its first Home session. No disk state can
+/// restore this witness, and edits while the session starts require another Send.
+pub(crate) struct NativeSend {
+    pub received: ControlEpoch,
+    text: String,
+    attachments: Vec<u64>,
+    structured_reply: bool,
+    thinking_off_model: Option<Id>,
+    selection: Selection,
+}
+
+impl NativeSend {
+    pub fn capture(received: ControlEpoch, draft: &Draft, selection: Selection) -> Self {
+        Self {
+            received,
+            text: draft.text.clone(),
+            attachments: draft
+                .attachments
+                .iter()
+                .map(|attachment| attachment.local)
+                .collect(),
+            structured_reply: draft.structured_reply,
+            thinking_off_model: draft.thinking_off_model.clone(),
+            selection,
+        }
+    }
+
+    pub fn matches(&self, draft: &Draft, selection: &Selection) -> bool {
+        self.text == draft.text
+            && self
+                .attachments
+                .iter()
+                .copied()
+                .eq(draft.attachments.iter().map(|attachment| attachment.local))
+            && self.structured_reply == draft.structured_reply
+            && self.thinking_off_model == draft.thinking_off_model
+            && &self.selection == selection
+    }
+}
+
+pub(crate) enum DeferredSend {
+    Plain,
+    Native(NativeSend),
+}
+
 impl Draft {
+    pub(crate) fn has_reply_options(&self) -> bool {
+        self.structured_reply || self.thinking_off_model.is_some()
+    }
+
     /// What sending the draft now would submit.
     pub fn submission(&self) -> Submitted {
         Submitted {
@@ -346,7 +395,7 @@ pub struct Chat {
     pub text_preview: Option<devworks_engine::providers::live::LiveTurn>,
     pub starting: Option<StartReason>,
     /// Send once the started session exists.
-    pub send_after_start: bool,
+    pub(crate) send_after_start: Option<DeferredSend>,
     pub sending: Option<String>,
     /// What the in-flight append submitted (cleared from the draft only on success).
     pub submitted: Option<Submitted>,
@@ -413,7 +462,7 @@ impl Chat {
             markdown: CommonMarkCache::default(),
             text_preview: None,
             starting: None,
-            send_after_start: false,
+            send_after_start: None,
             sending: None,
             submitted: None,
             removed_while_sending: Vec::new(),

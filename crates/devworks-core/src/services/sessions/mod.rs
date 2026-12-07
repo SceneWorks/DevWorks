@@ -654,14 +654,20 @@ impl SessionService {
         tx: &mut dyn WriteTransaction,
         ctx: &InvocationContext,
         input: &SessionCommandRequest,
-        revision: u32,
+        command: &AdmittedCommand,
     ) -> Result<(DomainDecision, Option<crate::protocol::OperationId>), Failure> {
+        let revision = command.schema_revision().0;
         let session = project_session(tx.sessions(), ctx, &input.session_id)?;
         Self::may_act(tx, ctx, &session)?;
         let reply_options =
             input.reply_output_schema.is_some() || input.reply_thinking_off_model.is_some();
         if reply_options {
-            if ctx.principal_kind() != PrincipalKind::Human
+            let received = ctx
+                .home_reply_options_epoch(command.identity().request_key(), command.fingerprint())
+                .ok_or(StorageError::ScopeDenied)?;
+            if !received.quiet_through(&crate::services::desktop::ControlEpoch::read(
+                tx.resources(),
+            )?) || ctx.principal_kind() != PrincipalKind::Human
                 || ctx.ingress_namespace().as_str() != "desktop-ui"
                 || ctx.principal() != &session.created_by
                 || session.project_id.is_some()
@@ -1452,7 +1458,7 @@ impl CommandHandler for SessionService {
                 self.append_screen_context(tx, ctx, command, i)
             }
             OperationInput::Sessions(ops::Input::AppendMessage(i)) => {
-                return match self.append_message(tx, ctx, i, command.schema_revision().0) {
+                return match self.append_message(tx, ctx, i, command) {
                     Ok((decision, operation_id)) => Ok(Decided {
                         decision,
                         operation_id,

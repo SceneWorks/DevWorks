@@ -368,6 +368,10 @@ pub trait Backend: Send + Sync {
     }
     /// Trusted native user interaction only. Generic commands never select this ingress.
     /// `received` is the control state when the UI received the click.
+    fn append_home_reply(&self, frame: &[u8], _received: ControlEpoch) -> CommandOutcome {
+        self.command("sessions.append_message", frame)
+    }
+
     fn human_decision(&self, _frame: &[u8], _received: ControlEpoch) -> CommandOutcome {
         Err(devworks_core::gateway::GatewayFailure::NoUseCase(
             "trusted native human decision ingress".into(),
@@ -948,6 +952,7 @@ fn resolve_dispatched(
         CommandDispatch::Generic => backend.command(operation, frame),
         CommandDispatch::Project(project) => backend.command_in_project(project, operation, frame),
         CommandDispatch::HumanDecision => backend.human_decision(frame, received),
+        CommandDispatch::HomeReplyOptions => backend.append_home_reply(frame, received),
         CommandDispatch::ProjectPurge => backend.confirm_project_purge(frame, received),
         CommandDispatch::HostedDelegation => backend.confirm_hosted_delegation(frame, received),
         CommandDispatch::WorkspaceArchive => {
@@ -1045,6 +1050,7 @@ pub enum CommandDispatch {
     Generic,
     Project(ProjectId),
     HumanDecision,
+    HomeReplyOptions,
     ProjectPurge,
     HostedDelegation,
     WorkspaceArchive,
@@ -1114,6 +1120,9 @@ impl Unresolved {
         {
             return None;
         }
+        if dispatch == CommandDispatch::HomeReplyOptions && operation != "sessions.append_message" {
+            return None;
+        }
         if dispatch == CommandDispatch::ProjectPurge && operation != "projects.purge" {
             return None;
         }
@@ -1143,7 +1152,8 @@ impl Unresolved {
         // another explicit review; a dispatch flag is never consent.
         let dispatch = if matches!(
             dispatch,
-            CommandDispatch::ProjectPurge
+            CommandDispatch::HomeReplyOptions
+                | CommandDispatch::ProjectPurge
                 | CommandDispatch::HostedDelegation
                 | CommandDispatch::WorkspaceArchive
                 | CommandDispatch::Release
@@ -1544,6 +1554,23 @@ impl Client {
         )
     }
 
+    pub(crate) fn append_home_reply(
+        &mut self,
+        slot: Slot,
+        label: &str,
+        frame: Vec<u8>,
+        received: ControlEpoch,
+    ) -> bool {
+        self.dispatched_command_received(
+            slot,
+            label,
+            "sessions.append_message",
+            frame,
+            CommandDispatch::HomeReplyOptions,
+            received,
+        )
+    }
+
     fn dispatched_command(
         &mut self,
         slot: Slot,
@@ -1551,6 +1578,20 @@ impl Client {
         operation: &'static str,
         frame: Vec<u8>,
         dispatch: CommandDispatch,
+    ) -> bool {
+        // Captured as the UI receives the interaction, before any worker runs it.
+        let received = self.backend.control_epoch();
+        self.dispatched_command_received(slot, label, operation, frame, dispatch, received)
+    }
+
+    fn dispatched_command_received(
+        &mut self,
+        slot: Slot,
+        label: &str,
+        operation: &'static str,
+        frame: Vec<u8>,
+        dispatch: CommandDispatch,
+        received: ControlEpoch,
     ) -> bool {
         if self.purge_reviewing && !matches!(operation, "projects.prepare_purge" | "projects.purge")
         {
@@ -1562,9 +1603,14 @@ impl Client {
             return false;
         }
         let kept = frame.clone();
-        // Captured as the UI receives the interaction, before any worker runs it.
-        let received = self.backend.control_epoch();
         let live_dispatch = dispatch.clone();
+        // A disk or manual retry never authorizes new protected options. Only this live job
+        // may resubmit its exact frame under the original Send epoch.
+        let dispatch = if dispatch == CommandDispatch::HomeReplyOptions {
+            CommandDispatch::Generic
+        } else {
+            dispatch
+        };
         let job: Job = Box::new(move |b| {
             Reply::Command(resolve_dispatched(
                 b,

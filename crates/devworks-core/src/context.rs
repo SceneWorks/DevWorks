@@ -9,9 +9,11 @@
 //! // A context can never be decoded from untrusted JSON.
 //! let _: devworks_core::context::InvocationContext = serde_json::from_str("{}").unwrap();
 //! ```
+use crate::fingerprint::Fingerprint;
 use crate::protocol::{
     ActorId, AssignmentId, Counter, Id, ProjectId, RequestKey, Revision, RootId, StoreId,
 };
+use crate::services::desktop::ControlEpoch;
 
 /// Who is acting. An agent stays attributed to itself even when a human authorization source
 /// is linked; it never becomes the human actor.
@@ -160,6 +162,7 @@ pub struct InvocationContext {
     human_hosted_delegation: Option<(ProjectId, i64, String)>,
     workspace_maintenance: Option<String>,
     human_release: Option<String>,
+    home_reply_options: Option<(RequestKey, Fingerprint, ControlEpoch)>,
     keep_working_project: Option<(ProjectId, i64)>,
     workspace_reply: Option<WorkspaceReply>,
     reviewed_operation: Option<ReviewedOperation>,
@@ -209,6 +212,26 @@ impl HostIngress {
         }
         let mut bound = context.clone();
         bound.human_decision = Some(decision_digest(decision)?);
+        Some(bound)
+    }
+
+    /// Binds the native Send that selected per-reply options to its exact append request.
+    pub fn home_reply_options_context(
+        &self,
+        context: &InvocationContext,
+        request_key: &RequestKey,
+        fingerprint: &Fingerprint,
+        received: ControlEpoch,
+    ) -> Option<InvocationContext> {
+        if context.store_id != self.store_id
+            || context.principal_kind != PrincipalKind::Human
+            || context.ingress_namespace.as_str() != "desktop-ui"
+            || received.held()
+        {
+            return None;
+        }
+        let mut bound = context.clone();
+        bound.home_reply_options = Some((request_key.clone(), fingerprint.clone(), received));
         Some(bound)
     }
 
@@ -391,6 +414,7 @@ impl InvocationContext {
             human_hosted_delegation: None,
             workspace_maintenance: None,
             human_release: None,
+            home_reply_options: None,
             keep_working_project: None,
             workspace_reply: None,
             reviewed_operation: None,
@@ -436,6 +460,15 @@ impl InvocationContext {
         self.principal_kind == PrincipalKind::Human
             && self.human_decision.is_some()
             && self.human_decision == decision_digest(decision)
+    }
+
+    pub(crate) fn home_reply_options_epoch(
+        &self,
+        request_key: &RequestKey,
+        fingerprint: &Fingerprint,
+    ) -> Option<ControlEpoch> {
+        let (key, bound, received) = self.home_reply_options.as_ref()?;
+        (key == request_key && bound == fingerprint).then_some(*received)
     }
 
     pub fn human_dreaming_review_matches(
