@@ -86,16 +86,87 @@ function Assert-UnsignedTestPe([string]$Path, [UInt16]$Machine) {
     }
 }
 
-function New-TestLauncher([string]$Root, [string]$Payload, [ValidateSet('x64','arm64')][string]$Architecture = 'x64') {
+function New-TestLauncher([string]$Root, [string]$Payload, [ValidateSet('x64','arm64')][string]$Architecture = 'x64',
+    [switch]$CudaQualification) {
     # MSVC can emit side files. Stage only the executable in the sealed payload.
     $build = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'launcher-build')
     $launcher = Join-Path $build.FullName 'devworks-test-launcher.exe'
     $target = Get-TestInstallerTarget $Architecture
-    rustc --edition 2024 --target $target.rust -D warnings -O -C strip=symbols `
+    $options = if ($CudaQualification) { @('--cfg', 'cuda_qualification') } else { @() }
+    rustc --edition 2024 --target $target.rust -D warnings -O -C strip=symbols @options `
         (Join-Path $Root 'packaging/windows/devworks-test-launcher.rs') -o $launcher
     if ($LASTEXITCODE -ne 0) { throw 'Windows Start launcher build failed' }
     Assert-UnsignedTestPe $launcher $target.machine
     Copy-Item -LiteralPath $launcher -Destination $Payload
+}
+
+function Assert-TestInteractiveDesktop {
+    $session = (Get-Process -Id $PID).SessionId
+    if ($session -eq 0 -or -not [Environment]::UserInteractive) {
+        throw "The runner process is in Windows session $session and cannot launch an interactive DevWorks window. Run its listener in an interactive desktop session."
+    }
+    Write-Host "DevWorks qualification is running in interactive Windows session $session"
+}
+
+function Write-TestShortcutDiagnostics([string]$Profile) {
+    foreach ($name in @('shortcut-launch.log', 'shortcut-desktop.stderr')) {
+        $path = Join-Path $Profile $name
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            Write-Host "--- $name ---"
+            Get-Content -LiteralPath $path -Tail 40 -ErrorAction Continue | Write-Host
+        } else {
+            Write-Host "Start shortcut did not create $name"
+        }
+    }
+}
+
+function Start-TestShortcutWindow(
+    [string]$Shortcut, [string]$Desktop, [string]$Title, [int]$WaitSeconds, [string]$DiagnosticProfile
+) {
+    Start-Process -FilePath $Shortcut
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $name = [IO.Path]::GetFileNameWithoutExtension($Desktop)
+    while ($clock.Elapsed.TotalSeconds -lt $WaitSeconds) {
+        $window = Get-Process -Name $name -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $Desktop -and $_.MainWindowTitle -eq $Title } | Select-Object -First 1
+        if ($window) { return $window }
+        if ($DiagnosticProfile) {
+            $log = Join-Path $DiagnosticProfile 'shortcut-launch.log'
+            if ((Test-Path -LiteralPath $log -PathType Leaf) -and
+                (Select-String -LiteralPath $log -Pattern '^launcher: (desktop exited|could not start)' -Quiet)) {
+                Write-TestShortcutDiagnostics $DiagnosticProfile
+                throw 'The Start shortcut launcher or desktop exited before opening its window'
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($DiagnosticProfile) {
+        Write-TestShortcutDiagnostics $DiagnosticProfile
+        Get-Process -Name $name -ErrorAction SilentlyContinue |
+            Where-Object Path -eq $Desktop | ForEach-Object {
+                Write-Host "Desktop PID $($_.Id) in session $($_.SessionId), window title '$($_.MainWindowTitle)'"
+            }
+    }
+    throw "The Start shortcut did not open '$Title' on the runner desktop"
+}
+
+function Invoke-TestDesktopRelease([string]$Desktop, [string]$Output, [string]$Stderr) {
+    $process = Start-Process -FilePath $Desktop -ArgumentList '--release-evidence' -PassThru `
+        -RedirectStandardOutput $Output -RedirectStandardError $Stderr
+    if (-not $process.WaitForExit(25000)) {
+        $process.Kill()
+        $null = $process.WaitForExit(5000)
+        Get-Content -LiteralPath $Stderr -Tail 40 -ErrorAction Continue | Write-Host
+        throw 'The desktop did not answer the release-evidence probe'
+    }
+    if ($process.ExitCode -ne 0) {
+        Get-Content -LiteralPath $Stderr -Tail 40 -ErrorAction Continue | Write-Host
+        $status = '{0:X8}' -f $process.ExitCode
+        if ($status -eq 'C0000135') {
+            throw 'Windows could not load a required native desktop DLL (0xC0000135)'
+        }
+        throw "Desktop release-evidence process exited with 0x$status"
+    }
 }
 
 function Get-TestSignTool([ValidateSet('x64','arm64')][string]$Architecture = 'x64') {
@@ -331,8 +402,9 @@ function Assert-CleanCudaQualification([hashtable]$Identity, [hashtable]$Layout)
 function Remove-CudaQualificationInstall([string]$Installer, [hashtable]$Identity, [hashtable]$Layout, [string]$Log) {
     try {
         $desktop = Join-Path $Layout.installed 'devworks-desktop.exe'
-        $processes = @(Get-Process -Name 'devworks-desktop' -ErrorAction SilentlyContinue |
-            Where-Object Path -eq $desktop)
+        $launcher = Join-Path $Layout.installed $Layout.launcher
+        $processes = @(Get-Process -Name 'devworks-desktop', 'devworks-test-launcher' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -in @($desktop, $launcher) })
         if ($processes.Count) {
             $processes | Stop-Process -ErrorAction SilentlyContinue
             $processes | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue

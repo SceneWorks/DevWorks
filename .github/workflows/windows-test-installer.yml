@@ -42,6 +42,7 @@ on:
       - 'tools/ci/windows-test-installer.ps1'
       - 'tools/ci/test-installed-devworks.ps1'
       - 'tools/ci/setup-windows-cuda-tools.ps1'
+      - 'tools/ci/cuda-qualification-probe.rs'
       - 'tools/ci/installed-local-package.py'
       - 'tools/ci/with-installed-cuda-proof.ps1'
 
@@ -419,6 +420,9 @@ jobs:
             throw 'Install NVIDIA CUDA Toolkit 12.9 on the build runner'
           }
           "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
+          if ($env:UNSIGNED_CUDA_QUALIFICATION -eq 'true') {
+            "CUDA_PATH_V12_9=$cuda" >> $env:GITHUB_ENV
+          }
           (Join-Path $cuda 'bin') >> $env:GITHUB_PATH
           if ($env:UNSIGNED_CUDA_QUALIFICATION -eq 'true') {
             Get-Command nvidia-smi.exe -ErrorAction Stop | Out-Null
@@ -438,11 +442,14 @@ jobs:
             }
             "WIX=$wix" >> $env:GITHUB_ENV
           }
-      - name: Check isolated CUDA MSI metadata before the native build
+      - name: Check the isolated CUDA installer, runtime libraries, and native shortcut
         if: inputs.unsigned_cuda_qualification
+        working-directory: candidate
         shell: pwsh
         run: |
-          . ./trusted/tools/ci/windows-test-installer.ps1
+          $trusted = Join-Path $env:GITHUB_WORKSPACE 'trusted'
+          . (Join-Path $trusted 'tools/ci/windows-test-installer.ps1')
+          Assert-TestInteractiveDesktop
           $identity = Get-CudaQualificationIdentity
           $layout = Get-TestInstallLayout -CudaQualification $identity
           Assert-CleanCudaQualification $identity $layout
@@ -451,7 +458,39 @@ jobs:
             'Passive package fixture' | Set-Content -LiteralPath (Join-Path $fixture.FullName $name) -Encoding ascii
           }
           $msi = Join-Path $env:RUNNER_TEMP 'cuda-metadata-only.msi'
-          $null = New-TestInstaller (Join-Path $env:GITHUB_WORKSPACE 'trusted') $fixture.FullName $msi -CudaQualification $identity
+          $null = New-TestInstaller $trusted $fixture.FullName $msi -CudaQualification $identity
+          $probe = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'cuda-shortcut-probe')
+          New-TestLauncher $trusted $probe.FullName x64 -CudaQualification
+          $launcher = Join-Path $probe.FullName 'devworks-test-launcher.exe'
+          $desktop = Join-Path $probe.FullName 'devworks-desktop.exe'
+          rustc --edition 2024 --target x86_64-pc-windows-msvc -D warnings -O `
+            (Join-Path $trusted 'tools/ci/cuda-qualification-probe.rs') -o $desktop
+          if ($LASTEXITCODE -ne 0) { throw 'Native CUDA launcher probe build failed' }
+          $profile = Join-Path $probe.FullName 'Pristine probe profile'
+          $shortcut = Join-Path $probe.FullName 'CUDA launcher probe.lnk'
+          $shell = New-Object -ComObject WScript.Shell
+          $link = $shell.CreateShortcut($shortcut)
+          $link.TargetPath = $launcher
+          $link.WorkingDirectory = $probe.FullName
+          $link.Arguments = '--data-dir "{0}"' -f $profile
+          $link.Save()
+          $originalPath = $env:PATH
+          $cudaBin = (Join-Path $env:CUDA_PATH 'bin').TrimEnd('\')
+          try {
+            # Exercise a shell without the build job's added CUDA path.
+            $env:PATH = (($originalPath -split ';') | Where-Object { $_.Trim('"').TrimEnd('\') -ine $cudaBin }) -join ';'
+            $window = Start-TestShortcutWindow $shortcut $desktop 'DevWorks CUDA qualification probe' 20 $profile
+            $null = $window.Handle
+            if (-not $window.CloseMainWindow() -or -not $window.WaitForExit(10000) -or $window.ExitCode -ne 0) {
+              Write-TestShortcutDiagnostics $profile
+              throw 'The CUDA launcher probe window did not close cleanly'
+            }
+            Write-Host 'The native Start shortcut loaded all required CUDA DLLs and opened a window'
+          } finally {
+            $env:PATH = $originalPath
+            Get-Process -Name 'devworks-desktop', 'devworks-test-launcher' -ErrorAction SilentlyContinue |
+              Where-Object { $_.Path -in @($desktop, $launcher) } | Stop-Process -ErrorAction SilentlyContinue
+          }
       - name: Check the native CUDA proof host before building the candidate
         if: inputs.proof_target == 'cuda'
         shell: pwsh
@@ -519,7 +558,17 @@ jobs:
           }
           $payload = Join-Path $env:RUNNER_TEMP 'unsigned-input'
           New-Item -ItemType Directory -Path $payload | Out-Null
-          New-TestLauncher "$env:GITHUB_WORKSPACE/trusted" $payload $env:ARCHITECTURE
+          if ($env:UNSIGNED_CUDA_QUALIFICATION -eq 'true') {
+            $launcher = Join-Path $env:RUNNER_TEMP 'cuda-shortcut-probe/devworks-test-launcher.exe'
+            $launcherImports = @(dumpbin.exe /DEPENDENTS $launcher)
+            if ($LASTEXITCODE -ne 0 -or $launcherImports -match '^\s*(?:nv(?:cuda|rtc)|cu(?:blas|rand|d[a-z]))[^\s]*\.dll\s*$') {
+              throw 'The qualification Start launcher must load independently of CUDA'
+            }
+            $launcherImports | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'launcher-native-imports.txt') -Encoding utf8NoBOM
+            Copy-Item -LiteralPath $launcher -Destination $payload
+          } else {
+            New-TestLauncher "$env:GITHUB_WORKSPACE/trusted" $payload $env:ARCHITECTURE
+          }
           if ($env:MANAGED_RELEASE -eq 'true') {
             cargo rustc --locked --release -p devworks-desktop --bin devworks-pdf-worker -- -C link-arg=/SUBSYSTEM:WINDOWS -C link-arg=/ENTRY:mainCRTStartup
             if ($LASTEXITCODE -ne 0) { throw 'Windows release PDF worker build failed' }
@@ -534,9 +583,20 @@ jobs:
             Copy-Item -LiteralPath (Join-Path $targetDirectory "release\$name") -Destination $payload
             Assert-UnsignedTestPe (Join-Path $payload $name) $target.machine
           }
+          if ($env:UNSIGNED_CUDA_QUALIFICATION -eq 'true') {
+            $probe = Join-Path $env:RUNNER_TEMP 'built-release-evidence.json'
+            Invoke-TestDesktopRelease (Join-Path $payload 'devworks-desktop.exe') $probe (Join-Path $env:RUNNER_TEMP 'built-release.stderr')
+            $build = Get-Content -LiteralPath $probe -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+            if ($build.build -cne $env:DEVWORKS_RELEASE_BUILD -or $build.target -cne $target.rust) {
+              throw 'The new CUDA desktop process did not report the requested release identity'
+            }
+          }
           if ($env:LOCAL_INFERENCE -eq 'true') {
             $proof = Join-Path $env:RUNNER_TEMP 'cuda-build-evidence'
             New-Item -ItemType Directory -Path $proof | Out-Null
+            if ($env:UNSIGNED_CUDA_QUALIFICATION -eq 'true') {
+              Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'launcher-native-imports.txt') -Destination $proof
+            }
             dumpbin.exe /DEPENDENTS (Join-Path $payload 'devworks-desktop.exe') |
               Set-Content -LiteralPath (Join-Path $proof 'native-imports.txt') -Encoding utf8NoBOM
             if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect native CUDA library imports' }
@@ -728,6 +788,7 @@ jobs:
             }
           } | ConvertTo-Json -Depth 7 |
             Set-Content -LiteralPath (Join-Path $package.FullName 'unsigned.json') -Encoding utf8NoBOM
+          $qualificationFailure = $null
           try {
             $arguments = @{
               Package = $package.FullName
@@ -739,8 +800,16 @@ jobs:
               UnsignedQualification = $true
             }
             ./trusted/tools/ci/test-installed-devworks.ps1 @arguments
+          } catch {
+            $qualificationFailure = $_
+            throw
           } finally {
-            Remove-CudaQualificationInstall $msi $identity $layout (Join-Path $temp 'cuda-cleanup.log')
+            try {
+              Remove-CudaQualificationInstall $msi $identity $layout (Join-Path $temp 'cuda-cleanup.log')
+            } catch {
+              if (-not $qualificationFailure) { throw }
+              Write-Warning "CUDA installer cleanup also failed: $_"
+            }
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: inputs.unsigned_cuda_qualification

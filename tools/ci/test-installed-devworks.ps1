@@ -136,21 +136,27 @@ if ((Get-TestPeSubsystem $launcher $target.machine) -ne 2 -or
     throw 'Installed Start launcher or desktop subsystem differs from the requested mode'
 }
 
-Start-Process -FilePath $layout.shortcut
-$clock = [Diagnostics.Stopwatch]::StartNew()
-$shortcutDesktop = $null
-while ($clock.Elapsed.TotalSeconds -lt 90) {
-    $shortcutDesktop = Get-Process -Name 'devworks-desktop' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $desktop -and $_.MainWindowTitle -eq 'DevWorks' } |
-        Select-Object -First 1
-    if ($shortcutDesktop) { break }
-    Start-Sleep -Milliseconds 250
+$releaseJson = Join-Path $work 'release-evidence.json'
+$releaseStderr = Join-Path $work 'release-evidence.stderr'
+$diagnosticProfile = ''
+if ($UnsignedQualification) {
+    Assert-TestInteractiveDesktop
+    Invoke-TestDesktopRelease $desktop $releaseJson $releaseStderr
+    $diagnosticProfile = $profile
 }
-if (-not $shortcutDesktop) { throw 'The installed Start shortcut did not open DevWorks' }
+$shortcutDesktop = Start-TestShortcutWindow $layout.shortcut $desktop 'DevWorks' 90 $diagnosticProfile
 $null = $shortcutDesktop.Handle
 if (-not $shortcutDesktop.CloseMainWindow() -or -not $shortcutDesktop.WaitForExit(30000) -or
     $shortcutDesktop.ExitCode -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $profile 'workspace.sqlite'))) {
+    if ($UnsignedQualification) { Write-TestShortcutDiagnostics $profile }
     throw 'The Start shortcut did not start and close cleanly in the isolated test profile'
+}
+if ($UnsignedQualification) {
+    $startup = Get-Content -LiteralPath (Join-Path $profile 'shortcut-desktop.stderr') -Raw -ErrorAction SilentlyContinue
+    if ($startup -notmatch 'devworks: runtime booted' -or $startup -notmatch 'devworks: window closed') {
+        Write-TestShortcutDiagnostics $profile
+        throw 'The Start shortcut window did not boot and close the DevWorks runtime in its pristine profile'
+    }
 }
 
 $png = Join-Path $work 'first-frame.png'
@@ -162,15 +168,14 @@ if (-not $process.WaitForExit(120000)) {
     throw 'The installed desktop did not exit cleanly'
 }
 Get-Content -LiteralPath $stderr | Write-Host
-if ($process.ExitCode -ne 0 -or (Get-Item -LiteralPath $png).Length -le 64 -or
+if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $png -PathType Leaf) -or
+    (Get-Item -LiteralPath $png).Length -le 64 -or
     (Get-Content -LiteralPath $stderr -Raw) -notmatch 'devworks: runtime booted' -or
     (Get-Content -LiteralPath $stderr -Raw) -notmatch 'devworks: window closed') {
     throw 'The installed desktop did not boot the real runtime and render a frame'
 }
-$releaseJson = Join-Path $work 'release-evidence.json'
-$releaseProbe = Start-Process -FilePath $desktop -ArgumentList '--release-evidence' -PassThru -RedirectStandardOutput $releaseJson
-if (-not $releaseProbe.WaitForExit(25000) -or $releaseProbe.ExitCode -ne 0) {
-    throw 'Cannot read the installed runtime identity'
+if (-not $UnsignedQualification) {
+    Invoke-TestDesktopRelease $desktop $releaseJson $releaseStderr
 }
 $evidenceText = Get-Content -LiteralPath $releaseJson -Raw -Encoding utf8
 $evidence = $evidenceText | ConvertFrom-Json -AsHashtable
