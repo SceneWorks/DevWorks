@@ -21,7 +21,7 @@ on:
         type: boolean
         default: false
       local_inference:
-        description: Embed the CUDA LLM runtime on the dedicated Windows x64 qualification lane
+        description: Embed the CUDA LLM runtime using the shared Windows x64 CUDA runners
         type: boolean
         default: false
   pull_request:
