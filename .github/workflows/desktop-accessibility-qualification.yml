@@ -125,7 +125,7 @@ jobs:
     needs: bind_installed_package
     if: inputs.target == 'local-cuda-discovery' || inputs.target == 'local-cuda-campaign'
     name: Installed Windows CUDA desktop
-    runs-on: [self-hosted, Windows, X64, devworks-cuda, real-weights]
+    runs-on: [self-hosted, Windows, X64, devworks-cuda, real-weights, devworks-cuda-interactive]
     timeout-minutes: ${{ inputs.target == 'local-cuda-campaign' && 360 || 30 }}
     concurrency:
       group: devworks-installed-campaign-cuda
