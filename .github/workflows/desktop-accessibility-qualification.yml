@@ -6,8 +6,22 @@ on:
       target:
         description: Native desktop target to qualify
         type: choice
-        options: [all, linux, windows]
+        options: [all, linux, windows, local-cuda-discovery, local-cuda-campaign, local-mlx-discovery, local-mlx-campaign]
         default: all
+      package_run:
+        description: Successful Windows test installer workflow run ID for the native package
+        type: string
+      package_source:
+        description: Full DevWorks package source commit
+        type: string
+      cuda_free_mib:
+        description: Approved free VRAM requirement in MiB for the CUDA campaign
+        type: string
+      mlx_runner:
+        description: Apple Silicon runner labels for installed qualification
+        type: choice
+        options: [rw-llm, cv-validation]
+        default: rw-llm
 
 permissions:
   contents: read
@@ -19,7 +33,7 @@ env:
 
 jobs:
   linux:
-    if: inputs.target != 'windows'
+    if: inputs.target == 'all' || inputs.target == 'linux'
     name: AT-SPI X11 and Wayland
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -54,7 +68,7 @@ jobs:
           '
 
   windows:
-    if: inputs.target != 'linux'
+    if: inputs.target == 'all' || inputs.target == 'windows'
     name: UI Automation
     runs-on: windows-latest
     timeout-minutes: 45
@@ -70,3 +84,243 @@ jobs:
       - name: Exercise UIA target on a disposable WinForms window
         shell: pwsh
         run: cargo test -p devworks-adapters --test desktop_accessibility_qualification --locked -- --ignored --nocapture
+
+  bind_installed_package:
+    if: >-
+      github.repository == 'SceneWorks/DevWorks' && github.ref == 'refs/heads/feature/dw-f22' &&
+      (inputs.target == 'local-cuda-discovery' || inputs.target == 'local-cuda-campaign' ||
+       inputs.target == 'local-mlx-discovery' || inputs.target == 'local-mlx-campaign')
+    name: Admit the exact native installer artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.package.outputs.artifact_id }}
+      artifact_sha256: ${{ steps.package.outputs.artifact_sha256 }}
+      artifact_size: ${{ steps.package.outputs.artifact_size }}
+      package_source: ${{ steps.package.outputs.package_source }}
+      package_run: ${{ steps.package.outputs.package_run }}
+      package_attempt: ${{ steps.package.outputs.package_attempt }}
+      platform: ${{ steps.package.outputs.platform }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind same-repository workflow, source, run attempt, and archive
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_SOURCE: ${{ inputs.package_source }}
+          PACKAGE_RUN: ${{ inputs.package_run }}
+          PROOF_PLATFORM: ${{ startsWith(inputs.target, 'local-cuda-') && 'cuda' || 'mlx' }}
+        run: >-
+          python3 -I tools/ci/installed-local-artifact.py bind --repository "$GITHUB_REPOSITORY"
+          --platform "$PROOF_PLATFORM" --source "$PACKAGE_SOURCE" --run "$PACKAGE_RUN"
+
+  installed_local_cuda:
+    needs: bind_installed_package
+    if: inputs.target == 'local-cuda-discovery' || inputs.target == 'local-cuda-campaign'
+    name: Installed Windows CUDA desktop
+    runs-on: [self-hosted, Windows, X64, devworks-cuda, real-weights]
+    timeout-minutes: ${{ inputs.target == 'local-cuda-campaign' && 360 || 30 }}
+    concurrency:
+      group: devworks-installed-campaign-cuda
+    permissions:
+      actions: read
+      contents: read
+    env:
+      PROOF_MODE: ${{ inputs.target == 'local-cuda-campaign' && 'campaign' || 'discovery' }}
+      PACKAGE_SOURCE: ${{ needs.bind_installed_package.outputs.package_source }}
+      PACKAGE_RUN: ${{ needs.bind_installed_package.outputs.package_run }}
+      PACKAGE_ATTEMPT: ${{ needs.bind_installed_package.outputs.package_attempt }}
+      ARTIFACT_ID: ${{ needs.bind_installed_package.outputs.artifact_id }}
+      ARTIFACT_SHA: ${{ needs.bind_installed_package.outputs.artifact_sha256 }}
+      ARTIFACT_SIZE: ${{ needs.bind_installed_package.outputs.artifact_size }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.bind_installed_package.outputs.package_source }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare the native Windows qualification tools
+        shell: powershell
+        run: ./tools/ci/setup-windows-cuda-tools.ps1
+      - name: Parse the reviewed Windows proof scripts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($file in Get-ChildItem -LiteralPath tools/validation/windows-installed-proof -Filter *.ps1 -File) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors) { throw "Invalid Windows proof syntax in $($file.Name): $errors" }
+          }
+      - name: Admit the native Windows account and allocate work storage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $devHost = @(
+            $env:DEV_HOST_BIN
+            (Get-Command dev-host.exe -ErrorAction SilentlyContinue).Source
+            (Join-Path $env:LOCALAPPDATA 'dev-host/bin/dev-host.exe')
+            (Join-Path ($env:SystemDrive + [IO.Path]::DirectorySeparatorChar) 'dev-host-tools/dev-host.exe')
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (!$devHost) { throw 'The Windows runner needs its configured dev-host binary' }
+          & $devHost env --format github --project devworks --worktree "$env:GITHUB_WORKSPACE/candidate" --target x86_64-pc-windows-msvc --session "dw472-cuda-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_ENV
+          if ($LASTEXITCODE -ne 0) { throw 'Could not allocate a native qualification work directory' }
+      - name: Verify the package and resolve its exact runtime pin
+        id: package
+        shell: pwsh
+        working-directory: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -cne $env:PACKAGE_SOURCE) { throw 'Incorrect package checkout' }
+          $work = New-Item -ItemType Directory -Path (Join-Path $env:TMPDIR 'dw472-cuda')
+          "DW472_WORK=$($work.FullName)" >> $env:GITHUB_ENV
+          $public = New-Item -ItemType Directory -Path (Join-Path $work.FullName 'evidence')
+          $session = (Get-Process -Id $PID).SessionId
+          $interactive = [Environment]::UserInteractive -and $session -ne 0
+          @{kind='DW-592WindowsHost'; source=$env:PACKAGE_SOURCE; artifactSha256=$env:ARTIFACT_SHA;
+            interactiveSession=$interactive; sessionId=$session} | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath (Join-Path $public 'native-account.json') -Encoding utf8
+          if (!$interactive) { throw 'The CUDA runner needs a nonzero interactive Windows desktop session' }
+          $bundle = Join-Path $work.FullName 'qualified-package'
+          $arguments = @('download','--repository',$env:GITHUB_REPOSITORY,'--platform','cuda','--source',$env:PACKAGE_SOURCE,
+            '--run',$env:PACKAGE_RUN,'--attempt',$env:PACKAGE_ATTEMPT,'--artifact-id',$env:ARTIFACT_ID,
+            '--sha256',$env:ARTIFACT_SHA,'--size',$env:ARTIFACT_SIZE,'--output',$bundle)
+          python.exe -I ../tools/ci/installed-local-artifact.py @arguments
+          if ($LASTEXITCODE -ne 0) { throw 'Installed package download failed validation' }
+          $receipt = Join-Path $bundle 'package-receipt.json'
+          python.exe -I tools/validation/installed_local_proof.py preflight --package-receipt $receipt
+          if ($LASTEXITCODE -ne 0) { throw 'Installed package preflight failed' }
+          $runtime = (Get-Content -LiteralPath $receipt -Raw -Encoding utf8 | ConvertFrom-Json).runtime.commit
+          if ($runtime -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid pinned runtime' }
+          "runtime=$runtime" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: SceneWorks/inference
+          ref: ${{ steps.package.outputs.runtime }}
+          path: inference
+          persist-credentials: false
+      - name: Exercise the installed desktop under the exact CUDA lease
+        shell: pwsh
+        working-directory: candidate
+        env:
+          INPUT_FREE_MIB: ${{ inputs.cuda_free_mib }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $free = 1
+          if ($env:PROOF_MODE -ceq 'campaign') {
+            if ($env:INPUT_FREE_MIB -cnotmatch '^[1-9][0-9]{0,5}$') { throw 'Supply approved CUDA free MiB for the campaign' }
+            $free = [int]$env:INPUT_FREE_MIB
+            $catalogue = Get-Content -LiteralPath 'crates/devworks-adapters/src/local_inference/official_snapshots.json' -Raw | ConvertFrom-Json
+            $floor = ($catalogue.snapshots | Where-Object backend -CEQ 'candle' |
+              ForEach-Object { [math]::Ceiling($_.estimated_load_floor.device_bytes / 1MiB) } | Measure-Object -Maximum).Maximum
+            if ($floor -le 0 -or $free -lt $floor) { throw 'The CUDA campaign request is below the exact catalogue load floor' }
+          }
+          & ../tools/validation/windows-installed-proof/windows-run.ps1 -Mode $env:PROOF_MODE -RequiredFreeMiB $free `
+            -PackageReceipt (Join-Path $env:DW472_WORK 'qualified-package/package-receipt.json') `
+            -RuntimeCheckout "$env:GITHUB_WORKSPACE/inference" -Work $env:DW472_WORK
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && env.DW472_WORK != ''
+        with:
+          name: installed-local-cuda-${{ env.PROOF_MODE }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.DW472_WORK }}/evidence/
+          if-no-files-found: warn
+          retention-days: 30
+
+  installed_local_mlx:
+    needs: bind_installed_package
+    if: inputs.target == 'local-mlx-discovery' || inputs.target == 'local-mlx-campaign'
+    name: Installed Apple Silicon desktop
+    runs-on: ${{ inputs.mlx_runner == 'cv-validation' && fromJSON('["self-hosted", "macOS", "ARM64", "rw-llm", "cv-validation"]') || fromJSON('["self-hosted", "macOS", "ARM64", "rw-llm"]') }}
+    timeout-minutes: ${{ inputs.target == 'local-mlx-campaign' && 360 || 30 }}
+    concurrency:
+      group: devworks-installed-campaign-mlx
+    permissions:
+      actions: read
+      contents: read
+    env:
+      PROOF_MODE: ${{ inputs.target == 'local-mlx-campaign' && 'campaign' || 'discovery' }}
+      PACKAGE_SOURCE: ${{ needs.bind_installed_package.outputs.package_source }}
+      PACKAGE_RUN: ${{ needs.bind_installed_package.outputs.package_run }}
+      PACKAGE_ATTEMPT: ${{ needs.bind_installed_package.outputs.package_attempt }}
+      ARTIFACT_ID: ${{ needs.bind_installed_package.outputs.artifact_id }}
+      ARTIFACT_SHA: ${{ needs.bind_installed_package.outputs.artifact_sha256 }}
+      ARTIFACT_SIZE: ${{ needs.bind_installed_package.outputs.artifact_size }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.bind_installed_package.outputs.package_source }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Allocate isolated Apple Silicon proof storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          local_bin="$HOME/.local/bin" # dev-host: allow-path provisioned dev-host and Python tools
+          export PATH="$local_bin:$PATH"
+          printf '%s\n' "$local_bin" >> "$GITHUB_PATH"
+          dev-host check
+          dev-host env --format github --project devworks --worktree "$GITHUB_WORKSPACE/candidate" \
+            --target aarch64-apple-darwin --session "dw472-mlx-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+      - name: Verify the package and resolve its exact runtime pin
+        id: package
+        shell: bash
+        working-directory: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PACKAGE_SOURCE"
+          work="$TMPDIR/dw472-mlx"
+          mkdir "$work"
+          printf 'DW472_WORK=%s\n' "$work" >> "$GITHUB_ENV"
+          bundle="$work/qualified-package"
+          python3.12 -I ../tools/ci/installed-local-artifact.py download --repository "$GITHUB_REPOSITORY" \
+            --platform mlx --artifact-id "$ARTIFACT_ID" --sha256 "$ARTIFACT_SHA" --size "$ARTIFACT_SIZE" \
+            --source "$PACKAGE_SOURCE" --run "$PACKAGE_RUN" --attempt "$PACKAGE_ATTEMPT" --output "$bundle"
+          python3.12 -I tools/validation/installed_local_proof.py preflight --package-receipt "$bundle/package-receipt.json"
+          runtime="$(python3.12 -I tools/ci/installed-local-package.py runtime-commit --platform mlx)"
+          [[ "$runtime" =~ ^[a-f0-9]{40}$ ]]
+          printf 'runtime=%s\n' "$runtime" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: SceneWorks/inference
+          ref: ${{ steps.package.outputs.runtime }}
+          path: inference
+          persist-credentials: false
+      - name: Exercise the installed app under the exact Metal lease
+        shell: bash
+        run: |
+          set -euo pipefail
+          controller="$DW472_WORK/mlx-controller"
+          cp -R tools/validation/mac-installed-proof "$controller"
+          swiftc -o "$controller/ax" "$controller/ax.swift"
+          clang -Wall -Wextra -Werror -O2 -o "$controller/net_observer" "$controller/net_observer.c"
+          python3.12 -B "$controller/native.py" --mode "$PROOF_MODE" --repo "$GITHUB_WORKSPACE/candidate" \
+            --runtime "$GITHUB_WORKSPACE/inference" --package "$DW472_WORK/qualified-package/package-receipt.json" \
+            --work "$DW472_WORK/mlx-run" --public "$DW472_WORK/public-mlx"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && env.DW472_WORK != ''
+        with:
+          name: installed-local-mlx-${{ env.PROOF_MODE }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.DW472_WORK }}/public-mlx/report.json
+          if-no-files-found: warn
+          retention-days: 30

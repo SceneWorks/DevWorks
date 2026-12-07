@@ -45,7 +45,7 @@ impl eframe::App for App {
         if let Some(at) = self.close_at {
             if Instant::now() >= at {
                 self.close_at = None;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.shell.request_close();
             } else {
                 ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
             }
