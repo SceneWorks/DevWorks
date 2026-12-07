@@ -128,8 +128,12 @@ type Definitions = Vec<(String, String, String, Option<String>)>;
 /// Migration 93 widens the workspace router's model and connection discriminants. It retains
 /// the same columns, references, indexes and embedding triggers. A credential-free local row
 /// belongs to workspace configuration, so project purge preserves it.
+/// Migration 95 projects workspace snapshots into the existing shared router catalog.
+/// A protected route belongs to its session. A spent disclosure follows its approval, and
+/// an attempt's publication witness follows that usage attempt. The replacement pin table
+/// retains its session selector. No project owns the installed snapshot files.
 pub(super) const REVIEWED_SCHEMA_SHA256: &str =
-    "48c5f16f516e8d2dbc084af90414cbd21b3e5f483789c8f42ae59d183324854b";
+    "3e294a92b53db7c4b9a519d7691b4dcb30d86f4ba0a67f4cb3e7c7546a6c21a1";
 
 fn definitions(conn: &Connection) -> Result<Definitions, StorageError> {
     let mut statement = db(conn.prepare(

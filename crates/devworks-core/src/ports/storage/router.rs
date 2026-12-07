@@ -256,7 +256,27 @@ pub struct StoredLocalSnapshot {
     pub capabilities: serde_json::Value,
 }
 
+/// An ancestor that committed a local route, or a child with its own approved disclosure.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProtectedRoute {
+    pub session: Id,
+    pub local_pin: Option<serde_json::Value>,
+    pub revision: i64,
+    pub destination: Option<serde_json::Value>,
+}
+
 pub trait RouterRead: super::EmbeddingRead {
+    fn disclosure_consumed(&self, _: &Id) -> Result<bool, StorageError> {
+        Err(StorageError::ScopeDenied)
+    }
+    fn protected_attempt_stamp(&self, _: &Id) -> Result<Option<String>, StorageError> {
+        Err(StorageError::ScopeDenied)
+    }
+    /// The source session and any protected ancestors. Child inheritance follows assignment
+    /// parentage even when that assignment ended or the worker is recovering.
+    fn protected_routes(&self, _: &Id) -> Result<Vec<ProtectedRoute>, StorageError> {
+        Err(StorageError::ScopeDenied)
+    }
     fn local_snapshots(&self) -> Result<Vec<StoredLocalSnapshot>, StorageError> {
         Err(StorageError::ScopeDenied)
     }
@@ -309,6 +329,19 @@ pub trait RouterRead: super::EmbeddingRead {
 }
 
 pub trait RouterRepository: RouterRead + super::EmbeddingRepository {
+    fn record_protected_attempt(&mut self, _: &Id, _: &str) -> Result<(), StorageError> {
+        Err(StorageError::ScopeDenied)
+    }
+    /// Spends one disclosure decision and publishes the approved destination atomically.
+    fn consume_disclosure(
+        &mut self,
+        _: &Id,
+        _: &Id,
+        _: Option<&serde_json::Value>,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::ScopeDenied)
+    }
+
     /// Updates mutable status and qualified capabilities when the exact source pin is identical.
     fn put_local_snapshot(&mut self, _: &StoredLocalSnapshot) -> Result<(), StorageError> {
         Err(StorageError::ScopeDenied)

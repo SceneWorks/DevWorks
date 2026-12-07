@@ -324,7 +324,8 @@ impl UsageRuntime {
                 return Err(StorageError::Cancelled);
             }
             if let Some(preparation) = preparation {
-                let refreshed = preparation.prepare(&context, &logical, &request)?;
+                let refreshed =
+                    preparation.prepare(&context, &logical, &request, cancellation.as_ref())?;
                 if let Some(refreshed) = refreshed {
                     if let Some(selection) = refreshed.recorded_selection {
                         request.selection = selection;

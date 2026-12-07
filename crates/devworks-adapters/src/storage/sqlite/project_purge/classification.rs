@@ -153,6 +153,11 @@ const POLICY_DOCUMENTS: &[PolicyDocument] = &[
         Tables,
         "schema92-local-snapshots-extension.json"
     ),
+    policy_document!(
+        "protectedRouteExtension",
+        Tables,
+        "schema95-protected-routes-extension.json"
+    ),
 ];
 /// The SHA-256 of each policy document, by its digest key.
 fn document_digests() -> BTreeMap<&'static str, String> {

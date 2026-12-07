@@ -131,6 +131,7 @@ pub(super) const SESSION_FOREIGN_REFERENCES: &[(&str, &str)] = &[
     ("eval_runs", "session_id"),
     ("hosted_agent_turns", "session_id"),
     ("knowledge_deliveries", "session_id"),
+    ("protected_model_routes", "session_id"),
     ("router_auto_sessions", "session_id"),
     ("run_instructions", "session_id"),
     ("session_checkpoints", "session_id"),

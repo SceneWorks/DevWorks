@@ -373,7 +373,7 @@ impl McpSampling {
             let route = if let Some(frozen) = &self.evaluation_route {
                 Ok(frozen.clone())
             } else {
-                self.router.route_auxiliary(
+                self.router.route_auxiliary_for(
                     read,
                     &AuxiliaryRequest {
                         purpose: Purpose::Enrichment,
@@ -382,15 +382,20 @@ impl McpSampling {
                         effort: EffortName::Default,
                         required_capabilities: vec![],
                     },
+                    Some(session_id),
                 )?
             };
-            let Ok(route) = route.map_err(|_| ()).and_then(|route| {
-                (route.pin_id == pin.as_ref().map(|pin| pin.pin_id.clone()))
-                    .then_some(route)
-                    .ok_or(())
-            }) else {
+            let Ok(route) = route else {
                 return Ok(Err("the calling session's routed model is unavailable"));
             };
+            if pin
+                .as_ref()
+                .is_some_and(|pin| route.pin_id.as_ref() != Some(&pin.pin_id))
+                || (evaluation && route.pin_id.is_some())
+            {
+                return Ok(Err("the calling session's routed model is unavailable"));
+            }
+            let (intent, pin) = route.selection(read.router(), Some(session_id), intent)?;
             // The subscription Responses endpoint accepts no output limit, so it could exceed
             // the requested maxTokens and the attempt's reservation.
             if budget == OutputBudget::Requested
@@ -464,10 +469,7 @@ impl McpSampling {
                 price_generation: read.usage().price_revision()?,
                 override_revision: read.usage().price_override_revision(&route.model_id)?,
                 query,
-                pin: pin.map(|pin| PinFence {
-                    id: pin.pin_id,
-                    revision: pin.revision,
-                }),
+                pin,
                 intent,
                 owner,
                 control: control.map(|c| (c.generation, c.instruction_revision, c.stop_epoch)),

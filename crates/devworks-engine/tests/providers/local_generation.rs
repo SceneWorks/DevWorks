@@ -252,7 +252,7 @@ fn observed(
 #[test]
 fn embedded_generation_uses_the_owned_broker_and_replays_its_result() {
     runtime().block_on(async {
-        let f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+        let f = local_session();
         let (mut app, local) = composition(&f);
         app.config.providers = Some(
             ProviderComposition::new(f.http.clone()).with_local_runtime(Arc::new(local.clone())),
@@ -329,6 +329,190 @@ fn embedded_generation_uses_the_owned_broker_and_replays_its_result() {
     });
 }
 
+fn local_session() -> Fx {
+    let f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+    commit_local_pin(&f, f.model.clone(), id("connection"));
+    f
+}
+
+fn commit_local_pin(f: &Fx, model: Id, connection: Id) {
+    run_write(f.store.as_ref(), WriteOptions::fixture(), move |tx| {
+        tx.router()
+            .put_session_pin(
+                &StoredPin {
+                    session_id: id("session"),
+                    pin_id: id("committed-local"),
+                    revision: 1,
+                    model_id: model.clone(),
+                    connection_id: connection,
+                    upstream_model_id: Some(model.as_str().into()),
+                    endpoint_profile: Some("EmbeddedLocal".into()),
+                    identity_origin: "Resolved".into(),
+                    intent: json!({"kind":"Model","modelId":model}).to_string(),
+                    requested_effort: "Default".into(),
+                    effective_effort: "Default".into(),
+                    required_capabilities: vec![],
+                    replaced_pin_id: None,
+                    reason: "Initial".into(),
+                    updated_at_ms: T0,
+                },
+                None,
+            )
+            .map(|_| ())
+    })
+    .unwrap();
+}
+
+fn select_remote_fixture(f: &Fx, user: &InvocationContext) {
+    let authority = devworks_core::authority::HostAuthority {
+        store: f.store.as_ref(),
+        clock: f.h.clock.as_ref(),
+        protected_branches: &[],
+    };
+    let gateway = devworks_core::gateway::Gateway {
+        authority: &authority,
+        store: f.store.as_ref(),
+        ids: f.h.ids.as_ref(),
+    };
+    let frame = json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":45,
+        "requestKey":"select-external","body":{"kind":"router.pin","sessionId":"session",
+        "expectedPinRevision":"1","intent":{"kind":"Model","modelId":f.model},"effort":"Default"}});
+    let reply = UseCases::new()
+        .with_router(Arc::new(InferenceRouter::new(
+            f.h.ids.clone(),
+            f.h.clock(),
+            f.connections.clone(),
+        )))
+        .command(
+            &gateway,
+            user,
+            "router.pin",
+            &serde_json::to_vec(&frame).unwrap(),
+        )
+        .unwrap();
+    assert!(
+        matches!(reply, devworks_core::protocol::CommandReply::Recorded{ref receipt,..}
+        if matches!(receipt.decision,devworks_core::protocol::results::DomainDecision::Applied{..})),
+        "{reply:?}"
+    );
+    let route = read(f.store.as_ref(), |r| {
+        r.router().protected_routes(&id("session"))
+    })
+    .remove(0);
+    assert!(route.local_pin.is_some());
+    assert!(route.destination.is_none());
+}
+
+#[test]
+fn embedded_conversation_without_a_committed_pin_never_loads_the_worker() {
+    runtime().block_on(async {
+        let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+        let local = LocalFixture::new(ScriptFinish::ToolWithoutContinuation, false);
+        f.driver = NativeProviders::new(
+            f.store.clone(),
+            f.artifacts.clone(),
+            f.connections.clone(),
+            f.usage.clone(),
+            f.driver.schemas().clone(),
+            ProviderComposition::new(f.http.clone()).with_local_runtime(Arc::new(local.clone())),
+        );
+        let result = f.produce(f.generation(vec![])).await;
+        assert!(matches!(result, Err(StorageError::ScopeDenied))
+            || matches!(result, Ok(ref result) if result.result.outcome == Some(AttemptEnd::Failed)));
+        assert_eq!(local.loads.load(Ordering::SeqCst), 0);
+        assert!(local.runs.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn protected_native_provider_cancels_before_open_without_a_human_decision() {
+    runtime().block_on(async {
+        let f = Fx::new("CompatibleChat", Script::sse(""), false);
+        let user = principal(f.store.as_ref(), "reviewer", PrincipalKind::Human);
+        let actor = user.principal().clone();
+        run_write(f.store.as_ref(), WriteOptions::fixture(), move |tx| {
+            tx.decisions().bind_notification_user(&actor)
+        })
+        .unwrap();
+        commit_local_pin(&f, id(&"f".repeat(64)), id("embedded-local"));
+        assert!(matches!(
+            f.produce(f.generation(vec![])).await,
+            Err(StorageError::ScopeDenied)
+        ));
+        select_remote_fixture(&f, &user);
+        let mut request = f.generation(vec![]);
+        request.options.deadline_ms = 400;
+        assert!(matches!(
+            f.produce(request).await,
+            Err(StorageError::Cancelled)
+        ));
+        assert!(f.http.lock().unwrap().requests.lock().unwrap().is_empty());
+        let expired = read(f.store.as_ref(), |r| {
+            r.decisions().list_approval_sources(
+                &ApprovalSourceFilter {
+                    scope: ConfigScope::Workspace,
+                    state: Some("Expired".into()),
+                },
+                None,
+                4,
+            )
+        });
+        assert_eq!(expired.len(), 1);
+        let row = read(f.store.as_ref(), |r| r.decisions().approval(&expired[0].id)).unwrap();
+        assert_eq!(
+            row.operation_kind,
+            devworks_core::services::approvals::disclosure::OPERATION
+        );
+        assert_eq!(
+            row.payload["reviewed"]["destination"]["provider"]["connection"],
+            "connection"
+        );
+    });
+}
+
+#[test]
+fn protected_native_provider_opens_once_after_the_desktop_owner_approves() {
+    runtime().block_on(async {
+        let wire="data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"settled\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let f=Fx::new("CompatibleChat",Script::sse(wire),false);
+        let app=devworks_engine::boot(tool_runtime_composition(&f)).await.unwrap();
+        let human=principal(f.store.as_ref(),"reviewer",PrincipalKind::Human);
+        let actor=human.principal().clone();
+        run_write(f.store.as_ref(),WriteOptions::fixture(),move|tx|tx.decisions().bind_notification_user(&actor)).unwrap();
+        let owner=devworks_core::context::HostIngress::new(f.store.as_ref()).context(
+            human.principal().clone(),PrincipalKind::Human,id("desktop-review"),id("desktop-ui"),
+            Counter::new(f.store.info().restore_epoch).unwrap(),Revision::new(1).unwrap());
+        commit_local_pin(&f,id(&"f".repeat(64)),id("embedded-local"));
+        select_remote_fixture(&f,&owner);
+        let mut request=f.generation(vec![]);
+        request.options.deadline_ms=15_000;
+        let (sent,())=tokio::join!(f.produce(request),async {
+            let decision=tokio::time::timeout(std::time::Duration::from_secs(10),async {
+                loop {
+                    let rows=read(f.store.as_ref(),|r|r.decisions().list_approval_sources(
+                        &ApprovalSourceFilter{scope:ConfigScope::Workspace,state:Some("Pending".into())},None,4));
+                    if let Some(row)=rows.first() {
+                        break read(f.store.as_ref(),|r|r.decisions().approval(&row.id)).unwrap();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }).await.expect("protected provider must stage a desktop review");
+            assert!(f.http.lock().unwrap().requests.lock().unwrap().is_empty());
+            let frame=json!({"mode":"Command","protocol":"1.0-draft.1","schemaRevision":3,"requestKey":"approve-disclosure",
+                "body":{"kind":"approvals.record_human_decision","proposalId":decision.id,"expectedRevision":decision.revision.to_string(),
+                "contentDigest":decision.content_digest,"decision":"Approve","rationale":"Release this exact session input to the selected provider."}});
+            let review=app.record_human_decision(&owner,&serde_json::to_vec(&frame).unwrap()).unwrap();
+            assert!(matches!(review,devworks_core::protocol::CommandReply::Recorded{ref receipt,..}
+                if matches!(receipt.decision, devworks_core::protocol::results::DomainDecision::Applied{..})), "{review:?}");
+        });
+        assert_eq!(sent.unwrap().result.outcome,Some(AttemptEnd::Completed));
+        assert_eq!(f.http.lock().unwrap().requests.lock().unwrap().len(),1);
+        let route=read(f.store.as_ref(),|r|r.router().protected_routes(&id("session"))).remove(0);
+        assert_eq!(route.destination.unwrap()["provider"]["connection"],"connection");
+        app.shutdown().await;
+    });
+}
+
 #[test]
 fn embedded_generation_fences_tools_and_keeps_only_observed_usage_on_failure_or_cancel() {
     runtime().block_on(async {
@@ -342,7 +526,7 @@ fn embedded_generation_fences_tools_and_keeps_only_observed_usage_on_failure_or_
             (ScriptFinish::Fail, AttemptEnd::Failed, None),
             (ScriptFinish::ParallelCalls, AttemptEnd::Failed, Some(0)),
         ] {
-            let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+            let mut f = local_session();
             let local = LocalFixture::new(finish, false);
             f.driver = NativeProviders::new(
                 f.store.clone(),
@@ -354,6 +538,13 @@ fn embedded_generation_fences_tools_and_keeps_only_observed_usage_on_failure_or_
             );
             let result = f.produce(f.generation(vec![tool(&f)])).await.unwrap();
             assert_eq!(result.result.outcome, Some(expected));
+            assert_eq!(
+                read(f.store.as_ref(), |r| r
+                    .router()
+                    .protected_routes(&id("session")))
+                .len(),
+                1
+            );
             let meter = observed(&result, &f);
             assert_eq!(meter.output_tokens, Some(4));
             assert_eq!(meter.cached_read_tokens, prefix);
@@ -382,7 +573,7 @@ fn embedded_generation_qualifies_effort_thinking_schema_and_authorized_image_mat
             (true, "Medium", false, Some(NativeEffort::Medium)),
             (false, "XHigh", true, Some(NativeEffort::None)),
         ] {
-            let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+            let mut f = local_session();
             if qwen38 {
                 let model = f.model.clone();
                 write(f.store.as_ref(), move |tx| {
@@ -590,7 +781,7 @@ fn boundary_driver(f: &mut Fx, local: LocalFixture, hook: StoreHook) -> Arc<Boun
 fn embedded_cancellation_after_dispatch_survives_terminal_receipt_replay() {
     runtime().block_on(async {
         for before_start in [true, false] {
-            let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+            let mut f = local_session();
             let local = LocalFixture::new(ScriptFinish::ToolWithoutContinuation, false);
             let token = Cancellation::new();
             let hook = if before_start {
@@ -645,7 +836,7 @@ fn embedded_cancellation_after_dispatch_survives_terminal_receipt_replay() {
 fn embedded_final_gate_preserves_typed_error_after_synchronizing_and_settling() {
     runtime().block_on(async {
         for conflict in [false, true] {
-            let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+            let mut f = local_session();
             let mut local = LocalFixture::new(ScriptFinish::Tool, false);
             let armed = Arc::new(AtomicBool::new(false));
             local.arm_final_gate = Some(armed.clone());
@@ -707,7 +898,7 @@ fn embedded_final_gate_preserves_typed_error_after_synchronizing_and_settling() 
 #[test]
 fn exact_snapshot_publication_is_checked_by_the_final_writer() {
     runtime().block_on(async {
-        let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+        let mut f = local_session();
         let mut local = LocalFixture::new(ScriptFinish::Tool, false);
         let armed = Arc::new(AtomicBool::new(false));
         local.arm_final_gate = Some(armed.clone());
@@ -738,7 +929,7 @@ fn exact_snapshot_publication_is_checked_by_the_final_writer() {
 #[test]
 fn saturated_dispatch_replays_its_typed_refusal_without_materializing_context() {
     runtime().block_on(async {
-        let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+        let mut f = local_session();
         let local = Arc::new(LocalFixture::new(ScriptFinish::Answer, false));
         f.driver = NativeProviders::new(
             f.store.clone(),
@@ -796,7 +987,7 @@ fn saturated_dispatch_replays_its_typed_refusal_without_materializing_context() 
 #[test]
 fn native_sync_failure_retains_durable_custody_and_fences_tool_publication() {
     runtime().block_on(async {
-        let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+        let mut f = local_session();
         let local = Arc::new(LocalFixture::new(ScriptFinish::SyncFail, false));
         f.driver = NativeProviders::new(
             f.store.clone(),

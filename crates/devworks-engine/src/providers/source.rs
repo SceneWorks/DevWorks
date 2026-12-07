@@ -333,6 +333,9 @@ impl OwnedInferenceSource for NativeProviderSource {
         if let Some(gate) = &self.send_gate {
             gate()?;
         }
+        if cancellation.is_cancelled() {
+            return Err(StorageError::Cancelled);
+        }
         let stream = match self.http.open(&request, &self.limits, cancellation) {
             Ok(stream) => stream,
             Err(error) => {

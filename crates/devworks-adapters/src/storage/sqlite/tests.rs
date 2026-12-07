@@ -3338,7 +3338,7 @@ fn local_snapshot_schema_keeps_predecessor_writer_compatible() {
     drop(predecessor);
 
     let current = SqliteStore::open_with(harness.config(), MIGRATIONS).unwrap();
-    assert_eq!(current.compatibility().unwrap().store_schema_version, 94);
+    assert_eq!(current.compatibility().unwrap().store_schema_version, 95);
     read_snapshot(&current, &ReadOptions::default(), |tx| {
         assert_eq!(
             tx.actors().actor_kind(&actor)?,
@@ -3366,7 +3366,8 @@ fn embedded_router_upgrade_rejects_predecessor_access_without_losing_snapshot_re
     drop(old);
     seed_pre_publication_snapshot(&harness, &registration);
 
-    let current = SqliteStore::open_with(harness.config(), MIGRATIONS).unwrap();
+    let at_94 = &MIGRATIONS[..MIGRATIONS.partition_point(|migration| migration.version <= 94)];
+    let current = SqliteStore::open_with(harness.config(), at_94).unwrap();
     let compatibility = current.compatibility().unwrap();
     assert_eq!(compatibility.store_schema_version, 94);
     assert_eq!(
@@ -3396,4 +3397,32 @@ fn embedded_router_upgrade_rejects_predecessor_access_without_losing_snapshot_re
         .unwrap(),
         vec![registration],
     );
+}
+
+#[test]
+fn protected_route_upgrade_preserves_a_preexisting_embedded_local_connection_name() {
+    let harness = Harness::new();
+    let at_94 = &MIGRATIONS[..MIGRATIONS.partition_point(|migration| migration.version <= 94)];
+    drop(SqliteStore::open_with(harness.config(), at_94).unwrap());
+    harness.raw().execute("INSERT INTO router_connections(id,name,profile,endpoint,enabled,credential_revision,lifecycle,revision,created_at,updated_at)
+        VALUES('embedded-local','Existing connection','CompatibleChat','https://existing.test',1,0,'Disconnected',1,0,0)",[]).unwrap();
+    let current = SqliteStore::open_with(harness.config(), MIGRATIONS).unwrap();
+    read_snapshot(&current, &ReadOptions::default(), |r| {
+        let existing = r
+            .router()
+            .connection(&Id::new("embedded-local").unwrap())?
+            .unwrap();
+        assert_eq!(existing.endpoint, "https://existing.test");
+        let host = r
+            .router()
+            .connection(&Id::new("embedded-local-1").unwrap())?
+            .unwrap();
+        assert_eq!(host.profile, "EmbeddedLocal");
+        assert!(host.credential_ref.is_none());
+        Ok(())
+    })
+    .unwrap();
+    drop(current);
+    assert!(matches!(SqliteStore::open_with(harness.config(), at_94),
+        Err(StorageError::IncompatibleSchema(reason)) if reason.contains("requires reader version 95")));
 }

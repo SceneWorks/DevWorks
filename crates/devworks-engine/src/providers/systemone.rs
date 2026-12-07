@@ -118,6 +118,9 @@ impl OwnedInferenceSource for Source {
             self.set(Reply::NotSent);
             return Err(e);
         }
+        if cancellation.is_cancelled() {
+            return Err(StorageError::Cancelled);
+        }
         match self.http.open(&request, &limits, cancellation) {
             Ok(stream) => self.stream = Some(stream),
             Err(failure) if failure.phase == SendPhase::NotSent => {

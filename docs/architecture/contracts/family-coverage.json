@@ -22882,6 +22882,14 @@
               "queryReplySchema": "domain-query-reply.r4.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
+            },
+            {
+              "revision": 45,
+              "inputSchema": "domain-request.r45.schema.json",
+              "resultSchema": "operation-result.r45.schema.json",
+              "queryReplySchema": "domain-query-reply.r45.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
             }
           ],
           "authority": "Scoped",
@@ -22971,6 +22979,14 @@
               "queryReplySchema": "domain-query-reply.r4.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
+            },
+            {
+              "revision": 45,
+              "inputSchema": "domain-request.r45.schema.json",
+              "resultSchema": "operation-result.r45.schema.json",
+              "queryReplySchema": "domain-query-reply.r45.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
             }
           ],
           "authority": "Scoped",
@@ -23043,6 +23059,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r3.schema.json",
               "completionSchema": "operation-completion.r3.schema.json"
+            },
+            {
+              "revision": 45,
+              "inputSchema": "domain-request.r45.schema.json",
+              "resultSchema": "operation-result.r45.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r45.schema.json",
+              "completionSchema": "operation-completion.r45.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -23115,6 +23139,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r3.schema.json",
               "completionSchema": "operation-completion.r3.schema.json"
+            },
+            {
+              "revision": 45,
+              "inputSchema": "domain-request.r45.schema.json",
+              "resultSchema": "operation-result.r45.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r45.schema.json",
+              "completionSchema": "operation-completion.r45.schema.json"
             }
           ],
           "authority": "Scoped",
@@ -23193,6 +23225,14 @@
               "inputSchema": "domain-request.r3.schema.json",
               "resultSchema": "operation-result.r3.schema.json",
               "queryReplySchema": "domain-query-reply.r3.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 45,
+              "inputSchema": "domain-request.r45.schema.json",
+              "resultSchema": "operation-result.r45.schema.json",
+              "queryReplySchema": "domain-query-reply.r45.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -23399,6 +23439,14 @@
               "inputSchema": "domain-request.r3.schema.json",
               "resultSchema": "operation-result.r3.schema.json",
               "queryReplySchema": "domain-query-reply.r3.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
+            },
+            {
+              "revision": 45,
+              "inputSchema": "domain-request.r45.schema.json",
+              "resultSchema": "operation-result.r45.schema.json",
+              "queryReplySchema": "domain-query-reply.r45.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
             }
@@ -23634,6 +23682,14 @@
               "queryReplySchema": null,
               "commandReplySchema": "domain-command-reply.r5.schema.json",
               "completionSchema": "operation-completion.r5.schema.json"
+            },
+            {
+              "revision": 45,
+              "inputSchema": "domain-request.r45.schema.json",
+              "resultSchema": "operation-result.r45.schema.json",
+              "queryReplySchema": null,
+              "commandReplySchema": "domain-command-reply.r45.schema.json",
+              "completionSchema": "operation-completion.r45.schema.json"
             }
           ],
           "authority": "HumanConfiguration",

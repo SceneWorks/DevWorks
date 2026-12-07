@@ -2275,6 +2275,8 @@ impl Revisioned for OperationResult {
             Self::JobsInspect { value } => value.check_revision(revision),
             Self::JobsDelete { value } => value.check_revision(revision),
             Self::JobsDisable { value } => value.check_revision(revision),
+            Self::RouterCatalog { value } => value.check_revision(revision),
+            Self::RouterConnections { value } => value.check_revision(revision),
             Self::RouterRoute { value } => value.check_revision(revision),
             Self::RouterPin { value } => value.check_revision(revision),
             Self::RouterAvailability { value } => value.check_revision(revision),

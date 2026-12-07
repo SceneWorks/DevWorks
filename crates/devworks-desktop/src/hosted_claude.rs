@@ -339,6 +339,7 @@ impl Driver {
                 })
         };
         ActiveTurn {
+            disclosure: self.turn.disclosure.as_ref(),
             installation: &self.installation,
             context: &self.context,
             permission_turn: &self.turn.events.permission_turn(),
@@ -393,6 +394,7 @@ fn matches_native_binding(
 }
 
 struct ActiveTurn<'a> {
+    disclosure: Option<&'a devworks_core::services::approvals::disclosure::HostedClearance>,
     installation: &'a Installation,
     context: &'a InvocationContext,
     permission_turn: &'a hosted_permission::Turn,
@@ -428,7 +430,7 @@ impl ActiveTurn<'_> {
                 || {
                     self.ensure_running(deadline)?;
                     bind_native_session()?;
-                    self.authorize_dispatch(&process)
+                    self.authorize_dispatch(&process, true)
                         .map_err(|_| ClaudeError::LaunchRefused)?;
                     self.ensure_running(deadline)
                 },
@@ -468,7 +470,8 @@ impl ActiveTurn<'_> {
         Ok(())
     }
 
-    fn authorize_dispatch(&self, process: &Id) -> Result<(), StorageError> {
+    fn authorize_dispatch(&self, process: &Id, prompt: bool) -> Result<(), StorageError> {
+        let disclosure = self.disclosure.cloned();
         let context = self.context.clone();
         let turn = self.permission_turn.clone();
         let process = process.clone();
@@ -487,7 +490,15 @@ impl ActiveTurn<'_> {
                         worktree: &worktree,
                         native_session: &native_session,
                     },
-                )
+                )?;
+                if prompt {
+                    devworks_core::services::approvals::disclosure::hosted_prompt(
+                        tx,
+                        &context,
+                        disclosure.as_ref(),
+                    )?;
+                }
+                Ok(())
             },
         )
     }
@@ -673,7 +684,7 @@ impl ActiveTurn<'_> {
         let still_current = || {
             effect.still_admitted()
                 && self.ensure_running(deadline).is_ok()
-                && self.authorize_dispatch(&process).is_ok()
+                && self.authorize_dispatch(&process, false).is_ok()
         };
         let result = checkout_effect(
             checkout,

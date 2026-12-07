@@ -2828,3 +2828,144 @@ fn a_cooling_retained_pin_remains_recoverable_after_latest_loses_its_effort() {
 
 #[path = "router_usage.rs"]
 mod accounting_tests;
+
+#[test]
+fn protected_local_route_projects_exact_manifest_and_survives_restart_before_first_token() {
+    let fx = Fx::new();
+    let identity = "c".repeat(64);
+    fx.dir.set(
+        "EmbeddedLocal",
+        "embedded-local",
+        ConnectionState::Connected,
+        Some(&[&identity]),
+    );
+    let register = |fx: &Fx, enabled, state| {
+        let identity = identity.clone();
+        fx.write(move|tx|tx.router().put_local_snapshot(&StoredLocalSnapshot{
+            identity,enabled,state,publication:0,pin:json!({"publisherRepository":"Qwen/Qwen4","build":"q4","backend":"mlx"}),
+            capabilities:json!({"efforts":["Low","High","XHigh"],"imageInput":true,"tools":true,"contextTokens":1048576}),
+        }));
+    };
+    register(&fx, true, LocalSnapshotState::Ready);
+    let fx = fx.restart();
+    assert!(
+        fx.read(|r| r.router().protected_routes(&id("work-a")))
+            .is_empty()
+    );
+    fx.set_members("High", &[&identity, "gpt-6-astra"]);
+    let old = result(fx.query_at(
+        &fx.user(),
+        "router.catalog",
+        json!({"page":{"limit":200},"includeDisabled":true}),
+        Some(4),
+    ));
+    let OperationResult::RouterCatalog { value } = old else {
+        panic!("catalog");
+    };
+    assert!(!value.items.0.iter().any(|m| m.id == id(&identity)));
+    let current = result(fx.query_at(
+        &fx.user(),
+        "router.catalog",
+        json!({"page":{"limit":200},"includeDisabled":false}),
+        Some(45),
+    ));
+    let OperationResult::RouterCatalog { value } = current else {
+        panic!("catalog");
+    };
+    let m = value
+        .items
+        .0
+        .iter()
+        .find(|m| m.id == id(&identity))
+        .expect("registered manifest");
+    assert_eq!(m.upstream_model_id.0, identity);
+    assert!(m.tools && m.image_input);
+    let body = json!({"sessionId":"work-a","expectedContextEpoch":"0","intent":tier("High"),"effort":"High","requiredCapabilities":["tools"]});
+    assert_eq!(
+        model_of(fx.command_keyed_at(&fx.user(), "router.route", "first-local", body.clone(), 45)),
+        identity
+    );
+    let named = json!({"sessionId":"s1","expectedContextEpoch":"0","intent":named(&identity),"effort":"High","requiredCapabilities":["tools"]});
+    assert_eq!(
+        model_of(fx.command_keyed_at(&fx.user(), "router.route", "named-local", named, 45)),
+        identity
+    );
+    let vision = AuxiliaryRequest {
+        purpose: Purpose::Vision,
+        session_id: None,
+        intent: serde_json::from_value(json!({"kind":"Model","modelId":"gpt-6-astra"})).unwrap(),
+        effort: EffortName::Default,
+        required_capabilities: vec!["vision".into()],
+    };
+    let configured =
+        |fx: &Fx| fx.read(|r| fx.router.route_auxiliary_for(r, &vision, Some(&id("s1"))));
+    assert_eq!(configured(&fx).unwrap().model_id, id(&identity));
+    let pin = fx.pin_row("work-a").unwrap();
+    // A process that dies before the pin transaction commits leaves both records absent.
+    let mut interrupted = pin.clone();
+    interrupted.session_id = id("s2");
+    interrupted.pin_id = id("uncommitted-local-pin");
+    let rollback = run_write(&*fx.store, WriteOptions::fixture(), move |tx| {
+        tx.router().put_session_pin(&interrupted, None)?;
+        Err::<(), _>(StorageError::Cancelled)
+    });
+    assert!(matches!(rollback, Err(StorageError::Cancelled)));
+    let fx = fx.restart();
+    assert!(fx.pin_row("s2").is_none());
+    assert!(
+        fx.read(|r| r.router().protected_routes(&id("s2")))
+            .is_empty()
+    );
+    assert_eq!(
+        fx.read(|r| r.router().protected_routes(&id("work-a")))
+            .len(),
+        1
+    );
+    fx.session("auto-local", "agent-a", Some("project-a"));
+    fx.set_members("Low", &[&identity]);
+    let classifier = fx.router.clone();
+    let expected = identity.clone();
+    fx.write(move |tx| {
+        let session = id("auto-local");
+        tx.router().begin_auto_route(&session, &json!({}))?;
+        let candidates = classifier
+            .auto_low_candidates(tx, &session, &[], false, &[])?
+            .expect("local Low classifier");
+        assert_eq!(candidates[0].model_id, id(&expected));
+        assert_eq!(candidates[0].endpoint, "EmbeddedLocal");
+        tx.router()
+            .finish_auto_route(
+                &session,
+                &json!({"tier":"Low","rubricVersion":1,"inputDigest":"fixture",
+            "classifier":"Low","modelId":expected,"requestId":"auto-low"}),
+            )
+            .map(|_| ())
+    });
+    let choice = fx.command_keyed_at(
+        &fx.agent("agent-a", "project-a", "auto-local"),
+        "router.route",
+        "auto-local-route",
+        json!({"sessionId":"auto-local","expectedContextEpoch":"0","intent":{"kind":"DevWorksAuto"},
+            "effort":"Default","requiredCapabilities":["tools"]}),
+        45,
+    );
+    assert_eq!(model_of(choice), identity);
+    assert_eq!(
+        fx.read(|r| r.router().protected_routes(&id("auto-local")))
+            .len(),
+        1
+    );
+    register(&fx, false, LocalSnapshotState::Ready);
+    assert!(configured(&fx).is_err());
+    refused(fx.command_keyed_at(&fx.user(), "router.route", "no-failover", body.clone(), 45));
+    assert_eq!(fx.pin_row("work-a").unwrap(), pin);
+    register(&fx, true, LocalSnapshotState::Missing);
+    refused(fx.command_keyed_at(&fx.user(), "router.route", "missing", body.clone(), 45));
+    register(&fx, true, LocalSnapshotState::Ready);
+    assert_eq!(
+        chosen(fx.command_keyed_at(&fx.user(), "router.route", "repaired", body, 45))
+            .0
+            .pin_id,
+        pin.pin_id
+    );
+}

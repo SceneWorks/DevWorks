@@ -135,6 +135,13 @@ impl SystemOne {
                         .map_err(|_| StorageError::ScopeDenied)?,
                 ),
         );
+        let protected = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+            context
+                .session_id()
+                .map(|id| read.router().protected_routes(id).map(|r| !r.is_empty()))
+                .transpose()
+                .map(|v| v.unwrap_or(false))
+        })?;
         let material = OwnedMaterials {
             store: managed.map_or(&*self.store, |m| m.profile.store().as_ref()),
             artifacts: managed.map_or(&*self.artifacts, |m| m.profile.artifacts().as_ref()),
@@ -182,6 +189,7 @@ impl SystemOne {
             &context,
             materialized.len(),
             managed.map(|m| &m.candidate),
+            !protected,
         )?;
         let candidates = if let Some(m) = managed {
             if !verified.contains(&m.candidate) {
@@ -274,6 +282,36 @@ impl SystemOne {
             if quote.connection_revision != Some(connection.revision) {
                 continue;
             }
+            let disclosure = context.session_id().map(|session| {
+                use devworks_core::services::approvals::disclosure::{Destination, Request};
+                Request {
+                    session: session.clone(),
+                    destination: Destination::Provider {
+                        connection: model.connection_id.clone(),
+                        model: model.id.clone(),
+                    },
+                    purpose: "Decision".into(),
+                    conversation_intent: None,
+                    input_digest: devworks_core::fingerprint::sha256_hex(&body),
+                    intent: json!([
+                        intent.input.model_id,
+                        intent.input.use_pool,
+                        intent.automatic_tier
+                    ]),
+                }
+            });
+            let authorized = disclosure
+                .as_ref()
+                .map(|scope| {
+                    devworks_core::services::approvals::disclosure::await_owner(
+                        &*self.store,
+                        &context,
+                        scope,
+                        || cancel.is_cancelled() || deadline.remaining(clock).is_zero(),
+                    )
+                })
+                .transpose()?
+                .flatten();
             let access = match self.connections.access(&model.connection_id, None) {
                 Ok(access)
                     if access.profile == "SystemOne"
@@ -321,14 +359,15 @@ impl SystemOne {
                 timeout,
                 reply.clone(),
             );
-            if let Some(managed) = managed {
+            {
                 let access_owner = self.connections.clone();
                 let store = self.store.clone();
                 let fence = self.usage.accounting_fence();
-                let custody = managed.custody.clone();
+                let custody = managed.map(|m| m.custody.clone());
                 let ctx = context.clone();
                 let connection = connection.clone();
                 let expected = fences.clone();
+                let stopped = cancel.clone();
                 source.before_open = Some(Box::new(move |attempt| {
                     let access = access_owner
                         .access(&attempt.connection_id, None)
@@ -347,7 +386,23 @@ impl SystemOne {
                         )? {
                             return Err(StorageError::ScopeDenied);
                         }
-                        custody.before_send(tx, &attempt)
+                        if let Some(custody) = &custody {
+                            custody.before_send(tx, &attempt)?;
+                        }
+                        if stopped.is_cancelled() {
+                            return Err(StorageError::Cancelled);
+                        }
+                        if let Some(scope) = &disclosure {
+                            use devworks_core::services::approvals::disclosure;
+                            disclosure::dispatch(tx, scope, authorized.as_ref())?;
+                            if let Some(stamp) =
+                                disclosure::publication_stamp(tx.router(), &scope.session)?
+                            {
+                                tx.router()
+                                    .record_protected_attempt(&attempt.attempt_id, &stamp)?;
+                            }
+                        }
+                        Ok(())
                     })
                 }));
             }
@@ -525,6 +580,7 @@ impl SystemOne {
         context: &InvocationContext,
         size: usize,
         selected: Option<&devworks_core::services::router::decisions::Candidate>,
+        check_access: bool,
     ) -> Result<Vec<devworks_core::services::router::decisions::Candidate>, StorageError> {
         let pooled = intent.input.use_pool == Some(true);
         let schemas = self.schemas.get().ok_or(StorageError::ViewUnavailable)?;
@@ -556,7 +612,7 @@ impl SystemOne {
             if check_body_size(&model, intent, input_bytes)?
                 && input_bytes <= systemone::MAX_REQUEST_BYTES
                 && schema_document(schemas.as_ref(), context, &schema).is_ok()
-                && self.connections.access(&model.connection_id, None).is_ok()
+                && (!check_access || self.connections.access(&model.connection_id, None).is_ok())
             {
                 verified.push(candidate);
             }
@@ -588,7 +644,13 @@ impl SystemOne {
             &mut |_, _, _, _| Err(devworks_core::providers::ProviderError::MaterialUnavailable),
         )
         .map_err(|_| StorageError::ScopeDenied)?;
-        let verified = self.verified_candidates(&intent, ctx, body.len(), None)?;
+        let protected = read_snapshot(&*self.store, &ReadOptions::default(), |r| {
+            ctx.session_id()
+                .map(|session| r.router().protected_routes(session))
+                .transpose()
+                .map(|routes| routes.is_some_and(|lineage| !lineage.is_empty()))
+        })?;
+        let verified = self.verified_candidates(&intent, ctx, body.len(), None, !protected)?;
         let router = DecisionService::new(Arc::new(profile.local_router()));
         run_write(
             profile.store().as_ref(),

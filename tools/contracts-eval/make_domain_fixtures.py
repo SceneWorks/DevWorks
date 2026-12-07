@@ -1562,6 +1562,11 @@ for name in ['skills.draft','roles.draft']:
  case('r8-input-'+name+'-rationale','domain-request.r8',draft_rationale(name))
  case('reject-r1-input-'+name+'-rationale','domain-request',draft_rationale(name,None),False,False)
  case('r8-input-'+name,'domain-request.r8',{**request(name,'Command'),'schemaRevision':8})
+for name in ['router.catalog','router.connections','router.route','router.pin','router.availability','router.price_status','router.configure']:
+ case('r45-input-'+name,'domain-request.r45',{**request(name,OPS[name]['mode']),'schemaRevision':45})
+embedded_model={**model_r2,'id':'a'*64,'upstreamModelId':'a'*64,'endpointProfile':'EmbeddedLocal','connectionId':'embedded-local','offeredEfforts':['Low','High']}
+case('r45-result-embedded-model','operation-result.r45',{'kind':'router.catalog','value':{'items':[embedded_model],'hasMore':False}})
+case('reject-r4-result-embedded-model','operation-result.r4',{'kind':'router.catalog','value':{'items':[embedded_model],'hasMore':False}},False,False)
 inline_skill = draft_rationale('skills.draft', 44)
 legacy_skill_content = inline_skill['body'].pop('content')
 inline_skill['body']['contentText'] = '# Deploy\nReview the checklist first.'
