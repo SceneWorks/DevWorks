@@ -408,10 +408,20 @@ jobs:
               throw 'Expected CUDA Toolkit 12.9'
             }
             $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-            $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-            if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'Install the Microsoft C++ x64 build tools' }
+            $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($LASTEXITCODE -ne 0 -or -not $vs) {
+              throw 'CUDA Toolkit 12.9 requires the supported Visual Studio 2022 x64 C++ tools on this runner'
+            }
             Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
             Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+            $compiler = (Get-Command cl.exe -ErrorAction Stop).Source
+            $env:NVCC_CCBIN = $compiler
+            $msvcVersion = (Get-Item -LiteralPath $compiler).VersionInfo.ProductVersion
+            Write-Host "CUDA host compiler $msvcVersion (Visual Studio $env:VisualStudioVersion)"
+            $probe = Join-Path $env:RUNNER_TEMP 'cuda-host-compiler.cu'
+            '#include <cuda_runtime.h>' | Set-Content -LiteralPath $probe -Encoding utf8NoBOM
+            nvcc.exe --preprocess --output-file (Join-Path $env:RUNNER_TEMP 'cuda-host-compiler.i') $probe
+            if ($LASTEXITCODE -ne 0) { throw 'NVCC rejected the selected Visual Studio 2022 host compiler' }
             cargo fetch --locked --target $target.rust
             if ($LASTEXITCODE -ne 0) { throw 'Cannot fetch the locked CUDA build inputs' }
             $desktopFeatures = @('--features', 'local-inference')
@@ -446,6 +456,8 @@ jobs:
               executableSha256 = Get-Sha256 (Join-Path $payload 'devworks-desktop.exe')
               computeCapabilityFloor = $env:CUDA_COMPUTE_CAP
               cudaToolkit = $nvccVersion
+              msvc = $msvcVersion
+              visualStudio = $env:VisualStudioVersion
               rust = $rust
               windowsBuild = (Get-CimInstance Win32_OperatingSystem).BuildNumber
             } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $proof 'build.json') -Encoding utf8NoBOM
