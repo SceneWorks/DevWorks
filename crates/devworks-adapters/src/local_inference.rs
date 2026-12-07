@@ -1,4 +1,6 @@
-//! The target-specific SceneWorks LLM runtime and its weights-free catalog evidence.
+//! Official local snapshot metadata and the target-specific SceneWorks LLM runtime.
+
+pub mod catalog;
 
 #[cfg(all(
     feature = "local-inference",
