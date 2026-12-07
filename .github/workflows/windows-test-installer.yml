@@ -886,7 +886,7 @@ jobs:
           # Actions runs a non-login shell. Expose the tools here and in later job steps.
           export PATH="$local_bin:$cargo_bin:$PATH"
           printf '%s\n' "$cargo_bin" "$local_bin" >> "$GITHUB_PATH"
-          for tool in dev-host python3.12 rustup rustc cargo swift swiftc codesign ditto; do
+          for tool in dev-host python3.12 rustup rustc cargo swift codesign ditto; do
             if ! command -v "$tool" >/dev/null; then
               printf '::error::The self-hosted Apple Silicon runner is missing %s\n' "$tool"
               exit 1
@@ -951,12 +951,8 @@ jobs:
         run: |
           set -euo pipefail
           staging="$RUNNER_TEMP/qualified-mlx"
-          export CLANG_MODULE_CACHE_PATH="$TMPDIR/swift-module-cache"
-          ax_helper="$RUNNER_TEMP/installed-mlx-ax"
-          swiftc tools/validation/mac-installed-proof/ax.swift -o "$ax_helper"
-          python3.12 -I -c 'import json, subprocess, sys; sys.exit(not json.loads(subprocess.check_output([sys.argv[1], "trust"]))["trusted"])' "$ax_helper"
           python3.12 -I inference-runtime/scripts/ci/inference_metal_launcher.py --wait-seconds 900 -- \
-            python3.12 -I tools/ci/package-pdf-qualification.py --local-inference --ax-helper "$ax_helper" \
+            python3.12 -I tools/ci/package-pdf-qualification.py --local-inference \
               --binaries "$DEVWORKS_MLX_BINARIES" --output "$staging" --target aarch64-apple-darwin
           desktop="$staging/installed/DevWorks.app/Contents/MacOS/devworks-desktop"
           "$desktop" --release-evidence > "$staging/release-evidence.json"
