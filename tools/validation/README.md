@@ -129,3 +129,133 @@ profile shutdown receipt. For idle RSS report the root and sum of all observed
 processes separately. Derive percent of one core from CPU seconds accumulated
 by the tree divided by measured elapsed seconds. Report processes that appeared
 or disappeared between samples when interpreting the CPU total.
+
+## Qualify the installed local models
+
+DW-591 prepares the evidence path. DW-472 runs the learned cases on the installed Apple Silicon
+and Windows CUDA builds after the exact feature candidate, runtime tag, and package finish
+qualification. Normal CI and the package preflight use no model inference. This tool reads
+receipts, creates synthetic inputs, verifies installed snapshot bytes, and reads a stopped
+profile. The application owns UI actions, authorization, model installation, dispatch, and Stop.
+
+Use the reviewed candidate checkout and the package workflow's artifact directory. Keep its
+`package-receipt.json`, installer, executable hash, lockfile, SBOM, shipped release evidence, and
+package qualification receipt together. Use a new isolated profile and a new evidence directory.
+On CUDA, use the dedicated MSI procedure under the existing inference per-device lease. The
+procedure supplies the installed desktop and shortcut, scratch profile, package receipt, and
+evidence directory before cleanup. Use the held GPU UUID from the procedure's device evidence.
+On macOS, use the installed candidate app from the verified bundle and the existing host-global
+Metal lease. Run in an interactive desktop session on both targets.
+
+```sh
+python3 tools/validation/installed_local_proof.py preflight --package-receipt "$package_receipt"
+python3 tools/validation/installed_local_proof.py prepare --package-receipt "$package_receipt" \
+  --output "$proof_dir" --profile-volume "$profile_parent" --weights-volume "$installed_weights_parent" \
+  --staging-volume "$staging_parent"
+```
+
+On CUDA add `--gpu-uuid "$held_cuda_uuid"` to `prepare`. It reads current free storage and the
+selected GPU's driver and memory. The per-case disk check budgets for the source bytes, the
+app's new copy, and working space. Recheck immediately before each install or repair if free
+space changes. Record the plan SHA printed by `prepare`. The sealed matrix uses the immutable
+identities in the installed snapshot catalogue.
+
+1. Use **Settings → Models → Local models** to import or download the exact official snapshot.
+   For local inference start under the approved offline scope after staging. Choose **Check
+   files**, then verify the resulting app-owned snapshot with
+   `verify-snapshot --plan "$proof_dir/plan.json" --plan-sha256 "$plan_sha" --case <case> --snapshot <installed-identity-directory> --output <new-snapshot-receipt>`.
+   Retain the receipt and the normal model selection. Keep model files out of evidence uploads.
+2. Run each case in [the frozen matrix](installed_local_cases.json). Use the real route picker
+   and the declared effort choices for that build. Use a synthetic read-only query such as
+   reading a prepared project or session record for the serial tool case. Keep its one recorded
+   result and the follow-up's digest of that same result. On the full cases, reopen the exact
+   profile and resume the same conversation after the recorded tool result. The full controls
+   include an explicit Qwen 4 **Thinking off** Home turn. If exercising it on Qwen 3.8, use its
+   compatible explicit owner request. Capture the persisted model binding and effective
+   native effort in addition to the preview observation.
+3. Attach the generated red-square fixture in the owner Home composer and ask for its color.
+   For the constrained case, select the desktop owner's JSON reply option and request a reply
+   through that same composer. The resulting durable owner intent must contain the supported
+   `devworks.chat/reply` revision 1 schema, and the installed assistant turn must match it.
+   Paste `coordinator-input.txt` into a real synthetic Work coordinator run for each full
+   snapshot. The script verifies its native measured prompt count and the effective response
+   reserve from the same attempt. A file length, prompt estimate, configured headroom, or
+   another attempt's count cannot satisfy the threshold.
+4. Start a separate owned Work turn for cancellation and use **Work → Show run controls →
+   Stop** while its local response is active. Record the `runs.stop` operation and the
+   cancellation boundary. Check for late output, recorded tool calls, or effects after Stop.
+   For the device case, switch between the two full snapshots while keeping the same desktop
+   boot. Observe physical release and the replacement load on the held device. Record a named
+   memory refusal with required and available bytes when the existing admission guard refuses
+   a request. Use the dedicated device and existing guard; there is no artificial memory
+   pressure path in this tool.
+5. Use a second synthetic profile for the mixed route. Reuse the normal Compatible Chat
+   loopback fixture above with a frozen stream. Send no protected message to that destination
+   before approval. Use the desktop's exact-destination owner authorization, check the fixture
+   trace before and after, and retain both local and remote settled attempts. The mixed case
+   preserves the session and advances its context epoch.
+
+Accessibility and UI Automation need an actual desktop owned by the test principal. The
+repository's existing macOS AX observer can exercise ordinary controls with Accessibility
+permission. The Windows UIA check qualifies its disposable window. It does not grant a
+headless Actions account access to the installed app's private or disconnected desktop.
+Use the real interactive owner for native pickers, confirmation dialogs, staged inputs,
+and controls when the approved accessibility route cannot reach them. Observe the
+separate reasoning preview live. Use the installed profile after normal close for durable
+evidence. The package runner's process launch and screenshot alone establish neither.
+
+Scope local-case egress to the exact process and its descendants using the approved OS
+containment available on the host. Keep its policy, a blocked non-loopback control, and
+counters over the real attempt time interval. Cover both processes after restart. A request
+with no traffic on an uncontained machine cannot establish offline proof. On Windows use
+the existing isolated per-user test installation with the corresponding executable policy.
+On macOS use an authorized process scope or a dedicated isolated test host. If native
+containment or an interactive principal is unavailable, record the case as pending.
+
+Capture after closing the installed application normally. Copy only the consistent stopped
+profile for observation and keep it private.
+
+```sh
+python3 tools/validation/installed_local_proof.py capture --plan "$proof_dir/plan.json" \
+  --plan-sha256 "$plan_sha" --profile "$stopped_profile" --desktop "$installed_desktop" \
+  --attempt "$attempt_id" --attempt "$second_attempt_id" --output "$observations_dir/profile.json"
+python3 tools/validation/installed_local_proof.py seal --package-receipt "$package_receipt" \
+  --plan "$proof_dir/plan.json" --plan-sha256 "$plan_sha" \
+  --observations "$observations_dir/observations.json" --output "$observations_dir/receipt.json"
+```
+
+`capture` checks the executable digest, shipped migration catalogue, and stopped boot history.
+It reads the application database without opening it for writes. It exports attempt and
+operation IDs, status, provider/billing dimensions, observed token counts, tool-effect IDs,
+context epochs, and reply or artifact digests. It omits prompt, reply, reasoning, tool
+arguments, secret-bearing profile data, and raw provider logs.
+
+`observations.json` uses `{ "planSha256": "...", "cases": { ... } }`. A completed case entry
+uses `state: "observed"`, `profile: {file, sha256}`, `attempts: {role: attemptId}`, and
+`witnesses: {check: {file, sha256}}`. Model cases also have `effortAttempts: [attemptId, ...]`.
+Mixed routing uses `expectedRemoteClassification` from the configured fixture. Take role
+and witness names from the matrix. Omit an unobserved case or give it `state: "pending"` and a
+short blocker `code`. Seal exits 2 with a nonpassing receipt while evidence is incomplete.
+
+The snapshot receipt comes from `verify-snapshot`. The offline witness uses
+`kind: "DW-472Offline"`, `case`, `planSha256`, `desktopSha256`, `method`, `processIds`,
+`startedMs`, `endedMs`, `nonLoopbackAllowed`, and `blockedProbe`. Timestamps use epoch
+milliseconds. Retain the underlying sanitized observations for independent review. Other
+witnesses use `kind: "DW-472Observation"`, `case`, `check`, `planSha256`, `desktopSha256`,
+and the matching `attemptId` with the fields below.
+
+| Witness | Additional evidence |
+| --- | --- |
+| `stream` | `previewUpdates`, `firstPreviewMs`, `finalMs` |
+| `reasoning` | `reasoningPreviewUpdates`, `separateFromAnswer` |
+| `thinkingOff` | Owner reply `operationId`, `reasoningPreviewUpdates` |
+| `schema` | `schemaSha256`, `replySha256` of the ordered UTF-8 answer bytes |
+| `image` | `attachmentSha256`, `artifactVersionId`, `observedColor` |
+| `stop` | `operation` (`runs.stop`), `operationId`, `latePublications`, `lateToolEffects` |
+| `recovery` | `replayedToolResults`, `repeatedToolEffects` |
+| `release` | `releasedAttemptId`, `releasedMs`, `newLoadMs`, `deviceId` (GPU UUID or Apple hardware model) |
+| `memoryRefusal` | `refusalCode`, `requiredBytes`, `availableBytes` |
+| `ownerGate` | `localAttemptId`, `preApprovalRemoteRequests`, `authorizedRemoteRequests`, `approvalOperationId`, `approvedConnectionId`, `approvedTranscriptSequence`, `separateSyntheticProfile` |
+
+Run the no-weight evidence regressions with
+`python3 -m unittest discover -s tools/validation -p test_installed_local_proof.py`.
