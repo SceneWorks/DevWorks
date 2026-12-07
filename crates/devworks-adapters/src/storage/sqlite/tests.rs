@@ -1972,7 +1972,7 @@ fn claude_cutover_preserves_historical_identity_on_upgrade_and_restore() {
         assert_eq!(history(conn), history_before);
         assert!(matches!(
             migrations::check(conn, legacy),
-            Err(StorageError::IncompatibleSchema(reason)) if reason.contains("requires reader version 91")
+            Err(StorageError::IncompatibleSchema(reason)) if reason.contains(&format!("requires reader version {latest}"))
         ));
     };
     verify(&Connection::open(restored).unwrap());
@@ -1997,7 +1997,9 @@ fn claude_cutover_preserves_historical_identity_on_upgrade_and_restore() {
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("requires reader version 91; this build is 90"));
+        assert!(stderr.contains(&format!(
+            "requires reader version {latest}; this build is 90"
+        )));
         assert!(!stderr.contains("runtime booted"));
         verify(&old.raw());
     }
@@ -3333,4 +3335,37 @@ fn local_snapshot_schema_keeps_predecessor_writer_compatible() {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn embedded_router_upgrade_rejects_predecessor_access_without_losing_snapshot_registrations() {
+    let harness = Harness::new();
+    let at_92 = &MIGRATIONS[..MIGRATIONS.partition_point(|migration| migration.version <= 92)];
+    let old = SqliteStore::open_with(harness.config(), at_92).unwrap();
+    let registration = StoredLocalSnapshot {
+        identity: "c".repeat(64),
+        enabled: false,
+        state: LocalSnapshotState::Ready,
+        pin: json!({"manifestSha256":"d".repeat(64)}),
+        capabilities: json!({"tools":true}),
+    };
+    let inserted = registration.clone();
+    run_write(&old, WriteOptions::host_state(), move |tx| {
+        tx.router().put_local_snapshot(&inserted)
+    })
+    .unwrap();
+    drop(old);
+
+    let current = SqliteStore::open_with(harness.config(), MIGRATIONS).unwrap();
+    assert_eq!(current.compatibility().unwrap().store_schema_version, 93);
+    read_snapshot(&current, &ReadOptions::default(), |read| {
+        assert_eq!(read.router().local_snapshots()?, vec![registration.clone()]);
+        Ok(())
+    })
+    .unwrap();
+    drop(current);
+    assert!(matches!(
+        SqliteStore::open_with(harness.config(), at_92),
+        Err(StorageError::IncompatibleSchema(reason)) if reason.contains("requires reader version 93")
+    ));
 }

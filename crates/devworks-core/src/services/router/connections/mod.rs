@@ -814,7 +814,9 @@ impl ConnectionService {
         i: &ops::ConnectionsInput,
         schema_revision: u32,
     ) -> Result<OperationResult, Failure> {
-        let rows = all_connections(snapshot.router())?;
+        let mut rows = all_connections(snapshot.router())?;
+        // The connection screen manages remote credentials. Embedded rows are host-projected.
+        rows.retain(|connection| connection.profile != "EmbeddedLocal");
         // Cursors are bound to the exact set of (connection, revision) pairs, so any change
         // between pages makes the next page re-snapshot instead of mixing two lists.
         let basis: String = rows
@@ -882,7 +884,21 @@ impl ConnectionDirectory for ConnectionService {
         Ok(rows
             .iter()
             .map(|c| {
-                let (state, _) = self.effective(c, &live, restore, now);
+                let state = if c.profile == "EmbeddedLocal" {
+                    // Host-projected entries carry no endpoint credential. They never enter
+                    // the connect, probe or discovery path for remote providers.
+                    if c.enabled
+                        && c.local_free
+                        && c.credential_ref.is_none()
+                        && c.lifecycle == "Connected"
+                    {
+                        ConnectionState::Connected
+                    } else {
+                        ConnectionState::Unavailable
+                    }
+                } else {
+                    self.effective(c, &live, restore, now).0
+                };
                 ConnectionStatus {
                     state,
                     ..status_filter(c)

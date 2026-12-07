@@ -7,6 +7,7 @@ pub mod effort;
 pub mod encode;
 pub mod instructions;
 pub mod limits;
+pub mod local;
 pub mod materialize;
 pub mod meter;
 pub mod openrouter;
@@ -73,6 +74,7 @@ pub struct PreparedRequest {
     pub profile: EndpointProfile,
     pub path: &'static str,
     pub body: Vec<u8>,
+    pub local: Option<std::sync::Arc<local::Request>>,
     /// Nonsecret pinned profile headers only. Authentication is injected at dispatch.
     pub headers: Vec<(String, String)>,
     pub response_mode: ResponseMode,

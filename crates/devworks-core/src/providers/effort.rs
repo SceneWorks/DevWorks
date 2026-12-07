@@ -75,6 +75,30 @@ pub fn normalize_effort(
     options: &InferenceOptions,
     caps: &Capabilities,
 ) -> Result<NormalizedEffort, ProviderError> {
+    if caps.binding.endpoint_profile == EndpointProfile::EmbeddedLocal {
+        let requested = if matches!(p.thinking, Some(Thinking::Disabled)) {
+            Some(NativeEffort::None)
+        } else {
+            requested_effort(p, options)?
+        };
+        if p.thinking.is_some() && !caps.thinking.supported() {
+            return Err(ProviderError::Unsupported("thinking"));
+        }
+        if requested.is_some_and(|level| {
+            level != NativeEffort::None
+                && !caps
+                    .efforts
+                    .iter()
+                    .any(|value| value.eq_ignore_ascii_case(level.as_str()))
+        }) {
+            return Err(ProviderError::Unsupported("effort"));
+        }
+        return Ok(NormalizedEffort {
+            requested,
+            effective: requested,
+            encoding: None,
+        });
+    }
     let requested = requested_effort(p, options)?;
     if p.thinking.is_some() && !caps.thinking.supported() {
         return Err(ProviderError::Unsupported("thinking"));

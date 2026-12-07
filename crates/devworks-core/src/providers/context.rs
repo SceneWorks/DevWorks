@@ -210,6 +210,7 @@ impl ProviderContext {
             }
             EndpointProfile::CompatibleChat | EndpointProfile::OpenRouterChat => p.top_k.is_some(),
             EndpointProfile::Embedding => true,
+            EndpointProfile::EmbeddedLocal => p.user_id.is_some(),
         } || (p.anthropic_betas.is_some()
             && !matches!(
                 next.endpoint_profile,
@@ -223,6 +224,7 @@ impl ProviderContext {
                             | EndpointProfile::ClaudeSubscriptionMessages,
                         _
                     ) | (EndpointProfile::OpenRouterChat, Some(Thinking::Adaptive))
+                        | (EndpointProfile::EmbeddedLocal, Some(_))
                 ));
         if provider_changed && incompatible {
             return Err(ProviderError::Unsupported("epoch_destination_parameters"));

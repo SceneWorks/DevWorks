@@ -25,10 +25,22 @@ pub trait OwnedInferenceSource: Send {
     fn next(&mut self, cancellation: &Cancellation)
     -> Result<Option<InferenceFrame>, StorageError>;
     fn close(&mut self) -> Result<(), StorageError>;
+    /// Embedded execution can return final measurements after cancellation stops output polling.
+    /// This report has no path to publish content, tool calls or provider response metadata.
+    fn close_with_report(&mut self) -> Result<Option<CloseReport>, StorageError> {
+        self.close()?;
+        Ok(None)
+    }
     /// A qualified source may prove no request was sent; unknown send boundaries stay unknown.
     fn start_failure_outcome(&self) -> AttemptEnd {
         AttemptEnd::UnknownTail
     }
+}
+pub struct CloseReport {
+    pub outcome: AttemptEnd,
+    pub usage: Option<Observation>,
+    /// An execution refusal can survive physical closure without claiming an uncertain owner.
+    pub failure: Option<StorageError>,
 }
 #[derive(Clone, Debug)]
 pub enum InferenceFrame {
@@ -66,6 +78,18 @@ pub trait OwnedInferenceSink: Send {
         outcome: AttemptEnd,
         fence: &WriteFence,
     ) -> Result<(), StorageError>;
+
+    /// Returns the outcome actually accepted at the terminal publication boundary.
+    fn finish_accepted(
+        &mut self,
+        attempt: &StoredInferenceAttempt,
+        outcome: AttemptEnd,
+        fence: &WriteFence,
+        _cancellation: &Cancellation,
+    ) -> Result<AttemptEnd, StorageError> {
+        self.finish(attempt, outcome, fence)?;
+        Ok(outcome)
+    }
 }
 #[derive(Clone, Debug)]
 pub enum DriveOutcome {
@@ -432,16 +456,17 @@ impl AttemptHost {
         }
         // Keep the ownership lease until physical closure. A terminal outcome already observed
         // remains the provider's outcome even if cancellation arrives during close.
-        let closed = source.close();
+        let closed = source.close_with_report();
+        let cancelled_after_close = cancellation.is_cancelled();
         if !cancelled_before_close
-            && cancellation.is_cancelled()
+            && cancelled_after_close
             && let Err(error) = self.note_cancellation_requested(&attempt)
         {
             failure = Some(error);
         }
         // A failed close leaves the reservation and inference quiescence guard in place.
         // A host restart can reconcile it once this process's exclusive data-root owner exits.
-        if let Err(error) = closed {
+        let report = closed.map_err(|error| {
             let current = attempt.clone();
             let _ = self.write(move |tx| {
                 accounting::note_unclosed_owner(
@@ -451,13 +476,49 @@ impl AttemptHost {
                     outcome == AttemptEnd::UnknownTail,
                 )
             });
-            return Err(error);
+            error
+        })?;
+        let mut closed_failure = None;
+        if let Some(report) = report {
+            closed_failure = report.failure;
+            outcome = if closed_failure.is_some() || failure.is_some() {
+                AttemptEnd::Failed
+            } else if cancellation.is_cancelled() {
+                AttemptEnd::Cancelled
+            } else {
+                report.outcome
+            };
+            if let Some(observation) = report.usage {
+                let control = self.control.clone();
+                let id = id.clone();
+                if let Err(error) =
+                    self.write(move |tx| accounting::observe(tx, &control, &id, &observation))
+                {
+                    failure = Some(error);
+                    outcome = AttemptEnd::Failed;
+                }
+            }
+            if cancellation.is_cancelled() && closed_failure.is_none() && failure.is_none() {
+                outcome = AttemptEnd::Cancelled;
+            }
         }
-        if let Some(sink) = sink.as_mut()
-            && let Err(error) = sink.finish(&attempt, outcome, &self.fence)
+        if let Some(sink) = sink.as_mut() {
+            match sink.finish_accepted(&attempt, outcome, &self.fence, &cancellation) {
+                Ok(accepted) => outcome = accepted,
+                Err(error) if closed_failure.is_none() => {
+                    outcome = AttemptEnd::UnknownTail;
+                    failure = Some(error);
+                }
+                // Authority can also refuse result publication after refusing final dispatch.
+                // Return the original typed refusal after settling the known closed attempt.
+                Err(_) => {}
+            }
+        }
+        if outcome == AttemptEnd::Cancelled
+            && cancellation.is_cancelled()
+            && !cancelled_after_close
+            && let Err(error) = self.note_cancellation_requested(&attempt)
         {
-            // Publication failure cannot erase usage or claim a successful result.
-            outcome = AttemptEnd::UnknownTail;
             failure = Some(error);
         }
         let proof = LocalQuiescence {
@@ -466,7 +527,7 @@ impl AttemptHost {
         };
         let control = self.control.clone();
         let balance = self.write(move |tx| accounting::settle(tx, &control, &proof, outcome))?;
-        if let Some(error) = failure {
+        if let Some(error) = closed_failure.or(failure) {
             return Err(error);
         }
         Ok(DriveOutcome::Settled(balance))

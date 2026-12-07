@@ -166,6 +166,13 @@ impl ConnectionService {
                 if is_retired_claude_subscription(&c.profile) {
                     return Err(refuse_retired(Some(id)));
                 }
+                if c.profile == "EmbeddedLocal" {
+                    return Err(refuse(
+                        DomainErrorCode::PermissionDenied,
+                        "embedded_model_registration",
+                        Some(id),
+                    ));
+                }
                 if c.revision != expected {
                     return Err(Failure::Storage(StorageError::conflict(
                         RevisionDimension::Configuration,
@@ -389,6 +396,13 @@ impl ConnectionService {
             .ok_or_else(|| refuse(DomainErrorCode::NotFound, CONNECTION, Some(id)))?;
         if is_retired_claude_subscription(&c.profile) {
             return Err(refuse_retired(Some(id)));
+        }
+        if c.profile == "EmbeddedLocal" {
+            return Err(refuse(
+                DomainErrorCode::PermissionDenied,
+                "embedded_model_registration",
+                Some(id),
+            ));
         }
         if c.revision != expected {
             if confirmation.is_some() {

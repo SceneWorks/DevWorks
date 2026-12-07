@@ -975,6 +975,16 @@ pub const MIGRATIONS: &[Migration] = &[
         expected_sha256: "eb800e694a177dcfa8fca63f07e26bb87c68ad512846a0b3cac8d9baf17c96c4",
         rebuilds_tables: false,
     },
+    // Older readers do not know the host-owned endpoint profile. Older writers also
+    // reject these rows and must not modify their catalog or binding state.
+    Migration {
+        version: 93,
+        minimum_reader: 93,
+        minimum_writer: 93,
+        sql: include_str!("migrations/0093_embedded_local_router.sql"),
+        expected_sha256: "9d9daf902591f0ea213798cf8f25f333719808361f65b9271119f658448194a8",
+        rebuilds_tables: true,
+    },
 ];
 /// Recorded checksum of migration 17; a test fails if the shipped text changes.
 pub const MIGRATION_0017_SHA256: &str =

@@ -21,6 +21,17 @@ pub(super) fn configure_model(
     {
         return Err(refuse_retired(Some(&model.id)));
     }
+    if profile_name == "EmbeddedLocal"
+        || current
+            .as_ref()
+            .is_some_and(|model| model.endpoint_profile == "EmbeddedLocal")
+    {
+        return Err(refuse(
+            DomainErrorCode::PermissionDenied,
+            "embedded_model_registration",
+            Some(&model.id),
+        ));
+    }
     if profile_name == "SystemOne" {
         return Err(invalid("endpoint_profile"));
     }
