@@ -20,8 +20,8 @@
       "witnesses": ["snapshot", "offline", "stream", "schema", "image", "stop"]
     },
     "device": {
-      "attempts": ["beforeSwitch", "afterSwitch", "memoryRefusal"],
-      "witnesses": ["release", "memoryRefusal"]
+      "attempts": ["beforeSwitch", "afterSwitch", "memoryRefusal", "snapshotUnreadable", "afterRepair"],
+      "witnesses": ["release", "memoryRefusal", "snapshotUnreadable", "snapshotRepaired"]
     },
     "mixed": {
       "attempts": ["local", "remote"],

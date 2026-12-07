@@ -154,8 +154,11 @@ python3 tools/validation/installed_local_proof.py prepare --package-receipt "$pa
   --staging-volume "$staging_parent"
 ```
 
-On CUDA add `--gpu-uuid "$held_cuda_uuid"` to `prepare`. It reads current free storage and the
-selected GPU's driver and memory. The per-case disk check budgets for the source bytes, the
+Run `prepare` on the host that will execute the installed app. On CUDA, run it inside the
+installed procedure with `--gpu-uuid "$held_cuda_uuid" --execution-host "$evidence_dir/execution-host.json"`.
+The command reads current free storage and verifies the selected GPU's driver, memory, and
+compute capability under the lease. On Apple Silicon it measures OS, chip, memory, interactive
+session, and Accessibility trust on that host. The per-case disk check budgets for the source bytes, the
 app's new copy, and working space. Recheck immediately before each install or repair if free
 space changes. Record the plan SHA printed by `prepare`. The sealed matrix uses the immutable
 identities in the installed snapshot catalogue.
@@ -167,8 +170,9 @@ identities in the installed snapshot catalogue.
    Retain the receipt and the normal model selection. Keep model files out of evidence uploads.
 2. Run each case in [the frozen matrix](installed_local_cases.json). Use the real route picker
    and the declared effort choices for that build. Use a synthetic read-only query such as
-   reading a prepared project or session record for the serial tool case. Keep its one recorded
-   result and the follow-up's digest of that same result. On the full cases, reopen the exact
+   reading a prepared project or session record for the serial tool case. Capture the completed
+   `ToolResponseRecorded` for the exact durable call and the follow-up's digest of its text result.
+   On the full cases, reopen the exact
    profile and resume the same conversation after the recorded tool result. The full controls
    include an explicit Qwen 4 **Thinking off** Home turn. If exercising it on Qwen 3.8, use its
    compatible explicit owner request. Capture the persisted model binding and effective
@@ -189,11 +193,21 @@ identities in the installed snapshot catalogue.
    memory refusal with required and available bytes when the existing admission guard refuses
    a request. Use the dedicated device and existing guard; there is no artificial memory
    pressure path in this tool.
+   For DW-470 AC3, use a disposable profile's independently owned Qwen4 Q4 registration.
+   During an observed generation, make one app-owned snapshot member unreadable and record
+   the time and original catalogue digest. Keep the shared cache and source bytes intact.
+   Capture the failed settled attempt and durable Missing state after closing normally, before
+   repair. Re-import the exact snapshot through **Local models**, verify every restored member
+   with `verify-snapshot --case qwen4-q4`, and complete a new generation against the same snapshot
+   identity in the same profile. Capture again after closing and include both attempt IDs in the
+   final capture. Leave this case pending if the native runtime never reports the during-generation fault.
 5. Use a second synthetic profile for the mixed route. Reuse the normal Compatible Chat
-   loopback fixture above with a frozen stream. Send no protected message to that destination
-   before approval. Use the desktop's exact-destination owner authorization, check the fixture
-   trace before and after, and retain both local and remote settled attempts. The mixed case
-   preserves the session and advances its context epoch.
+   loopback fixture above with a frozen stream and `--protected-routing-trace`. Start it before
+   the local turn. Use the desktop's exact-destination owner authorization and retain both
+   settled attempt IDs and the pending approval ID that the owner approved. Stop the fixture
+   gracefully after the remote turn settles so the trace records the full interval. The trace
+   counts completion POSTs even if the fixture rejects them and records the destination by digest.
+   The mixed case preserves the session and advances its context epoch.
 
 Accessibility and UI Automation need an actual desktop owned by the test principal. The
 repository's existing macOS AX observer can exercise ordinary controls with Accessibility
@@ -224,7 +238,12 @@ python3 tools/validation/installed_local_proof.py seal --package-receipt "$packa
   --observations "$observations_dir/observations.json" --output "$observations_dir/receipt.json"
 ```
 
-`capture` checks the executable digest, shipped migration catalogue, and stopped boot history.
+`capture` checks the execution host and held CUDA lease where applicable, the executable digest,
+shipped migration catalogue, and stopped boot history. For the mixed profile add
+`--approval-id "$approval_id"` and select both the local and the remote attempt. The capture
+checks the approved human decision, exact session and sealed context, and consumed dispatch
+fence. Keep the raw workspace profile private and retain only the captured evidence and
+the sanitized responder trace.
 It reads the application database without opening it for writes. It exports attempt and
 operation IDs, status, provider/billing dimensions, observed token counts, tool-effect IDs,
 context epochs, and reply or artifact digests. It omits prompt, reply, reasoning, tool
@@ -255,7 +274,9 @@ and the matching `attemptId` with the fields below.
 | `recovery` | `replayedToolResults`, `repeatedToolEffects` |
 | `release` | `releasedAttemptId`, `releasedMs`, `newLoadMs`, `deviceId` (GPU UUID or Apple hardware model) |
 | `memoryRefusal` | `refusalCode`, `requiredBytes`, `availableBytes` |
-| `ownerGate` | `localAttemptId`, `preApprovalRemoteRequests`, `authorizedRemoteRequests`, `approvalOperationId`, `approvedConnectionId`, `approvedTranscriptSequence`, `separateSyntheticProfile` |
+| `snapshotUnreadable` | `generationStartedMs`, `disturbedMs`, `disturbedFileSha256`, `missingProfile: {file, sha256}` from the stopped profile before repair |
+| `snapshotRepaired` | `restoredMs`, `verifiedSnapshot: {file, sha256}` from the repaired Qwen4 Q4 files |
+| `ownerGate` | `localAttemptId`, persisted `approvalId`, `responderTrace: {file, sha256}` from `--protected-routing-trace` |
 
 Run the no-weight evidence regressions with
 `python3 -m unittest discover -s tools/validation -p test_installed_local_proof.py`.
