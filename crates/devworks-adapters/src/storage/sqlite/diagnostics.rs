@@ -537,7 +537,7 @@ fn file_bytes(path: &Path) -> Metric {
 #[cfg(unix)]
 // `statvfs` field widths differ between platforms (32-bit block counts on macOS).
 #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
-fn volume(dir: &Path) -> (Metric, Metric) {
+pub(crate) fn volume(dir: &Path) -> (Metric, Metric) {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
         let why = "the data-root path contains a NUL byte".to_owned();
@@ -560,7 +560,7 @@ fn volume(dir: &Path) -> (Metric, Metric) {
     )
 }
 #[cfg(windows)]
-fn volume(dir: &Path) -> (Metric, Metric) {
+pub(crate) fn volume(dir: &Path) -> (Metric, Metric) {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -577,7 +577,7 @@ fn volume(dir: &Path) -> (Metric, Metric) {
     (Metric::Available(available), Metric::Available(total))
 }
 #[cfg(not(any(unix, windows)))]
-fn volume(_: &Path) -> (Metric, Metric) {
+pub(crate) fn volume(_: &Path) -> (Metric, Metric) {
     let why = "free-space reporting is not supported on this platform".to_owned();
     (Metric::Unavailable(why.clone()), Metric::Unavailable(why))
 }

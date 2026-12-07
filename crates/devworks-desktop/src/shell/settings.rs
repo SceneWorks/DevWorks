@@ -55,6 +55,10 @@ impl Screen for SettingsScreen {
         }
     }
     fn apply(&mut self, cx: &mut Cx, slot: SettingsSlot, reply: Reply) {
+        if slot == SettingsSlot::LocalSnapshots {
+            self.local_snapshots.apply(reply);
+            return;
+        }
         if crate::settings_screen::retention::is_slot(&slot) {
             self.retention.apply(cx, slot, reply);
             return;
@@ -163,6 +167,12 @@ impl Screen for SettingsScreen {
             && ctl.settings.connections.last_load.is_none()
         {
             ctl.load_connections();
+        }
+        if up
+            && ctl.settings.page == SettingsPage::Models
+            && ctl.settings.local_snapshots.needs_read()
+        {
+            ctl.local_snapshot_action(crate::settings_screen::local_snapshots::Action::Refresh);
         }
         if up && ctl.settings.page == SettingsPage::Connections {
             for provider in HostedProvider::ALL {
@@ -528,10 +538,36 @@ impl SettingsCtl<'_, '_> {
                 SettingsAction::OpenConnections => self.load_connections(),
                 SettingsAction::OpenHelp(topic) => self.effects.push(Effect::OpenHelp(topic)),
                 SettingsAction::Connection(a) => self.connection_action(a),
+                SettingsAction::LocalSnapshot(action) => self.local_snapshot_action(action),
                 SettingsAction::Web(action) => self.web_action(action),
                 SettingsAction::Mcp(action) => self.mcp_action(action),
                 SettingsAction::IncomingMcp(action) => self.incoming_mcp_action(action, ui),
             }
+        }
+    }
+
+    fn local_snapshot_action(&mut self, action: crate::settings_screen::local_snapshots::Action) {
+        use crate::settings_screen::local_snapshots::{Action, prepare_request};
+
+        if matches!(action, Action::Cancel) {
+            self.settings.local_snapshots.cancel();
+            return;
+        }
+        if self.settings.local_snapshots.is_busy() {
+            return;
+        }
+        let Some(client) = self.cx.client.as_deref_mut() else {
+            return;
+        };
+        let prepared = prepare_request(
+            action,
+            || client.control_epoch(),
+            || self.cx.dialogs.pick_folder(None),
+        );
+        if let Some((request, received)) = prepared {
+            self.settings
+                .local_snapshots
+                .start(client, request, received);
         }
     }
 

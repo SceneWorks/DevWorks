@@ -216,6 +216,15 @@ pub trait Backend: Send + Sync {
     > {
         Ok(None)
     }
+    fn local_snapshot_settings(
+        &self,
+        _request: crate::settings_screen::local_snapshots::Request,
+        _cancellation: devworks_core::ports::storage::Cancellation,
+        _progress: Arc<std::sync::atomic::AtomicU64>,
+        _received: ControlEpoch,
+    ) -> Result<crate::settings_screen::local_snapshots::View, String> {
+        Ok(crate::settings_screen::local_snapshots::View::Unsupported)
+    }
     fn update_status(&self) -> Result<devworks_core::services::update::UpdateStatus, String> {
         Err("App updates are unavailable.".into())
     }
@@ -803,6 +812,7 @@ pub enum TaskOutput {
         value: serde_json::Value,
     },
     WorkspaceArchive(Box<crate::settings_screen::archives::Status>),
+    LocalSnapshots(crate::settings_screen::local_snapshots::View),
     AppUpdateStatus(Box<devworks_core::services::update::UpdateStatus>),
     BuildEvaluationEstimate(Box<((Id, BuildEvaluationInput), EvalSuiteRunEstimate)>),
     DreamingEvaluationEstimate(Box<(DreamingComparison, EvalSuiteRunEstimate)>),

@@ -1,0 +1,7 @@
+{
+  "schema": 92,
+  "policy": "dw468-local-snapshots",
+  "additionalTables": [
+    {"table": "local_snapshots", "class": "workspace_configuration", "disposition": "preserve_independent"}
+  ]
+}
