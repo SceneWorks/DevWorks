@@ -328,6 +328,26 @@ function Assert-CleanCudaQualification([hashtable]$Identity, [hashtable]$Layout)
     }
 }
 
+function Remove-CudaQualificationInstall([string]$Installer, [hashtable]$Identity, [hashtable]$Layout, [string]$Log) {
+    try {
+        $desktop = Join-Path $Layout.installed 'devworks-desktop.exe'
+        $processes = @(Get-Process -Name 'devworks-desktop' -ErrorAction SilentlyContinue |
+            Where-Object Path -eq $desktop)
+        if ($processes.Count) {
+            $processes | Stop-Process -ErrorAction SilentlyContinue
+            $processes | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
+        }
+        if (@(Get-TestProductContexts $Identity.productCode).Count) {
+            Invoke-TestMsi $Installer '/x' $Log
+        }
+    } finally {
+        if (Test-Path -LiteralPath $Layout.profile) {
+            Remove-Item -LiteralPath $Layout.profile -Recurse -Force
+        }
+    }
+    Assert-CleanCudaQualification $Identity $Layout
+}
+
 function Invoke-TestMsi([string]$Installer, [string]$Action, [string]$Log, [int]$ExpectedExitCode = 0, [string[]]$Properties = @()) {
     $process = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
         $Action, ('"{0}"' -f $Installer), '/qn', '/norestart', '/l*v', ('"{0}"' -f $Log)

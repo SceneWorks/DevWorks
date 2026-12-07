@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$Tests,
     [Parameter(Mandatory)][string]$Output,
     [Parameter(Mandatory)][string]$Source,
-    [Parameter(Mandatory)][ValidateSet('76', '78', '79', '80', '82', '87', '91', '92')][int]$ExpectedSchema,
+    [ValidateRange(1, [int]::MaxValue)][int]$ExpectedSchema,
+    [string]$CandidateSchema,
     [ValidateSet('x64','arm64')][string]$Architecture = 'x64',
     [switch]$ProbeIncomingMcp,
     [switch]$ManagedRelease,
@@ -24,6 +25,15 @@ if ($LocalInference) {
 }
 if ($UnsignedQualification -and (-not $LocalInference -or $ManagedRelease)) {
     throw 'Unsigned qualification only supports the CUDA test installer'
+}
+if ($UnsignedQualification) {
+    if (-not $CandidateSchema -or $ExpectedSchema) {
+        throw 'Unsigned qualification requires the exact candidate migration metadata'
+    }
+    $schema = Get-Content -LiteralPath $CandidateSchema -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    $ExpectedSchema = [int]$schema.version
+} elseif ($ExpectedSchema -notin @(76, 78, 79, 80, 82, 87, 91, 92) -or $CandidateSchema) {
+    throw 'Expected an approved signed installer schema'
 }
 if (-not $UnsignedQualification) { $signTool = Get-TestSignTool $Architecture }
 $msiName = if ($ManagedRelease) { "DevWorks-0.1.0-windows-$Architecture.msi" } else {
@@ -167,6 +177,13 @@ $evidence = $evidenceText | ConvertFrom-Json -AsHashtable
 if ($evidence.target -cne $target.rust -or $evidence.build -cne $Source -or
     $evidence.migrations.Count -ne $ExpectedSchema -or
     ($ManagedRelease -and $evidence.version -cne '0.1.0')) { throw 'Unexpected installed build or migration catalogue' }
+if ($UnsignedQualification) {
+    $latest = $evidence.migrations[-1]
+    if ($latest.version -ne $schema.version -or $latest.checksum -cne $schema.checksum -or
+        $latest.minimumReader -ne $schema.minimumReader -or $latest.minimumWriter -ne $schema.minimumWriter) {
+        throw 'The installed migration catalogue differs from the candidate source metadata'
+    }
+}
 if ($LocalInference) {
     $local = $evidence['localInference']
     if ($null -eq $local -or $local.Contains('catalogError')) { throw 'Cannot read the installed CUDA LLM catalog' }
@@ -187,10 +204,13 @@ profile, release = (Path(value) for value in sys.argv[1:3])
 schema = int(sys.argv[3])
 expected = json.loads(release.read_text(encoding="utf-8"))["migrations"]
 database = sqlite3.connect((profile / "workspace.sqlite").resolve().as_uri() + "?mode=ro", uri=True)
-writer, reader = {
-    76: (76, 68), 78: (78, 68), 79: (79, 68), 80: (80, 80),
-    82: (82, 70), 87: (87, 84), 91: (91, 91), 92: (91, 91),
-}[schema]
+if sys.argv[4] == "candidate":
+    writer, reader = expected[-1]["minimumWriter"], expected[-1]["minimumReader"]
+else:
+    writer, reader = {
+        76: (76, 68), 78: (78, 68), 79: (79, 68), 80: (80, 80),
+        82: (82, 70), 87: (87, 84), 91: (91, 91), 92: (91, 91),
+    }[schema]
 assert database.execute("SELECT schema_version, minimum_writer, minimum_reader FROM store_meta").fetchone() == (schema, writer, reader)
 assert database.execute("PRAGMA user_version").fetchone() == (schema,)
 assert database.execute("SELECT version, checksum FROM schema_migrations ORDER BY version").fetchall() == [
@@ -199,7 +219,7 @@ assert database.execute("SELECT version, checksum FROM schema_migrations ORDER B
 assert database.execute("SELECT shutdown_state FROM app_boots ORDER BY started_at DESC LIMIT 2").fetchall() == [
     ("Clean",), ("Clean",)
 ]
-'@ | python -I - $profile $releaseJson $ExpectedSchema
+'@ | python -I - $profile $releaseJson $ExpectedSchema $(if ($UnsignedQualification) { 'candidate' } else { 'signed' })
 if ($LASTEXITCODE -ne 0) { throw 'Installed profile or boot evidence did not verify' }
 
 if ($ProbeIncomingMcp) {
@@ -291,6 +311,9 @@ if ($ProbeIncomingMcp) {
 if ($LocalInference) {
     $receipt.qualification.localInference = $local
     $receipt.qualification.nvidiaGpuAndDriver = $gpuDriver
+}
+if ($UnsignedQualification) {
+    Copy-Item -LiteralPath $releaseJson -Destination $Output
 }
 if ($ManagedRelease) {
     Copy-Item -LiteralPath @($imageArchive, $releaseJson) -Destination $Output
