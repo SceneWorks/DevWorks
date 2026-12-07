@@ -41,6 +41,7 @@ type FixtureSource = Arc<dyn Fn(&PreparedRequest) -> Box<dyn OwnedInferenceSourc
 pub struct ProviderComposition {
     pub http: Arc<dyn StreamingHttp>,
     local_runtime: Option<Arc<dyn devworks_core::providers::local::Runtime>>,
+    local_worker: Option<Arc<super::local::Worker>>,
     pub(crate) schema_validator: Option<Arc<dyn devworks_core::ports::packages::SchemaValidator>>,
     /// Advanced controls require exact host-qualified model/profile metadata. Basic tool/image
     /// flags and efforts are intersected with the CURRENT registered catalog model facts.
@@ -65,6 +66,7 @@ impl ProviderComposition {
         Self {
             http,
             local_runtime: None,
+            local_worker: None,
             schema_validator: None,
             capabilities: Vec::new(),
             embedding_spaces: Vec::new(),
@@ -79,6 +81,7 @@ impl ProviderComposition {
         mut self,
         runtime: Arc<dyn devworks_core::providers::local::Runtime>,
     ) -> Self {
+        self.local_worker = Some(Arc::new(super::local::Worker::new(runtime.clone())));
         self.local_runtime = Some(runtime);
         self
     }
@@ -414,6 +417,33 @@ impl NativeProviders {
             managed_decisions: Default::default(),
         })
     }
+    fn local_worker(&self) -> Result<&Arc<super::local::Worker>, StorageError> {
+        self.composition.local_worker.as_ref().ok_or_else(|| {
+            StorageError::unavailable(
+                Unavailable::UnsupportedRuntime,
+                "embedded local runtime unavailable",
+            )
+        })
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn hold_fixture_local_slots(
+        &self,
+        count: usize,
+    ) -> Result<impl Send + use<>, StorageError> {
+        let worker = self.local_worker()?;
+        (0..count)
+            .map(|_| worker.reserve().map_err(|refusal| refusal.storage()))
+            .collect::<Result<Vec<_>, _>>()
+    }
+
+    pub(crate) fn stop_local_worker(&self) -> Option<tokio::sync::watch::Receiver<Option<bool>>> {
+        self.composition
+            .local_worker
+            .as_ref()
+            .map(|worker| worker.stop())
+    }
+
     pub(crate) fn verify_instruction_material(
         &self,
         ctx: &InvocationContext,
@@ -979,6 +1009,7 @@ impl NativeProviders {
             context: context.clone(),
             request: request.clone(),
             shared: shared.clone(),
+            result: result.clone(),
             inner: None,
             source_fences: source_fences.clone(),
             context_head_fence,
@@ -1033,7 +1064,11 @@ impl NativeProviders {
             })
             .await?;
         let result = if matches!(accounting, DriveOutcome::AlreadyDispatched) {
-            self.recorded_result(&request_id, &admission_key)?
+            let result = self.recorded_result(&request_id, &admission_key)?;
+            if let Some(error) = result.local_refusal() {
+                return Err(error);
+            }
+            result
         } else {
             result.locked().clone()
         };
@@ -1750,6 +1785,7 @@ struct LazySource {
     context: InvocationContext,
     request: InferenceRequest,
     shared: SharedPrepared,
+    result: ResultChannel,
     inner: Option<Box<dyn OwnedInferenceSource>>,
     source_fences: Vec<devworks_core::ports::AuthorityFence>,
     context_head_fence: Option<crate::tool_turn::ContextHeadFence>,
@@ -1766,6 +1802,19 @@ impl OwnedInferenceSource for LazySource {
         attempt: &StoredInferenceAttempt,
         cancellation: &Cancellation,
     ) -> Result<(), StorageError> {
+        // Admit only attempts that reached their actual source. Replays bypass this slot, and
+        // new attempts hold it before any prompt/artifact materialization.
+        let local_slot = if attempt.endpoint_profile == "EmbeddedLocal"
+            && !cancellation.is_cancelled()
+        {
+            match self.owner.local_worker()?.reserve() {
+                Ok(slot) => Some(slot),
+                Err(_) if cancellation.is_cancelled() => None,
+                Err(refusal) => return Err(self.result.locked().refuse_local(attempt, refusal)),
+            }
+        } else {
+            None
+        };
         let (mut prepared, connection, model_revision) = self.owner.prepare(
             &self.context,
             &self.request,
@@ -1796,7 +1845,7 @@ impl OwnedInferenceSource for LazySource {
         let instruction_request = self.request.clone();
         let instruction_targets = self.instruction_targets.clone();
         let dream_lease = self.dream_lease.clone();
-        let gate = Box::new(move || {
+        let gate = move |local_publication: Option<u64>| {
             use devworks_core::providers::materialize::SchemaDocuments;
             owner.verify_instruction_context(
                 &context,
@@ -1917,6 +1966,19 @@ impl OwnedInferenceSource for LazySource {
                             return Err(StorageError::ScopeDenied);
                         }
                     }
+                    if let Some(expected) = local_publication
+                        && !tx.router().local_snapshots()?.into_iter().any(|row| {
+                            row.identity == captured.catalog_model_id.as_str()
+                                && row.enabled
+                                && row.state == LocalSnapshotState::Ready
+                                && row.publication == expected
+                        })
+                    {
+                        return Err(StorageError::unavailable(
+                            Unavailable::UnsupportedRuntime,
+                            "LocalSnapshotChanged: the snapshot publication changed during dispatch",
+                        ));
+                    }
                     if let Some(lease) = dream_lease {
                         lease.before_send(
                             tx,
@@ -1953,25 +2015,16 @@ impl OwnedInferenceSource for LazySource {
                     }
                     Ok(())
                 })
-        });
+        };
         let mut source: Box<dyn OwnedInferenceSource> =
             if prepared.profile == EndpointProfile::EmbeddedLocal {
-                let runtime = self
-                    .owner
-                    .composition
-                    .local_runtime
-                    .clone()
-                    .ok_or_else(|| {
-                        StorageError::unavailable(
-                            Unavailable::UnsupportedRuntime,
-                            "embedded local runtime unavailable",
-                        )
-                    })?;
                 Box::new(super::local::Source {
                     snapshot: attempt.catalog_model_id.as_str().into(),
                     prepared: prepared.clone(),
-                    runtime,
-                    gate: Some(gate),
+                    worker: self.owner.local_worker()?.clone(),
+                    slot: local_slot,
+                    result: self.result.clone(),
+                    gate: Some(Box::new(move |publication| gate(Some(publication)))),
                     state: None,
                 })
             } else {
@@ -2005,7 +2058,7 @@ impl OwnedInferenceSource for LazySource {
                 )
                 .with_package_codec(codec);
 
-                Box::new(source.with_send_gate(gate))
+                Box::new(source.with_send_gate(Box::new(move || gate(None))))
             };
         *self.shared.locked() = Some(prepared);
         let result = source.start_cancellable(attempt, cancellation);
@@ -2113,6 +2166,25 @@ impl LazySink {
         }
         Ok(self.inner.as_mut())
     }
+
+    fn finish_unprepared(
+        &self,
+        attempt: &StoredInferenceAttempt,
+        fence: &WriteFence,
+    ) -> Result<(), StorageError> {
+        let result = self.result.locked().clone();
+        if result.local_refusal().is_none() {
+            return Ok(());
+        }
+        let context = self.context.clone();
+        let attempt = attempt.clone();
+        fence.write(self.owner.store.as_ref(), move |tx| {
+            super::sink::validate(tx, &context, &attempt)?;
+            let payload = result.receipt_payload(&attempt);
+            super::sink::append_provider_receipt(tx, &attempt, payload)?;
+            Ok(())
+        })
+    }
 }
 impl OwnedInferenceSink for LazySink {
     fn response_head(
@@ -2146,7 +2218,7 @@ impl OwnedInferenceSink for LazySink {
     ) -> Result<(), StorageError> {
         match self.get()? {
             Some(s) => s.finish(a, o, w),
-            None => Ok(()),
+            None => self.finish_unprepared(a, w),
         }
     }
     fn finish_accepted(
@@ -2158,7 +2230,10 @@ impl OwnedInferenceSink for LazySink {
     ) -> Result<AttemptEnd, StorageError> {
         match self.get()? {
             Some(sink) => sink.finish_accepted(attempt, outcome, fence, cancellation),
-            None => Ok(outcome),
+            None => {
+                self.finish_unprepared(attempt, fence)?;
+                Ok(outcome)
+            }
         }
     }
 }

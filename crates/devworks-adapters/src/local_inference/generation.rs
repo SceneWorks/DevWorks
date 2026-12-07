@@ -70,11 +70,24 @@ impl local::Runtime for Runtime {
         })
     }
 
+    fn device_key(&self) -> Option<&'static str> {
+        Some(match self.snapshots.backend() {
+            Backend::Mlx => "embedded Metal device",
+            Backend::Candle => "embedded CUDA device",
+        })
+    }
+
+    fn publication(&self, identity: &str) -> Result<u64, local::Fault> {
+        self.snapshots
+            .ready_publication(identity)
+            .map_err(snapshot_fault)
+    }
+
     fn load(
         &self,
         identity: &str,
         cancellation: &Cancellation,
-    ) -> Result<Box<dyn local::Loaded>, local::Fault> {
+    ) -> Result<local::LoadedSnapshot, local::Fault> {
         let (flag, _registration) = cancellation_flag(cancellation);
         flag.check().map_err(runtime_fault)?;
         let snapshot = snapshot(identity)?;
@@ -115,7 +128,9 @@ impl local::Runtime for Runtime {
         let model = catalog
             .text()
             .load_textllm(provider, &spec)
-            .map_err(runtime_fault)?;
+            .map_err(|error| {
+                snapshot_runtime_fault(&self.snapshots, identity, resolved.publication, error)
+            })?;
         let native = model.descriptor();
         let caps = &native.capabilities;
         let expected = &snapshot.capabilities;
@@ -169,10 +184,16 @@ impl local::Runtime for Runtime {
                 "Loaded capabilities differ from the registered snapshot.",
             ));
         }
-        Ok(Box::new(Loaded {
-            model,
-            qwen4: snapshot.model == Model::Qwen4,
-        }))
+        Ok(local::LoadedSnapshot {
+            publication: resolved.publication,
+            model: Box::new(Loaded {
+                model,
+                qwen4: snapshot.model == Model::Qwen4,
+                snapshots: self.snapshots.clone(),
+                identity: identity.to_owned(),
+                publication: resolved.publication,
+            }),
+        })
     }
 }
 
@@ -183,6 +204,9 @@ fn equal_members<T: PartialEq>(left: &[T], right: &[T]) -> bool {
 struct Loaded {
     model: Box<dyn llm::TextLlm>,
     qwen4: bool,
+    snapshots: Arc<SnapshotManager>,
+    identity: String,
+    publication: u64,
 }
 
 impl local::Loaded for Loaded {
@@ -215,7 +239,9 @@ impl local::Loaded for Loaded {
                 })),
                 _ => {}
             })
-            .map_err(runtime_fault)?;
+            .map_err(|error| {
+                snapshot_runtime_fault(&self.snapshots, &self.identity, self.publication, error)
+            })?;
         finish_generation(&native, output, event)
     }
 
@@ -446,6 +472,26 @@ fn snapshot_fault(error: SnapshotError) -> local::Fault {
         _ => "LocalLoadRefused",
     };
     fault(code, error.to_string())
+}
+
+pub(super) fn snapshot_runtime_fault(
+    manager: &SnapshotManager,
+    identity: &str,
+    publication: u64,
+    error: llm::Error,
+) -> local::Fault {
+    if let llm::Error::FileUnreadable(file) = &error
+        && file.path.starts_with(manager.directory().join(identity))
+        && let Err(error) = manager.mark_unreadable(identity, publication)
+    {
+        return fault(
+            "LocalSnapshotUnreadable",
+            format!(
+                "A registered snapshot file became unreadable. Could not record its status: {error}"
+            ),
+        );
+    }
+    runtime_fault(error)
 }
 
 fn runtime_fault(error: llm::Error) -> local::Fault {

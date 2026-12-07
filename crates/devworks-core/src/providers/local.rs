@@ -94,7 +94,18 @@ pub struct Fault {
 /// the accelerator owner thread; the interface deliberately does not require it to be Send.
 pub trait Runtime: Send + Sync {
     fn profile(&self, model_id: &Id) -> Result<Profile, StorageError>;
-    fn load(&self, snapshot: &str, cancellation: &Cancellation) -> Result<Box<dyn Loaded>, Fault>;
+    /// Process-local key for the actual native device. Scripted runtimes may be independent.
+    fn device_key(&self) -> Option<&'static str> {
+        None
+    }
+    /// Lightweight read of the enabled, ready snapshot publication. No model bytes are read.
+    fn publication(&self, snapshot: &str) -> Result<u64, Fault>;
+    fn load(&self, snapshot: &str, cancellation: &Cancellation) -> Result<LoadedSnapshot, Fault>;
+}
+
+pub struct LoadedSnapshot {
+    pub publication: u64,
+    pub model: Box<dyn Loaded>,
 }
 
 pub trait Loaded {

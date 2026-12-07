@@ -363,7 +363,7 @@ macro_rules! router_reads {
         impl RouterRead for $t {
             fn local_snapshots(&self) -> Result<Vec<StoredLocalSnapshot>, StorageError> {
                 let mut statement = db(self.conn.prepare(
-                    "SELECT identity, enabled, state, pin_json, capabilities_json FROM local_snapshots ORDER BY identity",
+                    "SELECT identity, enabled, state, pin_json, capabilities_json, publication FROM local_snapshots ORDER BY identity",
                 ))?;
                 let rows = db(statement.query_map([], |row| {
                     Ok((
@@ -372,12 +372,14 @@ macro_rules! router_reads {
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
                         row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
                     ))
                 }))?;
                 rows.map(|row| {
-                    let (identity, enabled, state, pin, capabilities) = db(row)?;
+                    let (identity, enabled, state, pin, capabilities, publication) = db(row)?;
                     Ok(StoredLocalSnapshot {
                         identity, enabled,
+                        publication: u64::try_from(publication).map_err(|_| corrupt("local snapshot publication"))?,
                         state: match state.as_str() {
                             "missing" => LocalSnapshotState::Missing,
                             "invalid" => LocalSnapshotState::Invalid,
@@ -493,22 +495,25 @@ impl RouterRepository for Unit<'_> {
         let pin = devworks_core::jcs::canonicalize(&snapshot.pin)
             .map_err(|_| invalid("local snapshot pin"))?;
         let changed = db(self.conn.execute(
-            "INSERT INTO local_snapshots(identity,enabled,state,pin_json,capabilities_json)
-             VALUES (?1,?2,?3,?4,?5)
+            "INSERT INTO local_snapshots(identity,enabled,state,pin_json,capabilities_json,publication)
+             VALUES (?1,?2,?3,?4,?5,?6)
              ON CONFLICT(identity) DO UPDATE SET
-                 enabled=excluded.enabled,state=excluded.state,capabilities_json=excluded.capabilities_json
-             WHERE local_snapshots.pin_json=excluded.pin_json",
+                 enabled=excluded.enabled,state=excluded.state,capabilities_json=excluded.capabilities_json,
+                 publication=excluded.publication
+             WHERE local_snapshots.pin_json=excluded.pin_json
+               AND local_snapshots.publication<=excluded.publication",
             params![
                 snapshot.identity,
                 snapshot.enabled,
                 state,
                 pin,
                 snapshot.capabilities.to_string(),
+                i64::try_from(snapshot.publication).map_err(|_| invalid("local snapshot publication"))?,
             ],
         ))?;
         if changed == 0 {
             return Err(invalid(
-                "local snapshot pin changed for an existing identity",
+                "local snapshot pin or publication conflicts with an existing identity",
             ));
         }
         Ok(())
