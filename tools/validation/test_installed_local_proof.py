@@ -1,15 +1,22 @@
 import hashlib
+import http.client
+import io
 import json
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+import zipfile
 
 import installed_local_proof as proof
+from stream_provider import Fixture
 
 
 PLAN_SHA = "a" * 64
@@ -34,22 +41,44 @@ class InstalledLocalProofTest(unittest.TestCase):
             shutil.copyfile(proof.ROOT / "Cargo.lock", lock)
             tag, commit = re.search(r"SceneWorks/inference\?tag=([^#]+)#([a-f0-9]{40})", lock.read_text()).groups()
             package = root / "DevWorks-apple-silicon.zip"
-            package.write_bytes(b"weightless package fixture")
+            prefix = "DevWorks.app/Contents"
+            names = {key: f"{prefix}/MacOS/{binary}" for key, binary in
+                     (("desktop", "devworks-desktop"), ("worker", "devworks-pdf-worker"))}
+            binaries = {key: bytes.fromhex("cffaedfe0c000001") + key.encode("ascii") for key in names}
+            with zipfile.ZipFile(package, "w") as archive:
+                for key, name in names.items():
+                    archive.writestr(name, binaries[key])
+                archive.write(lock, f"{prefix}/Resources/notices/Cargo.lock")
+                archive.writestr(f"{prefix}/_CodeSignature/CodeResources", b"signature fixture")
+                archive.writestr(f"{prefix}/Info.plist", plistlib.dumps({
+                    "CFBundlePackageType": "APPL", "CFBundleExecutable": "devworks-desktop",
+                    "LSMinimumSystemVersion": "26.2",
+                }))
+            qualified_binaries = {key: {"path": names[key], "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                                  for key, data in binaries.items()}
+            migrations = [{"version": 1, "checksum": "d" * 64, "minimumReader": 1, "minimumWriter": 1}]
+            workflow = {"runId": "10", "runAttempt": "1", "revision": source}
+            local = {"catalog": {"platform": catalog_platform, "backend": backend, "text_llm_ids": [provider],
+                                 "generator_ids": [], "audio_backend": None}}
+            qualification = {
+                "source": source, "workflow": workflow, "target": target, "macQualificationSigning": "ad-hoc",
+                "archiveSha256": proof.sha256(package), "archiveBytes": package.stat().st_size,
+                "lockSha256": proof.sha256(lock), "localInference": local, **qualified_binaries,
+                "boot": {"runtimeBuild": source, "runtimeTarget": target, "renderedAndClosedCleanly": True,
+                         "migrations": migrations, "latestBootShutdown": "Clean"},
+            }
             receipt = {
                 "schemaVersion": 1, "platform": platform, "source": source, "target": target,
-                "workflow": {"runId": "10", "runAttempt": 1, "revision": source},
-                "desktop": {"sha256": DESKTOP_SHA}, "runtime": {"tag": tag, "commit": commit},
+                "workflow": workflow, "desktop": {"sha256": qualified_binaries["desktop"]["sha256"]},
+                "runtime": {"tag": tag, "commit": commit},
                 "package": {"file": package.name, "sha256": proof.sha256(package)},
                 "lock": {"file": lock.name, "sha256": proof.sha256(lock)},
-                "sbom": written(root, "sbom.cdx.json", {"bomFormat": "CycloneDX"}),
+                "sbom": written(root, "sbom.cdx.json", {"bomFormat": "CycloneDX",
+                                                        "components": [{"name": proof.RUNTIME_NAMES[platform]}]}),
                 "releaseEvidence": written(root, "release-evidence.json", {
-                    "build": source, "target": target, "migrations": [{"version": 1, "checksum": "d" * 64}],
-                    "localInference": {"catalog": {
-                        "platform": catalog_platform, "backend": backend, "text_llm_ids": [provider],
-                        "generator_ids": [], "audio_backend": None,
-                    }},
+                    "build": source, "target": target, "migrations": migrations, "localInference": local,
                 }),
-                "packageQualification": written(root, "install.json", {"kind": "fixture"}),
+                "packageQualification": written(root, "qualification.json", qualification),
                 "host": {"os": "macOS", "architecture": "arm64", "memoryBytes": 128 * 1024**3,
                          "chip": "Apple", "hardwareModel": "Mac", "interactiveSession": True,
                          "freeBytes": {"profile": 100, "weights": 200, "package": 300}},
@@ -64,16 +93,33 @@ class InstalledLocalProofTest(unittest.TestCase):
             self.assertTrue(proof.hex_id(snapshot["identity"]))
             args = SimpleNamespace(package_receipt=args.package_receipt, output=root / "plan", gpu_uuid=None,
                                    profile_volume=root, weights_volume=root, staging_volume=root)
-            proof.prepare(args)
+            execution = {"os": "macOS execution host", "memoryBytes": 256 * 1024**3, "interactiveSession": True}
+            with patch.object(proof, "execution_host", return_value=(execution, {"hardwareModel": "execution Mac"})):
+                proof.prepare(args)
             plan = args.output / "plan.json"
+            self.assertEqual(proof.load(plan)["executionHost"], execution)
             manifest_sha = proof.sha256(plan)
             written(root, "observations.json", {"planSha256": manifest_sha, "cases": {}})
             empty = SimpleNamespace(plan=plan, plan_sha256=manifest_sha, package_receipt=args.package_receipt,
                                     observations=root / "observations.json", output=root / "empty-receipt.json")
             self.assertEqual(proof.seal(empty), 2)
             self.assertFalse(proof.load(empty.output)["passed"])
-            (root / "install.json").write_text("{}")
-            with self.assertRaisesRegex(ValueError, "install.json"):
+            (root / "qualification.json").write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "qualification.json"):
+                proof.checked_package(args.package_receipt)
+            receipt["packageQualification"] = written(root, "arbitrary-report.json", {"kind": "fixture"})
+            (root / "package-receipt.json").unlink()
+            written(root, "package-receipt.json", receipt)
+            with self.assertRaises((ValueError, KeyError)):
+                proof.checked_package(args.package_receipt)
+            with zipfile.ZipFile(package, "w") as archive:
+                archive.writestr("arbitrary.txt", b"arbitrary archive")
+            qualification.update(archiveSha256=proof.sha256(package), archiveBytes=package.stat().st_size)
+            receipt["package"]["sha256"] = qualification["archiveSha256"]
+            receipt["packageQualification"] = written(root, "rehashed-qualification.json", qualification)
+            (root / "package-receipt.json").unlink()
+            written(root, "package-receipt.json", receipt)
+            with self.assertRaisesRegex(KeyError, "MacOS/devworks-desktop"):
                 proof.checked_package(args.package_receipt)
 
     def test_profile_extracts_same_attempt_usage_reserve_and_redacted_tool_binding(self):
@@ -95,6 +141,7 @@ class InstalledLocalProofTest(unittest.TestCase):
         """)
         arguments = {"artifactId": "args", "versionId": "version", "sha256": "d" * 64,
                      "byteLength": "42", "mediaType": "application/json"}
+        call = {"attemptId": "attempt", "nativeCallId": "attempt-1", "ordinal": "1"}
         for table, values in {
             "usage_attempts": ("attempt", "request", "session", "local", "EmbeddedLocal", "snapshot", "upstream",
                                "Planning", "Settled", "root", 100, json.dumps({
@@ -111,20 +158,30 @@ class InstalledLocalProofTest(unittest.TestCase):
                 "attemptId": "attempt", "effectiveOutputReservationTokens": 8192, "sourceContext": "must not be exported",
             })),
             "session_tool_calls": ("session", "attempt", 1, "attempt-1", "sessions.get", 2, 3, "Completed", None),
-            "transcript_chunks": ("session", 2, "ToolCallRecorded", json.dumps({"toolCall": {"arguments": arguments}}), "entry"),
+            "transcript_chunks": ("session", 2, "ToolCallRecorded", json.dumps({
+                "toolCall": {"arguments": arguments, "call": call}}), "entry"),
             "operations": ("reply", "workspace.reply", json.dumps({"sessionId": "session", "thinkingOffModel": "snapshot"}),
                            None, 100),
             "operation_attempts": ("reply", json.dumps([{"requestId": "request"}, {"replySettlement": {"attemptId": "attempt"}}])),
         }.items():
             connection.execute("INSERT INTO " + table + " VALUES (" + ",".join("?" for _ in values) + ")", values)
+        response = {"call": call, "outcome": {"kind": "Completed", "artifacts": [
+            {"mediaType": "text/plain", "sha256": "e" * 64}, {"mediaType": "image/png", "sha256": "f" * 64},
+        ]}}
+        connection.execute("INSERT INTO transcript_chunks VALUES (?, ?, ?, ?, ?)",
+                           ("session", 3, "ToolResponseRecorded", json.dumps(response), "result"))
         attempt = proof.read_attempt(connection, "attempt")
         binding = json.dumps(["native-tool-call-arguments", "attempt-1", arguments], sort_keys=True, separators=(",", ":"))
         self.assertEqual(attempt["toolCalls"][0]["bindingSha256"], hashlib.sha256(binding.encode()).hexdigest())
+        self.assertEqual(attempt["toolCalls"][0]["textResultSha256s"], ["e" * 64])
         self.assertEqual(attempt["renderedPromptTokens"] + attempt["effectiveOutputReservationTokens"], 16384)
         self.assertEqual((attempt["processId"], attempt["providerResultId"]), (23, "event"))
         self.assertEqual(attempt["ownerReply"]["thinking_off_model"], "snapshot")
         self.assertNotIn("must not be exported", json.dumps(attempt))
         self.assertNotIn("args", json.dumps(attempt))
+        connection.execute("UPDATE transcript_chunks SET session_id = 'unrelated' WHERE seq = 3")
+        with self.assertRaisesRegex(ValueError, "tool outcome differs from the transcript"):
+            proof.read_attempt(connection, "attempt")
         connection.execute("UPDATE events SET payload_json = ?", (json.dumps({"attemptId": "foreign"}),))
         with self.assertRaisesRegex(ValueError, "different attempt ID"):
             proof.read_attempt(connection, "attempt")
@@ -151,7 +208,8 @@ class InstalledLocalProofTest(unittest.TestCase):
             for effort in ("low", "high", "xhigh"):
                 attempts[effort].update(requestedEffort=effort, effectiveEffort=effort)
             attempts["tool"].update(outcome="ToolCallsReady", finishedAtMs=12, toolCalls=[
-                {"native_call_id": "tool-1", "bindingSha256": "d" * 64, "response_seq": 3, "outcome": "Completed"},
+                {"native_call_id": "tool-1", "bindingSha256": "d" * 64, "response_seq": 3, "outcome": "Completed",
+                 "textResultSha256s": ["e" * 64]},
             ])
             attempts["continuation"].update(created_at=13, toolResultDigests=[["d" * 64, "e" * 64]])
             attempts["recovery"].update(boot="second", processId=124, toolResultDigests=[["d" * 64, "e" * 64]])
@@ -190,11 +248,21 @@ class InstalledLocalProofTest(unittest.TestCase):
                 "catalogSha256": spec["snapshotCatalogSha256"],
             })
             capture = {"kind": "DW-472InstalledProfile", "planSha256": PLAN_SHA,
-                       "desktopSha256": DESKTOP_SHA, "attempts": attempts}
+                       "desktopSha256": DESKTOP_SHA, "attempts": attempts, "storeId": "offline"}
             result = {"profile": written(root, "profile.json", capture), "witnesses": witnesses,
                       "attempts": {role: role for role in roles}, "effortAttempts": ["default", "low", "high", "xhigh"]}
             check = proof.check_case(case, spec, result, PLAN_SHA, DESKTOP_SHA, root)
             self.assertEqual(check["capacity"]["renderedPlusReservedTokens"], 16384)
+            attempts["tool"]["toolCalls"][0]["outcome"] = "OperationAccepted"
+            result["profile"] = written(root, "accepted-only.json", capture)
+            with self.assertRaisesRegex(ValueError, "missing serial durable tool effect"):
+                proof.check_case(case, spec, result, PLAN_SHA, DESKTOP_SHA, root)
+            attempts["tool"]["toolCalls"][0]["outcome"] = "Completed"
+            attempts["continuation"]["toolResultDigests"] = [["d" * 64, "f" * 64]]
+            result["profile"] = written(root, "different-tool-artifact.json", capture)
+            with self.assertRaisesRegex(ValueError, "did not carry the recorded tool result"):
+                proof.check_case(case, spec, result, PLAN_SHA, DESKTOP_SHA, root)
+            attempts["continuation"]["toolResultDigests"] = [["d" * 64, "e" * 64]]
             attempts["recovery"]["toolResultDigests"] = [["d" * 64, "f" * 64]]
             result["profile"] = written(root, "changed-result.json", capture)
             with self.assertRaisesRegex(ValueError, "no recovery of the same recorded tool result"):
@@ -207,6 +275,157 @@ class InstalledLocalProofTest(unittest.TestCase):
             witnesses["offline"] = written(root, "partial-offline.json", {**offline, "processIds": [123]})
             with self.assertRaisesRegex(ValueError, "offline evidence does not cover"):
                 proof.check_case(case, spec, result, PLAN_SHA, DESKTOP_SHA, root)
+
+    def test_mixed_evidence_requires_exact_persisted_approval_and_one_post_after_it(self):
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.row_factory = sqlite3.Row
+        connection.executescript("""
+            CREATE TABLE decision_approvals(id, operation_kind, state, target_id, revision, content_digest, scope_digest,
+                payload_json, restore_epoch, created_at, decided_at, decided_by);
+            CREATE TABLE human_decisions(source, proposal_id, decision, actor_id, decided_at, reviewed_revision,
+                content_digest, scope_digest, reviewed_snapshot_json);
+            CREATE TABLE protected_route_dispatches(approval_id);
+            CREATE TABLE actors(id, kind);
+            CREATE TABLE protected_attempt_routes(attempt_id, lineage_sha256);
+        """)
+        artifact = {"artifactId": "private-context", "versionId": "one", "sha256": "a" * 64,
+                    "byteLength": "32", "mediaType": "application/json"}
+        local = {"attempt_id": "local", "catalog_model_id": "local-snapshot", "connection_id": "local-connection",
+                 "created_at": 100, "finishedAtMs": 200}
+        remote = {"attempt_id": "remote", "request_id": "request", "session_id": "session", "purpose": "Conversation",
+                  "connection_id": "remote-connection", "endpoint_profile": "CompatibleChat", "catalog_model_id": "catalogue",
+                  "provider_model_id": "w03-stream-0", "contextEpoch": 2, "providerAccountRevision": "4",
+                  "usage": {"input_tokens": 12, "output_tokens": 2},
+                  "sourceContextSha256": proof.digest_json(artifact), "finishedAtMs": 500}
+        endpoint = "http://127.0.0.1:25213/v1"
+        reviewed = {
+            "session": "session", "store": "mixed-store", "restoreEpoch": 0, "purpose": "Conversation",
+            "inputSha256": "e" * 64, "intent": {"request": "request", "selection": {}},
+            "destination": {"model": "catalogue", "provider": {
+                "connection": "remote-connection", "profile": "CompatibleChat", "accountRevision": 4,
+                "endpoint": endpoint, "accountDigest": "f" * 64, "restoreEpoch": 0,
+            }},
+            "lineage": [{"session": "session", "transcriptSequence": 8, "epoch": 2, "protectionRevision": 3,
+                         "lastLocalPin": {"model": "local-snapshot", "connection": "local-connection"},
+                         "pin": ["pin", 2, {"kind": "Model"}], "sealedContext": [3, 2, 8, artifact]}],
+        }
+        digest = proof.digest_json(reviewed)
+        scope = proof.digest_json({"owner": reviewed, "authority": None})
+        approval_id = "disclosure-" + digest
+        for table, values in {
+            "decision_approvals": (approval_id, "router.disclose_context", "Approved", "session", 2, digest, scope,
+                                   json.dumps({"reviewed": reviewed, "binding": reviewed}), 0, 220, 300, "owner"),
+            "human_decisions": ("Generic", approval_id, "Approved", "owner", 300, 1, digest, scope,
+                                json.dumps({"reviewedContent": reviewed})),
+            "protected_route_dispatches": (approval_id,),
+            "actors": ("owner", "Human"),
+            "protected_attempt_routes": ("remote", proof.digest_json(["session", [["session", 4, ["pin", 2]]]])),
+        }.items():
+            connection.execute("INSERT INTO " + table + " VALUES (" + ",".join("?" for _ in values) + ")", values)
+        store = {"store_id": "mixed-store", "restore_epoch": 0}
+        disclosure = proof.read_disclosure(connection, approval_id, {"remote": remote}, store)
+        self.assertNotIn(endpoint, json.dumps(disclosure))
+        self.assertNotIn("private-context", json.dumps(disclosure))
+        with self.assertRaisesRegex(ValueError, "exact dispatched session"):
+            proof.read_disclosure(connection, approval_id, {"remote": {**remote, "sourceContextSha256": "1" * 64}}, store)
+        connection.execute("DELETE FROM protected_route_dispatches")
+        with self.assertRaisesRegex(ValueError, "consumed disclosure"):
+            proof.read_disclosure(connection, approval_id, {"remote": remote}, store)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            trace = root / "responder.jsonl"
+            witnessed = {"model": remote["provider_model_id"], "request": 1}
+            records = [
+                ("start", 80, {"protectedRouting": True, "manifestSha256": "b" * 64,
+                               "endpointSha256": hashlib.sha256(endpoint.encode()).hexdigest()}),
+                ("chat_request_received", 310, {}), ("admitted", 311, witnessed),
+                ("terminal", 390, {**witnessed, "promptTokens": 12, "completionTokens": 2}),
+                ("closed", 391, {**witnessed, "outcome": "completed"}), ("stop", 600, {}),
+            ]
+
+            def verify(records):
+                trace.write_text("".join(json.dumps({"event": name, "sequence": index, "unixNs": ms * 1_000_000,
+                                                     "monotonicNs": index, **fields}) + "\n"
+                                         for index, (name, ms, fields) in enumerate(records, 1)), encoding="utf-8")
+                witness = {"approvalId": approval_id, "responderTrace": {"file": trace.name, "sha256": proof.sha256(trace)}}
+                return proof.verify_mixed({"disclosure": disclosure}, {"local": local, "remote": remote}, witness, root)
+
+            self.assertEqual(verify(records)["authorizedRemoteRequests"], 1)
+            with self.assertRaisesRegex(ValueError, "before approval"):
+                verify([records[0], ("chat_request_received", 299, {}), *records[2:]])
+            with self.assertRaisesRegex(ValueError, "exactly one remote request"):
+                verify([records[0], ("chat_request_received", 299, {}), *records[1:]])
+
+    def test_protected_responder_counts_refusals_and_reports_synthetic_usage(self):
+        trace = io.StringIO()
+        args = SimpleNamespace(port=0, protected_routing_trace=True, hold_timeout=1, release_file=None, chunk_delay_ms=0)
+        with Fixture(args, {"fixture": ("hello", " world")}, {"fixture": "synthetic"}, trace) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+                try:
+                    request = json.dumps({"model": "fixture", "stream": True, "messages": [{"content": "private"}]})
+                    client.request("POST", "/wrong", request)
+                    response = client.getresponse()
+                    self.assertEqual(response.status, 404)
+                    response.read()
+                    client.request("POST", "/v1/chat/completions", request)
+                    response = client.getresponse()
+                    self.assertEqual(response.status, 200)
+                    lines = response.read().decode("utf-8").split("\n\n")
+                    terminal = json.loads(lines[-3].removeprefix("data: "))
+                    self.assertEqual(terminal["usage"], {"prompt_tokens": 12, "completion_tokens": 2, "total_tokens": 14})
+                finally:
+                    client.close()
+            finally:
+                server.shutdown()
+                thread.join()
+        rows = [json.loads(line) for line in trace.getvalue().splitlines()]
+        self.assertEqual(sum(row["event"] == "chat_request_received" for row in rows), 2)
+        [terminal] = [row for row in rows if row["event"] == "terminal"]
+        self.assertEqual((terminal["promptTokens"], terminal["completionTokens"]), (12, 2))
+        self.assertNotIn("private", trace.getvalue())
+
+    def test_snapshot_repair_requires_missing_owned_pin_and_new_native_publication(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            spec = proof.case_plan("mlx")
+            spec["snapshotCatalogSha256"] = proof.sha256(proof.CATALOG_PATH)
+            snapshot = next(case["snapshot"] for case in spec["cases"] if case["id"] == "qwen4-q4")
+            identity = snapshot["identity"]
+            catalogue = proof.load(proof.CATALOG_PATH)
+            catalogue_row = next(row for row in catalogue["snapshots"] if row["identity"] == identity)
+            artifact = catalogue["artifacts"][catalogue_row["artifact"]]
+            local = {"catalog_model_id": identity, "endpoint_profile": "EmbeddedLocal", "classification": "LocalFree",
+                     "state": "Settled", "local_quiescent": 1, "priced_micro_usd": 0, "toolCalls": []}
+            failed = {**local, "attempt_id": "failed", "boot": "first", "created_at": 100, "finishedAtMs": 200,
+                      "outcome": "Failed", "faults": ["Unavailable:LocalSnapshotUnreadable"]}
+            completed = {**local, "attempt_id": "recovered", "boot": "second", "created_at": 300, "finishedAtMs": 400,
+                         "outcome": "Completed", "usageObservation": "embedded-local-final", "renderedPromptTokens": 16,
+                         "usage": {"output_tokens": 8}}
+            pin = {"enabled": 1, "publication": 4, "pinSha256": "c" * 64,
+                   "manifestSha256": snapshot["manifest_sha256"], "artifactRevision": snapshot["revision"]}
+            captured = {"kind": "DW-472InstalledProfile", "planSha256": PLAN_SHA, "desktopSha256": DESKTOP_SHA,
+                        "storeId": "offline", "attempts": {"failed": failed},
+                        "boots": [{"id": "first", "stopped_at": 215, "shutdown_state": "Clean"}],
+                        "snapshotStates": {identity: {**pin, "state": "missing"}}}
+            missing = {"generationStartedMs": 130, "disturbedMs": 180, "disturbedFileSha256": artifact["files"][0][2],
+                       "missingProfile": written(root, "missing.json", captured)}
+            restored = {"restoredMs": 230, "verifiedSnapshot": written(root, "restored.json", {
+                "kind": "DW-472Snapshot", "case": "qwen4-q4", "planSha256": PLAN_SHA, "snapshot": identity,
+                "artifactRevision": snapshot["revision"], "catalogSha256": spec["snapshotCatalogSha256"],
+                "verifiedBytes": snapshot["total_bytes"], "fileCount": len(artifact["files"]), "verifiedAtMs": 250,
+            })}
+            ready = {"storeId": "offline", "snapshotStates": {identity: {**pin, "state": "ready", "publication": 5}}}
+            attempts = {"snapshotUnreadable": failed, "afterRepair": completed}
+            receipt = proof.verify_snapshot_repair(ready, attempts, missing, restored, spec, root, PLAN_SHA, DESKTOP_SHA)
+            self.assertEqual((receipt["missingPublication"], receipt["readyPublication"]), (4, 5))
+            ready["snapshotStates"][identity]["pinSha256"] = "d" * 64
+            with self.assertRaisesRegex(ValueError, "same pin"):
+                proof.verify_snapshot_repair(ready, attempts, missing, restored, spec, root, PLAN_SHA, DESKTOP_SHA)
 
 
 if __name__ == "__main__":

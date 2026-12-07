@@ -8,12 +8,16 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import platform as host_platform
+import plistlib
 import re
 import shutil
 import sqlite3
 import struct
 import subprocess
 import sys
+import time
+import zipfile
 import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +28,8 @@ NATIVE = {
     "cuda": ("x86_64-pc-windows-msvc", "cuda", "candle", "candle-llama"),
 }
 ARTIFACT_KEYS = ("package", "lock", "sbom", "releaseEvidence", "packageQualification")
+PACKAGE_NAMES = {"cuda": "DevWorks-Test-windows-x64.msi", "mlx": "DevWorks-apple-silicon.zip"}
+RUNTIME_NAMES = {"cuda": "runtime-cuda", "mlx": "runtime-macos"}
 PACKAGE_RESERVE = 1024**3
 
 
@@ -38,10 +44,14 @@ def load(path):
 
 
 def sha256(path):
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        for data in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(data)
+        return stream_sha256(handle)
+
+
+def stream_sha256(handle, prefix=b""):
+    digest = hashlib.sha256(prefix)
+    for data in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(data)
     return digest.hexdigest()
 
 
@@ -51,6 +61,11 @@ def text_id(value):
 
 def hex_id(value, size=64):
     return isinstance(value, str) and bool(re.fullmatch(rf"[a-f0-9]{{{size}}}", value))
+
+
+def digest_json(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def integer(value, minimum=0):
@@ -81,6 +96,74 @@ def emit(path, value):
         handle.write("\n")
 
 
+def verify_qualification(platform, paths, receipt, release):
+    accepted = load(paths["packageQualification"])
+    runtime_build = receipt["source"]
+    native_target = receipt["target"]
+    workflow = receipt["workflow"]
+    migrations = release["migrations"]
+    require(workflow["revision"] == runtime_build, "package workflow did not run the exact candidate")
+    require(all(row["version"] == index and hex_id(row["checksum"])
+                and integer(row["minimumReader"], 1) and integer(row["minimumWriter"], 1)
+                for index, row in enumerate(migrations, 1)), "invalid shipped compatibility ledger")
+    if platform == "cuda":
+        qualified = accepted["qualification"]
+        cuda_build = accepted["cudaBuild"]
+        require((accepted["source"], accepted["workflowRevision"], str(accepted["runId"]), str(accepted["runAttempt"]))
+                == (runtime_build, workflow["revision"], str(workflow["runId"]), str(workflow["runAttempt"]))
+                and accepted["architecture"] == qualified["architecture"] == "x64"
+                and accepted["signing"] == "unsigned"
+                and accepted["installer"]["sha256"] == receipt["package"]["sha256"]
+                and accepted["payload"]["devworks-desktop.exe"] == receipt["desktop"]["sha256"]
+                and (qualified["runtimeBuild"], qualified["runtimeTarget"]) == (runtime_build, native_target)
+                and qualified["schemaVersion"] == migrations[-1]["version"] and qualified["migrations"] == migrations
+                and qualified["localInference"] == release["localInference"]
+                and qualified["scope"] == "per-user"
+                and qualified["startShortcutOpenedAndClosedCleanly"] is True
+                and qualified["renderedAndClosedCleanly"] is True and qualified["uninstallPreservedProfile"] is True
+                and re.fullmatch(r"[1-9][0-9]*\.[0-9]+", cuda_build["minimumComputeCapability"])
+                and re.fullmatch(r"[1-9][0-9]*\.[0-9]+\.[0-9]+", cuda_build["toolkitVersion"])
+                and cuda_build["toolkitVersion"].rsplit(".", 1)[0] == cuda_build["toolkitRelease"],
+                "MSI qualification did not bind the native boot, exact workflow and executable")
+        with paths["package"].open("rb") as installer:
+            require(installer.read(8) == bytes.fromhex("d0cf11e0a1b11ae1") and paths["package"].stat().st_size > 512,
+                    "expected a native MSI package")
+        return
+    boot = accepted["boot"]
+    require(accepted["source"] == runtime_build and accepted["workflow"] == workflow
+            and accepted["target"] == native_target and accepted["macQualificationSigning"] == "ad-hoc"
+            and accepted["archiveSha256"] == receipt["package"]["sha256"]
+            and accepted["archiveBytes"] == paths["package"].stat().st_size
+            and accepted["lockSha256"] == receipt["lock"]["sha256"]
+            and accepted["desktop"]["sha256"] == receipt["desktop"]["sha256"]
+            and (boot["runtimeBuild"], boot["runtimeTarget"]) == (runtime_build, native_target)
+            and boot["renderedAndClosedCleanly"] is True and boot["latestBootShutdown"] == "Clean"
+            and boot["migrations"] == migrations and accepted["localInference"] == release["localInference"],
+            "app archive qualification did not bind the native boot, exact workflow and executable")
+    prefix = "DevWorks.app/Contents"
+    with zipfile.ZipFile(paths["package"]) as archive:
+        members = archive.namelist()
+        require(len(set(members)) == len(members), "duplicate path in native app archive")
+        for key, executable in (("desktop", "devworks-desktop"), ("worker", "devworks-pdf-worker")):
+            expected = f"{prefix}/MacOS/{executable}"
+            row = accepted[key]
+            require(row["path"] == expected and archive.getinfo(expected).file_size == row["bytes"],
+                    "app archive installs different native executable paths")
+            with archive.open(expected) as handle:
+                header = handle.read(8)
+                require(header == bytes.fromhex("cffaedfe0c000001"), "app archive is missing an arm64 Mach-O executable")
+                require(stream_sha256(handle, header) == row["sha256"],
+                        "app archive installs different executable bytes")
+        with archive.open(f"{prefix}/Resources/notices/Cargo.lock") as handle:
+            require(stream_sha256(handle) == receipt["lock"]["sha256"],
+                    "app archive contains a different lockfile")
+        info = plistlib.loads(archive.read(f"{prefix}/Info.plist"))
+        require(info["CFBundlePackageType"] == "APPL" and info["CFBundleExecutable"] == "devworks-desktop"
+                and info["LSMinimumSystemVersion"] == "26.2"
+                and f"{prefix}/_CodeSignature/CodeResources" in members,
+                "expected the qualified Apple Silicon app bundle")
+
+
 def checked_package(path):
     receipt = load(path)
     require(receipt["schemaVersion"] == 1, "unexpected package receipt revision")
@@ -96,7 +179,7 @@ def checked_package(path):
     require(hex_id(workflow["revision"], 40), "invalid package workflow revision")
     require(hex_id(receipt["desktop"]["sha256"]), "missing installed executable digest")
     paths = {key: verify_file(path.parent, receipt[key]) for key in ARTIFACT_KEYS}
-    require(paths["package"].suffix == (".zip" if platform == "mlx" else ".msi"),
+    require(paths["package"].name == PACKAGE_NAMES[platform],
             "unexpected package type")
     runtime = receipt["runtime"]
     require(hex_id(runtime["commit"], 40) and re.fullmatch(r"runtime-\d{4}\.\d{2}\.\d+", runtime["tag"]),
@@ -114,7 +197,14 @@ def checked_package(path):
             and provider in catalog["text_llm_ids"]
             and not catalog["generator_ids"] and not catalog["audio_backend"],
             "installed application is missing the expected native LLM-only catalog")
-    require(load(paths["sbom"])["bomFormat"] == "CycloneDX", "expected a CycloneDX package SBOM")
+    sbom = load(paths["sbom"])
+    components = {component["name"] for component in sbom["components"]}
+    other = RUNTIME_NAMES["mlx" if platform == "cuda" else "cuda"]
+    require(sbom["bomFormat"] == "CycloneDX" and RUNTIME_NAMES[platform] in components
+            and not components & {other, "candle-gen-catalog", "candle-audio-catalog",
+                                  "mlx-gen-catalog", "mlx-audio-catalog"},
+            "package SBOM does not describe only the selected LLM runtime")
+    verify_qualification(platform, paths, receipt, release)
     host = receipt["host"]
     require(bool(host["os"]) and host["architecture"] == ("arm64" if platform == "mlx" else "x64")
             and integer(host["memoryBytes"], 1)
@@ -178,27 +268,68 @@ def image_fixture():
     return pixels + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b"")
 
 
+def execution_host(args, package):
+    platform = package["platform"]
+    if platform == "cuda":
+        gpu_uuid = args.gpu_uuid
+        require(isinstance(gpu_uuid, str) and bool(re.fullmatch(r"GPU-[A-Fa-f0-9-]+", gpu_uuid)),
+                "supply the held NVIDIA GPU UUID")
+        require(host_platform.system() == "Windows" and os.environ.get("DEVWORKS_PROOF_CUDA_GPU") == gpu_uuid
+                and os.environ.get("CUDA_VISIBLE_DEVICES") == gpu_uuid and args.execution_host is not None,
+                "prepare under the Windows installed qualification wrapper's selected device lease")
+        host = load(args.execution_host)
+        cuda_build = load(verify_file(args.package_receipt.parent, package["packageQualification"]))["cudaBuild"]
+        require((host["schemaVersion"], host["source"], host["platform"], host["runtime"], host["packageReceiptSha256"],
+                 host["selectedCudaUuid"]) == (1, package["source"], platform, package["runtime"],
+                                                sha256(args.package_receipt), gpu_uuid)
+                and host["architecture"] == "x64" and host["hostname"] == host_platform.node()
+                and host["minimumComputeCapability"] == cuda_build["minimumComputeCapability"]
+                and host["cudaToolkitVersion"].rsplit(".", 1)[0] == cuda_build["toolkitRelease"],
+                "execution host receipt differs from this installation or GPU lease")
+        [recorded] = [row for row in host["gpus"] if row["uuid"] == gpu_uuid]
+        sample = subprocess.check_output([
+            "nvidia-smi", "--id", gpu_uuid, "--query-gpu=uuid,name,driver_version,memory.total,memory.free,compute_cap",
+            "--format=csv,noheader,nounits",
+        ], text=True, timeout=20)
+        [(selected, name, driver, memory, free_memory, capability)] = csv.reader(sample.splitlines(), skipinitialspace=True)
+        require((selected, name, driver, int(memory) * 1024**2, capability)
+                == (gpu_uuid, recorded["name"], recorded["driver"], recorded["memoryBytes"], recorded["computeCapability"])
+                and tuple(map(int, capability.split("."))) >= tuple(map(int, host["minimumComputeCapability"].split("."))),
+                "selected live GPU differs from the installed-wrapper evidence")
+        device = {"uuid": selected, "name": name, "driver": driver,
+                  "memoryBytes": int(memory) * 1024**2, "freeMemoryBytes": int(free_memory) * 1024**2,
+                  "computeCapability": recorded["computeCapability"]}
+    else:
+        require(args.gpu_uuid is None and args.execution_host is None and host_platform.system() == "Darwin"
+                and host_platform.machine() == "arm64", "prepare on the native Apple Silicon execution host")
+        def native(*argv):
+            return subprocess.check_output(argv, encoding="utf-8", timeout=30).strip()
+
+        chip = native("sysctl", "-n", "machdep.cpu.brand_string")
+        hardware = native("sysctl", "-n", "hw.model")
+        host = {
+            "os": "macOS " + native("sw_vers", "-productVersion") + " (" + native("sw_vers", "-buildVersion") + ")",
+            "architecture": "arm64", "memoryBytes": int(native("sysctl", "-n", "hw.memsize")),
+            "interactiveSession": Path("/dev/console").stat().st_uid == os.getuid(),
+            "accessibilityTrusted": native("swift", "-e", "import ApplicationServices; print(AXIsProcessTrusted())") == "true",
+        }
+        device = {"chip": chip, "hardwareModel": hardware}
+    require(bool(host["os"]) and integer(host["memoryBytes"], 1) and host["interactiveSession"] is True,
+            "the execution host does not have a qualified interactive desktop")
+    identity = {key: host[key] for key in ("os", "architecture", "memoryBytes", "interactiveSession")}
+    identity["hostnameSha256"] = digest_json(host_platform.node())
+    if platform == "mlx":
+        identity["accessibilityTrusted"] = host["accessibilityTrusted"]
+    else:
+        identity["wrapperReceiptSha256"] = sha256(args.execution_host)
+        identity["cudaToolkitVersion"] = host["cudaToolkitVersion"]
+    return identity, device
+
+
 def prepare(args):
     package = checked_package(args.package_receipt)
     platform = package["platform"]
-    gpu_uuid = args.gpu_uuid
-    device = {"chip": package["host"].get("chip"), "hardwareModel": package["host"].get("hardwareModel")}
-    if platform == "cuda":
-        require(isinstance(gpu_uuid, str) and bool(re.fullmatch(r"GPU-[A-Fa-f0-9-]+", gpu_uuid)),
-                "supply the held NVIDIA GPU UUID")
-        require(any(gpu["uuid"] == gpu_uuid for gpu in package["host"]["gpus"]),
-                "the selected GPU did not appear in the package host inventory")
-        sample = subprocess.check_output([
-            "nvidia-smi", "--id", gpu_uuid, "--query-gpu=uuid,name,driver_version,memory.total,memory.free",
-            "--format=csv,noheader,nounits",
-        ], text=True, timeout=20)
-        [(selected, name, driver, memory, free_memory)] = csv.reader(sample.splitlines(), skipinitialspace=True)
-        require(selected == gpu_uuid and bool(name) and bool(driver), "CUDA device identity changed")
-        device = {"uuid": selected, "name": name, "driver": driver,
-                  "memoryBytes": int(memory) * 1024**2, "freeMemoryBytes": int(free_memory) * 1024**2}
-    else:
-        require(gpu_uuid is None, "GPU UUID applies only to CUDA")
-    require(package["host"]["interactiveSession"], "the installed learned campaign needs an interactive desktop")
+    host, device = execution_host(args, package)
     free = {label: shutil.disk_usage(volume).free for label, volume in
             (("profile", args.profile_volume), ("weights", args.weights_volume), ("staging", args.staging_volume))}
     spec = case_plan(platform)
@@ -229,7 +360,7 @@ def prepare(args):
     emit(args.output / "plan.json", {
         **spec, "kind": "DW-472Plan", "source": package["source"], "platform": platform,
         "runtime": package["runtime"], "packageReceiptSha256": sha256(args.package_receipt),
-        "installedExecutableSha256": package["desktop"]["sha256"], "device": device,
+        "installedExecutableSha256": package["desktop"]["sha256"], "device": device, "executionHost": host,
         "migrations": release["migrations"],
         "caseDefinitionSha256": sha256(CASE_PATH), "snapshotCatalogSha256": sha256(CATALOG_PATH),
         "freeBytesAtPreparation": free,
@@ -254,8 +385,15 @@ def checked_plan(path, digest):
     return plan
 
 
+def require_execution_scope(plan):
+    require(plan["executionHost"]["hostnameSha256"] == digest_json(host_platform.node())
+            and (plan["platform"] != "cuda" or os.environ.get("DEVWORKS_PROOF_CUDA_GPU") == plan["device"]["uuid"]),
+            "capture is outside the prepared execution host or CUDA lease")
+
+
 def verify_snapshot(args):
     plan = checked_plan(args.plan, args.plan_sha256)
+    require_execution_scope(plan)
     [case] = [row for row in plan["cases"] if row["id"] == args.case and "snapshot" in row]
     expected = case["snapshot"]
     source = load(CATALOG_PATH)
@@ -285,7 +423,7 @@ def verify_snapshot(args):
     emit(args.output, {"kind": "DW-472Snapshot", "case": args.case, "planSha256": args.plan_sha256,
                        "snapshot": expected["identity"], "artifactRevision": expected["revision"],
                        "catalogSha256": plan["snapshotCatalogSha256"], "fileCount": len(files),
-                       "verifiedBytes": artifact["total_bytes"]})
+                       "verifiedBytes": artifact["total_bytes"], "verifiedAtMs": time.time_ns() // 1_000_000})
 
 
 def read_attempt(database, attempt_id):
@@ -326,6 +464,8 @@ def read_attempt(database, attempt_id):
     require(not body or body["attemptId"] == attempt_id, "provider result has a different attempt ID")
     row["providerResultId"] = result[0]["id"] if result else None
     row["effectiveOutputReservationTokens"] = body.get("effectiveOutputReservationTokens")
+    row["sourceContextSha256"] = digest_json(body["sourceContext"]) if body.get("sourceContext") else None
+    row["providerAccountRevision"] = (body.get("binding") or {}).get("accountRevision")
     row["toolResultDigests"] = (body.get("evalContext") or {}).get("toolResults", [])
     row["faults"] = [fault for fault in body.get("faults", []) if isinstance(fault, str)
                      and re.fullmatch(r"[A-Za-z0-9_]+:[A-Za-z0-9_-]+", fault)]
@@ -351,17 +491,30 @@ def read_attempt(database, attempt_id):
     """, (row["execution_root_id"], row["created_at"], row["finishedAtMs"]))]
     row["toolCalls"] = []
     for tool in database.execute("""
-        SELECT c.native_call_id, c.capability_id, c.call_seq, c.response_seq, c.outcome, c.operation_id,
-               t.payload_json
+        SELECT c.native_call_id, c.ordinal, c.capability_id, c.call_seq, c.response_seq, c.outcome, c.operation_id,
+               t.payload_json, r.payload_json AS response_json
         FROM session_tool_calls c JOIN transcript_chunks t ON c.session_id = t.session_id AND c.call_seq = t.seq
+        LEFT JOIN transcript_chunks r ON c.session_id = r.session_id AND c.response_seq = r.seq
+          AND r.kind = 'ToolResponseRecorded'
         WHERE c.session_id = ? AND c.attempt_id = ? AND t.kind = 'ToolCallRecorded' ORDER BY c.ordinal
     """, (row["session_id"], attempt_id)):
         tool = dict(tool)
-        arguments = json.loads(tool.pop("payload_json"))["toolCall"]["arguments"]
+        recorded = json.loads(tool.pop("payload_json"))["toolCall"]
+        arguments = recorded["arguments"]
         # Native call IDs and ArtifactRef fields here are ASCII IDs, digests and application/json.
-        canonical = json.dumps(["native-tool-call-arguments", tool["native_call_id"], arguments],
-                               sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        tool["bindingSha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        tool["bindingSha256"] = digest_json(["native-tool-call-arguments", tool["native_call_id"], arguments])
+        response = json.loads(tool.pop("response_json") or "null")
+        tool["textResultSha256s"] = []
+        require(recorded["call"]["nativeCallId"] == tool["native_call_id"]
+                and recorded["call"]["attemptId"] == attempt_id and int(recorded["call"]["ordinal"]) == tool["ordinal"],
+                "projected tool call differs from the transcript")
+        if tool["response_seq"] is not None:
+            require(response and response["call"] == recorded["call"] and response["outcome"]["kind"] == tool["outcome"],
+                    "projected tool outcome differs from the transcript")
+            if tool["outcome"] == "Completed":
+                tool["textResultSha256s"] = [artifact["sha256"] for artifact in response["outcome"]["artifacts"]
+                                             if (artifact["mediaType"] == "application/json" or
+                                                 artifact["mediaType"].startswith("text/")) and hex_id(artifact["sha256"])]
         row["toolCalls"].append(tool)
     return row
 
@@ -393,9 +546,72 @@ def observe_owner_content(database, row):
     reply["answerMatched"] = isinstance(parsed, dict) and set(parsed) == {"reply"} and isinstance(parsed["reply"], str)
 
 
+def read_disclosure(database, approval_id, attempts, store):
+    require(re.fullmatch(r"disclosure-[a-f0-9]{64}", approval_id), "invalid protected route approval ID")
+    approval = database.execute("""
+        SELECT a.target_id, a.content_digest, a.scope_digest, a.payload_json, a.restore_epoch, a.created_at, a.decided_at,
+               h.reviewed_snapshot_json
+        FROM decision_approvals a
+        JOIN human_decisions h ON h.proposal_id = a.id AND h.source = 'Generic'
+        JOIN protected_route_dispatches d ON d.approval_id = a.id
+        JOIN actors owner ON owner.id = h.actor_id AND owner.kind = 'Human'
+        WHERE a.id = ? AND a.operation_kind = 'router.disclose_context'
+          AND a.state = 'Approved' AND h.decision = 'Approved'
+          AND a.content_digest = h.content_digest AND a.scope_digest = h.scope_digest
+          AND a.decided_by = h.actor_id AND a.decided_at = h.decided_at
+          AND a.revision = h.reviewed_revision + 1
+    """, (approval_id,)).fetchone()
+    require(approval is not None, "no exact persisted owner decision and consumed disclosure")
+    proposal = json.loads(approval["payload_json"])
+    reviewed = proposal["reviewed"]
+    matching_attempts = [attempt for attempt in attempts.values() if attempt["request_id"] == reviewed["intent"]["request"]]
+    require(len(matching_attempts) == 1, "owner grant does not identify one captured request")
+    remote = matching_attempts[0]
+    session = remote["session_id"]
+    lineage = reviewed["lineage"]
+    [head] = [entry for entry in lineage if entry["session"] == session]
+    sealed = head["sealedContext"]
+    destination = reviewed["destination"]
+    provider = destination["provider"]
+    endpoint = provider["endpoint"]
+    require(proposal["binding"] == reviewed
+            and approval_id == "disclosure-" + digest_json(reviewed) == "disclosure-" + approval["content_digest"]
+            and approval["scope_digest"] == digest_json({"owner": reviewed, "authority": None})
+            and json.loads(approval["reviewed_snapshot_json"])["reviewedContent"] == reviewed
+            and (approval["target_id"], reviewed["session"]) == (session, session)
+            and reviewed["store"] == store["store_id"]
+            and approval["restore_epoch"] == reviewed["restoreEpoch"] == provider["restoreEpoch"] == store["restore_epoch"]
+            and remote["purpose"] == reviewed["purpose"] == "Conversation"
+            and (provider["connection"], provider["profile"], destination["model"], str(provider["accountRevision"]))
+            == (remote["connection_id"], remote["endpoint_profile"], remote["catalog_model_id"], str(remote["providerAccountRevision"]))
+            and re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/v1", endpoint)
+            and hex_id(reviewed["inputSha256"])
+            and sealed and sealed[1] == head["epoch"] == remote["contextEpoch"]
+            and sealed[2] <= head["transcriptSequence"] and digest_json(sealed[3]) == remote["sourceContextSha256"],
+            "owner grant does not match the exact dispatched session, destination, and sealed input")
+    # Consuming this Conversation grant increments just the source session's protection revision.
+    pins = [[entry["session"], entry["protectionRevision"] + int(entry["session"] == session),
+             entry["pin"][:2] if entry["pin"] else None] for entry in lineage]
+    stamp = database.execute("""
+        SELECT lineage_sha256 FROM protected_attempt_routes WHERE attempt_id = ?
+    """, (remote["attempt_id"],)).fetchone()
+    require(stamp and stamp["lineage_sha256"] == digest_json([session, pins]),
+            "attempt lacks the matching final disclosure dispatch fence")
+    return {
+        "approvalId": approval_id, "createdMs": approval["created_at"], "approvedMs": approval["decided_at"],
+        "requestId": remote["request_id"], "attemptId": remote["attempt_id"], "sessionId": session,
+        "localSnapshot": head["lastLocalPin"]["model"], "localConnectionId": head["lastLocalPin"]["connection"],
+        "connectionId": remote["connection_id"], "modelId": remote["catalog_model_id"],
+        "endpointSha256": hashlib.sha256(endpoint.encode("ascii")).hexdigest(),
+        "transcriptSequence": head["transcriptSequence"], "sourceContextSha256": remote["sourceContextSha256"],
+        "inputSha256": reviewed["inputSha256"], "dispatchLineageSha256": stamp["lineage_sha256"],
+    }
+
+
 def capture(args):
     plan = checked_plan(args.plan, args.plan_sha256)
     require(sha256(args.desktop) == plan["installedExecutableSha256"], "installed executable digest did not match")
+    require_execution_scope(plan)
     database = args.profile / "workspace.sqlite"
     require(database.is_file() and not database.is_symlink(), "expected a stopped desktop profile database")
     wal = database.with_name("workspace.sqlite-wal")
@@ -414,9 +630,19 @@ def capture(args):
         attempts = {attempt_id: read_attempt(connection, attempt_id) for attempt_id in args.attempt}
         require({attempt["boot"] for attempt in attempts.values()} <= {row["id"] for row in boots},
                 "attempts did not belong to the captured profile boots")
+        store = connection.execute("SELECT store_id, restore_epoch FROM store_meta WHERE singleton = 1").fetchone()
+        disclosure = read_disclosure(connection, args.approval_id, attempts, store) if args.approval_id else None
+        snapshot_states = {}
+        for row in connection.execute("SELECT identity, state, enabled, publication, pin_json FROM local_snapshots"):
+            pin = json.loads(row["pin_json"])
+            snapshot_states[row["identity"]] = {"state": row["state"], "enabled": row["enabled"],
+                                                "publication": row["publication"], "pinSha256": digest_json(pin),
+                                                "manifestSha256": pin["manifestSha256"],
+                                                "artifactRevision": pin["artifactRevision"]}
     emit(args.output, {"kind": "DW-472InstalledProfile", "planSha256": args.plan_sha256,
                        "desktopSha256": plan["installedExecutableSha256"],
-                       "boots": boots, "attempts": attempts})
+                       "storeId": store["store_id"], "disclosure": disclosure, "boots": boots, "attempts": attempts,
+                       "snapshotStates": snapshot_states})
 
 
 def check_witnesses(case, spec, attempts, witnesses, plan_sha, desktop_sha):
@@ -441,12 +667,11 @@ def check_witnesses(case, spec, attempts, witnesses, plan_sha, desktop_sha):
         "memoryRefusal": ("memoryRefusal", lambda w: w["refusalCode"] == "LocalMemoryUnavailable"
                           and (integer(w["requiredBytes"], 1) and integer(w["availableBytes"])
                                and w["requiredBytes"] > w["availableBytes"])),
-        "ownerGate": ("remote", lambda w: w["preApprovalRemoteRequests"] == 0
-                      and w["authorizedRemoteRequests"] == 1 and text_id(w["approvalOperationId"])
-                      and w["approvedConnectionId"] == attempts["remote"]["connection_id"]
-                      and integer(w["approvedTranscriptSequence"], 1)
-                      and w["localAttemptId"] == attempts["local"]["attempt_id"]
-                      and w["separateSyntheticProfile"] is True),
+        "ownerGate": ("remote", lambda w: w["localAttemptId"] == attempts["local"]["attempt_id"]),
+        "snapshotUnreadable": ("snapshotUnreadable", lambda w: integer(w["generationStartedMs"])
+                              and integer(w["disturbedMs"]) and w["generationStartedMs"] <= w["disturbedMs"]
+                              and hex_id(w["disturbedFileSha256"])),
+        "snapshotRepaired": ("afterRepair", lambda w: integer(w["restoredMs"])),
     }
     for name, witness in witnesses.items():
         if name not in contracts:
@@ -464,6 +689,97 @@ def check_schema_witness(witness, reply):
             and witness["replySha256"] == reply["answerSha256"] and reply["answerMatched"] is True)
 
 
+def profile_capture(root, reference, plan_sha, desktop_sha):
+    native = load(verify_file(root, reference))
+    require((native["kind"], native["planSha256"], native["desktopSha256"])
+            == ("DW-472InstalledProfile", plan_sha, desktop_sha) and text_id(native["storeId"]),
+            "profile capture belongs to a different run")
+    return native
+
+
+def verify_mixed(native, attempts, witness, root):
+    disclosure = native["disclosure"]
+    local, remote = attempts["local"], attempts["remote"]
+    require(disclosure and disclosure["approvalId"] == witness["approvalId"]
+            and (disclosure["attemptId"], disclosure["requestId"], disclosure["sessionId"], disclosure["connectionId"],
+                 disclosure["modelId"], disclosure["sourceContextSha256"], disclosure["localSnapshot"],
+                 disclosure["localConnectionId"])
+            == (remote["attempt_id"], remote["request_id"], remote["session_id"], remote["connection_id"],
+                remote["catalog_model_id"], remote["sourceContextSha256"], local["catalog_model_id"], local["connection_id"])
+            and integer(disclosure["transcriptSequence"], 1)
+            and all(hex_id(disclosure[key]) for key in ("sourceContextSha256", "inputSha256", "dispatchLineageSha256"))
+            and local["finishedAtMs"] <= disclosure["createdMs"] <= disclosure["approvedMs"] <= remote["finishedAtMs"],
+            "mixed route did not consume the owner's exact persisted disclosure")
+    trace = witness["responderTrace"]
+    with verify_file(root, trace).open(encoding="utf-8") as handle:
+        events = [json.loads(line) for line in handle]
+    require(len(events) >= 6 and events[0]["event"] == "start" and events[-1]["event"] == "stop"
+            and events[0]["protectedRouting"] is True and events[0]["endpointSha256"] == disclosure["endpointSha256"]
+            and hex_id(events[0]["manifestSha256"])
+            and all("endpoint" not in row and row["sequence"] == index
+                    and integer(row["unixNs"], 1) and integer(row["monotonicNs"], 1)
+                    for index, row in enumerate(events, 1))
+            and all(a["monotonicNs"] <= b["monotonicNs"] and a["unixNs"] <= b["unixNs"]
+                    for a, b in zip(events, events[1:]))
+            and events[0]["unixNs"] <= local["created_at"] * 1_000_000
+            and remote["finishedAtMs"] * 1_000_000 <= events[-1]["unixNs"],
+            "responder trace does not span the whole mixed case at the approved destination")
+    ordered = [row for row in events if row["event"] in ("chat_request_received", "admitted", "terminal", "closed")]
+    require([row["event"] for row in ordered] == ["chat_request_received", "admitted", "terminal", "closed"],
+            "responder did not record exactly one remote request and completed stream")
+    received, admitted, terminal, closed = ordered
+    require(disclosure["approvedMs"] * 1_000_000 <= received["unixNs"]
+            and received["unixNs"] // 1_000_000 <= remote["finishedAtMs"]
+            and all(row["model"] == remote["provider_model_id"] and row["request"] == 1
+                    for row in (admitted, terminal, closed)) and closed["outcome"] == "completed"
+            and all(integer(terminal[key], 1) and terminal[key] == remote["usage"][quantity]
+                    for key, quantity in (("promptTokens", "input_tokens"), ("completionTokens", "output_tokens"))),
+            "remote request was sent before approval or did not complete for the approved model")
+    return {**disclosure, "responderTraceSha256": trace["sha256"],
+            "preApprovalRemoteRequests": 0, "authorizedRemoteRequests": 1}
+
+
+def verify_snapshot_repair(native, attempts, witness, repaired, spec, root, plan_sha, desktop_sha):
+    snapshot = next(case["snapshot"] for case in spec["cases"] if case["id"] == "qwen4-q4")
+    identity = snapshot["identity"]
+    failed, restored = attempts["snapshotUnreadable"], attempts["afterRepair"]
+    prior = profile_capture(root, witness["missingProfile"], plan_sha, desktop_sha)
+    missing = prior["snapshotStates"][identity]
+    ready = native["snapshotStates"][identity]
+    require(prior["storeId"] == native["storeId"] and prior["attempts"][failed["attempt_id"]] == failed
+            and restored["attempt_id"] not in prior["attempts"] and failed["boot"] != restored["boot"]
+            and any(boot["id"] == failed["boot"] and failed["finishedAtMs"] <= boot["stopped_at"]
+                    <= repaired["restoredMs"] for boot in prior["boots"] if boot["stopped_at"] is not None)
+            and failed["created_at"] <= witness["generationStartedMs"] <= witness["disturbedMs"]
+            <= failed["finishedAtMs"] <= repaired["restoredMs"] <= restored["created_at"]
+            and failed["outcome"] == "Failed" and not failed["toolCalls"]
+            and any(fault.endswith(":LocalSnapshotUnreadable") for fault in failed["faults"])
+            and restored["outcome"] == "Completed" and restored["usageObservation"] == "embedded-local-final"
+            and integer(restored["renderedPromptTokens"], 1) and integer(restored["usage"]["output_tokens"], 1)
+            and all((attempt["catalog_model_id"], attempt["endpoint_profile"], attempt["classification"],
+                     attempt["state"], attempt["local_quiescent"], attempt["priced_micro_usd"])
+                    == (identity, "EmbeddedLocal", "LocalFree", "Settled", 1, 0) for attempt in (failed, restored)),
+            "missing positioned native unreadable fault or successful same-profile repair")
+    require(missing["state"] == "missing" and ready["state"] == "ready" and ready["enabled"] == 1
+            and missing["publication"] < ready["publication"] and missing["pinSha256"] == ready["pinSha256"]
+            and all((row["manifestSha256"], row["artifactRevision"]) == (snapshot["manifest_sha256"], snapshot["revision"])
+                    for row in (missing, ready)), "durable snapshot state did not move from Missing to Ready on the same pin")
+    verified = load(verify_file(root, repaired["verifiedSnapshot"]))
+    catalog = load(CATALOG_PATH)
+    [artifact] = [data for data in catalog["artifacts"].values() if all(data[key] == snapshot[key]
+                  for key in ("repository", "revision", "total_bytes", "subfolder"))]
+    require(witness["disturbedFileSha256"] in {digest for _, _, digest in artifact["files"]}
+            and repaired["restoredMs"] <= verified["verifiedAtMs"] <= restored["created_at"]
+            and (verified["kind"], verified["case"], verified["planSha256"], verified["snapshot"],
+                 verified["artifactRevision"], verified["catalogSha256"], verified["verifiedBytes"], verified["fileCount"])
+            == ("DW-472Snapshot", "qwen4-q4", plan_sha, identity, snapshot["revision"], spec["snapshotCatalogSha256"],
+                snapshot["total_bytes"], len(artifact["files"])),
+            "restored snapshot does not match the complete frozen catalogue")
+    return {"snapshot": identity, "manifestSha256": ready["manifestSha256"],
+            "missingPublication": missing["publication"], "readyPublication": ready["publication"],
+            "restoredSnapshotSha256": repaired["verifiedSnapshot"]["sha256"]}
+
+
 def check_case(case, spec, result, plan_sha, desktop_sha, root):
     scope = case["scope"]
     roles = spec["scopes"][scope]
@@ -474,9 +790,7 @@ def check_case(case, spec, result, plan_sha, desktop_sha, root):
         expected_witnesses.remove("thinkingOff")
         expected_attempts.remove("thinkingOff")
     require(set(witnesses) == expected_witnesses, "required case witnesses are missing or unexpected")
-    native = load(verify_file(root, result["profile"]))
-    require((native["kind"], native["planSha256"], native["desktopSha256"])
-            == ("DW-472InstalledProfile", plan_sha, desktop_sha), "profile capture belongs to a different run")
+    native = profile_capture(root, result["profile"], plan_sha, desktop_sha)
     require(set(selected) == expected_attempts, "required attempt roles are missing or unexpected")
     attempts = {role: native["attempts"][attempt_id] for role, attempt_id in selected.items()}
     require(all(attempt["attempt_id"] == selected[role] for role, attempt in attempts.items()),
@@ -484,7 +798,10 @@ def check_case(case, spec, result, plan_sha, desktop_sha, root):
     check_witnesses(case, spec, attempts, witnesses, plan_sha, desktop_sha)
     if "snapshot" not in case:
         check_cross_model(scope, attempts, result, spec)
-        return {"attempts": selected}
+        evidence = (verify_mixed(native, attempts, witnesses["ownerGate"], root) if scope == "mixed" else
+                    verify_snapshot_repair(native, attempts, witnesses["snapshotUnreadable"], witnesses["snapshotRepaired"],
+                                           spec, root, plan_sha, desktop_sha))
+        return {"attempts": selected, "storeId": native["storeId"], scope: evidence}
     snap = case["snapshot"]["identity"]
     all_attempts = [*attempts.values(), *(native["attempts"][key] for key in result["effortAttempts"])]
     for attempt in all_attempts:
@@ -517,12 +834,11 @@ def check_case(case, spec, result, plan_sha, desktop_sha, root):
     tool, continuation = attempts["tool"], attempts["continuation"]
     calls = tool["toolCalls"]
     require(tool["outcome"] == "ToolCallsReady" and len(calls) == 1 and calls[0]["response_seq"] is not None
-            and (calls[0]["outcome"] == "Completed"
-                 or (calls[0]["outcome"] == "OperationAccepted" and calls[0]["operation_id"]))
+            and calls[0]["outcome"] == "Completed"
             and tool["session_id"] == continuation["session_id"] and tool["attempt_id"] != continuation["attempt_id"]
             and tool["finishedAtMs"] <= continuation["created_at"], "missing serial durable tool effect and continuation")
     continued_result_digests = {digest for binding, digest in continuation["toolResultDigests"]
-                                if binding == calls[0]["bindingSha256"] and hex_id(digest)}
+                                if binding == calls[0]["bindingSha256"] and digest in calls[0]["textResultSha256s"]}
     require(bool(continued_result_digests), "continuation did not carry the recorded tool result")
     offline = witnesses["offline"]
     require(offline["kind"] == "DW-472Offline" and offline["desktopSha256"] == desktop_sha
@@ -539,7 +855,7 @@ def check_case(case, spec, result, plan_sha, desktop_sha, root):
             and snapshot["verifiedBytes"] == case["snapshot"]["total_bytes"]
             and snapshot["artifactRevision"] == case["snapshot"]["revision"],
             "verified snapshot witness differs from this case")
-    recorded = {"attempts": selected, "snapshot": snap, "efforts": sorted(collected_efforts)}
+    recorded = {"attempts": selected, "storeId": native["storeId"], "snapshot": snap, "efforts": sorted(collected_efforts)}
     if scope == "full":
         capacity, recovery = attempts["capacity"], attempts["recovery"]
         reserve = capacity["effectiveOutputReservationTokens"]
@@ -605,15 +921,20 @@ def seal(args):
             continue
         try:
             checked = check_case(case, plan, row, args.plan_sha256, package["desktop"]["sha256"], args.observations.parent)
-        except (KeyError, OSError, TypeError, ValueError) as error:
+        except (IndexError, KeyError, OSError, TypeError, ValueError) as error:
             results[name] = {"state": "unverified", "reason": str(error)}
         else:
             results[name] = {"state": "verified", **checked}
+    mixed = results["owner-mixed-route"]
+    if mixed["state"] == "verified" and any(other.get("storeId") == mixed["storeId"]
+                                             for name, other in results.items() if name != "owner-mixed-route"):
+        results["owner-mixed-route"] = {"state": "unverified", "reason": "mixed case reused the offline profile"}
     verified = all(case["state"] == "verified" for case in results.values())
     emit(args.output, {"kind": "DW-472Receipt", "schemaVersion": 1, "passed": verified, "cases": results,
                        "packageReceiptSha256": plan["packageReceiptSha256"], "planSha256": args.plan_sha256,
                        "observationsSha256": sha256(args.observations), "source": package["source"],
-                       "platform": package["platform"], "runtime": package["runtime"], "device": plan["device"]})
+                       "platform": package["platform"], "runtime": package["runtime"],
+                       "executionHost": plan["executionHost"], "device": plan["device"]})
     return 0 if verified else 2
 
 
@@ -633,6 +954,7 @@ def main():
             for name in ("profile-volume", "weights-volume", "staging-volume"):
                 sub.add_argument(f"--{name}", type=Path, required=True)
             sub.add_argument("--gpu-uuid")
+            sub.add_argument("--execution-host", type=Path)
         elif action is verify_snapshot:
             sub.add_argument("--case", required=True)
             sub.add_argument("--snapshot", type=Path, required=True)
@@ -640,12 +962,14 @@ def main():
             sub.add_argument("--profile", type=Path, required=True)
             sub.add_argument("--desktop", type=Path, required=True)
             sub.add_argument("--attempt", required=True, action="append")
+            sub.add_argument("--approval-id")
         elif action is seal:
             sub.add_argument("--observations", type=Path, required=True)
     args = parser.parse_args()
     try:
         return args.action(args) or 0
-    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+    except (IndexError, KeyError, OSError, TypeError, ValueError, sqlite3.Error, subprocess.SubprocessError,
+            plistlib.InvalidFileException, zipfile.BadZipFile) as error:
         print(f"installed local proof: {error}", file=sys.stderr)
         return 1
 
