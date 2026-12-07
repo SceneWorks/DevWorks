@@ -1,6 +1,13 @@
 use super::*;
 use devworks_core::protocol::support::RevisionDimension;
 use devworks_core::providers::{effort::NativeEffort, local};
+use std::{sync::mpsc, time::Duration};
+
+struct LoadGate {
+    entered: Arc<tokio::sync::Notify>,
+    release: mpsc::Receiver<()>,
+    fail_retirement: bool,
+}
 
 #[derive(Clone)]
 struct LocalFixture {
@@ -11,6 +18,7 @@ struct LocalFixture {
     loads: Arc<AtomicUsize>,
     synchronized: Arc<AtomicBool>,
     arm_final_gate: Option<Arc<AtomicBool>>,
+    load_gate: Arc<Mutex<Option<LoadGate>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -43,6 +51,7 @@ impl LocalFixture {
             loads: Arc::new(AtomicUsize::new(0)),
             synchronized: Arc::new(AtomicBool::new(false)),
             arm_final_gate: None,
+            load_gate: Default::default(),
         }
     }
 }
@@ -74,12 +83,29 @@ impl local::Runtime for LocalFixture {
     fn load(
         &self,
         snapshot: &str,
-        _: &Cancellation,
+        cancellation: &Cancellation,
     ) -> Result<local::LoadedSnapshot, local::Fault> {
         assert_eq!(snapshot, "a".repeat(64));
         self.loads.fetch_add(1, Ordering::SeqCst);
         if let Some(armed) = &self.arm_final_gate {
             armed.store(true, Ordering::SeqCst);
+        }
+        let gate = self.load_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            cancellation.cancel();
+            gate.entered.notify_one();
+            gate.release.recv_timeout(Duration::from_secs(10)).unwrap();
+            return Err(if gate.fail_retirement {
+                local::Fault {
+                    code: "LocalSynchronizationFailed",
+                    detail: "fixture device fence failed during cancelled cold load".into(),
+                }
+            } else {
+                local::Fault {
+                    code: "LocalCancelled",
+                    detail: "fixture cold load retired after cancellation".into(),
+                }
+            });
         }
         Ok(local::LoadedSnapshot {
             publication: 0,
@@ -853,5 +879,128 @@ fn native_sync_failure_retains_durable_custody_and_fences_tool_publication() {
         );
         assert_eq!(refusals[0], refusals[1]);
         assert_eq!(local.runs.lock().unwrap().len(), 1);
+    });
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn cancelled_cold_load_quarantines_and_replays_waiters_only_if_retirement_failed() {
+    runtime().block_on(async {
+        for fail_retirement in [false, true] {
+            let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+            let local = Arc::new(LocalFixture::new(ScriptFinish::Answer, false));
+            let (release, resume) = mpsc::channel();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            *local.load_gate.lock().unwrap() = Some(LoadGate {
+                entered: entered.clone(),
+                release: resume,
+                fail_retirement,
+            });
+            f.driver = NativeProviders::new(
+                f.store.clone(),
+                f.artifacts.clone(),
+                f.connections.clone(),
+                f.usage.clone(),
+                f.driver.schemas().clone(),
+                ProviderComposition::new(f.http.clone()).with_local_runtime(local.clone()),
+            );
+            let mut request = f.generation(vec![tool(&f)]);
+            request.options.deadline_ms = 15_000;
+            let initial = {
+                let driver = f.driver.clone();
+                let admitted = invocation(&f, request.clone());
+                tokio::spawn(async move { driver.produce_cancellable(admitted, None).await })
+            };
+            tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                .await
+                .unwrap();
+            let mut waiting = f.generation(vec![]);
+            waiting.request_id = id("waiting-during-cold-load");
+            waiting.options.deadline_ms = 15_000;
+            let waiting_invocation = || {
+                let mut admitted = invocation(&f, waiting.clone());
+                admitted.attempt.admission_key = id("waiting-during-cold-load-admission");
+                admitted
+            };
+            let pending = {
+                let driver = f.driver.clone();
+                let admitted = waiting_invocation();
+                tokio::spawn(async move { driver.produce_cancellable(admitted, None).await })
+            };
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while f.driver.fixture_local_waiters() == 0 {
+                    assert!(
+                        !pending.is_finished(),
+                        "waiting attempt refused before native queue"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(local.loads.load(Ordering::SeqCst), 1);
+            assert!(local.runs.lock().unwrap().is_empty());
+            release.send(()).unwrap();
+
+            let initial = initial.await.unwrap();
+            let pending = pending.await.unwrap();
+            if fail_retirement {
+                let original = initial.err().unwrap().to_string();
+                assert!(
+                    original.contains("fixture device fence failed during cancelled cold load")
+                );
+                assert_eq!(
+                    f.driver
+                        .produce_cancellable(invocation(&f, request), None)
+                        .await
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    original
+                );
+                let quarantined = pending.err().unwrap().to_string();
+                assert!(quarantined.contains("LocalDeviceQuarantined"));
+                assert_eq!(
+                    f.driver
+                        .produce_cancellable(waiting_invocation(), None)
+                        .await
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    quarantined
+                );
+                let attempts = read(f.store.as_ref(), |s| {
+                    s.usage()
+                        .inference_attempts(&UsageAttemptFilter::default(), None, 8)
+                });
+                assert_eq!(attempts.len(), 2);
+                for attempt in attempts {
+                    let balance = read(f.store.as_ref(), |s| {
+                        s.usage().attempt_balance(&attempt.attempt_id)
+                    })
+                    .unwrap();
+                    assert_eq!(
+                        balance.local_quiescent,
+                        attempt.request_id == waiting.request_id
+                    );
+                }
+                assert!(f.transcript().iter().all(|row| {
+                    row.kind != "ToolCallRecorded"
+                        && row
+                            .body
+                            .get("visibleText")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .is_empty()
+                }));
+                assert_eq!(local.loads.load(Ordering::SeqCst), 1);
+                assert!(local.runs.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(initial.unwrap().result.outcome, Some(AttemptEnd::Cancelled));
+                assert_eq!(pending.unwrap().result.outcome, Some(AttemptEnd::Completed));
+                assert_eq!(local.loads.load(Ordering::SeqCst), 2);
+                assert_eq!(local.runs.lock().unwrap().len(), 1);
+            }
+        }
     });
 }

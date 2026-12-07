@@ -437,6 +437,14 @@ impl NativeProviders {
             .collect::<Result<Vec<_>, _>>()
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn fixture_local_waiters(&self) -> usize {
+        self.composition
+            .local_worker
+            .as_ref()
+            .map_or(0, |worker| worker.waiting())
+    }
+
     pub(crate) fn stop_local_worker(&self) -> Option<tokio::sync::watch::Receiver<Option<bool>>> {
         self.composition
             .local_worker
@@ -2221,6 +2229,24 @@ impl OwnedInferenceSink for LazySink {
             None => self.finish_unprepared(a, w),
         }
     }
+    fn record_unclosed(
+        &mut self,
+        tx: &mut dyn WriteTransaction,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError> {
+        let result = self.result.locked();
+        if result.outcome == Some(AttemptEnd::UnknownTail)
+            && result
+                .attempt_id
+                .as_ref()
+                .is_some_and(|id| id.0 == attempt.attempt_id)
+            && result.local_refusal().is_some()
+        {
+            super::sink::append_provider_receipt(tx, attempt, result.receipt_payload(attempt))?;
+        }
+        Ok(())
+    }
+
     fn finish_accepted(
         &mut self,
         attempt: &StoredInferenceAttempt,

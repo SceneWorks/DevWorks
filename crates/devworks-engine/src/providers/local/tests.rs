@@ -141,7 +141,7 @@ impl local::Loaded for Model {
 struct Run {
     cancellation: Cancellation,
     events: mpsc::Receiver<InferenceFrame>,
-    completion: mpsc::Receiver<Result<CloseReport, StorageError>>,
+    completion: mpsc::Receiver<Result<CloseReport, WorkerFailure>>,
     _registration: Option<CancellationRegistration>,
 }
 
@@ -182,6 +182,7 @@ fn enqueue(worker: &Worker, id: &str, snapshot: &str, gate: SendGate) -> Run {
                 full: None,
             },
             complete,
+            result: Default::default(),
             _slot: worker.reserve().unwrap(),
         })
         .unwrap();

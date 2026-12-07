@@ -61,13 +61,16 @@ impl ProviderResult {
     }
 
     pub(super) fn local_refusal(&self) -> Option<StorageError> {
-        if self.outcome != Some(AttemptEnd::Failed) {
-            return None;
-        }
         let [code] = self.faults.as_slice() else {
             return None;
         };
-        super::local::AdmissionRefusal::from_code(code).map(|refusal| refusal.storage())
+        match self.outcome {
+            Some(AttemptEnd::Failed) => {
+                super::local::AdmissionRefusal::from_code(code).map(|refusal| refusal.storage())
+            }
+            Some(AttemptEnd::UnknownTail) => super::local::replay_synchronization_failure(code),
+            _ => None,
+        }
     }
 
     pub(super) fn receipt_payload(&self, attempt: &StoredInferenceAttempt) -> Value {

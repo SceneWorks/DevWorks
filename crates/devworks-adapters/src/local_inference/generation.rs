@@ -516,21 +516,33 @@ pub(super) fn snapshot_runtime_fault(
     publication: u64,
     error: llm::Error,
 ) -> local::Fault {
-    if let llm::Error::FileUnreadable(file) = &error
+    let primary = error
+        .load_retirement_failure()
+        .map_or(&error, |failure| &failure.load);
+    let status_error = if let llm::Error::FileUnreadable(file) = primary
         && file.path.starts_with(manager.directory().join(identity))
-        && let Err(error) = manager.mark_unreadable(identity, publication)
     {
-        return fault(
-            "LocalSnapshotUnreadable",
-            format!(
-                "A registered snapshot file became unreadable. Could not record its status: {error}"
-            ),
+        manager.mark_unreadable(identity, publication).err()
+    } else {
+        None
+    };
+    let mut fault = runtime_fault(error);
+    if let Some(error) = status_error {
+        use std::fmt::Write as _;
+        let _ = write!(
+            fault.detail,
+            " Could not record the unreadable snapshot status: {error}"
         );
     }
-    runtime_fault(error)
+    fault
 }
 
 fn runtime_fault(error: llm::Error) -> local::Fault {
+    // This takes precedence over the primary cause, including normal cancellation and
+    // memory admission errors. Only the native runtime can verify its actual load fence.
+    if let Some(failure) = error.load_retirement_failure() {
+        return fault("LocalSynchronizationFailed", failure.to_string());
+    }
     let code = match &error {
         llm::Error::Canceled => "LocalCancelled",
         llm::Error::FileUnreadable(_) => {
@@ -557,6 +569,28 @@ fn runtime_fault(error: llm::Error) -> local::Fault {
 mod tests {
     use super::*;
     use devworks_core::providers::context::GenerationParameters;
+
+    #[test]
+    fn failed_load_retirement_takes_precedence_over_cancellation_and_memory() {
+        for primary in [
+            llm::Error::Canceled,
+            llm::admit_load_memory(2, 1).unwrap_err(),
+        ] {
+            let cause = primary.to_string();
+            let fault = runtime_fault(llm::Error::backend(llm::LoadRetirementFailed {
+                load: primary,
+                synchronization: llm::Error::Load("fixture device fence failure".into()),
+            }));
+            assert_eq!(fault.code, "LocalSynchronizationFailed");
+            assert!(fault.detail.contains(&cause));
+            assert!(fault.detail.contains("fixture device fence failure"));
+        }
+        assert_eq!(runtime_fault(llm::Error::Canceled).code, "LocalCancelled");
+        assert_eq!(
+            runtime_fault(llm::admit_load_memory(2, 1).unwrap_err()).code,
+            "LocalMemoryUnavailable"
+        );
+    }
 
     #[test]
     fn native_input_preparation_decodes_a_bounded_image_and_compiles_the_schema() {

@@ -109,6 +109,12 @@ impl Drop for Slot {
     }
 }
 
+#[derive(Debug)]
+enum WorkerFailure {
+    Synchronization(StorageError),
+    Unclosed(StorageError),
+}
+
 struct Job {
     attempt_id: String,
     snapshot: String,
@@ -118,7 +124,8 @@ struct Job {
     cancellation: Cancellation,
     deadline: Instant,
     events: Events,
-    complete: mpsc::Sender<Result<CloseReport, StorageError>>,
+    complete: mpsc::Sender<Result<CloseReport, WorkerFailure>>,
+    result: ResultChannel,
     _slot: Slot,
 }
 
@@ -191,6 +198,11 @@ impl Worker {
         }
         queue.admitted += 1;
         Ok(Slot(self.shared.clone()))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn waiting(&self) -> usize {
+        self.shared.queue.locked().pending.len()
     }
 
     fn submit(&self, job: Job) -> Result<Option<CancellationRegistration>, SubmitError> {
@@ -312,7 +324,7 @@ impl Queue {
 }
 
 impl Job {
-    fn finish(self, report: Result<CloseReport, StorageError>) {
+    fn finish(self, report: Result<CloseReport, WorkerFailure>) {
         let Self {
             events,
             complete,
@@ -358,9 +370,9 @@ fn work(runtime: Arc<dyn Runtime>, shared: Arc<Shared>, lease: Option<DeviceLeas
             execute(&*runtime, &mut resident, &job)
         }))
         .unwrap_or_else(|_| {
-            Err(unavailable(
+            Err(WorkerFailure::Unclosed(unavailable(
                 "LocalDeviceQuarantined: native worker panicked".into(),
-            ))
+            )))
         });
         if result.is_err() {
             let pending = {
@@ -371,18 +383,15 @@ fn work(runtime: Arc<dyn Runtime>, shared: Arc<Shared>, lease: Option<DeviceLeas
             };
             job.finish(result);
             for job in pending {
-                job.events.send(
-                    &job.cancellation,
-                    job.deadline,
-                    fault_frame(local::Fault {
-                        code: "LocalDeviceQuarantined",
-                        detail: "The previous request did not release the accelerator.".into(),
-                    }),
-                );
+                let refusal = AdmissionRefusal::Quarantined;
+                job.result
+                    .locked()
+                    .faults
+                    .push(refusal.code().expect("quarantine has a code").into());
                 job.finish(Ok(CloseReport {
                     outcome: AttemptEnd::Failed,
                     usage: None,
-                    failure: None,
+                    failure: Some(refusal.storage()),
                 }));
             }
             // A failed native fence does not prove release, even when the host stops.
@@ -401,11 +410,27 @@ fn work(runtime: Arc<dyn Runtime>, shared: Arc<Shared>, lease: Option<DeviceLeas
     true
 }
 
+const SYNCHRONIZATION_FAILURE: &str = "LocalSynchronizationFailed: ";
+
+fn synchronization_failure(detail: String) -> WorkerFailure {
+    let detail = devworks_core::authority::redact::Redactor::new().redact_text(&detail);
+    let bounded = detail.chars().take(2048).collect::<String>();
+    WorkerFailure::Synchronization(unavailable(format!(
+        "{SYNCHRONIZATION_FAILURE}{bounded}. Restart DevWorks to recover the accelerator."
+    )))
+}
+
+pub(super) fn replay_synchronization_failure(diagnostic: &str) -> Option<StorageError> {
+    diagnostic
+        .starts_with(SYNCHRONIZATION_FAILURE)
+        .then(|| unavailable(diagnostic.to_owned()))
+}
+
 fn execute(
     runtime: &dyn Runtime,
     resident: &mut Option<Resident>,
     job: &Job,
-) -> Result<CloseReport, StorageError> {
+) -> Result<CloseReport, WorkerFailure> {
     let cancel = &job.cancellation;
     if Instant::now() >= job.deadline {
         cancel.cancel();
@@ -478,7 +503,7 @@ fn execute(
         && let Some(current) = resident.as_ref()
         && let Err(error) = current.loaded.model.synchronize()
     {
-        return Err(unavailable(format!("{}: {}", error.code, error.detail)));
+        return Err(synchronization_failure(error.detail));
     }
     let failure = gate_failure.filter(|error| !matches!(error, StorageError::Cancelled));
     let outcome = match result {
@@ -495,7 +520,7 @@ fn execute(
         Ok(None) if failure.is_some() => AttemptEnd::Failed,
         Ok(None) => AttemptEnd::Cancelled,
         Err(fault) if fault.code == "LocalSynchronizationFailed" => {
-            return Err(unavailable(format!("{}: {}", fault.code, fault.detail)));
+            return Err(synchronization_failure(fault.detail));
         }
         Err(fault) if fault.code == "LocalCancelled" => AttemptEnd::Cancelled,
         Err(fault) => {
@@ -532,7 +557,7 @@ pub(super) struct Source {
 pub(super) struct Running {
     events: mpsc::Receiver<InferenceFrame>,
     space: Arc<Wake>,
-    complete: mpsc::Receiver<Result<CloseReport, StorageError>>,
+    complete: mpsc::Receiver<Result<CloseReport, WorkerFailure>>,
     cancellation: Cancellation,
     _queue_cancel: Option<CancellationRegistration>,
     deadline: Instant,
@@ -592,6 +617,7 @@ impl OwnedInferenceSource for Source {
                 },
                 gate,
                 complete,
+                result: self.result.clone(),
                 _slot: slot,
             })
             .map_err(|error| match error {
@@ -652,10 +678,23 @@ impl OwnedInferenceSource for Source {
         };
         drop(events);
         space.notify();
-        complete
+        match complete
             .recv()
             .map_err(|_| unavailable("local inference worker did not close cleanly".into()))?
-            .map(Some)
+        {
+            Ok(report) => Ok(Some(report)),
+            Err(WorkerFailure::Unclosed(error)) => Err(error),
+            Err(WorkerFailure::Synchronization(error)) => {
+                if let StorageError::StorageUnavailable { diagnostic, .. } = &error {
+                    let mut result = self.result.locked();
+                    result.attempt_id = Some(self.prepared.identity.attempt_id.clone());
+                    result.binding = Some(self.prepared.identity.binding.clone());
+                    result.outcome = Some(AttemptEnd::UnknownTail);
+                    result.faults = vec![diagnostic.clone()];
+                }
+                Err(error)
+            }
+        }
     }
 
     fn start_failure_outcome(&self) -> AttemptEnd {

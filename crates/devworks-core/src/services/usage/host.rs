@@ -79,6 +79,16 @@ pub trait OwnedInferenceSink: Send {
         fence: &WriteFence,
     ) -> Result<(), StorageError>;
 
+    /// Records host-owned failure evidence without releasing custody or publishing content.
+    /// This runs inside the same writer as the unclosed-owner record and must not run I/O.
+    fn record_unclosed(
+        &mut self,
+        _tx: &mut dyn WriteTransaction,
+        _attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Returns the outcome actually accepted at the terminal publication boundary.
     fn finish_accepted(
         &mut self,
@@ -468,13 +478,23 @@ impl AttemptHost {
         // A host restart can reconcile it once this process's exclusive data-root owner exits.
         let report = closed.map_err(|error| {
             let current = attempt.clone();
+            let unclosed_sink = sink.take();
             let _ = self.write(move |tx| {
                 accounting::note_unclosed_owner(
                     tx,
                     &current,
                     "local inference transport closure failed",
                     outcome == AttemptEnd::UnknownTail,
-                )
+                )?;
+                if let Some(mut sink) = unclosed_sink {
+                    let receipt = tx.savepoint()?;
+                    if sink.record_unclosed(tx, &current).is_ok() {
+                        tx.release(receipt)?;
+                    } else {
+                        tx.rollback_to(receipt)?;
+                    }
+                }
+                Ok(())
             });
             error
         })?;
