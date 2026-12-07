@@ -280,7 +280,7 @@ jobs:
               echo 'Unsigned qualification requires the exact DW-F22 Windows x64 CUDA branch head and no release options.' >&2
               exit 1
             fi
-            branch=feature/dw-f22; schema=91; incoming_mcp=false
+            branch=feature/dw-f22; schema=92; incoming_mcp=false
           elif [[ "$MANAGED_RELEASE" == true ]]; then
             if [[ "$ARCHITECTURE" != x64 && "$ARCHITECTURE" != arm64 ]]; then
               echo 'The managed installer requires Windows x64 or ARM64.' >&2
