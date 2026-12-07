@@ -3,11 +3,12 @@ param(
     [Parameter(Mandatory)][string]$Tests,
     [Parameter(Mandatory)][string]$Output,
     [Parameter(Mandatory)][string]$Source,
-    [Parameter(Mandatory)][ValidateSet('76', '78', '79', '80', '82', '87')][int]$ExpectedSchema,
+    [Parameter(Mandatory)][ValidateSet('76', '78', '79', '80', '82', '87', '91')][int]$ExpectedSchema,
     [ValidateSet('x64','arm64')][string]$Architecture = 'x64',
     [switch]$ProbeIncomingMcp,
     [switch]$ManagedRelease,
-    [switch]$LocalInference
+    [switch]$LocalInference,
+    [switch]$UnsignedQualification
 )
 
 . (Join-Path $PSScriptRoot 'windows-test-installer.ps1')
@@ -21,15 +22,25 @@ if ($LocalInference) {
     $gpuDriver = @(nvidia-smi.exe --query-gpu=name,driver_version --format=csv,noheader)
     if ($LASTEXITCODE -ne 0 -or $gpuDriver.Count -eq 0) { throw 'No qualified NVIDIA driver is available' }
 }
-$signTool = Get-TestSignTool $Architecture
+if ($UnsignedQualification -and (-not $LocalInference -or $ManagedRelease)) {
+    throw 'Unsigned qualification only supports the CUDA test installer'
+}
+if (-not $UnsignedQualification) { $signTool = Get-TestSignTool $Architecture }
 $msiName = if ($ManagedRelease) { "DevWorks-0.1.0-windows-$Architecture.msi" } else {
     "DevWorks-Test-windows-$Architecture.msi"
 }
 $msi = Join-Path $Package $msiName
-$signed = Get-Content -LiteralPath (Join-Path $Package 'signed.json') -Raw | ConvertFrom-Json -AsHashtable
-if ($signed.source -cne $Source -or $signed.architecture -cne $Architecture -or
-    (Get-VerifiedTestSignature $msi $signTool).sha256 -cne $signed.installer.sha256) {
-    throw 'Signed MSI provenance does not match the approved build'
+$receiptName = if ($UnsignedQualification) { 'unsigned.json' } else { 'signed.json' }
+$receipt = Get-Content -LiteralPath (Join-Path $Package $receiptName) -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+$msiHash = if ($UnsignedQualification) {
+    if ($receipt.signing -cne 'unsigned' -or (Get-AuthenticodeSignature -LiteralPath $msi).Status -ne 'NotSigned') {
+        throw 'Expected an unsigned qualification MSI'
+    }
+    Get-Sha256 $msi
+} else { (Get-VerifiedTestSignature $msi $signTool).sha256 }
+if ($receipt.source -cne $Source -or $receipt.architecture -cne $Architecture -or
+    $msiHash -cne $receipt.installer.sha256) {
+    throw 'MSI provenance does not match the approved build'
 }
 $installerApi = New-Object -ComObject WindowsInstaller.Installer
 $database = $installerApi.OpenDatabase($msi, 0)
@@ -67,7 +78,7 @@ $launcher = Join-Path $layout.installed $layout.launcher
 if ($ManagedRelease) {
     $pointer = Join-Path $layout.installed 'current'
     $digest = [IO.File]::ReadAllText($pointer, [Text.Encoding]::ASCII)
-    if ($digest -cne $signed.payload['devworks-desktop.exe'].sha256 -or
+    if ($digest -cne $receipt.payload['devworks-desktop.exe'].sha256 -or
         (Get-VerifiedTestSignature $launcher $signTool).sha256 -cne $digest) {
         throw 'The stable launcher or initial version pointer does not match the signed image'
     }
@@ -82,11 +93,19 @@ if ($ManagedRelease) {
 }
 foreach ($name in $imageNames) {
     $path = Join-Path $image $name
-    $hash = if ($name.EndsWith('.exe')) {
+    if ($UnsignedQualification) {
+        if ($name.EndsWith('.exe')) { Assert-UnsignedTestPe $path $target.machine }
+        $expectedHash = $receipt.payload[$name]
+        $hash = Get-Sha256 $path
+    } elseif ($name.EndsWith('.exe')) {
+        $expectedHash = $receipt.payload[$name].sha256
         $null = Get-TestPeSubsystem $path $target.machine
-        (Get-VerifiedTestSignature $path $signTool).sha256
-    } else { Get-Sha256 $path }
-    if ($hash -cne $signed.payload[$name].sha256) { throw "Installed bytes differ for $name" }
+        $hash = (Get-VerifiedTestSignature $path $signTool).sha256
+    } else {
+        $expectedHash = $receipt.payload[$name].sha256
+        $hash = Get-Sha256 $path
+    }
+    if ($hash -cne $expectedHash) { throw "Installed bytes differ for $name" }
 }
 $desktop = Join-Path $image 'devworks-desktop.exe'
 $desktopSubsystem = if ($ManagedRelease) { 2 } else { 3 }
@@ -156,7 +175,7 @@ profile, release = (Path(value) for value in sys.argv[1:3])
 schema = int(sys.argv[3])
 expected = json.loads(release.read_text(encoding="utf-8"))["migrations"]
 database = sqlite3.connect((profile / "workspace.sqlite").resolve().as_uri() + "?mode=ro", uri=True)
-reader = {76: 68, 78: 68, 79: 68, 80: 80, 82: 70, 87: 84}[schema]
+reader = {76: 68, 78: 68, 79: 68, 80: 80, 82: 70, 87: 84, 91: 91}[schema]
 assert database.execute("SELECT schema_version, minimum_writer, minimum_reader FROM store_meta").fetchone() == (schema, schema, reader)
 assert database.execute("PRAGMA user_version").fetchone() == (schema,)
 assert database.execute("SELECT version, checksum FROM schema_migrations ORDER BY version").fetchall() == [
@@ -231,10 +250,10 @@ if ((Get-Sha256 $sentinel) -cne $before -or (Get-Sha256 $profileDatabase) -cne $
 
 New-Item -ItemType Directory -Path $Output | Out-Null
 Copy-Item -LiteralPath $msi -Destination $Output
-"$($signed.installer.sha256)  $msiName" |
+"$msiHash  $msiName" |
     Set-Content -LiteralPath (Join-Path $Output 'SHA256SUMS.txt') -Encoding ascii
 $os = Get-CimInstance Win32_OperatingSystem
-$signed.qualification = [ordered]@{
+$receipt.qualification = [ordered]@{
     os = $os.Caption
     osBuild = $os.BuildNumber
     osVersion = $os.Version
@@ -252,19 +271,19 @@ $signed.qualification = [ordered]@{
     uninstallPreservedProfile = $true
 }
 if ($ProbeIncomingMcp) {
-    $signed.qualification.closedDesktopMcpBridge = 'passed'
+    $receipt.qualification.closedDesktopMcpBridge = 'passed'
 }
 if ($LocalInference) {
-    $signed.qualification.localInference = $local
-    $signed.qualification.nvidiaGpuAndDriver = $gpuDriver
+    $receipt.qualification.localInference = $local
+    $receipt.qualification.nvidiaGpuAndDriver = $gpuDriver
 }
 if ($ManagedRelease) {
     Copy-Item -LiteralPath @($imageArchive, $releaseJson) -Destination $Output
-    $signed.qualification.managedUpdateImageSha256 = Get-Sha256 $imageArchive
-    $signed.qualification.managedInitialVersion = $digest
-    $signed.qualification.foreignInstallAndRepairRefused = $true
-    $signed.qualification.uninstallPreservedUpdateOwnedFiles = $true
+    $receipt.qualification.managedUpdateImageSha256 = Get-Sha256 $imageArchive
+    $receipt.qualification.managedInitialVersion = $digest
+    $receipt.qualification.foreignInstallAndRepairRefused = $true
+    $receipt.qualification.uninstallPreservedUpdateOwnedFiles = $true
 }
-$signed | ConvertTo-Json -Depth 8 |
+$receipt | ConvertTo-Json -Depth 8 |
     Set-Content -LiteralPath (Join-Path $Output 'qualification.json') -Encoding utf8NoBOM
-Write-Host "Qualified $msiName ($($signed.installer.sha256)) from $Source on $($os.Caption) $($os.Version)"
+Write-Host "Qualified $msiName ($msiHash) from $Source on $($os.Caption) $($os.Version)"
