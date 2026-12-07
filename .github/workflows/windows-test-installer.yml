@@ -36,7 +36,7 @@ on:
       - 'packaging/windows/devworks-test-launcher.rs'
       - 'tools/ci/windows-test-installer.ps1'
       - 'tools/ci/test-installed-devworks.ps1'
-      - 'tools/ci/setup-windows-cuda-shell.ps1'
+      - 'tools/ci/setup-windows-cuda-tools.ps1'
 
 permissions: {}
 
@@ -62,7 +62,7 @@ jobs:
         run: |
           $tokens = $null
           $errors = $null
-          foreach ($name in @('test-installed-devworks.ps1', 'setup-windows-cuda-shell.ps1')) {
+          foreach ($name in @('test-installed-devworks.ps1', 'setup-windows-cuda-tools.ps1')) {
             $script = (Resolve-Path "tools/ci/$name").Path
             $null = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
             if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
@@ -320,15 +320,10 @@ jobs:
           channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$channel-aarch64-pc-windows-msvc" --profile minimal
           printf 'RUSTUP_TOOLCHAIN=%s-aarch64-pc-windows-msvc\n' "$channel" >> "$GITHUB_ENV"
-      - name: Prepare a native PowerShell 7 shell
+      - name: Prepare the native Windows qualification tools
         if: inputs.local_inference
         shell: powershell
-        run: ./trusted/tools/ci/setup-windows-cuda-shell.ps1
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
-        if: inputs.local_inference
-        with:
-          python-version: '3.12.10'
-          architecture: x64
+        run: ./trusted/tools/ci/setup-windows-cuda-tools.ps1
       - name: Check native CUDA runner prerequisites
         if: inputs.local_inference
         shell: pwsh
@@ -804,15 +799,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Prepare a native PowerShell 7 shell
+      - name: Prepare the native Windows qualification tools
         if: inputs.local_inference
         shell: powershell
-        run: ./tools/ci/setup-windows-cuda-shell.ps1
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
-        if: inputs.local_inference
-        with:
-          python-version: '3.12.10'
-          architecture: x64
+        run: ./tools/ci/setup-windows-cuda-tools.ps1
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           artifact-ids: ${{ needs.build.outputs.tests_id }},${{ needs.sign.outputs.signed_id }}
