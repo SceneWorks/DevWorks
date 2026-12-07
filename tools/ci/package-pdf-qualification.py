@@ -180,6 +180,11 @@ def stage(binaries: Path, output: Path, target: str, local_inference: bool = Fal
                 or "devworks: runtime booted" not in log or "devworks: window closed" not in log):
             raise ValueError("the installed MLX application did not start and close with an empty profile")
         evidence["localInference"] = local
+        evidence["boot"] = {
+            "runtimeBuild": release.get("build"),
+            "runtimeTarget": release["target"],
+            "renderedAndClosedCleanly": True,
+        }
     report = json.dumps(evidence, indent=2)
     (output / "qualification.json").write_text(report + "\n", encoding="utf-8")
     print(report)
