@@ -36,6 +36,7 @@ on:
       - 'packaging/windows/devworks-test-launcher.rs'
       - 'tools/ci/windows-test-installer.ps1'
       - 'tools/ci/test-installed-devworks.ps1'
+      - 'tools/ci/setup-windows-cuda-shell.ps1'
 
 permissions: {}
 
@@ -61,9 +62,11 @@ jobs:
         run: |
           $tokens = $null
           $errors = $null
-          $script = (Resolve-Path 'tools/ci/test-installed-devworks.ps1').Path
-          $null = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
-          if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+          foreach ($name in @('test-installed-devworks.ps1', 'setup-windows-cuda-shell.ps1')) {
+            $script = (Resolve-Path "tools/ci/$name").Path
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
+            if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+          }
       - name: Seed the original MSI registration and test profile
         shell: pwsh
         run: |
@@ -317,13 +320,33 @@ jobs:
           channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$channel-aarch64-pc-windows-msvc" --profile minimal
           printf 'RUSTUP_TOOLCHAIN=%s-aarch64-pc-windows-msvc\n' "$channel" >> "$GITHUB_ENV"
+      - name: Prepare a native PowerShell 7 shell
+        if: inputs.local_inference
+        shell: powershell
+        run: ./trusted/tools/ci/setup-windows-cuda-shell.ps1
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        if: inputs.local_inference
+        with:
+          python-version: '3.12.10'
+          architecture: x64
       - name: Check native CUDA runner prerequisites
         if: inputs.local_inference
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
+        working-directory: candidate
         run: |
           $ErrorActionPreference = 'Stop'
+          $devHost = @(
+            $env:DEV_HOST_BIN
+            (Get-Command dev-host.exe -ErrorAction SilentlyContinue).Source
+            (Join-Path $env:LOCALAPPDATA 'dev-host/bin/dev-host.exe')
+            (Join-Path ($env:SystemDrive + [IO.Path]::DirectorySeparatorChar) 'dev-host-tools/dev-host.exe')
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $devHost) { throw 'The shared Windows runner needs its configured dev-host binary' }
+          $session = "devworks-cuda-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          & $devHost env --format github --project devworks --worktree $PWD.Path --target x86_64-pc-windows-msvc --session $session >> $env:GITHUB_ENV
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot allocate the native DevWorks build slot' }
+          python.exe -I -c 'import sqlite3; import zipfile'
+          if ($LASTEXITCODE -ne 0) { throw 'The Windows packaging script needs Python with SQLite and ZIP support' }
           $cuda = $env:CUDA_PATH_V12_9
           if (-not $cuda) { $cuda = Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit/CUDA/v12.9' }
           if (-not (Test-Path -LiteralPath (Join-Path $cuda 'bin/nvcc.exe'))) {
@@ -337,9 +360,10 @@ jobs:
             if (-not $wix -or -not (Test-Path -LiteralPath (Join-Path $wix 'bin/candle.exe')) -or
                 -not (Test-Path -LiteralPath (Join-Path $wix 'bin/light.exe'))) {
               $wix = Join-Path $env:RUNNER_TEMP 'wix314'
+              New-Item -ItemType Directory -Path $wix | Out-Null
               $archive = Join-Path $wix 'wix314-binaries.zip'
-              gh release download wix3141rtm -R wixtoolset/wix3 -p wix314-binaries.zip -D $wix
-              if ($LASTEXITCODE -ne 0) { throw 'Cannot obtain the pinned WiX package tools' }
+              $url = 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip'
+              Invoke-WebRequest -Uri $url -OutFile $archive -TimeoutSec 120
               $sha = '6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31'
               if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $sha) {
                 throw 'WiX package tools checksum mismatch'
@@ -464,14 +488,13 @@ jobs:
         if: inputs.local_inference
         working-directory: candidate
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           $toolFolder = Join-Path $env:RUNNER_TEMP 'cargo-cyclonedx'
+          New-Item -ItemType Directory -Path $toolFolder | Out-Null
           $archiveName = 'cargo-cyclonedx-x86_64-pc-windows-msvc.zip'
-          gh release download cargo-cyclonedx-0.5.10 -R CycloneDX/cyclonedx-rust-cargo -p $archiveName -D $toolFolder
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot obtain the pinned SBOM tool' }
           $archive = Join-Path $toolFolder $archiveName
+          $url = "https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-0.5.10/$archiveName"
+          Invoke-WebRequest -Uri $url -OutFile $archive -TimeoutSec 120
           $digest = 'b0cdf58875a4b3c83e13fbea19eb6a85d63498aeab90f50456179173c370b3ce'
           if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $digest) { throw 'SBOM tool checksum mismatch' }
           Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $toolFolder 'bin')
@@ -781,6 +804,15 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Prepare a native PowerShell 7 shell
+        if: inputs.local_inference
+        shell: powershell
+        run: ./tools/ci/setup-windows-cuda-shell.ps1
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        if: inputs.local_inference
+        with:
+          python-version: '3.12.10'
+          architecture: x64
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           artifact-ids: ${{ needs.build.outputs.tests_id }},${{ needs.sign.outputs.signed_id }}
