@@ -2840,6 +2840,40 @@ fn a_cooling_retained_pin_remains_recoverable_after_latest_loses_its_effort() {
 mod accounting_tests;
 
 #[test]
+fn protected_managed_profile_preserves_an_existing_external_id_and_the_exact_local_id() {
+    let h = Harness::new();
+    let old = SqliteStore::open_with(h.config(), &super::through(94)).unwrap();
+    let parent = Fx::seed(h, old);
+    parent.add_model(versioned(
+        "external-fixture",
+        "gpt-6-astra",
+        CODEX,
+        "embedded-local",
+    ));
+    let parent = parent.restart();
+    let frozen = parent.read(|r| parent.router.freeze_managed_routing(r));
+    let parent_id = parent.store.info().store_id;
+    let child = Harness::new();
+    child.ids.set(100);
+    let child_store = child.store();
+    assert_ne!(child_store.info().store_id, parent_id);
+    run_write(&child_store, WriteOptions::fixture(), move |tx| {
+        frozen.initialize(tx, &parent_id, false, T0)
+    })
+    .unwrap();
+    read_snapshot(&child_store, &ReadOptions::default(), |r| {
+        let old = r.router().connection(&id("embedded-local"))?.unwrap();
+        let local = r.router().connection(&id("embedded-local-1"))?.unwrap();
+        assert_eq!(old.profile, CODEX);
+        assert!(!old.enabled && old.credential_ref.is_none());
+        assert_eq!(local.profile, "EmbeddedLocal");
+        assert_eq!(local.endpoint, "embedded-local");
+        assert!(local.local_free && local.credential_ref.is_none());
+        Ok(())
+    })
+    .unwrap();
+}
+#[test]
 fn an_old_raw_route_receipt_resumes_across_the_protected_route_upgrade() {
     let h = Harness::new();
     let old = SqliteStore::open_with(h.config(), &super::through(94)).unwrap();
