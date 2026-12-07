@@ -782,6 +782,35 @@ async fn commit_assignment(
 ) -> Result<(), TurnError> {
     let (ctx, source, cancelling) = (ctx.clone(), source.clone(), cancel.clone());
     crate::store::write(store, WriteOptions::observed(), move |tx| {
+        if matches!(decision.classifier, ClassifierKind::SystemOne) {
+            let route = tx
+                .router()
+                .route_request(&decision.request_id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            let operation = tx
+                .operations()
+                .operation(&route.operation_id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            let attempt = operation
+                .latest_attempt()
+                .ok_or(StorageError::ScopeDenied)?;
+            let inference = tx
+                .usage()
+                .inference_attempt(&attempt.id.0)?
+                .ok_or(StorageError::ScopeDenied)?;
+            if inference.request_id != decision.request_id
+                || inference.catalog_model_id != decision.model_id
+                || inference.session_id.as_ref() != ctx.session_id()
+                || inference.state != devworks_core::ports::storage::AttemptState::Settled
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            devworks_core::services::approvals::disclosure::validate_publication(
+                tx.router(),
+                ctx.session_id(),
+                &inference.attempt_id,
+            )?;
+        }
         commit_assignment_in(tx, &ctx, &source, &decision, &cancelling)
     })
     .await?;

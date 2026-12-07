@@ -484,7 +484,11 @@ impl SystemOne {
                         let operation = operation.id.clone();
                         let model_id = model.id.clone();
                         let digest = devworks_core::fingerprint::sha256_hex(&raw);
+                        let session = context.session_id().cloned();
+                        let attempt_id = balance.attempt_id;
                         self.usage.accounting_fence().write(&*self.store, move |tx| {
+                            devworks_core::services::approvals::disclosure::validate_publication(
+                                tx.router(), session.as_ref(), &attempt_id)?;
                             let record = tx.operations().operation(&operation)?.ok_or(StorageError::ScopeDenied)?;
                             let attempt = record.latest_attempt().ok_or(StorageError::ScopeDenied)?;
                             tx.operations().observe(&operation, attempt.attempt_no, json!({
@@ -502,6 +506,7 @@ impl SystemOne {
                         &intent,
                         &context,
                         CompletedDecision {
+                            attempt_id: balance.attempt_id,
                             request_id,
                             model_id: model.id,
                             schema: result_schema,
@@ -752,6 +757,15 @@ impl SystemOne {
                 if delivery.cancel_requested || delivery.operation_id.as_ref() != Some(&operation.id) {
                     return Err(StorageError::Cancelled);
                 }
+                let inference = tx.usage().inference_attempt(&complete.attempt_id)?.ok_or(StorageError::ScopeDenied)?;
+                if inference.state != AttemptState::Settled || inference.request_id != complete.request_id
+                    || inference.catalog_model_id != complete.model_id || inference.purpose != "Decision"
+                    || inference.actor_id != *context.principal() || inference.session_id.as_ref() != context.session_id()
+                {
+                    return Err(StorageError::ScopeDenied);
+                }
+                devworks_core::services::approvals::disclosure::validate_publication(
+                    tx.router(), context.session_id(), &inference.attempt_id)?;
                 let version = service.commit_host_bytes_in_scope(tx, &pending, HostArtifactPublication {
                     title: "SystemOne response", media_type: "application/json",
                     provenance: json!({"kind":"SystemOneDecision", "trust":"Untrusted", "requestId":complete.request_id, "operationId":operation.id}),
@@ -775,6 +789,7 @@ impl SystemOne {
 }
 
 struct CompletedDecision {
+    attempt_id: Id,
     request_id: Id,
     model_id: Id,
     schema: SchemaRef,

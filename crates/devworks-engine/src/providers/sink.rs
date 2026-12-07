@@ -763,16 +763,11 @@ pub(crate) fn validate(
     attempt: &StoredInferenceAttempt,
 ) -> Result<(), StorageError> {
     validate_before_open(tx, ctx, attempt)?;
-    if let Some(session) = ctx.session_id().or(attempt.session_id.as_ref()) {
-        let stamp = devworks_core::services::approvals::disclosure::publication_stamp(
-            tx.router(),
-            session,
-        )?;
-        if stamp != tx.router().protected_attempt_stamp(&attempt.attempt_id)? {
-            return Err(StorageError::ScopeDenied);
-        }
-    }
-    Ok(())
+    devworks_core::services::approvals::disclosure::validate_publication(
+        tx.router(),
+        ctx.session_id().or(attempt.session_id.as_ref()),
+        &attempt.attempt_id,
+    )
 }
 
 fn validate_before_open(

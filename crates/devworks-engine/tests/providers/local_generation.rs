@@ -404,6 +404,57 @@ fn select_remote_fixture(f: &Fx, user: &InvocationContext) {
 }
 
 #[test]
+fn a_new_local_pin_fences_the_first_tool_effect_after_tool_calls_ready() {
+    runtime().block_on(async {
+        let mut f = local_session();
+        let (app, local) = composition(&f);
+        let app = devworks_engine::boot(app).await.unwrap();
+        f.driver = NativeProviders::new(
+            f.store.clone(),
+            f.artifacts.clone(),
+            f.connections.clone(),
+            f.usage.clone(),
+            f.driver.schemas().clone(),
+            ProviderComposition::new(f.http.clone()).with_local_runtime(Arc::new(local.clone())),
+        );
+        let result = f.produce(f.generation(vec![tool(&f)])).await.unwrap();
+        assert_eq!(result.result.outcome, Some(AttemptEnd::ToolCallsReady));
+        run_write(f.store.as_ref(), WriteOptions::fixture(), |tx| {
+            let mut pin = tx.router().session_pin(&id("session"))?.unwrap();
+            pin.replaced_pin_id = Some(pin.pin_id);
+            pin.pin_id = id("later-selection");
+            pin.revision = 2;
+            pin.reason = "SelectionChanged".into();
+            tx.router().put_session_pin(&pin, Some(1)).map(|_| ())
+        })
+        .unwrap();
+        let calls = app
+            .dispatch_pending_tool_calls(&f.context, &id("session"))
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].outcome.is_ok());
+        assert!(
+            f.transcript()
+                .iter()
+                .any(|entry| entry.kind == "ToolResponseRecorded"
+                    && entry.body["outcome"]["kind"] == "CancelledBeforeDispatch")
+        );
+        assert!(
+            !f.transcript()
+                .iter()
+                .any(|entry| entry.kind == "ToolDispatchStarted")
+        );
+        assert!(
+            f.transcript()
+                .iter()
+                .any(|entry| entry.kind == "ToolCallRecorded")
+        );
+        assert_eq!(local.runs.lock().unwrap().len(), 1);
+        app.shutdown().await;
+    });
+}
+
+#[test]
 fn embedded_conversation_without_a_committed_pin_never_loads_the_worker() {
     runtime().block_on(async {
         let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
@@ -436,15 +487,15 @@ fn protected_native_provider_cancels_before_open_without_a_human_decision() {
         .unwrap();
         commit_local_pin(&f, id(&"f".repeat(64)), id("embedded-local"));
         assert!(matches!(
-            f.produce(f.generation(vec![])).await,
-            Err(StorageError::ScopeDenied)
+            f.produce(f.generation(vec![])).await.unwrap().accounting,
+            DriveOutcome::Refused(_)
         ));
         select_remote_fixture(&f, &user);
         let mut request = f.generation(vec![]);
         request.options.deadline_ms = 400;
         assert!(matches!(
-            f.produce(request).await,
-            Err(StorageError::Cancelled)
+            f.produce(request).await.unwrap().accounting,
+            DriveOutcome::Refused(_)
         ));
         assert!(f.http.lock().unwrap().requests.lock().unwrap().is_empty());
         let expired = read(f.store.as_ref(), |r| {

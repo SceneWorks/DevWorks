@@ -2189,7 +2189,7 @@ pub(crate) fn route_session_head(
         "mode": "Command",
         "protocol": devworks_core::protocol::CONTRACT,
         "schemaRevision": 45,
-        "requestKey": format!("agent-route-{key}"),
+        "requestKey": format!("agent-route-r45-{key}"),
         "body": {
             "kind": "router.route",
             "sessionId": session_id,

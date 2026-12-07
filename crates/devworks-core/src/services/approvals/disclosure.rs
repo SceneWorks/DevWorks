@@ -488,6 +488,24 @@ pub fn publication_stamp(
     Ok(Some(canonical_digest_or_text(&json!([session, pins]))))
 }
 
+/// Results may arrive after accounting has settled. Their source must still own the
+/// route generation recorded with the actual native attempt.
+pub fn validate_publication(
+    read: &dyn RouterRead,
+    session: Option<&Id>,
+    attempt: &Id,
+) -> Result<(), StorageError> {
+    let current = session
+        .map(|id| publication_stamp(read, id))
+        .transpose()?
+        .flatten();
+    if current == read.protected_attempt_stamp(attempt)? {
+        Ok(())
+    } else {
+        Err(StorageError::ScopeDenied)
+    }
+}
+
 pub fn check_prepared(
     tx: &mut dyn WriteTransaction,
     request: &Request,

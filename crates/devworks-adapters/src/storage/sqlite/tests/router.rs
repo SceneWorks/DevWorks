@@ -86,8 +86,14 @@ struct Fx {
 impl Fx {
     /// A store with Anthropic API and Codex connected, the user, two agents and project sessions.
     fn new() -> Self {
-        let fx = Self::open(
-            Harness::new(),
+        let h = Harness::new();
+        let store = h.store();
+        Self::seed(h, store)
+    }
+    fn seed(h: Harness, store: SqliteStore) -> Self {
+        let fx = Self::with_store(
+            h,
+            store,
             Arc::new(Directory::default()),
             Arc::new(AtomicU64::new(0)),
         );
@@ -152,7 +158,11 @@ impl Fx {
         fx
     }
     fn open(h: Harness, dir: Arc<Directory>, n: Arc<AtomicU64>) -> Self {
-        let store = Arc::new(h.store());
+        let store = h.store();
+        Self::with_store(h, store, dir, n)
+    }
+    fn with_store(h: Harness, store: SqliteStore, dir: Arc<Directory>, n: Arc<AtomicU64>) -> Self {
+        let store = Arc::new(store);
         let router = Arc::new(InferenceRouter::new(
             h.ids.clone(),
             h.clock.clone(),
@@ -2828,6 +2838,42 @@ fn a_cooling_retained_pin_remains_recoverable_after_latest_loses_its_effort() {
 
 #[path = "router_usage.rs"]
 mod accounting_tests;
+
+#[test]
+fn an_old_raw_route_receipt_resumes_across_the_protected_route_upgrade() {
+    let h = Harness::new();
+    let old = SqliteStore::open_with(h.config(), &super::through(94)).unwrap();
+    let fx = Fx::seed(h, old);
+    fx.add_model(versioned(
+        "upgrade-model",
+        "fixture-upgrade-model",
+        CODEX,
+        "conn-codex",
+    ));
+    let body = |rev: &str| {
+        json!({"sessionId":"s1","expectedContextEpoch":"0","expectedPinRevision":rev,
+        "intent":named("upgrade-model"),"effort":"Default","requiredCapabilities":[]})
+    };
+    let key = |pin: usize| {
+        devworks_core::fingerprint::sha256_hex(
+            format!("agent-route:s1:0:{pin}:initial:").as_bytes(),
+        )
+    };
+    let applied_key = format!("agent-route-{}", key(0));
+    let unchanged_key = format!("agent-route-{}", key(1));
+    assert!(chosen(fx.command_keyed_at(&fx.user(), "router.route", &applied_key, body("0"), 3)).1);
+    assert!(
+        !chosen(fx.command_keyed_at(&fx.user(), "router.route", &unchanged_key, body("1"), 3)).1
+    );
+    let original = fx.pin_row("s1").unwrap();
+    let fx = fx.restart();
+    let new_key = format!("agent-route-r45-{}", key(1));
+    assert!(!chosen(fx.command_keyed_at(&fx.user(), "router.route", &new_key, body("1"), 45)).1);
+    assert!(!chosen(fx.command_keyed_at(&fx.user(), "router.route", &new_key, body("1"), 45)).1);
+    let outdated = format!("agent-route-r45-{}", key(0));
+    refused(fx.command_keyed_at(&fx.user(), "router.route", &outdated, body("0"), 45));
+    assert_eq!(fx.pin_row("s1").unwrap(), original);
+}
 
 #[test]
 fn protected_local_route_projects_exact_manifest_and_survives_restart_before_first_token() {

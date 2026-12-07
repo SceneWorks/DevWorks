@@ -324,42 +324,49 @@ impl UsageRuntime {
                 return Err(StorageError::Cancelled);
             }
             if let Some(preparation) = preparation {
-                let refreshed =
-                    preparation.prepare(&context, &logical, &request, cancellation.as_ref())?;
-                if let Some(refreshed) = refreshed {
-                    if let Some(selection) = refreshed.recorded_selection {
-                        request.selection = selection;
-                    }
-                    use devworks_core::services::router::accounting::AttemptSelection;
-                    if let Some(effort) = refreshed.native_effort {
-                        let route = match request.selection {
-                            AttemptSelection::NativeGeneration { route, .. } => *route,
-                            other => other,
+                use crate::providers::driver::Preparation;
+                let Preparation::Ready(refreshed) =
+                    preparation.prepare(&context, &logical, &request, cancellation.as_ref())?
+                else {
+                    return Ok(DriveOutcome::Refused(
+                        devworks_core::services::usage::accounting::Admission::SourceChanged(
+                            "The protected session has no current approval for this destination."
+                                .into(),
+                        ),
+                    ));
+                };
+                if let Some(selection) = refreshed.recorded_selection {
+                    request.selection = selection;
+                }
+                use devworks_core::services::router::accounting::AttemptSelection;
+                if let Some(effort) = refreshed.native_effort {
+                    let route = match request.selection {
+                        AttemptSelection::NativeGeneration { route, .. } => *route,
+                        other => other,
+                    };
+                    if matches!(
+                        route,
+                        AttemptSelection::Conversation { .. }
+                            | AttemptSelection::TierClassifier { .. }
+                    ) {
+                        request.selection = AttemptSelection::NativeGeneration {
+                            route: Box::new(route),
+                            requested_effort: effort.requested.map(|x| x.as_str().into()),
+                            effective_effort: effort.effective.map(|x| x.as_str().into()),
                         };
-                        if matches!(
-                            route,
-                            AttemptSelection::Conversation { .. }
-                                | AttemptSelection::TierClassifier { .. }
-                        ) {
-                            request.selection = AttemptSelection::NativeGeneration {
-                                route: Box::new(route),
-                                requested_effort: effort.requested.map(|x| x.as_str().into()),
-                                effective_effort: effort.effective.map(|x| x.as_str().into()),
-                            };
-                        } else {
-                            return Err(StorageError::ScopeDenied);
-                        }
+                    } else {
+                        return Err(StorageError::ScopeDenied);
                     }
-                    request.quote = refreshed.quote;
-                    request.price_generation = refreshed.price_generation;
-                    request.override_revision = refreshed.override_revision;
-                    if let AttemptSelection::Embedding {
-                        connection_revision,
-                        ..
-                    } = &mut request.selection
-                    {
-                        *connection_revision = refreshed.connection_revision;
-                    }
+                }
+                request.quote = refreshed.quote;
+                request.price_generation = refreshed.price_generation;
+                request.override_revision = refreshed.override_revision;
+                if let AttemptSelection::Embedding {
+                    connection_revision,
+                    ..
+                } = &mut request.selection
+                {
+                    *connection_revision = refreshed.connection_revision;
                 }
             }
             if runtime.ticker.is_stopped()

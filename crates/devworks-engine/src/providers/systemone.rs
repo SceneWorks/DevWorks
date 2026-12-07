@@ -119,6 +119,8 @@ impl OwnedInferenceSource for Source {
             return Err(e);
         }
         if cancellation.is_cancelled() {
+            self.failure = AttemptEnd::Cancelled;
+            self.set(Reply::NotSent);
             return Err(StorageError::Cancelled);
         }
         match self.http.open(&request, &limits, cancellation) {
@@ -234,5 +236,75 @@ fn observation(value: &Value) -> Observation {
             .as_str()
             .filter(|id| id.len() <= 4096 && !id.is_empty() && !id.chars().any(char::is_control))
             .map(str::to_owned),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devworks_core::ports::provider_http::TransportError;
+    use devworks_core::ports::storage::AttemptState;
+    use devworks_core::protocol::{ActorId, Id, OperationId};
+
+    struct NoOpen;
+    impl StreamingHttp for NoOpen {
+        fn open(
+            &self,
+            _: &HttpRequest,
+            _: &StreamLimits,
+            _: &Cancellation,
+        ) -> Result<Box<dyn HttpStream>, TransportError> {
+            panic!("the cancellation at the permission gate must precede transport open")
+        }
+    }
+
+    #[test]
+    fn cancellation_after_an_accepted_decision_gate_is_known_not_sent() {
+        let id = Id::new("systemone-fixture").unwrap();
+        let attempt = StoredInferenceAttempt {
+            attempt_id: id.clone(),
+            request_id: id.clone(),
+            operation_id: OperationId(id.clone()),
+            attempt_number: 1,
+            project_id: None,
+            feature_id: None,
+            work_id: None,
+            assignment_id: None,
+            execution_root_id: None,
+            execution_id: None,
+            session_id: None,
+            job_run_id: None,
+            actor_id: ActorId(id.clone()),
+            role: "Host".into(),
+            purpose: "Decision".into(),
+            catalog_model_id: id.clone(),
+            connection_id: id,
+            endpoint_profile: "SystemOne".into(),
+            access_mode: "Native".into(),
+            provider_model_id: None,
+            pricing_snapshot: Value::Null,
+            state: AttemptState::Dispatched,
+            revision: 1,
+            created_at_ms: 0,
+        };
+        let stopped = Cancellation::new();
+        let gate = stopped.clone();
+        let reply = Arc::new(Mutex::new(None));
+        let mut source = Source::new(
+            Arc::new(NoOpen),
+            request("https://fixture.invalid", None, vec![]),
+            100,
+            reply.clone(),
+        );
+        source.before_open = Some(Box::new(move |_| {
+            gate.cancel();
+            Ok(())
+        }));
+        assert!(matches!(
+            source.start_cancellable(&attempt, &stopped),
+            Err(StorageError::Cancelled)
+        ));
+        assert_eq!(source.start_failure_outcome(), AttemptEnd::Cancelled);
+        assert!(matches!(*reply.lock().unwrap(), Some(Reply::NotSent)));
     }
 }

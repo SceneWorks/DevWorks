@@ -214,6 +214,10 @@ pub(crate) struct NativePreparation {
     owner: Arc<NativeProviders>,
     request: InferenceRequest,
 }
+pub(crate) enum Preparation {
+    Ready(QuoteRefresh),
+    DisclosureRefused,
+}
 pub(crate) struct QuoteRefresh {
     pub quote: devworks_core::ports::usage::PriceQuote,
     pub price_generation: i64,
@@ -229,7 +233,7 @@ impl NativePreparation {
         logical: &RequestAdmission,
         request: &AttemptRequest,
         cancellation: Option<&Cancellation>,
-    ) -> Result<Option<QuoteRefresh>, StorageError> {
+    ) -> Result<Preparation, StorageError> {
         if ctx.principal() != &request.actor_id
             || logical.request_id != request.request_id
             || logical.connection_id != request.query.connection_id
@@ -277,7 +281,7 @@ impl NativePreparation {
             ))
         })?;
         if let Some(captured) = replay {
-            return Ok(Some(QuoteRefresh {
+            return Ok(Preparation::Ready(QuoteRefresh {
                 connection_revision: captured
                     .quote
                     .connection_revision
@@ -292,11 +296,17 @@ impl NativePreparation {
         if let Some((scope, approval)) = &self.disclosure {
             let deadline = std::time::Instant::now()
                 + std::time::Duration::from_millis(u64::from(self.request.options.deadline_ms));
-            let id = disclosure::await_owner(store, ctx, scope, || {
+            let id = match disclosure::await_owner(store, ctx, scope, || {
                 cancellation.is_some_and(Cancellation::is_cancelled)
                     || self.owner.usage.accounting_fence().is_closed()
                     || std::time::Instant::now() >= deadline
-            })?;
+            }) {
+                Ok(id) => id,
+                Err(StorageError::ScopeDenied | StorageError::Cancelled) => {
+                    return Ok(Preparation::DisclosureRefused);
+                }
+                Err(error) => return Err(error),
+            };
             approval.set(id).map_err(|_| StorageError::ScopeDenied)?;
         }
         let parameters = match &self.request.input {
@@ -395,7 +405,7 @@ impl NativePreparation {
             } else {
                 None
             };
-            Ok(Some(QuoteRefresh {
+            Ok(Preparation::Ready(QuoteRefresh {
                 quote: devworks_core::services::prices::CatalogPriceResolver
                     .quote(s, &request.query)?,
                 price_generation: s.usage().price_revision()?,
