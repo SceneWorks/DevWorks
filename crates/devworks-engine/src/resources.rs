@@ -134,6 +134,7 @@ impl Housekeeper {
                 stopped: Vec::new(),
                 containers: None,
                 unclosed_inference_attempts: Vec::new(),
+                local_accelerator_closed: true,
                 reconciliation: Err(StorageError::unavailable(
                     devworks_core::ports::storage::Unavailable::HandlerPanicked,
                     "process shutdown panicked",

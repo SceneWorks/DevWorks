@@ -4005,6 +4005,7 @@ impl Runtime {
             .transpose();
         // Usage, evaluation, approval resumes, price refresh and notifications stop admitting.
         self.workers.stop_at(StopAt::Admission);
+        let local_accelerator_exit = self.providers().and_then(|p| p.stop_local_worker());
         // Preparation/admission/settlement are one drained unit: never orphan a blocking
         // readmission or let its outbox CAS write after shutdown has returned. Usage, price
         // refresh and notifications drain next.
@@ -4194,12 +4195,17 @@ impl Runtime {
             .containers
             .as_ref()
             .is_none_or(|r| r.read_error.is_none() && r.uncertain.is_empty());
+        if let Some(exit) = local_accelerator_exit {
+            stopped.local_accelerator_closed =
+                crate::providers::local::closed_by(exit, deadline).await;
+        }
         self.archive_shutdown_verified.store(
             self.workspace_archives.is_some()
                 && quiesced
                 && loops_stopped
                 && owners_closed
                 && inference_closed
+                && stopped.local_accelerator_closed
                 && runs_closed
                 && resources_closed
                 && local_processes_closed

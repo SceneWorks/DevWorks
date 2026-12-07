@@ -3284,6 +3284,22 @@ fn a_cancelled_read_stops_waiting_promptly() {
 
 mod approval_service;
 
+fn seed_pre_publication_snapshot(harness: &Harness, record: &StoredLocalSnapshot) {
+    harness
+        .raw()
+        .execute(
+            "INSERT INTO local_snapshots(identity,enabled,state,pin_json,capabilities_json)
+         VALUES (?1,?2,'ready',?3,?4)",
+            rusqlite::params![
+                record.identity,
+                record.enabled,
+                record.pin.to_string(),
+                record.capabilities.to_string()
+            ],
+        )
+        .unwrap();
+}
+
 #[test]
 fn local_snapshot_schema_keeps_predecessor_writer_compatible() {
     let harness = Harness::new();
@@ -3297,18 +3313,15 @@ fn local_snapshot_schema_keeps_predecessor_writer_compatible() {
     drop(SqliteStore::open_with(harness.config(), at_91).unwrap());
     let store = SqliteStore::open_with(harness.config(), at_92).unwrap();
     let registration = StoredLocalSnapshot {
+        publication: 0,
         identity: "a".repeat(64),
         enabled: true,
         state: LocalSnapshotState::Ready,
         pin: json!({"manifestSha256": "b".repeat(64)}),
         capabilities: json!({"tools": true}),
     };
-    let inserted = registration.clone();
-    run_write(&store, WriteOptions::host_state(), move |tx| {
-        tx.router().put_local_snapshot(&inserted)
-    })
-    .unwrap();
     drop(store);
+    seed_pre_publication_snapshot(&harness, &registration);
 
     let actor = ActorId(Id::new("owner-written-by-predecessor").unwrap());
     let owner = actor.clone();
@@ -3324,8 +3337,8 @@ fn local_snapshot_schema_keeps_predecessor_writer_compatible() {
     .unwrap();
     drop(predecessor);
 
-    let current = SqliteStore::open_with(harness.config(), at_92).unwrap();
-    assert_eq!(current.compatibility().unwrap().store_schema_version, 92);
+    let current = SqliteStore::open_with(harness.config(), MIGRATIONS).unwrap();
+    assert_eq!(current.compatibility().unwrap().store_schema_version, 94);
     read_snapshot(&current, &ReadOptions::default(), |tx| {
         assert_eq!(
             tx.actors().actor_kind(&actor)?,
@@ -3343,21 +3356,23 @@ fn embedded_router_upgrade_rejects_predecessor_access_without_losing_snapshot_re
     let at_92 = &MIGRATIONS[..MIGRATIONS.partition_point(|migration| migration.version <= 92)];
     let old = SqliteStore::open_with(harness.config(), at_92).unwrap();
     let registration = StoredLocalSnapshot {
+        publication: 0,
         identity: "c".repeat(64),
         enabled: false,
         state: LocalSnapshotState::Ready,
         pin: json!({"manifestSha256":"d".repeat(64)}),
         capabilities: json!({"tools":true}),
     };
-    let inserted = registration.clone();
-    run_write(&old, WriteOptions::host_state(), move |tx| {
-        tx.router().put_local_snapshot(&inserted)
-    })
-    .unwrap();
     drop(old);
+    seed_pre_publication_snapshot(&harness, &registration);
 
     let current = SqliteStore::open_with(harness.config(), MIGRATIONS).unwrap();
-    assert_eq!(current.compatibility().unwrap().store_schema_version, 93);
+    let compatibility = current.compatibility().unwrap();
+    assert_eq!(compatibility.store_schema_version, 94);
+    assert_eq!(
+        (compatibility.minimum_reader, compatibility.minimum_writer),
+        (93, 94)
+    );
     read_snapshot(&current, &ReadOptions::default(), |read| {
         assert_eq!(read.router().local_snapshots()?, vec![registration.clone()]);
         Ok(())
@@ -3368,4 +3383,17 @@ fn embedded_router_upgrade_rejects_predecessor_access_without_losing_snapshot_re
         SqliteStore::open_with(harness.config(), at_92),
         Err(StorageError::IncompatibleSchema(reason)) if reason.contains("requires reader version 93")
     ));
+    let at_93 = &MIGRATIONS[..MIGRATIONS.partition_point(|migration| migration.version <= 93)];
+    let predecessor = SqliteStore::open_with(harness.config(), at_93).unwrap();
+    assert!(matches!(
+        predecessor.info().access,
+        AccessMode::ReadOnly { .. }
+    ));
+    assert_eq!(
+        read_snapshot(&predecessor, &ReadOptions::default(), |read| read
+            .router()
+            .local_snapshots())
+        .unwrap(),
+        vec![registration],
+    );
 }

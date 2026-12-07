@@ -371,6 +371,16 @@ impl Fx {
                 },
                 None,
             )?;
+            if p == "EmbeddedLocal" {
+                tx.router().put_local_snapshot(&StoredLocalSnapshot {
+                    identity: m.as_str().into(),
+                    enabled: true,
+                    state: LocalSnapshotState::Ready,
+                    pin: json!({}),
+                    capabilities: json!({}),
+                    publication: 0,
+                })?;
+            }
             if !embedding {
                 tx.router().put_route_model(
                     &StoredRouteModel {

@@ -46,6 +46,68 @@ pub struct ProviderResult {
     pub faults: Vec<String>,
     pub retry_at_ms: Option<i64>,
 }
+impl ProviderResult {
+    pub(super) fn refuse_local(
+        &mut self,
+        attempt: &StoredInferenceAttempt,
+        refusal: super::local::AdmissionRefusal,
+    ) -> StorageError {
+        if let Some(code) = refusal.code() {
+            self.attempt_id = Some(AttemptId(attempt.attempt_id.clone()));
+            self.outcome = Some(AttemptEnd::Failed);
+            self.faults.push(code.into());
+        }
+        refusal.storage()
+    }
+
+    pub(super) fn local_refusal(&self) -> Option<StorageError> {
+        if self.outcome != Some(AttemptEnd::Failed) {
+            return None;
+        }
+        let [code] = self.faults.as_slice() else {
+            return None;
+        };
+        super::local::AdmissionRefusal::from_code(code).map(|refusal| refusal.storage())
+    }
+
+    pub(super) fn receipt_payload(&self, attempt: &StoredInferenceAttempt) -> Value {
+        json!({
+            "outcome": self.outcome.map(|o| o.label()),
+            "attemptId": self.attempt_id,
+            "sessionId": attempt.session_id,
+            "binding": self.binding,
+            "turnStartSequence": self.turn_start_sequence,
+            "sourceContext": self.source_context,
+            "instructionTargets": self.instruction_targets,
+            "vectorArtifacts": self.vector_artifacts,
+            "resultArtifact": self.result_artifact,
+            "faults": self.faults,
+            "retryAtMs": self.retry_at_ms
+        })
+    }
+}
+
+pub(super) fn append_provider_receipt(
+    tx: &mut dyn WriteTransaction,
+    attempt: &StoredInferenceAttempt,
+    payload: Value,
+) -> Result<EventId, StorageError> {
+    let event = EventId(tx.new_id(IdKind::Event));
+    tx.history().append(NewEvent {
+        id: event.clone(),
+        actor: attempt.actor_id.clone(),
+        project_id: attempt.project_id.clone(),
+        root_id: attempt.execution_root_id.clone(),
+        operation_id: Some(attempt.operation_id.clone()),
+        aggregate_kind: skill_delivery::PROVIDER_RESULT_AGGREGATE.into(),
+        aggregate_id: attempt.attempt_id.as_str().into(),
+        aggregate_revision: 1,
+        kind: skill_delivery::PROVIDER_RESULT_KIND.into(),
+        payload,
+    })?;
+    Ok(event)
+}
+
 pub type ResultChannel = Arc<Mutex<ProviderResult>>;
 
 pub struct SourceProvenance {
@@ -1095,35 +1157,12 @@ impl OwnedInferenceSink for ProviderSink {
         let eval_revisions = self.prepared.recorded_revisions.clone();
         fence.write(store.as_ref(), move |tx| {
             validate(tx, &context, &current)?;
-            let event = EventId(tx.new_id(IdKind::Event));
-            tx.history().append(NewEvent {
-                id: event.clone(),
-                actor: current.actor_id.clone(),
-                project_id: current.project_id.clone(),
-                root_id: current.execution_root_id.clone(),
-                operation_id: Some(current.operation_id.clone()),
-                aggregate_kind: skill_delivery::PROVIDER_RESULT_AGGREGATE.into(),
-                aggregate_id: current.attempt_id.as_str().into(),
-                aggregate_revision: 1,
-                kind: skill_delivery::PROVIDER_RESULT_KIND.into(),
-                payload: json!({
-                    "outcome": result.outcome.map(|o| o.label()),
-                    "attemptId": result.attempt_id,
-                    "sessionId": current.session_id,
-                    "evalRole": role,
-                    (skill_delivery::CONTEXT_FIELD): eval_context,
-                    (skill_delivery::ELIGIBILITY_FIELD): skill_eligibility,
-                    (skill_delivery::REVISIONS_FIELD): eval_revisions,
-                    "binding": result.binding,
-                    "turnStartSequence": result.turn_start_sequence,
-                    "sourceContext": result.source_context,
-                    "instructionTargets": result.instruction_targets,
-                    "vectorArtifacts": result.vector_artifacts,
-                    "resultArtifact": result.result_artifact,
-                    "faults": result.faults,
-                    "retryAtMs": result.retry_at_ms
-                }),
-            })?;
+            let mut payload = result.receipt_payload(&current);
+            payload["evalRole"] = json!(role);
+            payload[skill_delivery::CONTEXT_FIELD] = json!(eval_context);
+            payload[skill_delivery::ELIGIBILITY_FIELD] = json!(skill_eligibility);
+            payload[skill_delivery::REVISIONS_FIELD] = json!(eval_revisions);
+            let event = append_provider_receipt(tx, &current, payload)?;
             if let Some(session) = current.session_id
                 && (eval_context.is_some() || skill_eligibility.is_some())
             {

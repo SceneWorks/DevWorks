@@ -116,6 +116,7 @@ pub struct ResolvedSnapshot {
     pub snapshot: &'static Snapshot,
     /// The verified runtime root (its config and shards are directly below it).
     pub path: PathBuf,
+    pub publication: u64,
 }
 
 pub struct SnapshotManager {
@@ -221,10 +222,62 @@ impl SnapshotManager {
         if record.state != LocalSnapshotState::Ready {
             return Err(SnapshotError::Unavailable);
         }
+        let publication = self.ready_publication(identity)?;
+        if record.publication != publication {
+            return Err(SnapshotError::Unavailable);
+        }
         Ok(ResolvedSnapshot {
             snapshot,
             path: self.root.join(identity),
+            publication,
         })
+    }
+
+    /// Admission of an already loaded model only reads its exact durable registration.
+    pub(super) fn ready_publication(&self, identity: &str) -> Result<u64, SnapshotError> {
+        let snapshot = self.find(identity)?;
+        let record = self.record(identity)?.ok_or(SnapshotError::Unavailable)?;
+        if !record.enabled || record.state != LocalSnapshotState::Ready {
+            return Err(SnapshotError::Unavailable);
+        }
+        if record.pin != pin(snapshot) {
+            return Err(SnapshotError::Invalid("registration pin".into()));
+        }
+        Ok(record.publication)
+    }
+
+    /// Native execution already observed an unreadable file. Keep enablement and the
+    /// manifest pin, and fence observations referring to a publication that was repaired.
+    #[cfg(any(
+        test,
+        all(
+            feature = "local-inference",
+            any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"),
+            )
+        )
+    ))]
+    pub(super) fn mark_unreadable(
+        &self,
+        identity: &str,
+        publication: u64,
+    ) -> Result<(), SnapshotError> {
+        let expected_pin = pin(self.find(identity)?);
+        let identity = identity.to_owned();
+        run_write(&*self.store, WriteOptions::host_state(), move |tx| {
+            if let Some(mut record) = tx.router().local_snapshots()?.into_iter().find(|record| {
+                record.identity == identity
+                    && record.pin == expected_pin
+                    && record.publication == publication
+                    && record.state == LocalSnapshotState::Ready
+            }) {
+                record.state = LocalSnapshotState::Missing;
+                tx.router().put_local_snapshot(&record)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     pub fn set_enabled(
@@ -236,13 +289,30 @@ impl SnapshotManager {
         let _job = self.lock()?;
         self.check_owner(owner)?;
         let snapshot = self.find(identity)?;
-        let mut record = self.record(identity)?.ok_or(SnapshotError::Unavailable)?;
-        if record.pin != pin(snapshot) {
-            return Err(SnapshotError::Invalid("registration pin".into()));
-        }
-        record.enabled = enabled;
-        record.capabilities = capabilities(snapshot);
-        self.save(record, Some(owner))
+        let identity = identity.to_owned();
+        let owner = owner.clone();
+        run_write(&*self.store, WriteOptions::host_state(), move |tx| {
+            if !owner_matches(&owner, tx.store())
+                || tx.actors().actor_kind(owner.principal())? != Some(PrincipalKind::Human)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let Some(mut record) = tx
+                .router()
+                .local_snapshots()?
+                .into_iter()
+                .find(|record| record.identity == identity)
+            else {
+                return Ok(Err(SnapshotError::Unavailable));
+            };
+            if record.pin != pin(snapshot) {
+                return Ok(Err(SnapshotError::Invalid("registration pin".into())));
+            }
+            record.enabled = enabled;
+            record.capabilities = capabilities(snapshot);
+            tx.router().put_local_snapshot(&record)?;
+            Ok(Ok(()))
+        })?
     }
 
     /// Starts exactly one explicit download or import. No provider loading occurs here.
@@ -266,6 +336,7 @@ impl SnapshotManager {
                 identity: identity.to_owned(),
                 enabled: true,
                 state: LocalSnapshotState::Missing,
+                publication: 0,
                 pin: pin(snapshot),
                 capabilities: capabilities(snapshot),
             },
@@ -302,6 +373,10 @@ impl SnapshotManager {
 
         // This is the publication boundary. Once it starts, finish recording the outcome even
         // if cancellation arrives. Restart verifies the exact directory if the commit fails.
+        // Fence observers of the previous filesystem contents before replacing them.
+        record.publication = next_publication(record.publication)?;
+        record.state = LocalSnapshotState::Missing;
+        self.save(record.clone(), Some(owner))?;
         files::publish(&self.root, stage.path(), identity)?;
         record.state = LocalSnapshotState::Ready;
         self.save(record, Some(owner))
@@ -335,10 +410,27 @@ impl SnapshotManager {
         };
         let capabilities = capabilities(snapshot);
         if record.state != state || record.capabilities != capabilities {
+            let before = record.clone();
+            if record.state != LocalSnapshotState::Ready && state == LocalSnapshotState::Ready {
+                record.publication = next_publication(record.publication)?;
+            }
             record.state = state;
             record.capabilities = capabilities;
             if self.store.info().access == AccessMode::ReadWrite {
-                self.save(record.clone(), None)?;
+                let updated = record.clone();
+                record = run_write(&*self.store, WriteOptions::host_state(), move |tx| {
+                    let current = tx
+                        .router()
+                        .local_snapshots()?
+                        .into_iter()
+                        .find(|row| row.identity == before.identity)
+                        .ok_or(StorageError::ScopeDenied)?;
+                    if current != before {
+                        return Ok(current);
+                    }
+                    tx.router().put_local_snapshot(&updated)?;
+                    Ok(updated)
+                })?;
             }
         }
         Ok(record)
@@ -406,6 +498,13 @@ impl SnapshotManager {
             },
         )?)
     }
+}
+
+fn next_publication(publication: u64) -> Result<u64, SnapshotError> {
+    publication
+        .checked_add(1)
+        .filter(|value| *value <= i64::MAX as u64)
+        .ok_or_else(|| SnapshotError::Invalid("snapshot publication exhausted".into()))
 }
 
 fn owner_matches(

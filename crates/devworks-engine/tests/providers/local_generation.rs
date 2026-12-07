@@ -20,6 +20,7 @@ enum ScriptFinish {
     Cancel,
     CancelAtSynchronization,
     ToolWithoutContinuation,
+    SyncFail,
     Fail,
     ParallelCalls,
 }
@@ -66,17 +67,24 @@ impl local::Runtime for LocalFixture {
         })
     }
 
+    fn publication(&self, _: &str) -> Result<u64, local::Fault> {
+        Ok(0)
+    }
+
     fn load(
         &self,
         snapshot: &str,
         _: &Cancellation,
-    ) -> Result<Box<dyn local::Loaded>, local::Fault> {
+    ) -> Result<local::LoadedSnapshot, local::Fault> {
         assert_eq!(snapshot, "a".repeat(64));
         self.loads.fetch_add(1, Ordering::SeqCst);
         if let Some(armed) = &self.arm_final_gate {
             armed.store(true, Ordering::SeqCst);
         }
-        Ok(Box::new(self.clone()))
+        Ok(local::LoadedSnapshot {
+            publication: 0,
+            model: Box::new(self.clone()),
+        })
     }
 }
 impl local::Loaded for LocalFixture {
@@ -145,23 +153,30 @@ impl local::Loaded for LocalFixture {
                     usage,
                 })
             }
-            ScriptFinish::Answer | ScriptFinish::Tool | ScriptFinish::ToolWithoutContinuation => {
-                Ok(local::Output {
-                    finish: local::Finish::Stop,
-                    tools: if tool_result || matches!(self.finish, ScriptFinish::Answer) {
-                        Vec::new()
-                    } else {
-                        vec![calls()]
-                    },
-                    reasoning: (!matches!(self.finish, ScriptFinish::ToolWithoutContinuation))
-                        .then(|| "separate".into()),
-                    usage,
-                })
-            }
+            ScriptFinish::Answer
+            | ScriptFinish::Tool
+            | ScriptFinish::ToolWithoutContinuation
+            | ScriptFinish::SyncFail => Ok(local::Output {
+                finish: local::Finish::Stop,
+                tools: if tool_result || matches!(self.finish, ScriptFinish::Answer) {
+                    Vec::new()
+                } else {
+                    vec![calls()]
+                },
+                reasoning: (!matches!(self.finish, ScriptFinish::ToolWithoutContinuation))
+                    .then(|| "separate".into()),
+                usage,
+            }),
         }
     }
 
     fn synchronize(&self) -> Result<(), local::Fault> {
+        if matches!(self.finish, ScriptFinish::SyncFail) {
+            return Err(local::Fault {
+                code: "LocalSynchronizationFailed",
+                detail: "fixture device fence failed".into(),
+            });
+        }
         self.synchronized.store(true, Ordering::SeqCst);
         if let Some(cancellation) = self.cancel_at_sync.lock().unwrap().take() {
             cancellation.cancel();
@@ -308,8 +323,9 @@ fn embedded_generation_uses_the_owned_broker_and_replays_its_result() {
                 },
             ]
         );
+        assert_eq!(local.loads.load(Ordering::SeqCst), 1);
         assert!(f.http.lock().unwrap().requests.lock().unwrap().is_empty());
-        app.shutdown().await;
+        assert!(app.shutdown().await.local_accelerator_closed);
     });
 }
 
@@ -466,6 +482,7 @@ fn embedded_generation_qualifies_effort_thinking_schema_and_authorized_image_mat
 enum StoreHook {
     CancelBeforeStart(Cancellation),
     CancelAtTerminal(Cancellation),
+    ReplaceSnapshotAtFinalGate(Arc<AtomicBool>),
     RefuseFinalGate {
         armed: Arc<AtomicBool>,
         error: Mutex<Option<StorageError>>,
@@ -494,6 +511,17 @@ impl ApplicationStore for BoundaryStore {
         {
             self.fired.store(true, Ordering::SeqCst);
             return Err(error);
+        }
+        if let StoreHook::ReplaceSnapshotAtFinalGate(armed) = &self.hook
+            && armed.swap(false, Ordering::SeqCst)
+        {
+            // Commit another publication before handing the final gate to the real writer.
+            write(self.inner.as_ref(), |tx| {
+                let mut snapshot = tx.router().local_snapshots()?.pop().unwrap();
+                snapshot.publication += 1;
+                tx.router().put_local_snapshot(&snapshot)
+            })?;
+            self.fired.store(true, Ordering::SeqCst);
         }
         if let StoreHook::CancelAtTerminal(cancellation) = &self.hook
             && !self.fired.load(Ordering::SeqCst)
@@ -673,5 +701,157 @@ fn embedded_final_gate_preserves_typed_error_after_synchronizing_and_settling() 
             assert!(matches!(replay.accounting, DriveOutcome::AlreadyDispatched));
             assert_eq!(replay.result.outcome, Some(AttemptEnd::Failed));
         }
+    });
+}
+
+#[test]
+fn exact_snapshot_publication_is_checked_by_the_final_writer() {
+    runtime().block_on(async {
+        let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+        let mut local = LocalFixture::new(ScriptFinish::Tool, false);
+        let armed = Arc::new(AtomicBool::new(false));
+        local.arm_final_gate = Some(armed.clone());
+        let store = boundary_driver(
+            &mut f,
+            local.clone(),
+            StoreHook::ReplaceSnapshotAtFinalGate(armed),
+        );
+        let result = f.produce(f.generation(vec![tool(&f)])).await;
+        let error = result
+            .err()
+            .expect("writer should refuse the stale resident");
+        assert!(
+            error.to_string().contains("LocalSnapshotChanged"),
+            "{error}"
+        );
+        assert!(store.fired.load(Ordering::SeqCst));
+        assert!(local.synchronized.load(Ordering::SeqCst));
+        assert!(local.runs.lock().unwrap().is_empty());
+        assert!(
+            !f.transcript()
+                .iter()
+                .any(|row| row.kind == "ToolCallRecorded")
+        );
+    });
+}
+
+#[test]
+fn saturated_dispatch_replays_its_typed_refusal_without_materializing_context() {
+    runtime().block_on(async {
+        let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+        let local = Arc::new(LocalFixture::new(ScriptFinish::Answer, false));
+        f.driver = NativeProviders::new(
+            f.store.clone(),
+            f.artifacts.clone(),
+            f.connections.clone(),
+            f.usage.clone(),
+            f.driver.schemas().clone(),
+            ProviderComposition::new(f.http.clone()).with_local_runtime(local.clone()),
+        );
+        let slots = f.driver.hold_fixture_local_slots(3).unwrap();
+        let mut request = f.generation(vec![]);
+        let InferenceInput::Generation {
+            context,
+            requires_images,
+            ..
+        } = &mut request.input
+        else {
+            unreachable!("fixture is a generation");
+        };
+        let (bytes, _) = f
+            .artifacts
+            .read_exact(f.store.as_ref(), &f.context, context, 1024 * 1024)
+            .unwrap();
+        let mut material: ProviderContext = serde_json::from_slice(&bytes).unwrap();
+        // Quote preparation sees a valid context, but materialization would fail to resolve
+        // this image. Capacity refusal must end the attempt before that read.
+        let mut missing = context.clone();
+        missing.version_id = id("missing-image-version");
+        missing.media_type = "image/png".into();
+        material.messages[0].content.push(ContentBlock::Image {
+            artifact: missing,
+            detail: None,
+            cache: None,
+        });
+        *requires_images = true;
+        *context = f.bytes(&serde_json::to_vec(&material).unwrap());
+        let first = f.produce(request.clone()).await.err().unwrap().to_string();
+        assert!(first.contains("LocalQueueFull"), "{first}");
+        drop(slots);
+        let replay = f.produce(request).await.err().unwrap().to_string();
+        assert_eq!(first, replay);
+        assert_eq!(local.loads.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            read(f.store.as_ref(), |s| s.usage().inference_attempts(
+                &UsageAttemptFilter::default(),
+                None,
+                10
+            ))
+            .len(),
+            1
+        );
+    });
+}
+
+#[test]
+fn native_sync_failure_retains_durable_custody_and_fences_tool_publication() {
+    runtime().block_on(async {
+        let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+        let local = Arc::new(LocalFixture::new(ScriptFinish::SyncFail, false));
+        f.driver = NativeProviders::new(
+            f.store.clone(),
+            f.artifacts.clone(),
+            f.connections.clone(),
+            f.usage.clone(),
+            f.driver.schemas().clone(),
+            ProviderComposition::new(f.http.clone()).with_local_runtime(local.clone()),
+        );
+        let result = f.produce(f.generation(vec![tool(&f)])).await;
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("fixture device fence failed")
+        );
+        let attempt = read(f.store.as_ref(), |s| {
+            s.usage()
+                .inference_attempts(&UsageAttemptFilter::default(), None, 8)
+        })
+        .pop()
+        .unwrap();
+        let balance = read(f.store.as_ref(), |s| {
+            s.usage().attempt_balance(&attempt.attempt_id)
+        })
+        .unwrap();
+        assert!(!balance.local_quiescent);
+        assert!(
+            devworks_core::services::usage::accounting::summary(&balance)
+                .unwrap()
+                .custody_recovery_reason
+                .is_some()
+        );
+        assert!(f.transcript().is_empty());
+        let mut request = f.generation(vec![]);
+        request.request_id = id("after-sync-failure");
+        let mut refusals = Vec::new();
+        for _ in 0..2 {
+            let mut next = invocation(&f, request.clone());
+            next.attempt.admission_key = id("after-sync-failure-admission");
+            refusals.push(
+                f.driver
+                    .produce_cancellable(next, None)
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        assert!(
+            refusals[0].contains("LocalDeviceQuarantined"),
+            "{refusals:?}"
+        );
+        assert_eq!(refusals[0], refusals[1]);
+        assert_eq!(local.runs.lock().unwrap().len(), 1);
     });
 }

@@ -248,6 +248,8 @@ pub struct StoredLocalSnapshot {
     pub identity: String,
     pub enabled: bool,
     pub state: LocalSnapshotState,
+    /// Fences native observations from a previous installation of the same immutable files.
+    pub publication: u64,
     /// Immutable source pin for the manifest-bound identity.
     pub pin: serde_json::Value,
     /// Currently qualified metadata for the exact same file identity.

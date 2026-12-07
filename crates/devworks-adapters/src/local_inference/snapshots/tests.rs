@@ -394,3 +394,103 @@ fn mutable_capability_qualification_refreshes_without_changing_the_exact_pin() {
     assert_eq!(saved.pin, stored.pin);
     assert_eq!(saved.capabilities["tools"], false);
 }
+
+#[test]
+fn unreadable_observations_mark_only_the_exact_durable_publication_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let import = tempfile::tempdir().unwrap();
+    populate(import.path());
+    let (manager, owner) = fixture(root.path());
+    let identity = manager.catalog[0].identity.as_str();
+    let cancel = Cancellation::new();
+    let install = || {
+        manager
+            .acquire(
+                &owner,
+                identity,
+                Acquisition::Import(import.path().to_owned()),
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+    };
+    install();
+    let original = manager.resolve(identity, &cancel).unwrap();
+    fs::remove_file(original.path.join(WEIGHTS)).unwrap();
+    manager
+        .mark_unreadable(identity, original.publication)
+        .unwrap();
+    assert_eq!(manager.registered().unwrap()[0].status, Status::Missing);
+    assert!(manager.ready_publication(identity).is_err());
+
+    install();
+    let repaired = manager.resolve(identity, &cancel).unwrap();
+    assert!(repaired.publication > original.publication);
+    manager
+        .mark_unreadable(identity, original.publication)
+        .unwrap();
+    let reopened = SnapshotManager {
+        store: manager.store.clone(),
+        root: manager.root.clone(),
+        backend: manager.backend,
+        work: Mutex::new(()),
+        stopping: Cancellation::new(),
+        download: Box::new(HubDownload::default()),
+        catalog: manager.catalog,
+    };
+    assert_eq!(reopened.registered().unwrap()[0].status, Status::Ready);
+    assert_eq!(
+        reopened.ready_publication(identity).unwrap(),
+        repaired.publication
+    );
+}
+
+#[cfg(all(
+    feature = "local-inference",
+    any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")
+    )
+))]
+#[test]
+fn typed_native_unreadable_errors_publish_missing_without_leaking_native_paths() {
+    use crate::local_inference::{generation, runtime::core_llm};
+    let root = tempfile::tempdir().unwrap();
+    let import = tempfile::tempdir().unwrap();
+    populate(import.path());
+    let (manager, owner) = fixture(root.path());
+    let identity = manager.catalog[0].identity.as_str();
+    let cancel = Cancellation::new();
+    manager
+        .acquire(
+            &owner,
+            identity,
+            Acquisition::Import(import.path().to_owned()),
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+    let resolved = manager.resolve(identity, &cancel).unwrap();
+    let outside = root.path().join("another-file");
+    generation::snapshot_runtime_fault(
+        &manager,
+        identity,
+        resolved.publication,
+        core_llm::Error::FileUnreadable(core_llm::FileUnreadable::removed(&outside)),
+    );
+    assert_eq!(manager.registered().unwrap()[0].status, Status::Ready);
+    let path = resolved.path.join(WEIGHTS);
+    fs::remove_file(&path).unwrap();
+    let fault = generation::snapshot_runtime_fault(
+        &manager,
+        identity,
+        resolved.publication,
+        core_llm::Error::FileUnreadable(core_llm::FileUnreadable::removed(&path)),
+    );
+    assert_eq!(fault.code, "LocalSnapshotUnreadable");
+    assert_eq!(
+        fault.detail,
+        "A registered snapshot file became unreadable."
+    );
+    assert_eq!(manager.registered().unwrap()[0].status, Status::Missing);
+}
