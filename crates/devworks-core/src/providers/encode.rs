@@ -538,9 +538,11 @@ impl Encoder<'_> {
                                 .ok_or(ProviderError::InvalidInput("tool_arguments"))?,
                         });
                     }
-                    ContentBlock::ToolResult { content, .. } => {
+                    ContentBlock::ToolResult {
+                        content, is_error, ..
+                    } => {
                         flush_local(&mut messages, &mut turn);
-                        let content = content
+                        let mut content = content
                             .into_iter()
                             .map(|block| match block {
                                 ResultBlock::Text { text } => {
@@ -555,6 +557,11 @@ impl Encoder<'_> {
                                 }
                             })
                             .collect::<Result<Vec<_>, _>>()?;
+                        if is_error {
+                            let notice = "The tool returned an error.";
+                            self.charge_json(&notice)?;
+                            content.insert(0, Content::Text(notice.into()));
+                        }
                         messages.push(Message {
                             role: Role::Tool,
                             content,

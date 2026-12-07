@@ -9,6 +9,7 @@ use devworks_core::{
             DecodeError, DecodeErrorKind, DecodedFrame, DecodedToolCall, NativeObservation,
             NativeReplay,
         },
+        effort::NativeEffort,
         local::{self, Delta, Finish, Runtime, Usage},
         meter::{ObservationSemantics, Quantities},
     },
@@ -107,7 +108,9 @@ impl OwnedInferenceSource for Source {
                                         text,
                                     }),
                                     Delta::Reasoning(text) => {
-                                        send(DecodedFrame::ReasoningDelta { text })
+                                        if request.effort != Some(NativeEffort::None) {
+                                            send(DecodedFrame::ReasoningDelta { text });
+                                        }
                                     }
                                     Delta::Usage(observed) => usage = observed,
                                 })
@@ -240,7 +243,9 @@ fn complete(
         }));
         return AttemptEnd::Failed;
     }
-    if let Some(reasoning) = output.reasoning {
+    if request.effort != Some(NativeEffort::None)
+        && let Some(reasoning) = output.reasoning
+    {
         let item = json!({"localThinking": reasoning});
         send(DecodedFrame::Native {
             observation: NativeObservation {

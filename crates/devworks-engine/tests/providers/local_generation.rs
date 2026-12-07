@@ -425,6 +425,9 @@ fn embedded_generation_qualifies_effort_thinking_schema_and_authorized_image_mat
             if let Some(effort) = expected {
                 let result = result.unwrap();
                 assert_eq!(result.result.outcome, Some(AttemptEnd::Completed));
+                if disable {
+                    assert!(!f.transcript().iter().any(|row| row.kind == "NativeItem"));
+                }
                 assert_eq!(
                     local.runs.lock().unwrap().as_slice(),
                     &[Observed {
