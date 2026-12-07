@@ -1,0 +1,495 @@
+//! The native LLM bundle behind the embedded generation port.
+
+use super::{
+    catalog::{self, Backend, Constraint, Model, Snapshot},
+    runtime,
+    snapshots::{SnapshotError, SnapshotManager},
+};
+use devworks_core::{
+    fingerprint::is_sha256_hex,
+    ports::storage::{Cancellation, StorageError, Unavailable},
+    protocol::{Id, records::EffortName},
+    providers::{context::Thinking, effort::NativeEffort, local},
+};
+use runtime::core_llm as llm;
+use std::sync::Arc;
+
+pub struct Runtime {
+    snapshots: Arc<SnapshotManager>,
+}
+
+impl Runtime {
+    pub fn new(snapshots: Arc<SnapshotManager>) -> Self {
+        Self { snapshots }
+    }
+}
+
+fn snapshot(id: &str) -> Result<&'static Snapshot, local::Fault> {
+    let backend = Backend::for_current_target().ok_or_else(|| {
+        fault(
+            "LocalRuntimeUnavailable",
+            "This target does not ship an embedded runtime.",
+        )
+    })?;
+    if !is_sha256_hex(id) {
+        return Err(fault("LocalSnapshotMismatch", "Invalid snapshot identity."));
+    }
+    catalog::official_snapshots(backend)
+        .map_err(|err| fault("LocalSnapshotMismatch", err.to_string()))?
+        .iter()
+        .find(|snapshot| snapshot.identity.as_str() == id)
+        .ok_or_else(|| {
+            fault(
+                "LocalSnapshotMissing",
+                "No qualified snapshot has this identity.",
+            )
+        })
+}
+
+impl local::Runtime for Runtime {
+    fn profile(&self, model_id: &Id) -> Result<local::Profile, StorageError> {
+        let snapshot = snapshot(model_id.as_str()).map_err(|fault| {
+            StorageError::unavailable(
+                Unavailable::UnsupportedRuntime,
+                format!("{}: {}", fault.code, fault.detail),
+            )
+        })?;
+        let caps = &snapshot.capabilities;
+        Ok(local::Profile {
+            snapshot: snapshot.identity.as_str().into(),
+            context_tokens: caps.context_tokens,
+            efforts: caps
+                .efforts
+                .iter()
+                .map(|effort| format!("{effort:?}"))
+                .collect(),
+            images: caps.image_input,
+            tools: caps.tools,
+            thinking: caps.thinking_can_be_disabled,
+            structured_output: caps.constraints.contains(&Constraint::JsonSchema),
+        })
+    }
+
+    fn load(
+        &self,
+        identity: &str,
+        cancellation: &Cancellation,
+    ) -> Result<Box<dyn local::Loaded>, local::Fault> {
+        let (flag, _registration) = cancellation_flag(cancellation);
+        flag.check().map_err(runtime_fault)?;
+        let snapshot = snapshot(identity)?;
+        let resolved = self
+            .snapshots
+            .resolve(identity, cancellation)
+            .map_err(snapshot_fault)?;
+        if resolved.snapshot.identity != snapshot.identity
+            || resolved.snapshot.backend != snapshot.backend
+        {
+            return Err(fault(
+                "LocalSnapshotMismatch",
+                "Resolved registration differs from the qualified snapshot.",
+            ));
+        }
+        let root = resolved.path;
+        flag.check().map_err(runtime_fault)?;
+        let provider = match snapshot.backend {
+            Backend::Mlx => "mlx-llama",
+            Backend::Candle => {
+                if std::env::var_os("CANDLE_LLM_DEVICE")
+                    .is_some_and(|value| !value.eq_ignore_ascii_case("auto"))
+                {
+                    return Err(fault(
+                        "LocalRuntimeUnavailable",
+                        "The embedded Candle route requires CUDA.",
+                    ));
+                }
+                "candle-llama"
+            }
+        };
+        let root = root
+            .to_str()
+            .ok_or_else(|| fault("LocalSnapshotMismatch", "Snapshot path is not UTF-8."))?;
+        let spec = llm::LoadSpec::dense(root).with_cancel(flag);
+        let catalog =
+            runtime::catalog().map_err(|err| fault("LocalRuntimeUnavailable", err.to_string()))?;
+        let model = catalog
+            .text()
+            .load_textllm(provider, &spec)
+            .map_err(runtime_fault)?;
+        let native = model.descriptor();
+        let caps = &native.capabilities;
+        let expected = &snapshot.capabilities;
+        let efforts = expected
+            .efforts
+            .iter()
+            .map(|level| match level {
+                EffortName::Low => Ok(llm::ReasoningEffort::Low),
+                EffortName::Medium => Ok(llm::ReasoningEffort::Medium),
+                EffortName::High => Ok(llm::ReasoningEffort::High),
+                EffortName::XHigh => Ok(llm::ReasoningEffort::XHigh),
+                _ => Err(fault(
+                    "LocalSnapshotMismatch",
+                    "Unknown official reasoning effort.",
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let constraints = expected
+            .constraints
+            .iter()
+            .map(|kind| match kind {
+                Constraint::Json => llm::ConstraintKind::Json,
+                Constraint::JsonSchema => llm::ConstraintKind::JsonSchema,
+            })
+            .collect::<Vec<_>>();
+        let conforms = native.backend == snapshot.backend.as_str()
+            && caps.max_context_tokens as u64 == u64::from(expected.context_tokens)
+            && caps.supports_system_prompt == expected.system_prompt
+            && caps.supports_vision == expected.image_input
+            && caps.supports_video == expected.video_input
+            && caps.supports_audio == expected.audio_input
+            && caps.supports_tools == expected.tools
+            && caps.supports_thinking == expected.thinking
+            && caps.supports_thinking == expected.thinking_can_be_disabled
+            && caps.supports_reasoning_effort == !efforts.is_empty()
+            && caps.supports_preserve_thinking == expected.preserve_thinking
+            && equal_members(&caps.supported_constraints, &constraints)
+            && equal_members(&caps.reasoning_efforts, &efforts)
+            && (snapshot.model != Model::Qwen4
+                || caps
+                    .speculative
+                    .iter()
+                    .any(|entry| entry.proposer == llm::SpeculativeProposer::Mtp));
+        if !conforms {
+            if let Err(error) = model.synchronize_before_release() {
+                std::mem::forget(model);
+                return Err(fault("LocalSynchronizationFailed", error.to_string()));
+            }
+            return Err(fault(
+                "LocalSnapshotMismatch",
+                "Loaded capabilities differ from the registered snapshot.",
+            ));
+        }
+        Ok(Box::new(Loaded {
+            model,
+            qwen4: snapshot.model == Model::Qwen4,
+        }))
+    }
+}
+
+fn equal_members<T: PartialEq>(left: &[T], right: &[T]) -> bool {
+    left.len() == right.len() && right.iter().all(|entry| left.contains(entry))
+}
+
+struct Loaded {
+    model: Box<dyn llm::TextLlm>,
+    qwen4: bool,
+}
+
+impl local::Loaded for Loaded {
+    fn generate(
+        &self,
+        request: &local::Request,
+        cancellation: &Cancellation,
+        event: &mut dyn FnMut(local::Delta),
+    ) -> Result<local::Output, local::Fault> {
+        let (flag, _registration) = cancellation_flag(cancellation);
+        flag.check().map_err(runtime_fault)?;
+        let mut native = materialize(request, flag)?;
+        if self.qwen4 {
+            native.speculative = Some(llm::Speculative::Auto);
+        }
+        self.model.validate(&native).map_err(runtime_fault)?;
+        let output = self
+            .model
+            .generate(&native, &mut |observed| match observed {
+                llm::StreamEvent::Token { channel, text, .. } if !text.is_empty() => {
+                    event(match channel {
+                        llm::Channel::Content => local::Delta::Text(text),
+                        llm::Channel::Thinking => local::Delta::Reasoning(text),
+                    })
+                }
+                llm::StreamEvent::Done { usage, .. } => event(local::Delta::Usage(local::Usage {
+                    prompt_tokens: Some(usage.prompt_tokens),
+                    generated_tokens: Some(usage.generated_tokens),
+                    prefix_hit_tokens: None,
+                })),
+                _ => {}
+            })
+            .map_err(runtime_fault)?;
+        let finish = match output.finish_reason {
+            Some(llm::FinishReason::Stop) => local::Finish::Stop,
+            Some(llm::FinishReason::Length) => local::Finish::Length,
+            Some(llm::FinishReason::Cancelled) => local::Finish::Cancelled,
+            Some(llm::FinishReason::ContentFilter) => local::Finish::Filtered,
+            None => {
+                return Err(fault(
+                    "LocalGenerationFailed",
+                    "The runtime returned no terminal state.",
+                ));
+            }
+        };
+        Ok(local::Output {
+            finish,
+            tools: output
+                .tool_calls
+                .into_iter()
+                .map(|call| local::ToolCall {
+                    name: call.name,
+                    arguments: call.arguments,
+                })
+                .collect(),
+            reasoning: output.thinking,
+            usage: local::Usage {
+                prompt_tokens: Some(output.usage.prompt_tokens),
+                generated_tokens: Some(output.usage.generated_tokens),
+                prefix_hit_tokens: output.decode.map(|decode| decode.prefix_hit_tokens),
+            },
+        })
+    }
+
+    fn synchronize(&self) -> Result<(), local::Fault> {
+        self.model
+            .synchronize_before_release()
+            .map_err(|error| fault("LocalSynchronizationFailed", error.to_string()))
+    }
+}
+
+fn cancellation_flag(
+    cancellation: &Cancellation,
+) -> (
+    llm::CancelFlag,
+    devworks_core::ports::storage::CancellationRegistration,
+) {
+    let flag = llm::CancelFlag::new();
+    let registration = cancellation.on_cancel({
+        let flag = flag.clone();
+        move || flag.cancel()
+    });
+    (flag, registration)
+}
+
+fn materialize(
+    request: &local::Request,
+    cancel: llm::CancelFlag,
+) -> Result<llm::TextLlmRequest, local::Fault> {
+    let mut image_budget = 64 * 1024 * 1024;
+    let mut messages = Vec::with_capacity(request.messages.len());
+    for message in &request.messages {
+        cancel.check().map_err(runtime_fault)?;
+        let role = match message.role {
+            local::Role::System => llm::Role::System,
+            local::Role::User => llm::Role::User,
+            local::Role::Assistant => llm::Role::Assistant,
+            local::Role::Tool => llm::Role::Tool,
+        };
+        let content = message
+            .content
+            .iter()
+            .map(|content| match content {
+                local::Content::Text(text) => Ok(llm::Content::Text(text.clone())),
+                local::Content::Image { media_type, bytes } => {
+                    decode_image(media_type, bytes, &mut image_budget).map(llm::Content::Image)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        messages.push(llm::Message {
+            role,
+            content,
+            thinking: message.thinking.clone(),
+            tool_calls: message
+                .tools
+                .iter()
+                .map(|call| llm::ToolCall::new(call.name.clone(), call.arguments.clone()))
+                .collect(),
+        });
+    }
+    let p = &request.parameters;
+    let mut native = llm::TextLlmRequest::new(messages, request.max_new_tokens);
+    native.cancel = cancel;
+    native.stop = p.stop.clone().unwrap_or_default();
+    if let Some(value) = p.temperature {
+        native.sampling.temperature = value as f32;
+    }
+    if let Some(value) = p.top_p {
+        native.sampling.top_p = value as f32;
+    }
+    if let Some(value) = p.top_k {
+        native.sampling.top_k = value as usize;
+    }
+    native.thinking = match (&p.thinking, request.effort) {
+        (_, Some(NativeEffort::None)) | (Some(Thinking::Disabled), _) => {
+            llm::ThinkingMode::Disabled
+        }
+        (Some(Thinking::Enabled { .. }), _) => llm::ThinkingMode::Enabled,
+        _ => llm::ThinkingMode::Auto,
+    };
+    native.reasoning_effort = match request.effort {
+        None | Some(NativeEffort::None) => None,
+        Some(NativeEffort::Low) => Some(llm::ReasoningEffort::Low),
+        Some(NativeEffort::Medium) => Some(llm::ReasoningEffort::Medium),
+        Some(NativeEffort::High) => Some(llm::ReasoningEffort::High),
+        Some(NativeEffort::XHigh) => Some(llm::ReasoningEffort::XHigh),
+        _ => {
+            return Err(fault(
+                "LocalUnsupportedRequest",
+                "This local effort is unsupported.",
+            ));
+        }
+    };
+    native.constraint = request
+        .schema
+        .as_ref()
+        .map(|schema| {
+            llm::JsonSchema::compile(schema)
+                .map(llm::Constraint::JsonSchema)
+                .map_err(|err| fault("LocalUnsupportedSchema", err.to_string()))
+        })
+        .transpose()?;
+    native.tools = request
+        .tools
+        .iter()
+        .map(|tool| {
+            llm::ToolSpec::new(
+                tool.wire_name.clone(),
+                tool.description.clone().unwrap_or_default(),
+                tool.schema.clone(),
+            )
+        })
+        .collect();
+    Ok(native)
+}
+
+fn decode_image(
+    media_type: &str,
+    bytes: &[u8],
+    budget: &mut u64,
+) -> Result<llm::ImageRef, local::Fault> {
+    let invalid = || {
+        fault(
+            "LocalUnsupportedRequest",
+            "The local image format, dimensions, or size are unsupported.",
+        )
+    };
+    let format = match media_type {
+        "image/png" => image::ImageFormat::Png,
+        "image/jpeg" => image::ImageFormat::Jpeg,
+        "image/gif" => image::ImageFormat::Gif,
+        "image/webp" => image::ImageFormat::WebP,
+        _ => return Err(invalid()),
+    };
+    let reader = || image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let (width, height) = reader().into_dimensions().map_err(|_| invalid())?;
+    let size = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(3))
+        .filter(|size| *size > 0 && *size <= *budget)
+        .ok_or_else(invalid)?;
+    let mut reader = reader();
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|_| invalid())?.into_rgb8();
+    *budget -= size;
+    llm::ImageRef::new(width, height, image.into_raw()).map_err(|_| invalid())
+}
+
+fn fault(code: &'static str, detail: impl Into<String>) -> local::Fault {
+    local::Fault {
+        code,
+        detail: detail.into(),
+    }
+}
+
+fn snapshot_fault(error: SnapshotError) -> local::Fault {
+    let code = match &error {
+        SnapshotError::Cancelled => "LocalCancelled",
+        SnapshotError::Missing(_) | SnapshotError::Unavailable => "LocalSnapshotMissing",
+        SnapshotError::Invalid(_) | SnapshotError::Unknown | SnapshotError::Catalog(_) => {
+            "LocalSnapshotMismatch"
+        }
+        SnapshotError::Busy => "LocalSnapshotBusy",
+        _ => "LocalLoadRefused",
+    };
+    fault(code, error.to_string())
+}
+
+fn runtime_fault(error: llm::Error) -> local::Fault {
+    let code = match &error {
+        llm::Error::Canceled => "LocalCancelled",
+        llm::Error::FileUnreadable(_) => {
+            // SnapshotManager owns file-level repair; the request reports a named reason.
+            return fault(
+                "LocalSnapshotUnreadable",
+                "A registered snapshot file became unreadable.",
+            );
+        }
+        llm::Error::RequestResourceExhausted(_) => "LocalMemoryUnavailable",
+        // The pinned runtime's request memory refusal is typed. Its pre-load admission
+        // retains this specific prefix and includes the required and available byte counts.
+        llm::Error::InvalidRequest(reason) if reason.starts_with("load admission:") => {
+            "LocalMemoryUnavailable"
+        }
+        llm::Error::Unsupported(_) | llm::Error::InvalidRequest(_) => "LocalUnsupportedRequest",
+        llm::Error::Load(_) => "LocalLoadRefused",
+        _ => "LocalGenerationFailed",
+    };
+    fault(code, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devworks_core::providers::context::GenerationParameters;
+
+    #[test]
+    fn native_input_preparation_decodes_a_bounded_image_and_compiles_the_schema() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_raw(1, 1, vec![245, 27, 33])
+            .unwrap()
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let mut request = local::Request {
+            messages: vec![local::Message {
+                role: local::Role::User,
+                content: vec![local::Content::Image {
+                    media_type: "image/png".into(),
+                    bytes: png.into_inner(),
+                }],
+                tools: Vec::new(),
+                thinking: None,
+            }],
+            parameters: GenerationParameters {
+                thinking: Some(Thinking::Disabled),
+                ..Default::default()
+            },
+            effort: Some(NativeEffort::None),
+            tools: Vec::new(),
+            schema: Some(
+                serde_json::json!({"type":"object","properties":{"color":{"type":"string"}},"required":["color"],"additionalProperties":false}),
+            ),
+            max_new_tokens: 16,
+            deadline_ms: 1000,
+        };
+        let native = materialize(&request, llm::CancelFlag::new()).unwrap();
+        assert_eq!(native.thinking, llm::ThinkingMode::Disabled);
+        assert_eq!(native.reasoning_effort, None);
+        assert!(matches!(
+            native.constraint,
+            Some(llm::Constraint::JsonSchema(_))
+        ));
+        assert!(
+            matches!(&native.messages[0].content[0], llm::Content::Image(image)
+            if image.width == 1 && image.height == 1 && image.pixels == [245,27,33])
+        );
+        request.schema = Some(serde_json::json!({"$ref":"https://schema.invalid/foreign"}));
+        assert!(matches!(
+            materialize(&request, llm::CancelFlag::new()),
+            Err(local::Fault {
+                code: "LocalUnsupportedSchema",
+                ..
+            })
+        ));
+    }
+}

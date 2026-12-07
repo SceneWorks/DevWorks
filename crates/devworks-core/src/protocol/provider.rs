@@ -112,6 +112,7 @@ pub enum EndpointProfile {
     OpenRouterChat,
     CompatibleChat,
     Embedding,
+    EmbeddedLocal,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

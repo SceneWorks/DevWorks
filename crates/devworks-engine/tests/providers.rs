@@ -290,7 +290,7 @@ impl Fx {
             profile,
             "CodexSubscriptionResponses" | "ClaudeSubscriptionMessages"
         );
-        let keyed = !matches!(profile, "CompatibleChat" | "Embedding");
+        let keyed = !matches!(profile, "CompatibleChat" | "Embedding" | "EmbeddedLocal");
         if keyed {
             use devworks_core::services::router::connections::auth::{Credential, Tokens};
             let credential = if oauth {
@@ -324,6 +324,8 @@ impl Fx {
                 &id("connection"),
                 "fixture-model",
             )
+        } else if profile == "EmbeddedLocal" {
+            id(&"a".repeat(64))
         } else {
             id("model")
         };
@@ -336,7 +338,13 @@ impl Fx {
                     id: id("connection"),
                     name: "Explicit configured fixture".into(),
                     profile: p.clone(),
-                    endpoint: if keyed {"https://provider.test/v1"}else{"http://localhost:11434/v1"}.into(),
+                    endpoint: if p == "EmbeddedLocal" {
+                        "embedded-local"
+                    } else if keyed {
+                        "https://provider.test/v1"
+                    } else {
+                        "http://localhost:11434/v1"
+                    }.into(),
                     enabled: true,
                     local_free: true,
                     open_router: None,
@@ -368,11 +376,11 @@ impl Fx {
                     &StoredRouteModel {
                         id: m,
                         display_name: "Fixture model".into(),
-                        endpoint_profile: p,
+                        endpoint_profile: p.clone(),
                         upstream_model_id: "fixture-model".into(),
                         enabled: true,
-                        efforts: vec![],
-                        image_input: false,
+                        efforts: if p == "EmbeddedLocal" { vec!["Low".into(), "High".into(), "XHigh".into()] } else { vec![] },
+                        image_input: p == "EmbeddedLocal",
                         tools: true,
                         context_tokens: Some(10000),
                         connection_id: Some(id("connection")),
@@ -2893,6 +2901,8 @@ let f=Fx::new("CodexSubscriptionResponses",Script::sse("event: error\ndata: {\"t
 mod auto_routes;
 #[path = "providers/content_order.rs"]
 mod content_order;
+#[path = "providers/local_generation.rs"]
+mod local_generation;
 #[path = "providers/subscription_limits.rs"]
 mod subscription_limits;
 

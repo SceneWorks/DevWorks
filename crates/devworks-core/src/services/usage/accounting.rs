@@ -697,17 +697,28 @@ pub(crate) fn admit_attempt(
         .router()
         .connection(&request.query.connection_id)?
         .ok_or_else(|| invalid("serving connection disappeared"))?;
-    let profile = crate::services::router::connections::profiles::profile(&connection.profile)
-        .ok_or_else(|| invalid("unsupported serving profile"))?;
-    let access_mode = if profile.subscription {
-        "Subscription"
+    let access_mode = if connection.profile == "EmbeddedLocal" {
+        if !connection.local_free
+            || connection.endpoint != "embedded-local"
+            || connection.credential_ref.is_some()
+            || request.quote.classification != CostClassification::LocalFree
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        "Local"
     } else {
-        match profile.auth {
-            crate::services::router::connections::profiles::Auth::ApiKey { required: true } => {
-                "ApiKey"
+        let profile = crate::services::router::connections::profiles::profile(&connection.profile)
+            .ok_or_else(|| invalid("unsupported serving profile"))?;
+        if profile.subscription {
+            "Subscription"
+        } else {
+            match profile.auth {
+                crate::services::router::connections::profiles::Auth::ApiKey { required: true } => {
+                    "ApiKey"
+                }
+                _ if connection.local_free => "Local",
+                _ => "Custom",
             }
-            _ if connection.local_free => "Local",
-            _ => "Custom",
         }
     }
     .to_owned();

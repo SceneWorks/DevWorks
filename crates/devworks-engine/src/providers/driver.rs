@@ -26,7 +26,8 @@ use devworks_core::{
         usage::{
             accounting::{AttemptEnd, AttemptRequest},
             host::{
-                DriveOutcome, InferenceFrame, OwnedInferenceSink, OwnedInferenceSource, WriteFence,
+                CloseReport, DriveOutcome, InferenceFrame, OwnedInferenceSink,
+                OwnedInferenceSource, WriteFence,
             },
         },
     },
@@ -39,6 +40,7 @@ type FixtureSource = Arc<dyn Fn(&PreparedRequest) -> Box<dyn OwnedInferenceSourc
 #[derive(Clone)]
 pub struct ProviderComposition {
     pub http: Arc<dyn StreamingHttp>,
+    local_runtime: Option<Arc<dyn devworks_core::providers::local::Runtime>>,
     pub(crate) schema_validator: Option<Arc<dyn devworks_core::ports::packages::SchemaValidator>>,
     /// Advanced controls require exact host-qualified model/profile metadata. Basic tool/image
     /// flags and efforts are intersected with the CURRENT registered catalog model facts.
@@ -62,6 +64,7 @@ impl ProviderComposition {
     pub fn new(http: Arc<dyn StreamingHttp>) -> Self {
         Self {
             http,
+            local_runtime: None,
             schema_validator: None,
             capabilities: Vec::new(),
             embedding_spaces: Vec::new(),
@@ -71,6 +74,15 @@ impl ProviderComposition {
             fixture_source: None,
         }
     }
+    /// Only trusted native composition can supply an embedded runtime.
+    pub fn with_local_runtime(
+        mut self,
+        runtime: Arc<dyn devworks_core::providers::local::Runtime>,
+    ) -> Self {
+        self.local_runtime = Some(runtime);
+        self
+    }
+
     pub fn with_systemone_validator(
         self,
         validator: Arc<dyn devworks_core::ports::packages::SchemaValidator>,
@@ -289,15 +301,28 @@ impl NativePreparation {
             }
             _ => None,
         };
-        self.owner
-            .connections
-            .access(&before.id, None)
-            .map_err(|_| {
-                StorageError::unavailable(
+        if before.profile == "EmbeddedLocal" {
+            if !before.local_free
+                || before.endpoint != "embedded-local"
+                || before.credential_ref.is_some()
+                || self.owner.composition.local_runtime.is_none()
+            {
+                return Err(StorageError::unavailable(
                     Unavailable::UnsupportedRuntime,
-                    "current provider access unavailable",
-                )
-            })?;
+                    "embedded local runtime unavailable",
+                ));
+            }
+        } else {
+            self.owner
+                .connections
+                .access(&before.id, None)
+                .map_err(|_| {
+                    StorageError::unavailable(
+                        Unavailable::UnsupportedRuntime,
+                        "current provider access unavailable",
+                    )
+                })?;
+        }
         use devworks_core::ports::usage::PriceResolver;
         read_snapshot(store, &ReadOptions::default(), |s| {
             let current = s
@@ -347,7 +372,9 @@ impl NativePreparation {
                         &self.request.options,
                         &caps,
                     )
-                    .map_err(|_| invalid("native effort is not qualified"))?,
+                    .map_err(|error| {
+                        invalid(format!("native effort is not qualified: {error:?}"))
+                    })?,
                 )
             } else {
                 None
@@ -936,9 +963,14 @@ impl NativeProviders {
                 "Embedding"
                 | "OpenAiResponses"
                 | "CodexSubscriptionResponses"
-                | "OpenRouterChat" => InputSemantics::Inclusive,
+                | "OpenRouterChat"
+                | "EmbeddedLocal" => InputSemantics::Inclusive,
                 _ => InputSemantics::Unknown,
             });
+        if attempt.query.endpoint_profile == "EmbeddedLocal" {
+            attempt.pricing.cache_read_possible = true;
+            attempt.pricing.cache_write_possible = false;
+        }
         let shared = Arc::new(Mutex::new(None));
         let result = Arc::new(Mutex::new(ProviderResult::default()));
         let source = LazySource {
@@ -1353,6 +1385,58 @@ impl NativeProviders {
                 } else {
                     Support::Unsupported
                 };
+                if binding.endpoint_profile == EndpointProfile::EmbeddedLocal {
+                    if !connection.local_free
+                        || model.connection_id.as_ref() != Some(&connection.id)
+                    {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    let runtime = self.composition.local_runtime.as_ref().ok_or_else(|| {
+                        StorageError::unavailable(
+                            Unavailable::UnsupportedRuntime,
+                            "embedded local runtime unavailable",
+                        )
+                    })?;
+                    let profile = runtime.profile(&binding.model_id)?;
+                    if profile.snapshot != binding.model_id.as_str()
+                        || model.context_tokens != Some(i64::from(profile.context_tokens))
+                        || profile.efforts != model.efforts
+                        || profile.images != model.image_input
+                        || profile.tools != model.tools
+                    {
+                        return Err(StorageError::unavailable(
+                            Unavailable::UnsupportedRuntime,
+                            "LocalSnapshotMismatch",
+                        ));
+                    }
+                    capabilities.parallel_tools = Support::Unsupported;
+                    capabilities.images = if profile.images {
+                        Support::Supported
+                    } else {
+                        Support::Unsupported
+                    };
+                    capabilities.tools = if profile.tools {
+                        Support::Supported
+                    } else {
+                        Support::Unsupported
+                    };
+                    capabilities.thinking = if profile.thinking {
+                        Support::Supported
+                    } else {
+                        Support::Unsupported
+                    };
+                    capabilities.structured_output = if profile.structured_output {
+                        Support::Supported
+                    } else {
+                        Support::Unsupported
+                    };
+                    capabilities.sampling = Support::Supported;
+                    capabilities.top_k = Support::Supported;
+                    capabilities.stop = Support::Supported;
+                    capabilities.efforts = model.efforts;
+                    capabilities.binding = binding.clone();
+                    return Ok(capabilities);
+                }
                 let declared = model
                     .efforts
                     .iter()
@@ -1514,7 +1598,15 @@ impl NativeProviders {
                 request_bytes: 32 * 1024 * 1024,
             },
         )
-        .map_err(|_| invalid("provider request materialization refused"))?;
+        .map_err(|error| {
+            if connection.profile == "EmbeddedLocal" {
+                invalid(format!(
+                    "embedded local request materialization refused: {error:?}"
+                ))
+            } else {
+                invalid("provider request materialization refused")
+            }
+        })?;
         if matches!(
             request.purpose,
             InferencePurpose::Vision | InferencePurpose::Dreaming
@@ -1693,35 +1785,6 @@ impl OwnedInferenceSource for LazySource {
             self.inner = Some(source);
             return result;
         }
-        let limits = StreamLimits {
-            max_request_bytes: 32 * 1024 * 1024,
-            deadline_ms: u64::from(self.request.options.deadline_ms),
-            idle_timeout_ms: u64::from(self.request.options.deadline_ms).min(60_000),
-            max_response_bytes: 32 * 1024 * 1024,
-            max_header_bytes: 65536,
-            max_headers: 128,
-        };
-        let codec = match self
-            .owner
-            .package_codecs
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-        {
-            Some(host) => host.select_codec(&self.context, &prepared)?,
-            None => None,
-        };
-        if let Some(codec) = &codec {
-            prepared.body = codec.encode(&prepared, cancellation)?;
-        }
-        let mut source = NativeProviderSource::new(
-            prepared.clone(),
-            self.owner.connections.clone(),
-            self.owner.composition.http.clone(),
-            limits,
-            connection.endpoint,
-            connection.credential_revision,
-        )
-        .with_package_codec(codec);
         let owner = self.owner.clone();
         let context = self.context.clone();
         let captured = attempt.clone();
@@ -1733,7 +1796,7 @@ impl OwnedInferenceSource for LazySource {
         let instruction_request = self.request.clone();
         let instruction_targets = self.instruction_targets.clone();
         let dream_lease = self.dream_lease.clone();
-        source = source.with_send_gate(Box::new(move || {
+        let gate = Box::new(move || {
             use devworks_core::providers::materialize::SchemaDocuments;
             owner.verify_instruction_context(
                 &context,
@@ -1819,6 +1882,23 @@ impl OwnedInferenceSource for LazySource {
                     {
                         return Err(StorageError::ScopeDenied);
                     }
+                    if publication.profile == EndpointProfile::EmbeddedLocal
+                        && (!connection.local_free
+                            || connection.credential_ref.is_some()
+                            || connection.endpoint != "embedded-local"
+                            || !tx
+                                .router()
+                                .route_model(&captured.catalog_model_id)?
+                                .is_some_and(|model| {
+                                    model.enabled
+                                        && model.connection_id.as_ref() == Some(&connection.id)
+                                        && model.endpoint_profile == connection.profile
+                                        && model.upstream_model_id
+                                            == publication.identity.upstream_model
+                                }))
+                    {
+                        return Err(StorageError::ScopeDenied);
+                    }
                     if connection.revision != expected_revision
                         || connection.account_revision
                             != publication.identity.binding.account_revision.get()
@@ -1872,10 +1952,63 @@ impl OwnedInferenceSource for LazySource {
                     }
                     Ok(())
                 })
-        }));
+        });
+        let mut source: Box<dyn OwnedInferenceSource> =
+            if prepared.profile == EndpointProfile::EmbeddedLocal {
+                let runtime = self
+                    .owner
+                    .composition
+                    .local_runtime
+                    .clone()
+                    .ok_or_else(|| {
+                        StorageError::unavailable(
+                            Unavailable::UnsupportedRuntime,
+                            "embedded local runtime unavailable",
+                        )
+                    })?;
+                Box::new(super::local::Source {
+                    snapshot: attempt.catalog_model_id.as_str().into(),
+                    prepared: prepared.clone(),
+                    runtime,
+                    gate: Some(gate),
+                    state: None,
+                })
+            } else {
+                let limits = StreamLimits {
+                    max_request_bytes: 32 * 1024 * 1024,
+                    deadline_ms: u64::from(self.request.options.deadline_ms),
+                    idle_timeout_ms: u64::from(self.request.options.deadline_ms).min(60_000),
+                    max_response_bytes: 32 * 1024 * 1024,
+                    max_header_bytes: 65536,
+                    max_headers: 128,
+                };
+                let codec = match self
+                    .owner
+                    .package_codecs
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                {
+                    Some(host) => host.select_codec(&self.context, &prepared)?,
+                    None => None,
+                };
+                if let Some(codec) = &codec {
+                    prepared.body = codec.encode(&prepared, cancellation)?;
+                }
+                let source = NativeProviderSource::new(
+                    prepared.clone(),
+                    self.owner.connections.clone(),
+                    self.owner.composition.http.clone(),
+                    limits,
+                    connection.endpoint,
+                    connection.credential_revision,
+                )
+                .with_package_codec(codec);
+
+                Box::new(source.with_send_gate(gate))
+            };
         *self.shared.locked() = Some(prepared);
         let result = source.start_cancellable(attempt, cancellation);
-        self.inner = Some(Box::new(source));
+        self.inner = Some(source);
         result
     }
     fn start_failure_outcome(&self) -> AttemptEnd {
@@ -1893,6 +2026,12 @@ impl OwnedInferenceSource for LazySource {
         match self.inner.as_mut() {
             Some(s) => s.close(),
             None => Ok(()),
+        }
+    }
+    fn close_with_report(&mut self) -> Result<Option<CloseReport>, StorageError> {
+        match self.inner.as_mut() {
+            Some(source) => source.close_with_report(),
+            None => Ok(None),
         }
     }
 }

@@ -125,8 +125,11 @@ type Definitions = Vec<(String, String, String, Option<String>)>;
 /// the process still follows project_id, and the lookup index adds no ownership.
 /// Migration 92 adds host-owned local model registrations. They reference no project rows,
 /// and project purge preserves them as independent workspace configuration.
+/// Migration 93 widens the workspace router's model and connection discriminants. It retains
+/// the same columns, references, indexes and embedding triggers. A credential-free local row
+/// belongs to workspace configuration, so project purge preserves it.
 pub(super) const REVIEWED_SCHEMA_SHA256: &str =
-    "58a25a2ce09cc921e40ccefb5810889e232d93b55d090903f2ca84d65b6b32e1";
+    "48c5f16f516e8d2dbc084af90414cbd21b3e5f483789c8f42ae59d183324854b";
 
 fn definitions(conn: &Connection) -> Result<Definitions, StorageError> {
     let mut statement = db(conn.prepare(

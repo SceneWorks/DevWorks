@@ -25,10 +25,20 @@ pub trait OwnedInferenceSource: Send {
     fn next(&mut self, cancellation: &Cancellation)
     -> Result<Option<InferenceFrame>, StorageError>;
     fn close(&mut self) -> Result<(), StorageError>;
+    /// Embedded execution can return final measurements after cancellation stops output polling.
+    /// This report has no path to publish content, tool calls or provider response metadata.
+    fn close_with_report(&mut self) -> Result<Option<CloseReport>, StorageError> {
+        self.close()?;
+        Ok(None)
+    }
     /// A qualified source may prove no request was sent; unknown send boundaries stay unknown.
     fn start_failure_outcome(&self) -> AttemptEnd {
         AttemptEnd::UnknownTail
     }
+}
+pub struct CloseReport {
+    pub outcome: AttemptEnd,
+    pub usage: Option<Observation>,
 }
 #[derive(Clone, Debug)]
 pub enum InferenceFrame {
@@ -432,7 +442,7 @@ impl AttemptHost {
         }
         // Keep the ownership lease until physical closure. A terminal outcome already observed
         // remains the provider's outcome even if cancellation arrives during close.
-        let closed = source.close();
+        let closed = source.close_with_report();
         if !cancelled_before_close
             && cancellation.is_cancelled()
             && let Err(error) = self.note_cancellation_requested(&attempt)
@@ -441,7 +451,7 @@ impl AttemptHost {
         }
         // A failed close leaves the reservation and inference quiescence guard in place.
         // A host restart can reconcile it once this process's exclusive data-root owner exits.
-        if let Err(error) = closed {
+        let report = closed.map_err(|error| {
             let current = attempt.clone();
             let _ = self.write(move |tx| {
                 accounting::note_unclosed_owner(
@@ -451,14 +461,45 @@ impl AttemptHost {
                     outcome == AttemptEnd::UnknownTail,
                 )
             });
-            return Err(error);
+            error
+        })?;
+        let local_completion = report.is_some();
+        if let Some(report) = report {
+            outcome = if failure.is_some() {
+                AttemptEnd::Failed
+            } else if cancellation.is_cancelled() {
+                AttemptEnd::Cancelled
+            } else {
+                report.outcome
+            };
+            if let Some(observation) = report.usage {
+                let control = self.control.clone();
+                let id = id.clone();
+                if let Err(error) =
+                    self.write(move |tx| accounting::observe(tx, &control, &id, &observation))
+                {
+                    failure = Some(error);
+                    outcome = AttemptEnd::Failed;
+                }
+            }
+            if cancellation.is_cancelled() && failure.is_none() {
+                outcome = AttemptEnd::Cancelled;
+            }
         }
         if let Some(sink) = sink.as_mut()
             && let Err(error) = sink.finish(&attempt, outcome, &self.fence)
         {
-            // Publication failure cannot erase usage or claim a successful result.
-            outcome = AttemptEnd::UnknownTail;
-            failure = Some(error);
+            // A local publication can deliberately refuse late tool output. Accounting still
+            // closes this attempt with observed measurements and no replayable success.
+            if local_completion
+                && matches!(error, StorageError::Cancelled)
+                && cancellation.is_cancelled()
+            {
+                outcome = AttemptEnd::Cancelled;
+            } else {
+                outcome = AttemptEnd::UnknownTail;
+                failure = Some(error);
+            }
         }
         let proof = LocalQuiescence {
             attempt_id: id,

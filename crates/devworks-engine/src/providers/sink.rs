@@ -97,6 +97,7 @@ pub struct ProviderSink {
     live: Option<Arc<LiveTurns>>,
     live_session: Option<devworks_core::protocol::Id>,
     reasoning_cancel: Option<CancellationRegistration>,
+    local_cancellation: Option<Cancellation>,
     last_sequence: Option<i64>,
     turn_start_sequence: Option<i64>,
     source_context: Option<ArtifactRef>,
@@ -150,6 +151,7 @@ impl ProviderSink {
             live: None,
             live_session: None,
             reasoning_cancel: None,
+            local_cancellation: None,
             last_sequence: None,
             turn_start_sequence: None,
             source_context: source.context,
@@ -386,6 +388,14 @@ impl ProviderSink {
         let attempt = attempt.clone();
         let epoch = self.prepared.identity.binding.context_epoch.get();
         let binding = self.prepared.identity.binding.clone();
+        let local_cancellation = self.local_cancellation.clone().filter(|_| {
+            bodies.iter().any(|body| {
+                matches!(
+                    body,
+                    TranscriptBody::ToolCallRecorded { .. } | TranscriptBody::NativeItem { .. }
+                )
+            })
+        });
         let mut turn_boundary = self
             .last_sequence
             .is_none()
@@ -393,6 +403,11 @@ impl ProviderSink {
         fence.write(store.as_ref(), move |tx| {
             validate(tx, &context, &attempt)?;
             validate_binding(tx, &binding)?;
+            if let Some(cancellation) = local_cancellation {
+                // Establish terminal acceptance with the same short gate used by live
+                // publication. Do not keep the cancellation lock across SQLite writes.
+                cancellation.while_active(|| Ok(()))?;
+            }
             let session = attempt
                 .session_id
                 .as_ref()
@@ -798,6 +813,13 @@ impl OwnedInferenceSink for ProviderSink {
         fence: &WriteFence,
         cancellation: &Cancellation,
     ) -> Result<(), StorageError> {
+        if self.prepared.profile == EndpointProfile::EmbeddedLocal {
+            if cancellation.is_cancelled() {
+                return Err(StorageError::Cancelled);
+            }
+            self.local_cancellation
+                .get_or_insert_with(|| cancellation.clone());
+        }
         match frame {
             DecodedFrame::TextDelta {
                 block_index,
@@ -1021,12 +1043,15 @@ impl OwnedInferenceSink for ProviderSink {
         let context = self.context.clone();
         let current = attempt.clone();
         let store = self.store.clone();
-        let eval_context =
-            if self.detached == Detached::No && (200..300).contains(&self.http_status) {
-                self.prepared.recorded_context.clone()
-            } else {
-                None
-            };
+        let eval_context = if self.detached == Detached::No
+            && ((200..300).contains(&self.http_status)
+                || (self.prepared.profile == EndpointProfile::EmbeddedLocal
+                    && matches!(outcome, AttemptEnd::Completed | AttemptEnd::ToolCallsReady)))
+        {
+            self.prepared.recorded_context.clone()
+        } else {
+            None
+        };
         let skill_eligibility = if self.detached == Detached::No {
             self.prepared.skill_eligibility.clone()
         } else {
