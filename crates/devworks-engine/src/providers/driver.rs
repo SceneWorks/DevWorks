@@ -33,6 +33,9 @@ use devworks_core::{
 };
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "test-support")]
+type FixtureSource = Arc<dyn Fn(&PreparedRequest) -> Box<dyn OwnedInferenceSource> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ProviderComposition {
     pub http: Arc<dyn StreamingHttp>,
@@ -44,6 +47,8 @@ pub struct ProviderComposition {
     pub usage_semantics:
         std::collections::BTreeMap<String, devworks_core::services::usage::meter::InputSemantics>,
     pub(crate) instruction_guard: Option<Arc<crate::instruction_guard::InstructionGuard>>,
+    #[cfg(feature = "test-support")]
+    fixture_source: Option<FixtureSource>,
 }
 impl std::fmt::Debug for ProviderComposition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -62,6 +67,8 @@ impl ProviderComposition {
             embedding_spaces: Vec::new(),
             usage_semantics: Default::default(),
             instruction_guard: None,
+            #[cfg(feature = "test-support")]
+            fixture_source: None,
         }
     }
     pub fn with_systemone_validator(
@@ -101,6 +108,15 @@ impl ProviderComposition {
         self.with_instruction_guard(Arc::new(
             crate::instruction_guard::InstructionGuard::new(store, None).with_skills(Some(skills)),
         ))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn with_fixture_source(
+        mut self,
+        source: impl Fn(&PreparedRequest) -> Box<dyn OwnedInferenceSource> + Send + Sync + 'static,
+    ) -> Self {
+        self.fixture_source = Some(Arc::new(source));
+        self
     }
 
     pub(crate) fn with_instruction_guard(
@@ -416,6 +432,11 @@ impl NativeProviders {
     pub fn capability_registrations(&self) -> &[Capabilities] {
         &self.composition.capabilities
     }
+    /// Host-only change notifications for the live preview.
+    pub fn subscribe_text_previews(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.live.subscribe()
+    }
+
     /// Trusted native UI read only. The host must authorize the session under its current
     /// user context before serving this preview; generic gateway/tools cannot publish it.
     pub fn text_preview(&self, session: &Id) -> Option<super::live::LiveTurn> {
@@ -1637,7 +1658,7 @@ struct LazySource {
     context: InvocationContext,
     request: InferenceRequest,
     shared: SharedPrepared,
-    inner: Option<NativeProviderSource>,
+    inner: Option<Box<dyn OwnedInferenceSource>>,
     source_fences: Vec<devworks_core::ports::AuthorityFence>,
     context_head_fence: Option<crate::tool_turn::ContextHeadFence>,
     instruction_targets: Option<InstructionTargets>,
@@ -1663,6 +1684,14 @@ impl OwnedInferenceSource for LazySource {
             u64::try_from(reserved).is_err() || prepared.body.len() as u64 > reserved as u64
         }) {
             return Err(invalid("encoded Dreaming input exceeds its reserved frame"));
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(fixture) = &self.owner.composition.fixture_source {
+            let mut source = fixture(&prepared);
+            *self.shared.locked() = Some(prepared);
+            let result = source.start_cancellable(attempt, cancellation);
+            self.inner = Some(source);
+            return result;
         }
         let limits = StreamLimits {
             max_request_bytes: 32 * 1024 * 1024,
@@ -1846,7 +1875,7 @@ impl OwnedInferenceSource for LazySource {
         }));
         *self.shared.locked() = Some(prepared);
         let result = source.start_cancellable(attempt, cancellation);
-        self.inner = Some(source);
+        self.inner = Some(Box::new(source));
         result
     }
     fn start_failure_outcome(&self) -> AttemptEnd {
@@ -1962,11 +1991,13 @@ impl OwnedInferenceSink for LazySink {
         a: &StoredInferenceAttempt,
         f: devworks_core::providers::decode::DecodedFrame,
         w: &WriteFence,
+        cancellation: &Cancellation,
     ) -> Result<(), StorageError> {
         self.get()?
             .ok_or(StorageError::ScopeDenied)?
-            .accept(a, f, w)
+            .accept(a, f, w, cancellation)
     }
+
     fn finish(
         &mut self,
         a: &StoredInferenceAttempt,

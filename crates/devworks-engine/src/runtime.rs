@@ -3064,8 +3064,10 @@ impl Runtime {
     }
     /// Volatile Chat changes can wake the desktop without invalidating its durable views.
     pub fn live_text_changes(&self) -> impl Iterator<Item = watch::Receiver<u64>> {
-        std::iter::once(self.turn.hosted_chat_text.subscribe())
-            .chain(self.providers().map(|providers| providers.live.subscribe()))
+        std::iter::once(self.turn.hosted_chat_text.subscribe()).chain(
+            self.providers()
+                .map(|providers| providers.subscribe_text_previews()),
+        )
     }
     /// Cheap change check for the visible Chat. The host must authorize the actual text read.
     pub fn live_text_revisions(&self, session: &str) -> [u64; 2] {

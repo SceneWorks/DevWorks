@@ -27,6 +27,10 @@ pub enum DecodedFrame {
         content_index: u64,
         text: String,
     },
+    /// Ephemeral reasoning emitted by a trusted local generation source.
+    ReasoningDelta {
+        text: String,
+    },
     ToolCallComplete {
         call: DecodedToolCall,
     },

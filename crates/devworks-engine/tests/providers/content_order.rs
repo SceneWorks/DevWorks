@@ -1,4 +1,312 @@
 use super::*;
+use devworks_core::{
+    providers::decode::DecodedFrame,
+    services::usage::host::{InferenceFrame, OwnedInferenceSource},
+};
+use std::{sync::mpsc, time::Duration};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+struct TypedPreviewSource {
+    frames: mpsc::Receiver<InferenceFrame>,
+    requested: Arc<tokio::sync::Notify>,
+    closing: Arc<tokio::sync::Notify>,
+    release_close: mpsc::Receiver<()>,
+}
+
+impl OwnedInferenceSource for TypedPreviewSource {
+    fn start(&mut self, _: &StoredInferenceAttempt) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn next(&mut self, _: &Cancellation) -> Result<Option<InferenceFrame>, StorageError> {
+        self.requested.notify_one();
+        // The fixture sends the frame returned by a read already in flight during cancellation.
+        Ok(self.frames.recv_timeout(WAIT).ok())
+    }
+
+    fn close(&mut self) -> Result<(), StorageError> {
+        self.closing.notify_one();
+        self.release_close.recv_timeout(WAIT).map_err(|_| {
+            StorageError::InvalidRecord("typed preview fixture did not release close".into())
+        })
+    }
+}
+
+struct ValidationGate {
+    entered: Arc<tokio::sync::Notify>,
+    resume: mpsc::Receiver<()>,
+}
+
+struct HoldPreviewValidation {
+    store: Arc<dyn ApplicationStore>,
+    next: Mutex<Option<ValidationGate>>,
+}
+
+impl ApplicationStore for HoldPreviewValidation {
+    fn info(&self) -> StoreInfo {
+        self.store.info()
+    }
+
+    fn submit_write(
+        &self,
+        options: WriteOptions,
+        job: Box<dyn WriteJob>,
+    ) -> Result<(), StorageError> {
+        let gate = self.next.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.resume.recv_timeout(WAIT).map_err(|_| {
+                StorageError::InvalidRecord("preview validation fixture did not release".into())
+            })?;
+        }
+        self.store.submit_write(options, job)
+    }
+
+    fn read(
+        &self,
+        options: &ReadOptions,
+        work: &mut dyn FnMut(&dyn ReadSnapshot) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        self.store.read(options, work)
+    }
+}
+
+fn reasoning(text: &str) -> InferenceFrame {
+    InferenceFrame::Output(DecodedFrame::ReasoningDelta { text: text.into() })
+}
+
+fn answer(text: &str) -> InferenceFrame {
+    InferenceFrame::Output(DecodedFrame::TextDelta {
+        block_index: 0,
+        content_index: 0,
+        text: text.into(),
+    })
+}
+
+async fn wait_for_preview_gate(gate: &tokio::sync::Notify) {
+    tokio::time::timeout(WAIT, gate.notified()).await.unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PreviewEnd {
+    Completed,
+    CancelDuringReasoning,
+    CancelDuringAnswer,
+    CancelDuringValidation,
+    CancelDuringClose,
+    ChangedEpoch,
+}
+
+#[test]
+fn typed_reasoning_preview_uses_the_owned_sink_and_never_enters_the_answer() {
+    runtime().block_on(async {
+        for ending in [
+            PreviewEnd::Completed,
+            PreviewEnd::CancelDuringReasoning,
+            PreviewEnd::CancelDuringAnswer,
+            PreviewEnd::CancelDuringValidation,
+            PreviewEnd::CancelDuringClose,
+            PreviewEnd::ChangedEpoch,
+        ] {
+            let mut f = Fx::new("CompatibleChat", Script::sse(""), false);
+            let (frames, receive_frames) = mpsc::channel();
+            let (release, release_close) = mpsc::channel();
+            let requested = Arc::new(tokio::sync::Notify::new());
+            let closing = Arc::new(tokio::sync::Notify::new());
+            let source = Mutex::new(Some(TypedPreviewSource {
+                frames: receive_frames,
+                requested: requested.clone(),
+                closing: closing.clone(),
+                release_close,
+            }));
+            let validation = Arc::new(HoldPreviewValidation {
+                store: f.store.clone(),
+                next: Mutex::new(None),
+            });
+            f.driver = NativeProviders::new(
+                validation.clone(),
+                f.artifacts.clone(),
+                f.connections.clone(),
+                f.usage.clone(),
+                f.driver.schemas().clone(),
+                ProviderComposition::new(f.http.clone())
+                    .with_fixture_source(move |_| Box::new(source.lock().unwrap().take().unwrap())),
+            );
+            let session = id("session");
+            let request = f.generation(vec![]);
+            let f = Arc::new(f);
+            let owner = f.clone();
+            let producing = tokio::spawn(async move { owner.produce(request).await });
+            wait_for_preview_gate(&requested).await;
+            frames.send(reasoning("reasoning one")).unwrap();
+            wait_for_preview_gate(&requested).await;
+
+            let first = f.driver.text_preview(&session).unwrap();
+            assert_eq!(first.reasoning, "reasoning one");
+            assert!(first.text.is_empty());
+            assert!(f.driver.text_preview(&id("other-session")).is_none());
+
+            frames.send(answer("visible answer")).unwrap();
+            wait_for_preview_gate(&requested).await;
+            frames.send(reasoning(" and two")).unwrap();
+            wait_for_preview_gate(&requested).await;
+
+            let both = f.driver.text_preview(&session).unwrap();
+            assert_eq!(both.attempt_id, first.attempt_id);
+            assert!(both.revision > first.revision);
+            assert_eq!(both.text, "visible answer");
+            assert_eq!(both.reasoning, "reasoning one and two");
+            assert!(f.transcript().is_empty());
+            assert!(f.http.lock().unwrap().requests.lock().unwrap().is_empty());
+
+            let mut changes = f.driver.subscribe_text_previews();
+            match ending {
+                PreviewEnd::Completed | PreviewEnd::CancelDuringClose => frames
+                    .send(InferenceFrame::Terminal(AttemptEnd::Completed))
+                    .unwrap(),
+                PreviewEnd::CancelDuringReasoning | PreviewEnd::CancelDuringAnswer => {
+                    f.usage.stop();
+                    let late = match ending {
+                        PreviewEnd::CancelDuringReasoning => reasoning(" late reasoning"),
+                        _ => answer(" late answer"),
+                    };
+                    frames.send(late).unwrap();
+                }
+                PreviewEnd::CancelDuringValidation => {
+                    let entered = Arc::new(tokio::sync::Notify::new());
+                    let (resume, receive_resume) = mpsc::channel();
+                    *validation.next.lock().unwrap() = Some(ValidationGate {
+                        entered: entered.clone(),
+                        resume: receive_resume,
+                    });
+                    frames.send(answer(" late during validation")).unwrap();
+                    wait_for_preview_gate(&entered).await;
+                    f.usage.stop();
+                    tokio::time::timeout(WAIT, changes.changed())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        f.driver.text_preview(&session).unwrap().text,
+                        "visible answer"
+                    );
+                    resume.send(()).unwrap();
+                }
+                PreviewEnd::ChangedEpoch => {
+                    let session_to_update = session.clone();
+                    write(f.store.as_ref(), move |tx| {
+                        let mut record = tx.sessions().session(&session_to_update)?.unwrap();
+                        record.context_epoch += 1;
+                        record.revision += 1;
+                        tx.sessions().update_session(&record)
+                    })
+                    .unwrap();
+                    assert!(f.driver.text_preview(&session).is_none());
+                    frames.send(reasoning(" stale epoch")).unwrap();
+                }
+            }
+            wait_for_preview_gate(&closing).await;
+            if matches!(ending, PreviewEnd::CancelDuringClose) {
+                assert_eq!(
+                    f.driver.text_preview(&session).unwrap().reasoning,
+                    both.reasoning
+                );
+                f.usage.stop();
+            }
+            match ending {
+                PreviewEnd::Completed => {
+                    assert_eq!(
+                        f.driver.text_preview(&session).unwrap().reasoning,
+                        "reasoning one and two"
+                    );
+                }
+                PreviewEnd::CancelDuringReasoning
+                | PreviewEnd::CancelDuringAnswer
+                | PreviewEnd::CancelDuringValidation
+                | PreviewEnd::CancelDuringClose => {
+                    if !matches!(ending, PreviewEnd::CancelDuringValidation) {
+                        tokio::time::timeout(WAIT, changes.changed())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    }
+                    let cancelling = f.driver.text_preview(&session).unwrap();
+                    assert!(cancelling.reasoning.is_empty());
+                    assert_eq!(cancelling.text, "visible answer");
+                    assert!(cancelling.revision > both.revision);
+                    let balance = read(f.store.as_ref(), |s| {
+                        s.usage().attempt_balance(&both.attempt_id.0)
+                    })
+                    .unwrap();
+                    assert!(
+                        !balance.local_quiescent,
+                        "closing source still owns its lease"
+                    );
+                    assert!(f.transcript().is_empty());
+                }
+                PreviewEnd::ChangedEpoch => {
+                    assert!(f.driver.text_preview(&session).is_none());
+                }
+            }
+            release.send(()).unwrap();
+            let result = producing.await.unwrap();
+            if matches!(ending, PreviewEnd::ChangedEpoch) {
+                assert!(matches!(result, Err(StorageError::ScopeDenied)));
+                assert!(f.transcript().is_empty());
+                assert!(f.driver.text_preview(&session).is_none());
+                continue;
+            }
+            let result = result.unwrap();
+            let DriveOutcome::Settled(balance) = &result.accounting else {
+                panic!("the source was closed and must settle");
+            };
+            let complete = matches!(
+                ending,
+                PreviewEnd::Completed | PreviewEnd::CancelDuringClose
+            );
+            assert_eq!(
+                result.result.outcome,
+                Some(if complete {
+                    AttemptEnd::Completed
+                } else {
+                    AttemptEnd::UnknownTail
+                })
+            );
+            assert_eq!(
+                devworks_core::services::usage::accounting::summary(balance)
+                    .unwrap()
+                    .cancellation_requested,
+                !matches!(ending, PreviewEnd::Completed)
+            );
+            let rows = f.transcript();
+            assert!(rows.iter().all(|r| r.kind == "AssistantAttempt"));
+            assert_eq!(
+                rows.iter()
+                    .filter_map(|r| r.body["visibleText"].as_str())
+                    .collect::<String>(),
+                "visible answer"
+            );
+            assert_eq!(
+                rows.last().unwrap().body["interrupted"].as_bool(),
+                Some(!complete)
+            );
+            let finalized = f.driver.text_preview(&session);
+            if complete {
+                let finalized =
+                    finalized.expect("settled answer remains during transcript handover");
+                assert!(finalized.reasoning.is_empty());
+                assert_eq!(finalized.text, "visible answer");
+                assert_eq!(finalized.finalized_through, rows.last().map(|r| r.sequence));
+            } else {
+                assert!(
+                    finalized.is_none(),
+                    "an unknown tail can only show canonical text"
+                );
+            }
+        }
+    });
+}
 
 #[test]
 fn aggregate_native_text_order_is_retained_by_the_actual_session_writer() {
@@ -110,6 +418,10 @@ fn streaming_text_is_visible_while_native_and_calls_wait_for_physical_close() {
                 .text_preview(&id("session"))
                 .expect("actual native text preview before close");
             assert_eq!(preview.text, "middlelast");
+            assert!(
+                preview.reasoning.is_empty(),
+                "{profile} still previews only answer text"
+            );
             assert!(preview.finalized_through.is_none());
             assert!(
                 f.transcript().is_empty(),

@@ -291,37 +291,100 @@ pub struct Cancellation(Arc<CancelState>);
 #[derive(Debug, Default)]
 struct CancelState {
     flag: AtomicBool,
-    wakes: Mutex<Vec<Weak<Wake>>>,
+    listeners: Mutex<CancelListeners>,
 }
+
+type CancelCallback = dyn Fn() + Send + Sync;
+#[derive(Debug, Default)]
+struct CancelListeners {
+    wakes: Vec<Weak<Wake>>,
+    callbacks: Vec<Weak<CancelCallback>>,
+}
+
+/// Keeps a cancellation callback registered while the owner holds it.
+#[must_use = "retain the registration until its cancellation callback is no longer needed"]
+pub struct CancellationRegistration {
+    _callback: Arc<CancelCallback>,
+}
+
 impl Cancellation {
     pub fn new() -> Self {
         Self::default()
     }
     pub fn cancel(&self) {
-        self.0.flag.store(true, Ordering::SeqCst);
-        let wakes: Vec<_> = {
-            let mut wakes = self.0.wakes.locked();
-            wakes.retain(|wake| wake.strong_count() > 0);
-            wakes.iter().filter_map(Weak::upgrade).collect()
+        let (wakes, callbacks) = {
+            let mut listeners = self.0.listeners.locked();
+            self.0.flag.store(true, Ordering::SeqCst);
+            listeners.wakes.retain(|wake| wake.strong_count() > 0);
+            (
+                listeners
+                    .wakes
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .collect::<Vec<_>>(),
+                std::mem::take(&mut listeners.callbacks),
+            )
         };
         for wake in wakes {
             wake.notify();
+        }
+        for callback in callbacks
+            .into_iter()
+            .filter_map(|callback| callback.upgrade())
+        {
+            callback();
         }
     }
     pub fn is_cancelled(&self) -> bool {
         self.0.flag.load(Ordering::SeqCst)
     }
+    /// Linearizes a short in-memory commit against cancellation. Complete I/O and validation
+    /// first. The commit must not call this token or block on external work.
+    pub fn while_active<T>(
+        &self,
+        commit: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let _gate = self.0.listeners.locked();
+        if self.is_cancelled() {
+            return Err(StorageError::Cancelled);
+        }
+        commit()
+    }
     /// Notifies `wake` when this token is cancelled. Registering after the cancellation has
     /// already happened leaves the caller to see [`Self::is_cancelled`] on its next check, so a
     /// waiter registers first and checks the flag second.
     pub fn wake_on_cancel(&self, wake: &Arc<Wake>) {
-        let mut wakes = self.0.wakes.locked();
+        let mut listeners = self.0.listeners.locked();
+        let wakes = &mut listeners.wakes;
         wakes.retain(|other| other.strong_count() > 0);
         if !wakes
             .iter()
             .any(|other| std::ptr::eq(other.as_ptr(), Arc::as_ptr(wake)))
         {
             wakes.push(Arc::downgrade(wake));
+        }
+    }
+
+    /// Runs a short callback when cancelled, or immediately if cancellation already won.
+    /// The callback runs outside the token lock and must avoid I/O and other blocking work.
+    pub fn on_cancel(
+        &self,
+        callback: impl Fn() + Send + Sync + 'static,
+    ) -> CancellationRegistration {
+        let callback: Arc<CancelCallback> = Arc::new(callback);
+        {
+            let mut listeners = self.0.listeners.locked();
+            if !self.is_cancelled() {
+                listeners.callbacks.retain(|other| other.strong_count() > 0);
+                listeners.callbacks.push(Arc::downgrade(&callback));
+                return CancellationRegistration {
+                    _callback: callback,
+                };
+            }
+        }
+        callback();
+        CancellationRegistration {
+            _callback: callback,
         }
     }
 }

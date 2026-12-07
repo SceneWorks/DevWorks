@@ -1200,8 +1200,19 @@ fn transcript_state(
                     .fill(theme::PANEL)
                     .inner_margin(12.0)
                     .show(ui, |ui| {
-                        widgets::caption(ui, "Streaming response");
-                        assistant_markdown(ui, markdown, &preview.text);
+                        if !preview.reasoning.is_empty() {
+                            egui::CollapsingHeader::new(
+                                RichText::new("Reasoning").color(theme::MUTED),
+                            )
+                            .id_salt((surface.salt(), &id, preview.attempt_id.0.as_str()))
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(&preview.reasoning).selectable(true));
+                            });
+                        }
+                        if !preview.text.is_empty() {
+                            widgets::caption(ui, "Streaming response");
+                            assistant_markdown(ui, markdown, &preview.text);
+                        }
                     });
             }
         },
@@ -2277,4 +2288,71 @@ impl Named for egui::Response {
 /// Converts a failure to the notice the chat surfaces show.
 pub fn failure_notice(what: &str, f: &Failure) -> (Tone, String) {
     (Tone::Bad, format!("{what}: {}", f.describe()))
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use devworks_core::protocol::{AttemptId, Id};
+    use devworks_engine::providers::live::LiveTurn;
+    use egui_kittest::kittest::Queryable;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn chat_renders_reasoning_separately_and_clears_it_on_finalization() {
+        let session = Id::new("reasoning-chat").unwrap();
+        let mut chat = Chat::new();
+        chat.selected = Some(session.as_str().into());
+        chat.transcripts
+            .entry(session.as_str().into())
+            .or_default()
+            .loaded = true;
+        let mut turn = LiveTurn {
+            session_id: session,
+            attempt_id: AttemptId(Id::new("attempt").unwrap()),
+            context_epoch: 0,
+            revision: 1,
+            text: String::new(),
+            reasoning: "First consider the fixture.".into(),
+            finalized_through: None,
+        };
+        chat.apply_text_preview(Some(turn.clone()));
+        let state = Rc::new(RefCell::new(chat));
+        let ui_state = state.clone();
+        let mut harness = egui_kittest::Harness::new_ui(move |ui| {
+            transcript_state(
+                ui,
+                &mut ui_state.borrow_mut(),
+                Surface::Home,
+                Ok(()),
+                &mut Vec::new(),
+            );
+        });
+        harness.run();
+        assert!(harness.query_by_label("Streaming response").is_none());
+        harness.get_by_label("Reasoning").click();
+        harness.run();
+        harness.get_by_label("First consider the fixture.");
+
+        turn.revision += 1;
+        turn.text = "The answer is ready.".into();
+        state.borrow_mut().apply_text_preview(Some(turn.clone()));
+        harness.run();
+        harness.get_by_label("First consider the fixture.");
+        harness.get_by_label("Streaming response");
+        harness.get_by_label("The answer is ready.");
+
+        turn.revision += 1;
+        turn.reasoning.clear();
+        turn.finalized_through = Some(5);
+        state.borrow_mut().apply_text_preview(Some(turn));
+        harness.run();
+        assert!(harness.query_by_label("Reasoning").is_none());
+        assert!(
+            harness
+                .query_by_label("First consider the fixture.")
+                .is_none()
+        );
+        harness.get_by_label("The answer is ready.");
+    }
 }

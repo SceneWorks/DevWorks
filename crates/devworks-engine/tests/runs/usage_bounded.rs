@@ -122,6 +122,7 @@ impl OwnedInferenceSink for DiscardingSink {
         _: &StoredInferenceAttempt,
         _: DecodedFrame,
         _: &WriteFence,
+        _: &Cancellation,
     ) -> Result<(), StorageError> {
         Ok(())
     }
