@@ -33,11 +33,6 @@ on:
         type: choice
         options: [none, cuda, mlx]
         default: none
-      cuda_proof_runner:
-        description: Narrow CUDA package proof to the alternate registered runner label
-        type: choice
-        options: [real-weights, cuda-windows]
-        default: real-weights
   pull_request:
     paths:
       - '.github/workflows/windows-test-installer.yml'
@@ -365,9 +360,8 @@ jobs:
     needs: preflight
     if: inputs.proof_target != 'mlx'
     runs-on: >-
-      ${{ inputs.proof_target == 'cuda' && inputs.cuda_proof_runner == 'cuda-windows' &&
-          fromJSON('["self-hosted", "Windows", "X64", "devworks-cuda", "real-weights", "cuda-windows"]') ||
-          inputs.proof_target == 'cuda' && fromJSON('["self-hosted", "Windows", "X64", "devworks-cuda", "real-weights"]') ||
+      ${{ inputs.proof_target == 'cuda' &&
+          fromJSON('["self-hosted", "Windows", "X64", "devworks-cuda", "real-weights", "devworks-cuda-interactive"]') ||
           inputs.local_inference && fromJSON('["self-hosted", "Windows", "X64", "devworks-cuda"]') ||
           (needs.preflight.outputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-2025') }}
     concurrency:
