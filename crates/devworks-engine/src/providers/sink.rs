@@ -907,10 +907,8 @@ impl OwnedInferenceSink for ProviderSink {
         fence: &WriteFence,
         cancellation: &Cancellation,
     ) -> Result<(), StorageError> {
-        if self.prepared.profile == EndpointProfile::EmbeddedLocal {
-            if cancellation.is_cancelled() {
-                return Err(StorageError::Cancelled);
-            }
+        if self.prepared.profile == EndpointProfile::EmbeddedLocal && cancellation.is_cancelled() {
+            return Err(StorageError::Cancelled);
         }
         match frame {
             DecodedFrame::TextDelta {

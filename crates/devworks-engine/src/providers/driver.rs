@@ -214,10 +214,6 @@ pub(crate) struct NativePreparation {
     owner: Arc<NativeProviders>,
     request: InferenceRequest,
 }
-pub(crate) enum Preparation {
-    Ready(QuoteRefresh),
-    DisclosureRefused,
-}
 pub(crate) struct QuoteRefresh {
     pub quote: devworks_core::ports::usage::PriceQuote,
     pub price_generation: i64,
@@ -227,13 +223,14 @@ pub(crate) struct QuoteRefresh {
     pub recorded_selection: Option<devworks_core::services::router::accounting::AttemptSelection>,
 }
 impl NativePreparation {
+    /// `None` means the current protected route was refused before admission.
     pub(crate) fn prepare(
         &self,
         ctx: &InvocationContext,
         logical: &RequestAdmission,
         request: &AttemptRequest,
         cancellation: Option<&Cancellation>,
-    ) -> Result<Preparation, StorageError> {
+    ) -> Result<Option<QuoteRefresh>, StorageError> {
         if ctx.principal() != &request.actor_id
             || logical.request_id != request.request_id
             || logical.connection_id != request.query.connection_id
@@ -281,7 +278,7 @@ impl NativePreparation {
             ))
         })?;
         if let Some(captured) = replay {
-            return Ok(Preparation::Ready(QuoteRefresh {
+            return Ok(Some(QuoteRefresh {
                 connection_revision: captured
                     .quote
                     .connection_revision
@@ -303,7 +300,7 @@ impl NativePreparation {
             }) {
                 Ok(id) => id,
                 Err(StorageError::ScopeDenied | StorageError::Cancelled) => {
-                    return Ok(Preparation::DisclosureRefused);
+                    return Ok(None);
                 }
                 Err(error) => return Err(error),
             };
@@ -405,7 +402,7 @@ impl NativePreparation {
             } else {
                 None
             };
-            Ok(Preparation::Ready(QuoteRefresh {
+            Ok(Some(QuoteRefresh {
                 quote: devworks_core::services::prices::CatalogPriceResolver
                     .quote(s, &request.query)?,
                 price_generation: s.usage().price_revision()?,

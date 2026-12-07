@@ -324,8 +324,7 @@ impl UsageRuntime {
                 return Err(StorageError::Cancelled);
             }
             if let Some(preparation) = preparation {
-                use crate::providers::driver::Preparation;
-                let Preparation::Ready(refreshed) =
+                let Some(refreshed) =
                     preparation.prepare(&context, &logical, &request, cancellation.as_ref())?
                 else {
                     return Ok(DriveOutcome::Refused(

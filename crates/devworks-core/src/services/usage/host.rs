@@ -466,7 +466,7 @@ impl AttemptHost {
         }
         // A failed close leaves the reservation and inference quiescence guard in place.
         // A host restart can reconcile it once this process's exclusive data-root owner exits.
-        let report = closed.map_err(|error| {
+        let report = closed.inspect_err(|_| {
             let current = attempt.clone();
             let _ = self.write(move |tx| {
                 accounting::note_unclosed_owner(
@@ -476,7 +476,6 @@ impl AttemptHost {
                     outcome == AttemptEnd::UnknownTail,
                 )
             });
-            error
         })?;
         let mut closed_failure = None;
         if let Some(report) = report {
