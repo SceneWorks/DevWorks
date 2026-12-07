@@ -163,16 +163,40 @@ impl FrozenRouting {
         managed_auto: bool,
         frozen_at: i64,
     ) -> Result<(), StorageError> {
-        if &tx.store().store_id == parent
-            || !tx.router().connections(None, 1)?.is_empty()
-            || !tx.router().decision_models(None, 1)?.is_empty()
-        {
+        let initial = tx.router().connections(None, 2)?;
+        let bootstrap = match initial.as_slice() {
+            [] => None,
+            [c] if c.profile == "EmbeddedLocal"
+                && c.state_reason.as_deref() == Some("RegisteredLocalSnapshots")
+                && c.endpoint == "embedded-local"
+                && c.local_free
+                && c.credential_ref.is_none()
+                && c.revision == 1
+                && tx.router().local_snapshots()?.is_empty() =>
+            {
+                Some(c)
+            }
+            _ => return Err(StorageError::ScopeDenied),
+        };
+        if &tx.store().store_id == parent || !tx.router().decision_models(None, 1)?.is_empty() {
             return Err(StorageError::ScopeDenied);
         }
         let now = tx.now_ms();
+        // A migrated source can have reserved the ordinary bootstrap ID for a different
+        // account. Reproduce its exact IDs in the private store, including a suffixed local ID.
+        if let Some(c) = bootstrap
+            && self.connection_generation(&c.id).is_none()
+        {
+            tx.router().delete_connection(&c.id, c.revision)?;
+        }
         for connection in &self.connections {
             let id = &connection.id;
             let profile = &connection.profile;
+            let seeded = bootstrap.filter(|c| &c.id == id);
+            let local = profile == "EmbeddedLocal";
+            if local && seeded.is_some() {
+                continue;
+            }
             // No child provider can make a connection. Routing resolves its eligibility via the
             // frozen ConnectionDirectory; actual access and its parent generations stay outside.
             tx.router().put_connection(
@@ -180,13 +204,18 @@ impl FrozenRouting {
                     id: id.clone(),
                     name: id.as_str().into(),
                     profile: profile.clone(),
-                    endpoint: "https://invalid.invalid".into(),
+                    endpoint: if local {
+                        "embedded-local"
+                    } else {
+                        "https://invalid.invalid"
+                    }
+                    .into(),
                     enabled: false,
-                    local_free: false,
+                    local_free: local,
                     open_router: None,
                     credential_ref: None,
                     credential_revision: 0,
-                    account_revision: 1,
+                    account_revision: seeded.map_or(1, |c| c.account_revision + 1),
                     refresh_operation_id: None,
                     credential_epoch: None,
                     lifecycle: "Disconnected".into(),
@@ -202,7 +231,7 @@ impl FrozenRouting {
                     created_at_ms: now,
                     updated_at_ms: now,
                 },
-                None,
+                seeded.map(|c| c.revision),
             )?;
         }
         // Native migrations install the built-in catalog before provisioning. A source may
