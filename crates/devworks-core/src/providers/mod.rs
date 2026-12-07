@@ -1,6 +1,7 @@
 //! Native provider preparation. Internal contracts, separate from public inference/package DTOs.
 //! Preparation resolves immutable material but never opens sockets or grants dispatch authority.
 pub mod capabilities;
+pub mod chat_reply;
 pub mod context;
 pub mod decode;
 pub mod effort;

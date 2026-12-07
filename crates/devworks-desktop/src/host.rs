@@ -887,19 +887,50 @@ async fn compose(
             native
         }),
     });
-    runtime_config.providers = Some(
-        (match config.providers.clone() {
-            Some(providers) => providers,
-            None => devworks_engine::providers::driver::ProviderComposition::new(Arc::new(
+    let local_snapshots = if cfg!(feature = "local-inference") {
+        devworks_adapters::local_inference::catalog::Backend::for_current_target()
+            .map(|backend| {
+                devworks_adapters::local_inference::snapshots::SnapshotManager::new(
+                    &config.data_root,
+                    store.clone(),
+                    backend,
+                )
+                .map(Arc::new)
+            })
+            .transpose()
+            .map_err(|error| StartError::Thread(error.to_string()))?
+    } else {
+        None
+    };
+    let providers = match config.providers.clone() {
+        Some(providers) => providers,
+        None => {
+            let http =
                 devworks_adapters::provider_stream::NativeStreamingHttp::new().map_err(|_| {
                     StartError::Thread(
                         "native inference HTTP client could not be initialized".into(),
                     )
-                })?,
-            )),
-        })
-        .with_systemone_validator(Arc::new(JsonSchemaValidator)),
-    );
+                })?;
+            let providers =
+                devworks_engine::providers::driver::ProviderComposition::new(Arc::new(http));
+            #[cfg(all(
+                feature = "local-inference",
+                any(
+                    all(target_os = "macos", target_arch = "aarch64"),
+                    all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"),
+                )
+            ))]
+            let providers = match &local_snapshots {
+                Some(manager) => providers.with_local_runtime(Arc::new(
+                    devworks_adapters::local_inference::generation::Runtime::new(manager.clone()),
+                )),
+                None => providers,
+            };
+            providers
+        }
+    };
+    runtime_config.providers =
+        Some(providers.with_systemone_validator(Arc::new(JsonSchemaValidator)));
     runtime_config.price_refresh = Some(devworks_engine::prices::PriceComposition::new(Arc::new(
         devworks_adapters::prices::OfficialPriceSource::new(http.clone()),
     )));
@@ -1114,21 +1145,6 @@ async fn compose(
         ids.clone(),
         &config.data_root,
     );
-    let local_snapshots = if cfg!(feature = "local-inference") {
-        devworks_adapters::local_inference::catalog::Backend::for_current_target()
-            .map(|backend| {
-                devworks_adapters::local_inference::snapshots::SnapshotManager::new(
-                    &config.data_root,
-                    store.clone(),
-                    backend,
-                )
-                .map(Arc::new)
-            })
-            .transpose()
-            .map_err(|error| StartError::Thread(error.to_string()))?
-    } else {
-        None
-    };
     Ok(Host {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         antigravity,
@@ -2320,6 +2336,11 @@ impl Backend for DesktopBackend {
     }
     fn workspace_restore_epoch(&self) -> i64 {
         self.host.ctx.restore_epoch().get()
+    }
+    fn append_home_reply(&self, frame: &[u8], received: ControlEpoch) -> CommandOutcome {
+        self.host
+            .runtime
+            .append_home_reply_received(&self.host.ctx, frame, received)
     }
     fn human_decision(&self, frame: &[u8], received: ControlEpoch) -> CommandOutcome {
         self.host

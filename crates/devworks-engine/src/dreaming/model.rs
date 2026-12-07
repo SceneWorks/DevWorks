@@ -91,7 +91,7 @@ impl NativeDreaming {
             let required_capabilities = vec!["tools".to_owned()];
             // An existing conversational pin belongs to its conversation. The sweep uses the
             // explicitly configured model or the current qualified Low model for this purpose.
-            let route = self.router.route_auxiliary(
+            let route = self.router.route_auxiliary_for(
                 read,
                 &AuxiliaryRequest {
                     purpose: Purpose::Enrichment,
@@ -100,6 +100,7 @@ impl NativeDreaming {
                     effort: effort.clone(),
                     required_capabilities: required_capabilities.clone(),
                 },
+                ctx.session_id(),
             )?;
             let Ok(route) = route else {
                 return Ok(RoundGate::Blocked);
@@ -114,6 +115,7 @@ impl NativeDreaming {
             };
             let concrete = route.endpoint_profile != "OpenRouterChat"
                 || !devworks_core::ports::router::is_open_router_auto(&route.upstream_model_id);
+            let (intent, pin) = route.selection(read.router(), ctx.session_id(), intent)?;
             let price = PriceQuery {
                 catalog_model_id: route.model_id.clone(),
                 provider_model_id: concrete.then_some(route.upstream_model_id),
@@ -161,7 +163,7 @@ impl NativeDreaming {
                 root_id: ctx.root_id().cloned(),
                 model_id: route.model_id.clone(),
                 connection_id: route.connection_id,
-                pin_id: None,
+                pin_id: route.pin_id.clone(),
                 args_digest: String::new(),
             };
             let request = InferenceRequest {
@@ -214,7 +216,7 @@ impl NativeDreaming {
                     intent,
                     effort,
                     required_capabilities,
-                    pin: None,
+                    pin,
                 },
                 input_tokens: input,
                 output_headroom: output,

@@ -371,16 +371,7 @@ impl Fx {
                 },
                 None,
             )?;
-            if p == "EmbeddedLocal" {
-                tx.router().put_local_snapshot(&StoredLocalSnapshot {
-                    identity: m.as_str().into(),
-                    enabled: true,
-                    state: LocalSnapshotState::Ready,
-                    pin: json!({}),
-                    capabilities: json!({}),
-                    publication: 0,
-                })?;
-            }
+            let local_identity = m.as_str().to_owned();
             if !embedding {
                 tx.router().put_route_model(
                     &StoredRouteModel {
@@ -400,6 +391,16 @@ impl Fx {
                     },
                     None,
                 )?;
+            }
+            if p == "EmbeddedLocal" {
+                tx.router().put_local_snapshot(&StoredLocalSnapshot {
+                    identity: local_identity,
+                    enabled: true,
+                    state: LocalSnapshotState::Ready,
+                    pin: json!({}),
+                    capabilities: json!({}),
+                    publication: 0,
+                })?;
             }
             tx.sessions().insert_session(&StoredSession {
                 id: id("session"),

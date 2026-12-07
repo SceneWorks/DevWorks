@@ -247,6 +247,10 @@
       "sha256": "0083841e1b57bebaf7ca4dd47b9b88eadd8c149c24de23836111fcb5edde2b80"
     },
     {
+      "file": "domain-command-reply.r45.schema.json",
+      "sha256": "2b1db8d751d5270837aca4f0afec04725765f70839b32a6ad8eaeb2f13d84559"
+    },
+    {
       "file": "domain-command-reply.r5.schema.json",
       "sha256": "68dc9407da24053930e959a4920bc6989cdb787c72dc28232b69b6caf0b337e5"
     },
@@ -421,6 +425,10 @@
     {
       "file": "domain-query-reply.r41.schema.json",
       "sha256": "47558ea3e9e79d886393465bcf2dc734941de2d3500d817cca112ed8e0339f2c"
+    },
+    {
+      "file": "domain-query-reply.r45.schema.json",
+      "sha256": "df8d3394d742539ccc4b707930cb0b76e033cde0b19da21709951716c4a8e78b"
     },
     {
       "file": "domain-query-reply.r5.schema.json",
@@ -601,6 +609,10 @@
     {
       "file": "domain-request.r44.schema.json",
       "sha256": "2b6d2f64156f8e2730bca16bf8a5b365a051f96fc05e3ef0d1876e9b2f24c00d"
+    },
+    {
+      "file": "domain-request.r45.schema.json",
+      "sha256": "432dd8964a5d66fb6e32ff8bbaaf0bd7e22a5a16f8a3fa5816958e3714a7a2a5"
     },
     {
       "file": "domain-request.r5.schema.json",
@@ -839,6 +851,10 @@
       "sha256": "74c8c916439524f7dd8c1d182df2345caca5ed5fdf78e2538a171b2844c7e9d1"
     },
     {
+      "file": "operation-completion.r45.schema.json",
+      "sha256": "d79458b7e5349182fe6a7bd0229ebe687510aa4241573d9861d005dfac7bec63"
+    },
+    {
       "file": "operation-completion.r5.schema.json",
       "sha256": "6d9c7427a719f6900eeb5c60c64c40995c94e6c38eca577c3cb212779758ca08"
     },
@@ -1015,6 +1031,10 @@
       "sha256": "5b4395d025075e63f91e86156d29093a683d6e57e8b5220d3942133403d333b4"
     },
     {
+      "file": "operation-result.r45.schema.json",
+      "sha256": "9a7da0f04b9f27b481bf49c6c0ee536c99952e404ec7f96fccbe46c59b632bec"
+    },
+    {
       "file": "operation-result.r5.schema.json",
       "sha256": "59a4573a33cb3b07fdb98965f4804bd392ceea01ea82bff07188e5d6c5b6f28d"
     },
@@ -1141,6 +1161,10 @@
     {
       "file": "session-command-request.r3.schema.json",
       "sha256": "e8373cf4c4588242d3960a0ae22d8da802524f8bb6e40051d2d5bc5fa75eeebd"
+    },
+    {
+      "file": "session-command-request.r46.schema.json",
+      "sha256": "a234d83acb011a0e03430e245ca97d2f7213e1c0ac1e076cd9a2e8f1cf5d270f"
     },
     {
       "file": "session-command-request.schema.json",

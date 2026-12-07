@@ -264,7 +264,18 @@ impl NativeTrials {
             {
                 return Err(StorageError::ScopeDenied);
             }
-            match profile.authorize_effect(tx) {
+            let authority = profile.authorize_effect(tx).and_then(|()| {
+                let attempt = tx
+                    .usage()
+                    .inference_attempt(&result.attempt)?
+                    .ok_or(StorageError::ScopeDenied)?;
+                devworks_core::services::approvals::disclosure::validate_publication(
+                    tx.router(),
+                    attempt.session_id.as_ref(),
+                    &attempt.attempt_id,
+                )
+            });
+            match authority {
                 Ok(()) => {}
                 Err(StorageError::ScopeDenied) => result.response = ManagedResponse::Disqualified,
                 Err(error) => return Err(error),

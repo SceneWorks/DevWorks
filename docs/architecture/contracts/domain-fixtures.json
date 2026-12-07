@@ -16065,6 +16065,69 @@
     "schemaValid": true
   },
   {
+    "id": "r45-input-router.catalog",
+    "entry": "domain-request.r45",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"router.catalog\",\"page\":{\"limit\":20},\"includeDisabled\":false},\"schemaRevision\":45}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r45-input-router.connections",
+    "entry": "domain-request.r45",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"router.connections\",\"page\":{\"limit\":20}},\"schemaRevision\":45}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r45-input-router.route",
+    "entry": "domain-request.r45",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"router.route\",\"sessionId\":\"id-a\",\"expectedContextEpoch\":\"0\",\"intent\":{\"kind\":\"Tier\",\"tier\":\"Max\"},\"effort\":\"Default\",\"requiredCapabilities\":[]},\"schemaRevision\":45}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r45-input-router.pin",
+    "entry": "domain-request.r45",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"router.pin\",\"sessionId\":\"id-a\",\"expectedPinRevision\":\"1\",\"intent\":{\"kind\":\"Tier\",\"tier\":\"Max\"},\"effort\":\"Default\"},\"schemaRevision\":45}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r45-input-router.availability",
+    "entry": "domain-request.r45",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"router.availability\",\"intent\":{\"kind\":\"Tier\",\"tier\":\"Max\"},\"effort\":\"Default\",\"requiredCapabilities\":[]},\"schemaRevision\":45}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r45-input-router.price_status",
+    "entry": "domain-request.r45",
+    "raw": "{\"mode\":\"Query\",\"protocol\":\"1.0-draft.1\",\"queryId\":\"request-a\",\"body\":{\"kind\":\"router.price_status\",\"modelIds\":[],\"page\":{\"limit\":20}},\"schemaRevision\":45}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r45-input-router.configure",
+    "entry": "domain-request.r45",
+    "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"router.configure\",\"action\":{\"kind\":\"Connection\",\"name\":\"fixture\",\"profile\":\"OpenAiResponses\",\"endpoint\":\"https://fixture.invalid/path\"}},\"schemaRevision\":45}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r45-result-embedded-model",
+    "entry": "operation-result.r45",
+    "raw": "{\"kind\":\"router.catalog\",\"value\":{\"items\":[{\"id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"displayName\":\"fixture\",\"endpointProfile\":\"EmbeddedLocal\",\"upstreamModelId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"enabled\":false,\"tierMemberships\":[],\"efforts\":[],\"imageInput\":false,\"tools\":false,\"revision\":\"1\",\"contextTokens\":\"1000000\",\"connectionId\":\"embedded-local\",\"offeredEfforts\":[\"Low\",\"High\"]}],\"hasMore\":false}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-r4-result-embedded-model",
+    "entry": "operation-result.r4",
+    "raw": "{\"kind\":\"router.catalog\",\"value\":{\"items\":[{\"id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"displayName\":\"fixture\",\"endpointProfile\":\"EmbeddedLocal\",\"upstreamModelId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"enabled\":false,\"tierMemberships\":[],\"efforts\":[],\"imageInput\":false,\"tools\":false,\"revision\":\"1\",\"contextTokens\":\"1000000\",\"connectionId\":\"embedded-local\",\"offeredEfforts\":[\"Low\",\"High\"]}],\"hasMore\":false}}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
     "id": "r44-input-skills.draft-inline",
     "entry": "domain-request.r44",
     "raw": "{\"mode\":\"Command\",\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"body\":{\"kind\":\"skills.draft\",\"scope\":{\"kind\":\"Workspace\"},\"name\":\"fixture\",\"rationale\":\"Fix the checklist order\",\"contentText\":\"# Deploy\\nReview the checklist first.\"},\"schemaRevision\":44}",
@@ -16978,6 +17041,41 @@
     "id": "r33-result-sessions.append_screen_context",
     "entry": "operation-result.r33",
     "raw": "{\"kind\":\"sessions.append_screen_context\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"title\":\"fixture\",\"contextEpoch\":\"0\",\"closed\":false,\"createdAtMs\":\"1793570000000\",\"lastActivityMs\":\"1793570060000\",\"projectId\":\"project-a\",\"acceptsInput\":true}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r46-input-sessions.append_message",
+    "entry": "session-command-request.r46",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"sessionId\":\"session-a\",\"expectedSessionRevision\":\"1\",\"content\":[{\"kind\":\"Text\",\"text\":\"Hello\"}],\"schemaRevision\":46,\"replyRoute\":{\"intent\":{\"kind\":\"DevWorksAuto\"},\"effort\":\"Default\"},\"replyOutputSchema\":{\"schemaId\":\"devworks.chat/reply\",\"revision\":\"1\",\"sha256\":\"5cdad67bc2f0f36fb1f12ccfb1a8d1c1cfb9481eb35df179e69d62ab94e778bf\"}}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "r46-input-sessions.append_message-thinking-off",
+    "entry": "session-command-request.r46",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"sessionId\":\"session-a\",\"expectedSessionRevision\":\"1\",\"content\":[{\"kind\":\"Text\",\"text\":\"Hello\"}],\"schemaRevision\":46,\"replyRoute\":{\"intent\":{\"kind\":\"Model\",\"modelId\":\"embedded-snapshot\"},\"effort\":\"High\"},\"replyThinkingOffModel\":\"embedded-snapshot\"}",
+    "typedValid": true,
+    "schemaValid": true
+  },
+  {
+    "id": "reject-r33-thinking-off",
+    "entry": "session-command-request.r3",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"sessionId\":\"session-a\",\"expectedSessionRevision\":\"1\",\"content\":[{\"kind\":\"Text\",\"text\":\"Hello\"}],\"schemaRevision\":33,\"replyRoute\":{\"intent\":{\"kind\":\"Model\",\"modelId\":\"embedded-snapshot\"},\"effort\":\"High\"},\"replyThinkingOffModel\":\"embedded-snapshot\"}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "reject-r33-structured-reply",
+    "entry": "session-command-request.r3",
+    "raw": "{\"protocol\":\"1.0-draft.1\",\"requestKey\":\"request-a\",\"sessionId\":\"session-a\",\"expectedSessionRevision\":\"1\",\"content\":[{\"kind\":\"Text\",\"text\":\"Hello\"}],\"schemaRevision\":33,\"replyRoute\":{\"intent\":{\"kind\":\"DevWorksAuto\"},\"effort\":\"Default\"},\"replyOutputSchema\":{\"schemaId\":\"devworks.chat/reply\",\"revision\":\"1\",\"sha256\":\"5cdad67bc2f0f36fb1f12ccfb1a8d1c1cfb9481eb35df179e69d62ab94e778bf\"}}",
+    "typedValid": false,
+    "schemaValid": false
+  },
+  {
+    "id": "r46-result-sessions.append_message",
+    "entry": "operation-result.r41",
+    "raw": "{\"kind\":\"sessions.append_message\",\"value\":{\"id\":\"id-a\",\"revision\":\"1\",\"title\":\"fixture\",\"contextEpoch\":\"0\",\"closed\":false,\"createdAtMs\":\"1793570000000\",\"lastActivityMs\":\"1793570060000\"}}",
     "typedValid": true,
     "schemaValid": true
   },

@@ -1,5 +1,5 @@
 use super::*;
-use devworks_core::protocol::OperationState;
+use devworks_core::protocol::{Counter, OperationState};
 use devworks_core::services::sessions::workspace_reply::{CAPABILITY, ReplyIntent};
 
 struct WorkspaceEntropy;
@@ -48,6 +48,90 @@ fn open_home_with_key(f: &Fx, app: &devworks_engine::Runtime, key: &str) -> Id {
             .unwrap(),
     );
     id(session["id"].as_str().unwrap())
+}
+
+#[test]
+fn a_protected_home_refusal_settles_and_the_owner_can_send_the_next_turn() {
+    let _native_case = native_runtime_case();
+    let f = Fx::new();
+    seed_local_route(&f);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ports = workspace_ports(&f, Arc::new(AgentWire(calls.clone())));
+    runtime().block_on(async {
+        let app = boot(ports).await.unwrap();
+        let session = open_home(&f, &app);
+        let s = session.clone();
+        let owner = devworks_core::context::HostIngress::new(&*f.store).context(
+            f.user.principal().clone(), PrincipalKind::Human, id("review-protected-home"),
+            id("desktop-ui"), f.user.restore_epoch().clone(), f.user.policy_revision().clone());
+        let actor = owner.principal().clone();
+        f.tx(move |_, tx| {
+            tx.decisions().bind_notification_user(&actor)?;
+            let model = "a".repeat(64);
+            let now = tx.now_ms();
+            tx.router().put_session_pin(&StoredPin {
+                session_id:s, pin_id:id("initial-local-home"), revision:1,
+                model_id:id(&model), connection_id:id("embedded-local"), upstream_model_id:Some(model.clone()),
+                endpoint_profile:Some("EmbeddedLocal".into()),identity_origin:"Resolved".into(),
+                intent:json!({"kind":"Model","modelId":model}).to_string(), requested_effort:"Default".into(),
+                effective_effort:"Default".into(), required_capabilities:vec![], replaced_pin_id:None,
+                reason:"Initial".into(), updated_at_ms:now,
+            },None).map(|_|())
+        });
+        let pick = json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":45,"requestKey":f.key(),
+            "body":{"kind":"router.pin","sessionId":session,"expectedPinRevision":"1","intent":{"kind":"Model","modelId":"watch-model"},"effort":"Default"}});
+        applied(&app.command(&owner,"router.pin",pick.to_string().as_bytes()).unwrap());
+        for (i,action) in ["Reject","Stale","Expire","Approve"].into_iter().enumerate() {
+            send_workspace(&f,&app,&session,&f.key(),action,"watch-model");
+            let pending = tokio::time::timeout(Duration::from_secs(15),async {
+                loop {
+                    let rows=read(&*f.store,|r|r.decisions().list_approval_sources(&ApprovalSourceFilter{
+                        scope:ConfigScope::Workspace,state:Some("Pending".into())},None,8));
+                    if let Some(proposal) = rows.iter().find_map(|row|read(&*f.store,|r|r.decisions().approval(&row.id)))
+                        {break proposal;}
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.expect("Home must request owner disclosure approval");
+            assert_eq!(calls.load(Ordering::SeqCst),0);
+            match action {
+                "Stale" => {
+                    let s=session.clone();
+                    f.tx(move |_,tx| {
+                        let mut session=tx.sessions().session(&s)?.unwrap();
+                        tx.sessions().insert_entry(&StoredEntry{session_id:s,sequence:session.next_sequence,
+                            entry_id:id("later-owner-entry"),batch_id:id("later-owner-batch"),context_epoch:session.context_epoch,
+                            actor:ActorId(id("user-a")),kind:"UserMessage".into(),created_at_ms:1,
+                            body:json!({"kind":"UserMessage","content":[{"kind":"Text","text":"Added owner input"}]})})?;
+                        session.revision+=1;session.next_sequence+=1; tx.sessions().update_session(&session)
+                    });
+                }
+                "Expire" => {
+                    f.tx(move |_,tx| {
+                        let mut row=pending;let prior=row.revision;row.revision+=1;row.state="Expired".into();
+                        tx.decisions().put_approval(&row,Some(prior))
+                    });
+                }
+                decision => {
+                    let frame=json!({"mode":"Command","protocol":PROTOCOL,"schemaRevision":3,"requestKey":f.key(),
+                        "body":{"kind":"approvals.record_human_decision","proposalId":pending.id,"expectedRevision":pending.revision.to_string(),
+                        "contentDigest":pending.content_digest,"decision":decision,"rationale":"Reviewed this exact Home request."}});
+                    applied(&app.record_human_decision(&owner,frame.to_string().as_bytes()).unwrap());
+                }
+            }
+            let settled=tokio::time::timeout(Duration::from_secs(15),async {
+                loop {
+                    let ops=read(&*f.store,|r|r.operations().operations_for_capability(CAPABILITY,&[OperationState::ObservedComplete],None,10));
+                    if ops.len()==i+1 {break ops;}
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.expect("Home reply must settle on this boot");
+            let refused = settled.iter().filter(|op|op.latest_attempt().unwrap().observations.iter()
+                .any(|v|v["replySettlement"]["kind"]=="WorkspaceReplyUnavailable")).count();
+            assert_eq!(refused,(i+1).min(3));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst),1);
+        app.shutdown().await;
+    });
 }
 
 #[test]
@@ -1005,6 +1089,271 @@ fn a_workspace_reply_reuses_the_session_after_an_explicit_model_change() {
     });
 }
 
+fn structured_workspace_ports(f: &Fx, wire: Arc<WorkspaceWire>) -> Composition {
+    use devworks_core::protocol::provider::{EndpointProfile, NativeBinding};
+    use devworks_core::providers::capabilities::{Capabilities, Support};
+    let mut ports = workspace_ports(f, wire);
+    let mut capabilities = Capabilities::unknown(NativeBinding {
+        connection_id: id("watch-connection"),
+        account_revision: Revision::new(1).unwrap(),
+        endpoint_profile: EndpointProfile::CompatibleChat,
+        model_id: id("watch-model"),
+        context_epoch: Counter::new(0).unwrap(),
+    });
+    capabilities.structured_output = Support::Supported;
+    ports
+        .config
+        .providers
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .push(capabilities);
+    ports
+}
+
+fn direct_desktop_owner(f: &Fx) -> InvocationContext {
+    devworks_core::context::HostIngress::new(&*f.store).context(
+        f.user.principal().clone(),
+        PrincipalKind::Human,
+        id("app-owner-input"),
+        id("desktop-ui"),
+        Counter::new(f.store.info().restore_epoch).unwrap(),
+        Revision::new(1).unwrap(),
+    )
+}
+
+fn structured_message(f: &Fx, session: &Id, key: &str) -> Value {
+    let current = read(&*f.store, |r| r.sessions().session(session)).unwrap();
+    json!({"protocol":PROTOCOL,"schemaRevision":46,"requestKey":key,
+        "sessionId":session,"expectedSessionRevision":current.revision.to_string(),
+        "content":[{"kind":"Text","text":"Give a structured answer."}],
+        "replyRoute":{"intent":{"kind":"Model","modelId":"watch-model"},"effort":"Default"},
+        "replyOutputSchema":devworks_core::providers::chat_reply::reference()})
+}
+
+#[test]
+fn a_structured_home_reply_requires_direct_owner_input_and_the_exact_schema() {
+    use devworks_core::protocol::results::{DomainCommandReply, DomainDecision};
+    use devworks_core::services::navigation::NavigationContextService;
+    let _native_case = native_runtime_case();
+    let f = Fx::new();
+    seed_local_route(&f);
+    let wire = Arc::new(WorkspaceWire::default());
+    *wire.release_first.0.lock().unwrap() = true;
+    let mut ports = structured_workspace_ports(&f, wire.clone());
+    ports.use_cases.register(
+        "ui.current_screen",
+        Some(Arc::new(NavigationContextService::default())),
+        None,
+    );
+    runtime().block_on(async {
+        let app = boot(ports).await.unwrap();
+        let session = open_home(&f, &app);
+        let owner = direct_desktop_owner(&f);
+        let frame = structured_message(&f, &session, "structured-home");
+        let received = app.desktop_control_epoch();
+        let not_applied = |outcome| {
+            !matches!(outcome, Ok(DomainCommandReply::Recorded { receipt, .. })
+                if matches!(receipt.decision, DomainDecision::Applied { .. }))
+        };
+        assert!(not_applied(app.command(
+            &f.user,
+            "sessions.append_message",
+            frame.to_string().as_bytes()
+        )));
+        assert!(not_applied(app.command(
+            &owner,
+            "sessions.append_message",
+            frame.to_string().as_bytes()
+        )));
+        assert!(not_applied(app.append_home_reply_received(
+            &f.user,
+            frame.to_string().as_bytes(),
+            received,
+        )));
+        let decoded = devworks_core::admission::decode(
+            devworks_core::admission::Selection {
+                operation: "sessions.append_message",
+                mode: devworks_core::registry::Mode::Command,
+            },
+            frame.to_string().as_bytes(),
+        )
+        .unwrap();
+        let devworks_core::admission::CallerKey::Command(key) = &decoded.key else {
+            unreachable!();
+        };
+        let bound = devworks_core::context::HostIngress::new(&*f.store)
+            .home_reply_options_context(&owner, key, &decoded.fingerprint, received)
+            .unwrap();
+        let mut changed = frame.clone();
+        changed["requestKey"] = json!("different-home-frame");
+        assert!(not_applied(app.command(
+            &bound,
+            "sessions.append_message",
+            changed.to_string().as_bytes(),
+        )));
+        changed["content"][0]["text"] = json!("Different contents");
+        changed["requestKey"] = frame["requestKey"].clone();
+        assert!(not_applied(app.command(
+            &bound,
+            "sessions.append_message",
+            changed.to_string().as_bytes(),
+        )));
+        let mut old = frame.clone();
+        old["schemaRevision"] = json!(33);
+        assert!(not_applied(app.command(
+            &owner,
+            "sessions.append_message",
+            old.to_string().as_bytes()
+        )));
+        let mut substituted = frame.clone();
+        substituted["replyOutputSchema"]["revision"] = json!("2");
+        substituted["requestKey"] = json!("unsupported-reply-schema");
+        assert!(not_applied(app.append_home_reply_received(
+            &owner,
+            substituted.to_string().as_bytes(),
+            received,
+        )));
+        assert!(wire.requests.lock().unwrap().is_empty());
+
+        applied(
+            &app.append_home_reply_received(
+                &owner,
+                frame.to_string().as_bytes(),
+                app.desktop_control_epoch(),
+            )
+            .unwrap(),
+        );
+        wait_for_replies(&f, 1).await;
+        assert!(replayed(
+            &app.command(
+                &owner,
+                "sessions.append_message",
+                frame.to_string().as_bytes()
+            )
+            .unwrap()
+        ));
+        let requests = wire.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "tool and continuation only");
+        for request in requests.iter() {
+            assert_eq!(
+                request["response_format"]["json_schema"]["schema"],
+                devworks_core::providers::chat_reply::document()
+            );
+        }
+        assert!(
+            requests[1]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["role"] == "tool" && message["tool_call_id"] == "current-screen-native"
+                })
+        );
+        drop(requests);
+        app.shutdown().await;
+    });
+}
+
+#[test]
+fn an_unsupported_structured_home_route_refuses_without_dispatch_or_holding_the_session() {
+    use devworks_engine::WorkspaceReplyStatus;
+    let _native_case = native_runtime_case();
+    let f = Fx::new();
+    seed_local_route(&f);
+    let wire = Arc::new(WorkspaceWire::answers_only());
+    runtime().block_on(async {
+        let app = boot(workspace_ports(&f, wire.clone())).await.unwrap();
+        let session = open_home(&f, &app);
+        let owner = direct_desktop_owner(&f);
+        for (key, option, detail) in [
+            (
+                "unsupported-structured-home",
+                "outputSchema",
+                "does not support JSON schema",
+            ),
+            (
+                "thinking-off-on-remote",
+                "thinkingOffModel",
+                "Thinking off requires the selected embedded model",
+            ),
+        ] {
+            let mut frame = structured_message(&f, &session, key);
+            if option == "thinkingOffModel" {
+                frame.as_object_mut().unwrap().remove("replyOutputSchema");
+                frame["replyThinkingOffModel"] = json!("watch-model");
+            }
+            applied(
+                &app.append_home_reply_received(
+                    &owner,
+                    frame.to_string().as_bytes(),
+                    app.desktop_control_epoch(),
+                )
+                .unwrap(),
+            );
+            within("the unsupported reply option is refused", async {
+                loop {
+                    let refused = read(&*f.store, |r| {
+                        r.operations().operations_for_capability(
+                            CAPABILITY,
+                            &[OperationState::ObservedComplete],
+                            None,
+                            10,
+                        )
+                    })
+                    .iter()
+                    .any(|reply| {
+                        reply.payload.get(option).is_some()
+                            && reply.latest_attempt().unwrap().observations.iter().any(
+                                |observation| {
+                                    observation["replySettlement"]["detail"]
+                                        .as_str()
+                                        .is_some_and(|text| text.contains(detail))
+                                },
+                            )
+                    });
+                    if refused {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert_eq!(
+                app.workspace_reply_status(&owner, &session).unwrap(),
+                Some(WorkspaceReplyStatus::Unavailable)
+            );
+            assert!(wire.requests.lock().unwrap().is_empty());
+        }
+
+        send_workspace(
+            &f,
+            &app,
+            &session,
+            "ordinary-after-refusal",
+            "Reply normally.",
+            "watch-model",
+        );
+        within("the next ordinary Home reply finishes", async {
+            loop {
+                let completed = read(&*f.store, |r| r.sessions().entries(&session, 0, 30))
+                    .iter()
+                    .any(|entry| {
+                        entry.kind == "AssistantAttempt"
+                            && entry.body["visibleText"] == "Second answer"
+                    });
+                if completed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert_eq!(wire.requests.lock().unwrap().len(), 1);
+        app.shutdown().await;
+    });
+}
+
 #[test]
 fn a_settled_workspace_reply_recovers_after_restart_before_context_publication() {
     use devworks_core::ports::files::FileFault;
@@ -1012,11 +1361,10 @@ fn a_settled_workspace_reply_recovers_after_restart_before_context_publication()
     let _native_case = native_runtime_case();
     let f = Fx::new();
     seed_local_route(&f);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let wire = Arc::new(AgentWire(calls.clone()));
+    let wire = Arc::new(WorkspaceWire::answers_only());
     let rt = runtime();
     let session = rt.block_on(async {
-        let mut ports = workspace_ports(&f, wire.clone());
+        let mut ports = structured_workspace_ports(&f, wire.clone());
         let files = FaultFiles::over(Arc::new(NativeArtifactFiles::new(
             f.h.root.clone(),
             f.h.root.with_extension("cache"),
@@ -1048,13 +1396,14 @@ fn a_settled_workspace_reply_recovers_after_restart_before_context_publication()
         );
         let app = boot(ports).await.unwrap();
         let session = open_home(&f, &app);
-        send_workspace(
-            &f,
-            &app,
-            &session,
-            "unpublished-workspace",
-            "Save the first reply",
-            "watch-model",
+        let frame = structured_message(&f, &session, "unpublished-workspace");
+        applied(
+            &app.append_home_reply_received(
+                &direct_desktop_owner(&f),
+                frame.to_string().as_bytes(),
+                app.desktop_control_epoch(),
+            )
+            .unwrap(),
         );
         within(
             "the provider result is durable but publication is held",
@@ -1068,12 +1417,9 @@ fn a_settled_workspace_reply_recovers_after_restart_before_context_publication()
         )
         .await;
         let entries = read(&*f.store, |r| r.sessions().entries(&session, 0, 30));
-        assert!(
-            entries.iter().any(
-                |entry| entry.kind == "AssistantAttempt" && entry.body["visibleText"] == "done"
-            )
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(entries.iter().any(|entry| entry.kind == "AssistantAttempt"
+            && entry.body["visibleText"] == r#"{"reply":"Structured answer"}"#));
+        assert_eq!(wire.requests.lock().unwrap().len(), 1);
         app.shutdown().await;
         session
     });
@@ -1084,7 +1430,9 @@ fn a_settled_workspace_reply_recovers_after_restart_before_context_publication()
     let store = h.open();
     let f = Fx::over(h, store);
     runtime().block_on(async {
-        let app = boot(workspace_ports(&f, wire)).await.unwrap();
+        let app = boot(structured_workspace_ports(&f, wire.clone()))
+            .await
+            .unwrap();
         send_workspace(
             &f,
             &app,
@@ -1095,7 +1443,7 @@ fn a_settled_workspace_reply_recovers_after_restart_before_context_publication()
         );
         wait_for_replies(&f, 2).await;
         assert_eq!(
-            calls.load(Ordering::SeqCst),
+            wire.requests.lock().unwrap().len(),
             2,
             "restart publishes the settled result without re-dispatch"
         );
@@ -1107,6 +1455,17 @@ fn a_settled_workspace_reply_recovers_after_restart_before_context_publication()
             )
             .is_err()
         );
+        {
+            let requests = wire.requests.lock().unwrap();
+            assert_eq!(
+                requests[0]["response_format"]["json_schema"]["schema"],
+                devworks_core::providers::chat_reply::document()
+            );
+            assert!(
+                requests[1].get("response_format").is_none(),
+                "next reply is ordinary text"
+            );
+        }
         app.shutdown().await;
     });
 }
@@ -1136,6 +1495,7 @@ impl StreamingHttp for WorkspaceWire {
         _: &Cancellation,
     ) -> Result<Box<dyn HttpStream>, TransportError> {
         let payload: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+        let structured = payload["response_format"]["type"] == "json_schema";
         let (index, later_tool) = {
             let mut requests = self.requests.lock().unwrap();
             let index = requests.len();
@@ -1176,6 +1536,11 @@ impl StreamingHttp for WorkspaceWire {
                 json!({"tool_calls":[{"index":0,"id":"current-screen-native","type":"function",
                 "function":{"name":"ui_current_screen_query","arguments":"{}"}}]}),
                 "tool_calls",
+            )
+        } else if structured {
+            (
+                json!({"content":r#"{"reply":"Structured answer"}"#}),
+                "stop",
             )
         } else {
             (
@@ -1488,6 +1853,123 @@ fn a_legacy_home_send_adopts_the_owner_and_records_one_exact_ordered_reply() {
             );
             Ok(())
         });
+        app.shutdown().await;
+    });
+}
+
+#[test]
+fn owner_thinking_off_reaches_only_its_exact_embedded_reply_and_preserves_pin_effort() {
+    use devworks_core::providers::{effort::NativeEffort, local};
+
+    #[derive(Clone, Default)]
+    struct NativeThinking(Arc<Mutex<Vec<Option<NativeEffort>>>>);
+    impl local::Runtime for NativeThinking {
+        fn profile(&self, model: &Id) -> Result<local::Profile, StorageError> {
+            Ok(local::Profile {
+                snapshot: model.as_str().into(),
+                context_tokens: 16_000,
+                efforts: vec!["High".into()],
+                images: false,
+                tools: true,
+                thinking: true,
+                structured_output: true,
+            })
+        }
+        fn publication(&self, _: &str) -> Result<u64, local::Fault> {
+            Ok(0)
+        }
+        fn load(&self, _: &str, _: &Cancellation) -> Result<local::LoadedSnapshot, local::Fault> {
+            Ok(local::LoadedSnapshot {
+                publication: 0,
+                model: Box::new(self.clone()),
+            })
+        }
+    }
+    impl local::Loaded for NativeThinking {
+        fn generate(
+            &self,
+            request: &local::Request,
+            _: &Cancellation,
+            event: &mut dyn FnMut(local::Delta),
+        ) -> Result<local::Output, local::Fault> {
+            self.0.lock().unwrap().push(request.effort);
+            event(local::Delta::Text("Native answer".into()));
+            Ok(local::Output {
+                finish: local::Finish::Stop,
+                tools: vec![],
+                reasoning: None,
+                usage: local::Usage::default(),
+            })
+        }
+        fn synchronize(&self) -> Result<(), local::Fault> {
+            Ok(())
+        }
+    }
+
+    let _native_case = native_runtime_case();
+    let f = Fx::new();
+    seed_local_route(&f);
+    let model_id = id(&"a".repeat(64));
+    let stored_id = model_id.clone();
+    f.tx(move |_, tx| {
+        let mut connection = tx.router().connection(&id("watch-connection"))?.unwrap();
+        connection.id = id("embedded-thinking");
+        connection.profile = "EmbeddedLocal".into();
+        connection.endpoint = "embedded-local".into();
+        tx.router().put_connection(&connection, None)?;
+        let mut model = tx.router().route_model(&id("watch-model"))?.unwrap();
+        model.id = stored_id.clone();
+        model.upstream_model_id = stored_id.as_str().into();
+        model.endpoint_profile = "EmbeddedLocal".into();
+        model.connection_id = Some(connection.id);
+        model.efforts = vec!["High".into()];
+        tx.router().put_route_model(&model, None)?;
+        tx.router().put_local_snapshot(&StoredLocalSnapshot {
+            identity: stored_id.as_str().to_owned(),
+            enabled: true,
+            state: LocalSnapshotState::Ready,
+            pin: json!({}),
+            capabilities: json!({}),
+            publication: 0,
+        })
+    });
+    let wire = Arc::new(WorkspaceWire::answers_only());
+    let native = NativeThinking::default();
+    let mut ports = workspace_ports(&f, wire.clone());
+    ports.config.providers = ports
+        .config
+        .providers
+        .take()
+        .map(|providers| providers.with_local_runtime(Arc::new(native.clone())));
+    runtime().block_on(async {
+        let app = boot(ports).await.unwrap();
+        let session = open_home(&f, &app);
+        let owner = direct_desktop_owner(&f);
+        for off in [true, false] {
+            let key = if off { "thinking-off" } else { "keep-high" };
+            let mut frame = structured_message(&f, &session, key);
+            frame.as_object_mut().unwrap().remove("replyOutputSchema");
+            frame["replyRoute"] = json!({"intent":{"kind":"Model","modelId":model_id},"effort":"High"});
+            if off {
+                frame["replyThinkingOffModel"] = json!(model_id);
+                let mut wrong_model = frame.clone();
+                wrong_model["replyThinkingOffModel"] = json!("watch-model");
+                wrong_model["requestKey"] = json!("wrong-thinking-model");
+                assert!(!matches!(
+                    app.append_home_reply_received(&owner, wrong_model.to_string().as_bytes(), app.desktop_control_epoch()),
+                    Ok(devworks_core::protocol::results::DomainCommandReply::Recorded { receipt, .. })
+                    if matches!(receipt.decision, devworks_core::protocol::results::DomainDecision::Applied { .. })
+                ));
+            }
+            applied(&app.append_home_reply_received(&owner, frame.to_string().as_bytes(), app.desktop_control_epoch()).unwrap());
+            wait_for_replies(&f, if off { 1 } else { 2 }).await;
+        }
+        assert_eq!(*native.0.lock().unwrap(), [Some(NativeEffort::None), Some(NativeEffort::High)]);
+        assert!(wire.requests.lock().unwrap().is_empty());
+        let replies = read(&*f.store, |r| r.operations().operations_for_capability(
+            CAPABILITY, &[OperationState::ObservedComplete], None, 10,
+        ));
+        assert_eq!(replies.iter().filter(|op| op.payload["thinkingOffModel"] == model_id.as_str()).count(), 1);
         app.shutdown().await;
     });
 }

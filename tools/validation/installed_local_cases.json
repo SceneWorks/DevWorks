@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "item": "DW-472",
+  "minimumRenderedPlusReservedTokens": 16384,
+  "cases": [
+    {"id": "qwen4-q4", "model": "qwen4", "build": "q4", "scope": "full"},
+    {"id": "qwen38-bf16", "model": "qwen38", "build": "bf16", "scope": "full", "optionalThinkingOff": true},
+    {"id": "qwen4-q8", "model": "qwen4", "build": "q8", "scope": "short"},
+    {"id": "qwen4-bf16", "model": "qwen4", "build": "bf16", "scope": "short"},
+    {"id": "device-release", "scope": "device"},
+    {"id": "owner-mixed-route", "scope": "mixed"}
+  ],
+  "scopes": {
+    "full": {
+      "attempts": ["stream", "tool", "continuation", "schema", "image", "cancel", "capacity", "recovery", "thinkingOff"],
+      "witnesses": ["snapshot", "offline", "stream", "schema", "image", "stop", "reasoning", "recovery", "thinkingOff"]
+    },
+    "short": {
+      "attempts": ["stream", "tool", "continuation", "schema", "image", "cancel"],
+      "witnesses": ["snapshot", "offline", "stream", "schema", "image", "stop"]
+    },
+    "device": {
+      "attempts": ["beforeSwitch", "afterSwitch", "memoryRefusal", "snapshotUnreadable", "afterRepair"],
+      "witnesses": ["release", "memoryRefusal", "snapshotUnreadable", "snapshotRepaired"]
+    },
+    "mixed": {
+      "attempts": ["local", "remote"],
+      "witnesses": ["ownerGate"]
+    }
+  },
+  "shortEffort": "High"
+}

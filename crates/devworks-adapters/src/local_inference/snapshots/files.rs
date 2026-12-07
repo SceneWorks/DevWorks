@@ -231,8 +231,8 @@ fn verify_stream(
     if !digest
         .finalize()
         .iter()
-        .zip(file.sha256.as_bytes().chunks_exact(2))
-        .all(|(&byte, text)| {
+        .zip(file.sha256.as_bytes().as_chunks::<2>().0)
+        .all(|(&byte, &text)| {
             const HEX: &[u8; 16] = b"0123456789abcdef";
             text == [HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]]
         })

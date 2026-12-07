@@ -5,7 +5,8 @@
 use crate::attachments;
 use crate::backend::{Reply, TaskOutput, Unresolved, is_unknown};
 use crate::chat::{
-    self, AttachState, Attachment, Chat, ChatAction, ChatSlot, StartReason, Surface,
+    self, AttachState, Attachment, Chat, ChatAction, ChatSlot, DeferredSend, NativeSend,
+    StartReason, Surface,
 };
 use crate::memory::{ChatPendingMemory, Memory, RemovedMemory, RouteMemory, SubmittedMemory};
 use crate::ops::{self, Failure};
@@ -227,6 +228,8 @@ impl Chat {
         for (key, d) in &memory.drafts {
             let mut draft = chat::Draft {
                 text: d.text.clone(),
+                structured_reply: d.structured_reply,
+                thinking_off_model: d.thinking_off_model.clone(),
                 attachments: Vec::new(),
             };
             for a in &d.attachments {
@@ -341,6 +344,8 @@ impl Chat {
             .map(|(k, d)| (k.clone(), d.memory()))
             .filter(|(_, d)| {
                 !d.text.is_empty()
+                    || d.structured_reply
+                    || d.thinking_off_model.is_some()
                     || !d.attachments.is_empty()
                     || !d.unconfirmed.is_empty()
                     || !d.uploads.is_empty()
@@ -1220,34 +1225,54 @@ impl ChatCtl<'_, '_> {
 
     fn send(&mut self) {
         if self.chat.input_block().is_some()
+            || !self.chat.thinking_off_matches_selection()
             || !self.chat.managed_route_ready()
             || self.chat.sending.is_some()
             || self.chat.selected.is_none() && self.chat.starting == Some(StartReason::HostedChat)
         {
             return;
         }
+        let Some(draft) = self.chat.draft() else {
+            return;
+        };
+        let received = if draft.has_reply_options() {
+            let Some(client) = self.client.as_ref() else {
+                return;
+            };
+            Some(client.control_epoch())
+        } else {
+            None
+        };
         let Some(session) = self.chat.selected_session().cloned() else {
-            // The first message starts the conversation, then is sent (never before a pasted
-            // image is written).
-            if self
-                .chat
-                .draft()
-                .is_some_and(|d| !d.is_empty() && !d.pasting())
-            {
-                self.chat.send_after_start = true;
+            // Preserving the original click matters even if opening a session or saving
+            // an attachment delays the append. A busy attachment still needs a later Send.
+            if !draft.is_empty() && !draft.pasting() {
+                self.chat.send_after_start = Some(match received {
+                    Some(received) => DeferredSend::Native(NativeSend::capture(
+                        received,
+                        draft,
+                        self.chat.selection(),
+                    )),
+                    None => DeferredSend::Plain,
+                });
                 self.start_session(StartReason::ForDraft);
             }
             return;
         };
-        self.send_existing(session);
+        self.send_existing(session, received);
     }
 
-    fn send_existing(&mut self, session: SessionRecord) {
+    fn send_existing(
+        &mut self,
+        session: SessionRecord,
+        received: Option<devworks_core::protocol::helpers::ControlEpoch>,
+    ) {
         let id = session.id.as_str().to_owned();
         let Some(draft) = self.chat.drafts.get(&id) else {
             return;
         };
         if self.chat.sending.is_some()
+            || !self.chat.thinking_off_matches_selection()
             || self.chat.route_replacement_guidance(&id).is_some()
             || draft.is_empty()
             || draft.busy()
@@ -1255,7 +1280,13 @@ impl ChatCtl<'_, '_> {
             return;
         }
         let hosted = self.chat.hosted_state(&id);
+        if draft.has_reply_options()
+            && (received.is_none() || hosted.is_some() || session.project_id.is_some())
+        {
+            return;
+        }
         let (text, refs) = (draft.text.clone(), draft.stored());
+        let reply_options = (draft.structured_reply, draft.thinking_off_model.clone());
         if hosted.is_some()
             && self.cx.selected_project() != session.project_id.as_ref().map(|p| p.0.as_str())
         {
@@ -1323,20 +1354,48 @@ impl ChatCtl<'_, '_> {
             },
         );
         let revision = session.revision.get();
-        self.chat.sending = Some(id.clone());
-        self.chat.submitted = Some(submitted);
+        let uses_options = draft.has_reply_options();
+        let slot = ChatSlot::Append(id.clone());
         let sid = id.clone();
-        self.command(
-            ChatSlot::Append(id),
-            "Saving your message",
-            "sessions.append_message",
-            move |b| match route {
-                Some(route) => {
-                    ops::append_message_with_route(b, &sid, revision, &text, &refs, Some(route))
-                }
-                None => ops::append_managed_message(b, &sid, revision, &text, &refs),
-            },
-        );
+        let frame = move |b: &dyn crate::backend::Backend| match route {
+            Some(route) => ops::append_message_with_reply(
+                b,
+                &sid,
+                revision,
+                &text,
+                &refs,
+                Some(route),
+                reply_options,
+            ),
+            None => ops::append_managed_message(b, &sid, revision, &text, &refs),
+        };
+        let submitted_now = if uses_options {
+            self.cx.append_home_reply(
+                slot,
+                "Saving your message",
+                received.expect("native options require original input"),
+                frame,
+            )
+        } else {
+            self.command(
+                slot,
+                "Saving your message",
+                "sessions.append_message",
+                frame,
+            )
+        };
+        if !uses_options
+            || submitted_now
+            || self.client.as_ref().is_some_and(|client| {
+                client
+                    .unresolved()
+                    .iter()
+                    .any(|pending| pending.slot == ChatSlot::Append(id.clone()).into())
+            })
+        {
+            self.chat.sending = Some(id);
+            self.chat.submitted = Some(submitted);
+        }
     }
 
     /// Attaches the user's files to the active conversation's draft (dialog, drop and pasted
@@ -2457,8 +2516,26 @@ impl ChatCtl<'_, '_> {
                         if reason == Some(StartReason::NewChat) {
                             self.announce("New conversation started.");
                         }
-                        if std::mem::take(&mut self.chat.send_after_start) {
-                            self.send_existing(record);
+                        match self.chat.send_after_start.take() {
+                            Some(DeferredSend::Plain) => self.send_existing(record, None),
+                            Some(DeferredSend::Native(send)) => {
+                                let selection = self
+                                    .chat
+                                    .routing
+                                    .selections
+                                    .get(&id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                if self
+                                    .chat
+                                    .drafts
+                                    .get(&id)
+                                    .is_some_and(|draft| send.matches(draft, &selection))
+                                {
+                                    self.send_existing(record, Some(send.received));
+                                }
+                            }
+                            None => {}
                         }
                     }
                     Err(e) => {
@@ -2467,7 +2544,7 @@ impl ChatCtl<'_, '_> {
                                 Some(chat::failure_notice("Starting a project conversation", &e));
                             return None;
                         }
-                        self.chat.send_after_start = false;
+                        self.chat.send_after_start = None;
                         if let Some(draft) = self.chat.drafts.get_mut(chat::NEW_DRAFT) {
                             for a in &mut draft.attachments {
                                 if matches!(a.state, AttachState::WaitingForConversation) {

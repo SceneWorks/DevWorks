@@ -634,6 +634,17 @@ fn write_batch(
                 )? {
                     refuse!(BatchRefusal::DispatchStarted)
                 }
+                // Recovery of an already-started call remains with the broker. Only its
+                // first durable dispatch marker consumes the producing route's authority.
+                crate::services::approvals::disclosure::validate_publication(
+                    tx.router(),
+                    Some(&session.id),
+                    &call.attempt_id.0,
+                )
+                .map_err(|error| match error {
+                    StorageError::ScopeDenied => StorageError::Cancelled,
+                    other => other,
+                })?;
                 pending_links.push((
                     "tool_dispatch_started",
                     entry.entry_id.clone(),

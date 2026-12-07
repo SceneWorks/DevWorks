@@ -3608,6 +3608,17 @@ fn purge_planning_classifies_records_read_only_and_never_enables_ordinary_delete
     let h = Harness::new();
     let store = h.store();
     let _ = purge_storage_fixture(&store);
+    run_write(&store, WriteOptions::fixture(), |tx| {
+        tx.router().put_local_snapshot(&StoredLocalSnapshot {
+            identity: "d".repeat(64),
+            enabled: true,
+            state: LocalSnapshotState::Ready,
+            publication: 0,
+            pin: json!({"publisherRepository":"fixture/local"}),
+            capabilities: json!({"contextTokens":8192,"efforts":["Low"]}),
+        })
+    })
+    .unwrap();
     h.raw()
         .execute(
             "INSERT INTO allocation_replays(project_id,key,intent_digest,\
@@ -3621,6 +3632,12 @@ fn purge_planning_classifies_records_read_only_and_never_enables_ordinary_delete
     .unwrap()
     .unwrap();
     assert!(plan.is_resolved(), "{:?}", plan.unresolved);
+    assert!(
+        !plan
+            .rows
+            .iter()
+            .any(|row| row.table == ProjectRecordKind::LocalSnapshots)
+    );
     assert_eq!(plan.rows.len(), 3);
     assert!(
         plan.rows
@@ -4582,6 +4599,7 @@ fn native_purge_files_cover_all_owned_classes_and_preserve_sources_and_other_gen
     let blob = format!("artifacts/sha256/{}/{}.g1", &digest[..2], digest);
     let independent = format!("artifacts/sha256/{}/{}.g2", &digest[..2], digest);
     let mut kept = vec![
+        format!("model-snapshots/{}/weights.safetensors", "d".repeat(64)),
         independent,
         "staging/other.part".into(),
         "quarantine/other.g1.1".into(),

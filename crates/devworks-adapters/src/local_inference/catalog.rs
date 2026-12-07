@@ -646,7 +646,7 @@ fn snapshot_digest(row: &SnapshotData, artifact: &ArtifactData, files: &[Snapsho
         field(&mut digest, &file.repository_path);
         digest.update(file.bytes.to_le_bytes());
         // The metadata validator has checked exactly 64 lowercase hexadecimal bytes.
-        for pair in file.sha256.as_bytes().chunks_exact(2) {
+        for pair in file.sha256.as_bytes().as_chunks::<2>().0 {
             let nibble = |c| if c <= b'9' { c - b'0' } else { c - b'a' + 10 };
             digest.update([nibble(pair[0]) << 4 | nibble(pair[1])]);
         }

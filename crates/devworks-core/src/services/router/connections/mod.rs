@@ -238,7 +238,9 @@ pub enum IntakeError {
     NotBrowserFlow,
 }
 
+type EmbeddedCatalog = Arc<dyn Fn(&Id) -> bool + Send + Sync>;
 pub struct ConnectionService {
+    embedded_catalog: OnceLock<EmbeddedCatalog>,
     ids: Arc<dyn IdSource>,
     clock: Arc<dyn Clock>,
     store: Arc<dyn ApplicationStore>,
@@ -556,6 +558,10 @@ fn canonical_constraints(o: &OpenRouterConstraints) -> Result<String, Failure> {
 // The service
 
 impl ConnectionService {
+    /// The composed native runtime qualifies manifest identities for this operating system.
+    pub fn install_embedded_catalog(&self, catalog: EmbeddedCatalog) {
+        let _ = self.embedded_catalog.set(catalog);
+    }
     /// Installed by the native composition alongside its accounted qualification consumer.
     pub fn install_embedding_spaces(
         &self,
@@ -583,6 +589,7 @@ impl ConnectionService {
             refresh_locks: Mutex::new(BTreeMap::new()),
             lifecycle: Default::default(),
             embedding_spaces: OnceLock::new(),
+            embedded_catalog: OnceLock::new(),
         }
     }
     /// Replaces the subscription OAuth endpoints (tests point them at a local fake).
@@ -884,7 +891,24 @@ impl ConnectionDirectory for ConnectionService {
         Ok(rows
             .iter()
             .map(|c| {
+                let mut status = status_filter(c);
                 let state = if c.profile == "EmbeddedLocal" {
+                    if c.state_reason.as_deref() == Some("RegisteredLocalSnapshots") {
+                        let catalog = self.embedded_catalog.get();
+                        status.discovered = Some(
+                            status
+                                .discovered
+                                .take()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|name| {
+                                    Id::new(name.clone()).is_ok_and(|id| {
+                                        catalog.is_some_and(|qualifies| qualifies(&id))
+                                    })
+                                })
+                                .collect(),
+                        );
+                    }
                     // Host-projected entries carry no endpoint credential. They never enter
                     // the connect, probe or discovery path for remote providers.
                     if c.enabled
@@ -899,10 +923,7 @@ impl ConnectionDirectory for ConnectionService {
                 } else {
                     self.effective(c, &live, restore, now).0
                 };
-                ConnectionStatus {
-                    state,
-                    ..status_filter(c)
-                }
+                ConnectionStatus { state, ..status }
             })
             .collect())
     }

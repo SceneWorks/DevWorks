@@ -1562,6 +1562,11 @@ for name in ['skills.draft','roles.draft']:
  case('r8-input-'+name+'-rationale','domain-request.r8',draft_rationale(name))
  case('reject-r1-input-'+name+'-rationale','domain-request',draft_rationale(name,None),False,False)
  case('r8-input-'+name,'domain-request.r8',{**request(name,'Command'),'schemaRevision':8})
+for name in ['router.catalog','router.connections','router.route','router.pin','router.availability','router.price_status','router.configure']:
+ case('r45-input-'+name,'domain-request.r45',{**request(name,OPS[name]['mode']),'schemaRevision':45})
+embedded_model={**model_r2,'id':'a'*64,'upstreamModelId':'a'*64,'endpointProfile':'EmbeddedLocal','connectionId':'embedded-local','offeredEfforts':['Low','High']}
+case('r45-result-embedded-model','operation-result.r45',{'kind':'router.catalog','value':{'items':[embedded_model],'hasMore':False}})
+case('reject-r4-result-embedded-model','operation-result.r4',{'kind':'router.catalog','value':{'items':[embedded_model],'hasMore':False}},False,False)
 inline_skill = draft_rationale('skills.draft', 44)
 legacy_skill_content = inline_skill['body'].pop('content')
 inline_skill['body']['contentText'] = '# Deploy\nReview the checklist first.'
@@ -1721,6 +1726,23 @@ case('r33-input-sessions.append_screen_context','domain-request.r33',
  {**session_case('input-sessions.append_screen_context-Command'),'schemaRevision':33})
 for name in ['sessions.append_message','sessions.append_screen_context']:
  case(f'r33-result-{name}','operation-result.r33',{'kind':name,'value':project_session33})
+# The owner may request a structured Home reply. The exact schema is bound with the message.
+structured_append={**session_case('r3-input-sessions.append_message'),
+ 'schemaRevision':46,'replyOutputSchema':{
+  'schemaId':'devworks.chat/reply','revision':'1',
+  'sha256':'5cdad67bc2f0f36fb1f12ccfb1a8d1c1cfb9481eb35df179e69d62ab94e778bf'}}
+case('r46-input-sessions.append_message','session-command-request.r46',structured_append)
+thinking_append={**structured_append,
+ 'replyRoute':{'intent':{'kind':'Model','modelId':'embedded-snapshot'},'effort':'High'},
+ 'replyThinkingOffModel':'embedded-snapshot'}
+thinking_append.pop('replyOutputSchema')
+case('r46-input-sessions.append_message-thinking-off','session-command-request.r46',thinking_append)
+case('reject-r33-thinking-off','session-command-request.r3',
+ {**thinking_append,'schemaRevision':33},False,False)
+case('reject-r33-structured-reply','session-command-request.r3',
+ {**structured_append,'schemaRevision':33},False,False)
+case('r46-result-sessions.append_message','operation-result.r41',
+ {'kind':'sessions.append_message','value':session_r2})
 # Retain the raw request and result examples recorded at the source of each older installer.
 # The enclosed revision stays unchanged even when the canonical DTO shape has since moved.
 archive = json.loads(Path(__file__).with_name('installer-wire-fixtures.json').read_text())

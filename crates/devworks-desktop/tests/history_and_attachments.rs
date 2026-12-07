@@ -146,6 +146,66 @@ fn the_runtime_reports_session_times_and_new_conversations_appear_under_today() 
 }
 
 #[test]
+fn home_json_reply_choice_survives_draft_restore_and_is_cleared_after_send() {
+    let root = Root::new("restore-json-reply-draft");
+    let engine = start(&root);
+    {
+        let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 900.0);
+        settle(&mut h);
+        click(&mut h, Role::CheckBox, "JSON reply");
+        assert!(h.state().chat.draft().unwrap().structured_reply);
+        h.state_mut().request_close();
+        step_until(&mut h, "structured draft saved", |_| {
+            Memory::load(&root.memory())
+                .drafts
+                .values()
+                .any(|draft| draft.structured_reply)
+        });
+    }
+    let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 900.0);
+    settle(&mut h);
+    assert!(h.state().chat.draft().unwrap().structured_reply);
+    click(&mut h, Role::Button, "New Chat");
+    let draft = h.state_mut().chat.draft_mut();
+    assert!(
+        draft.structured_reply,
+        "the first conversation inherits its draft choice"
+    );
+    draft.text = "Summarize this.".into();
+    draft.settle_sent(&draft.submission());
+    assert!(draft.is_empty());
+    assert!(!draft.structured_reply);
+}
+
+#[test]
+fn home_thinking_off_is_hidden_without_a_capable_model_and_a_stale_choice_can_be_cleared() {
+    let root = Root::new("thinking-off-draft");
+    let engine = start(&root);
+    let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 900.0);
+    settle(&mut h);
+    assert!(
+        h.query_by_role_and_label(Role::CheckBox, "Thinking off")
+            .is_none()
+    );
+
+    let draft = h.state_mut().chat.draft_mut();
+    draft.text = "Keep the draft.".into();
+    draft.thinking_off_model = Some(Id::new("previous-embedded-model").unwrap());
+    settle(&mut h);
+    assert!(
+        h.query_by_role_and_label(Role::CheckBox, "Thinking off")
+            .is_none()
+    );
+    click(&mut h, Role::Button, "Clear Thinking off");
+    assert!(h.state().chat.draft().unwrap().thinking_off_model.is_none());
+    assert_eq!(h.state().chat.draft().unwrap().text, "Keep the draft.");
+    assert!(
+        h.query_by_role_and_label(Role::CheckBox, "Thinking off")
+            .is_none()
+    );
+}
+
+#[test]
 fn saved_github_triage_selection_does_not_reopen_as_a_conversation() {
     let root = Root::new("restore-triage");
     let engine = start(&root);
