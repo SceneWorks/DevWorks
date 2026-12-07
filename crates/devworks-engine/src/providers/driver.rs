@@ -26,7 +26,7 @@ use devworks_core::{
         usage::{
             accounting::{AttemptEnd, AttemptRequest},
             host::{
-                CloseReport, DriveOutcome, InferenceFrame, OwnedInferenceSink,
+                CloseFailure, CloseReport, DriveOutcome, InferenceFrame, OwnedInferenceSink,
                 OwnedInferenceSource, WriteFence,
             },
         },
@@ -2094,7 +2094,7 @@ impl OwnedInferenceSource for LazySource {
             None => Ok(()),
         }
     }
-    fn close_with_report(&mut self) -> Result<Option<CloseReport>, StorageError> {
+    fn close_with_report(&mut self) -> Result<Option<CloseReport>, CloseFailure> {
         match self.inner.as_mut() {
             Some(source) => source.close_with_report(),
             None => Ok(None),

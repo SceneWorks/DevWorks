@@ -479,18 +479,43 @@ fn typed_native_unreadable_errors_publish_missing_without_leaking_native_paths()
         core_llm::Error::FileUnreadable(core_llm::FileUnreadable::removed(&outside)),
     );
     assert_eq!(manager.registered().unwrap()[0].status, Status::Ready);
-    let path = resolved.path.join(WEIGHTS);
-    fs::remove_file(&path).unwrap();
-    let fault = generation::snapshot_runtime_fault(
-        &manager,
-        identity,
-        resolved.publication,
-        core_llm::Error::FileUnreadable(core_llm::FileUnreadable::removed(&path)),
-    );
-    assert_eq!(fault.code, "LocalSnapshotUnreadable");
-    assert_eq!(
-        fault.detail,
-        "A registered snapshot file became unreadable."
-    );
-    assert_eq!(manager.registered().unwrap()[0].status, Status::Missing);
+    for failed_retirement in [false, true] {
+        manager
+            .acquire(
+                &owner,
+                identity,
+                Acquisition::Import(import.path().to_owned()),
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+        let resolved = manager.resolve(identity, &cancel).unwrap();
+        let path = resolved.path.join(WEIGHTS);
+        fs::remove_file(&path).unwrap();
+        let file = core_llm::Error::FileUnreadable(core_llm::FileUnreadable::removed(&path));
+        let error = if failed_retirement {
+            core_llm::Error::backend(core_llm::LoadRetirementFailed {
+                load: file,
+                synchronization: core_llm::Error::Msg("fixture synchronization failed".into()),
+            })
+        } else {
+            file
+        };
+        let fault =
+            generation::snapshot_runtime_fault(&manager, identity, resolved.publication, error);
+        if failed_retirement {
+            assert_eq!(fault.code, "LocalSynchronizationFailed");
+            assert!(fault.detail.contains("LocalSnapshotUnreadable"));
+            assert!(fault.detail.contains("fixture synchronization failed"));
+        } else {
+            assert_eq!(fault.code, "LocalSnapshotUnreadable");
+        }
+        assert!(
+            fault
+                .detail
+                .contains("A registered snapshot file became unreadable.")
+        );
+        assert!(!fault.detail.contains(path.to_str().unwrap()));
+        assert_eq!(manager.registered().unwrap()[0].status, Status::Missing);
+    }
 }

@@ -132,13 +132,20 @@ impl local::Loaded for LocalFixture {
             schema: request.schema.is_some(),
             reasoning_replayed: request.messages.iter().any(|message| message.thinking.as_deref() == Some("separate")),
         });
-        let usage = local::Usage {
+        let mut usage = local::Usage {
             prompt_tokens: Some(19),
             generated_tokens: Some(4),
-            prefix_hit_tokens: Some(if tool_result { 5 } else { 0 }),
+            prefix_hit_tokens: (!matches!(self.finish, ScriptFinish::SyncFail))
+                .then_some(if tool_result { 5 } else { 0 }),
         };
         event(local::Delta::Reasoning("separate".into()));
         event(local::Delta::Text("visible".into()));
+        if matches!(self.finish, ScriptFinish::SyncFail) {
+            event(local::Delta::Usage(local::Usage {
+                prompt_tokens: usage.prompt_tokens.take(),
+                ..Default::default()
+            }));
+        }
         let calls = || local::ToolCall {
             name: "get_session".into(),
             arguments: serde_json::from_value(json!({"sessionId":"session"})).unwrap(),
@@ -184,7 +191,10 @@ impl local::Loaded for LocalFixture {
             | ScriptFinish::ToolWithoutContinuation
             | ScriptFinish::SyncFail => Ok(local::Output {
                 finish: local::Finish::Stop,
-                tools: if tool_result || matches!(self.finish, ScriptFinish::Answer) {
+                tools: if tool_result
+                    || request.tools.is_empty()
+                    || matches!(self.finish, ScriptFinish::Answer)
+                {
                     Vec::new()
                 } else {
                     vec![calls()]
@@ -197,7 +207,7 @@ impl local::Loaded for LocalFixture {
     }
 
     fn synchronize(&self) -> Result<(), local::Fault> {
-        if matches!(self.finish, ScriptFinish::SyncFail) {
+        if matches!(self.finish, ScriptFinish::SyncFail) && self.runs.lock().unwrap().len() == 2 {
             return Err(local::Fault {
                 code: "LocalSynchronizationFailed",
                 detail: "fixture device fence failed".into(),
@@ -275,6 +285,21 @@ fn observed(
         .quantities
 }
 
+fn generation_with_tool_and_output_cap(f: &Fx, tokens: u32) -> InferenceRequest {
+    let mut request = f.generation(vec![tool(f)]);
+    let InferenceInput::Generation { context, .. } = &mut request.input else {
+        unreachable!()
+    };
+    let (bytes, _) = f
+        .artifacts
+        .read_exact(f.store.as_ref(), &f.context, context, 64 * 1024)
+        .unwrap();
+    let mut material: ProviderContext = serde_json::from_slice(&bytes).unwrap();
+    material.parameters.max_output_tokens = Some(tokens);
+    *context = f.bytes(&serde_json::to_vec(&material).unwrap());
+    request
+}
+
 #[test]
 fn embedded_generation_uses_the_owned_broker_and_replays_its_result() {
     runtime().block_on(async {
@@ -284,17 +309,7 @@ fn embedded_generation_uses_the_owned_broker_and_replays_its_result() {
             ProviderComposition::new(f.http.clone()).with_local_runtime(Arc::new(local.clone())),
         );
         let app = devworks_engine::boot(app).await.unwrap();
-        let mut request = f.generation(vec![tool(&f)]);
-        let InferenceInput::Generation { context, .. } = &mut request.input else {
-            unreachable!()
-        };
-        let (bytes, _) = f
-            .artifacts
-            .read_exact(f.store.as_ref(), &f.context, context, 64 * 1024)
-            .unwrap();
-        let mut material: ProviderContext = serde_json::from_slice(&bytes).unwrap();
-        material.parameters.max_output_tokens = Some(7);
-        *context = f.bytes(&serde_json::to_vec(&material).unwrap());
+        let request = generation_with_tool_and_output_cap(&f, 7);
         let progress = app
             .produce_and_dispatch_native_turn(invocation(&f, request.clone()), None)
             .await
@@ -846,14 +861,26 @@ fn saturated_dispatch_replays_its_typed_refusal_without_materializing_context() 
         let replay = f.produce(request).await.err().unwrap().to_string();
         assert_eq!(first, replay);
         assert_eq!(local.loads.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            read(f.store.as_ref(), |s| s.usage().inference_attempts(
-                &UsageAttemptFilter::default(),
-                None,
-                10
-            ))
-            .len(),
-            1
+        let attempts = read(f.store.as_ref(), |s| {
+            s.usage()
+                .inference_attempts(&UsageAttemptFilter::default(), None, 10)
+        });
+        assert_eq!(attempts.len(), 1);
+        let receipt = read(f.store.as_ref(), |s| {
+            s.history().page(
+                &EventFilter::Aggregate {
+                    kind: "provider_result".into(),
+                    id: attempts[0].attempt_id.as_str().into(),
+                },
+                0,
+                1,
+            )
+        });
+        assert!(
+            receipt.events[0]
+                .payload
+                .get("effectiveOutputReservationTokens")
+                .is_none()
         );
     });
 }
@@ -871,32 +898,89 @@ fn native_sync_failure_retains_durable_custody_and_fences_tool_publication() {
             f.driver.schemas().clone(),
             ProviderComposition::new(f.http.clone()).with_local_runtime(local.clone()),
         );
-        let result = f.produce(f.generation(vec![tool(&f)])).await;
-        assert!(
-            result
-                .err()
+        let mut warm_request = f.generation(vec![]);
+        warm_request.request_id = id("warm-before-sync-failure");
+        let mut warm = invocation(&f, warm_request);
+        warm.attempt.admission_key = id("warm-before-sync-failure-admission");
+        assert_eq!(
+            f.driver
+                .produce_cancellable(warm, None)
+                .await
                 .unwrap()
-                .to_string()
-                .contains("fixture device fence failed")
+                .result
+                .outcome,
+            Some(AttemptEnd::Completed)
         );
+        let previous_transcript = f.transcript();
+        let original_request = generation_with_tool_and_output_cap(&f, 7);
+        let original = f.produce(original_request.clone()).await.err().unwrap();
+        assert!(matches!(
+            original,
+            StorageError::StorageUnavailable {
+                cause: Unavailable::UnsupportedRuntime,
+                ..
+            }
+        ));
+        assert!(original.to_string().contains("fixture device fence failed"));
         let attempt = read(f.store.as_ref(), |s| {
             s.usage()
                 .inference_attempts(&UsageAttemptFilter::default(), None, 8)
         })
-        .pop()
+        .into_iter()
+        .find(|attempt| attempt.request_id == original_request.request_id)
         .unwrap();
+        assert_eq!(attempt.state, AttemptState::Dispatched);
         let balance = read(f.store.as_ref(), |s| {
             s.usage().attempt_balance(&attempt.attempt_id)
         })
         .unwrap();
         assert!(!balance.local_quiescent);
-        assert!(
-            devworks_core::services::usage::accounting::summary(&balance)
-                .unwrap()
-                .custody_recovery_reason
-                .is_some()
+        let summary = devworks_core::services::usage::accounting::summary(&balance).unwrap();
+        assert!(summary.custody_recovery_reason.is_some());
+        assert_eq!(summary.meter.quantities.input_tokens, Some(19));
+        assert_eq!(summary.meter.quantities.output_tokens, Some(4));
+        assert_eq!(summary.meter.quantities.cached_read_tokens, None);
+        let observations = || {
+            read(f.store.as_ref(), |s| {
+                s.usage().usage_observations(&attempt.attempt_id, None, 8)
+            })
+        };
+        let before_observations = observations();
+        assert_eq!(before_observations.len(), 1);
+        assert_eq!(
+            before_observations[0].observation_key,
+            "embedded-local-final"
         );
-        assert!(f.transcript().is_empty());
+        let receipts = || {
+            read(f.store.as_ref(), |s| {
+                s.history().page(
+                    &EventFilter::Aggregate {
+                        kind: "provider_result".into(),
+                        id: attempt.attempt_id.as_str().into(),
+                    },
+                    0,
+                    8,
+                )
+            })
+            .events
+        };
+        let before_replay = receipts();
+        assert_eq!(before_replay.len(), 1);
+        assert_eq!(before_replay[0].kind, "ProviderResultRecorded");
+        let payload = &before_replay[0].payload;
+        assert_eq!(
+            payload["attemptId"],
+            json!(AttemptId(attempt.attempt_id.clone()))
+        );
+        assert_eq!(payload["outcome"], "UnknownTail");
+        assert_eq!(payload["effectiveOutputReservationTokens"], 7);
+        let replay = f.produce(original_request).await.err().unwrap();
+        assert_eq!(replay.to_string(), original.to_string());
+        let after_replay = receipts();
+        assert_eq!(after_replay.len(), 1);
+        assert_eq!(&after_replay[0].payload, payload);
+        assert_eq!(observations(), before_observations);
+        assert_eq!(f.transcript(), previous_transcript);
         let mut request = f.generation(vec![]);
         request.request_id = id("after-sync-failure");
         let mut refusals = Vec::new();
@@ -917,7 +1001,8 @@ fn native_sync_failure_retains_durable_custody_and_fences_tool_publication() {
             "{refusals:?}"
         );
         assert_eq!(refusals[0], refusals[1]);
-        assert_eq!(local.runs.lock().unwrap().len(), 1);
+        assert_eq!(local.loads.load(Ordering::SeqCst), 1);
+        assert_eq!(local.runs.lock().unwrap().len(), 2);
     });
 }
 

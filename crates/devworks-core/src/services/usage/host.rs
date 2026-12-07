@@ -26,8 +26,9 @@ pub trait OwnedInferenceSource: Send {
     -> Result<Option<InferenceFrame>, StorageError>;
     fn close(&mut self) -> Result<(), StorageError>;
     /// Embedded execution can return final measurements after cancellation stops output polling.
-    /// This report has no path to publish content, tool calls or provider response metadata.
-    fn close_with_report(&mut self) -> Result<Option<CloseReport>, StorageError> {
+    /// These reports cannot publish content or tool calls. An error may carry measurements
+    /// while leaving physical custody outstanding.
+    fn close_with_report(&mut self) -> Result<Option<CloseReport>, CloseFailure> {
         self.close()?;
         Ok(None)
     }
@@ -41,6 +42,16 @@ pub struct CloseReport {
     pub usage: Option<Observation>,
     /// An execution refusal can survive physical closure without claiming an uncertain owner.
     pub failure: Option<StorageError>,
+}
+#[derive(Debug)]
+pub struct CloseFailure {
+    pub error: StorageError,
+    pub usage: Option<Box<Observation>>,
+}
+impl From<StorageError> for CloseFailure {
+    fn from(error: StorageError) -> Self {
+        Self { error, usage: None }
+    }
 }
 #[derive(Clone, Debug)]
 pub enum InferenceFrame {
@@ -476,8 +487,9 @@ impl AttemptHost {
         }
         // A failed close leaves the reservation and inference quiescence guard in place.
         // A host restart can reconcile it once this process's exclusive data-root owner exits.
-        let report = closed.map_err(|error| {
+        let report = closed.map_err(|CloseFailure { error, usage }| {
             let current = attempt.clone();
+            let control = self.control.clone();
             let unclosed_sink = sink.take();
             let _ = self.write(move |tx| {
                 accounting::note_unclosed_owner(
@@ -486,6 +498,14 @@ impl AttemptHost {
                     "local inference transport closure failed",
                     outcome == AttemptEnd::UnknownTail,
                 )?;
+                if let Some(usage) = usage {
+                    let observed = tx.savepoint()?;
+                    if accounting::observe(tx, &control, &current.attempt_id, &usage).is_ok() {
+                        tx.release(observed)?;
+                    } else {
+                        tx.rollback_to(observed)?;
+                    }
+                }
                 if let Some(mut sink) = unclosed_sink {
                     let receipt = tx.savepoint()?;
                     if sink.record_unclosed(tx, &current).is_ok() {

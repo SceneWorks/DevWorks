@@ -541,9 +541,21 @@ fn runtime_fault(error: llm::Error) -> local::Fault {
     // This takes precedence over the primary cause, including normal cancellation and
     // memory admission errors. Only the native runtime can verify its actual load fence.
     if let Some(failure) = error.load_retirement_failure() {
-        return fault("LocalSynchronizationFailed", failure.to_string());
+        let load = runtime_cause(&failure.load);
+        let synchronization = runtime_cause(&failure.synchronization);
+        return fault(
+            "LocalSynchronizationFailed",
+            format!(
+                "Model load failed ({}): {} Device synchronization failed: {}",
+                load.code, load.detail, synchronization.detail
+            ),
+        );
     }
-    let code = match &error {
+    runtime_cause(&error)
+}
+
+fn runtime_cause(error: &llm::Error) -> local::Fault {
+    let code = match error {
         llm::Error::Canceled => "LocalCancelled",
         llm::Error::FileUnreadable(_) => {
             // SnapshotManager owns file-level repair; the request reports a named reason.

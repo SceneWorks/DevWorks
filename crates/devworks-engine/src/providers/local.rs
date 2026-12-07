@@ -20,7 +20,7 @@ use devworks_core::{
     },
     services::usage::{
         accounting::{AttemptEnd, Observation},
-        host::{CloseReport, InferenceFrame, OwnedInferenceSource},
+        host::{CloseFailure, CloseReport, InferenceFrame, OwnedInferenceSource},
     },
 };
 use serde_json::json;
@@ -111,7 +111,7 @@ impl Drop for Slot {
 
 #[derive(Debug)]
 enum WorkerFailure {
-    Synchronization(StorageError),
+    Synchronization(CloseFailure),
     Unclosed(StorageError),
 }
 
@@ -412,12 +412,15 @@ fn work(runtime: Arc<dyn Runtime>, shared: Arc<Shared>, lease: Option<DeviceLeas
 
 const SYNCHRONIZATION_FAILURE: &str = "LocalSynchronizationFailed: ";
 
-fn synchronization_failure(detail: String) -> WorkerFailure {
+fn synchronization_failure(detail: String, usage: Option<Observation>) -> WorkerFailure {
     let detail = devworks_core::authority::redact::Redactor::new().redact_text(&detail);
     let bounded = detail.chars().take(2048).collect::<String>();
-    WorkerFailure::Synchronization(unavailable(format!(
-        "{SYNCHRONIZATION_FAILURE}{bounded}. Restart DevWorks to recover the accelerator."
-    )))
+    WorkerFailure::Synchronization(CloseFailure {
+        error: unavailable(format!(
+            "{SYNCHRONIZATION_FAILURE}{bounded}. Restart DevWorks to recover the accelerator."
+        )),
+        usage: usage.map(Box::new),
+    })
 }
 
 pub(super) fn replay_synchronization_failure(diagnostic: &str) -> Option<StorageError> {
@@ -499,16 +502,23 @@ fn execute(
             })
             .map(Some)
     })();
+    if let Ok(Some(output)) = &result {
+        usage = Usage {
+            prompt_tokens: output.usage.prompt_tokens.or(usage.prompt_tokens),
+            generated_tokens: output.usage.generated_tokens.or(usage.generated_tokens),
+            prefix_hit_tokens: output.usage.prefix_hit_tokens.or(usage.prefix_hit_tokens),
+        };
+    }
+    let usage = observation(usage, job.upstream.clone());
     if touched
         && let Some(current) = resident.as_ref()
         && let Err(error) = current.loaded.model.synchronize()
     {
-        return Err(synchronization_failure(error.detail));
+        return Err(synchronization_failure(error.detail, usage));
     }
     let failure = gate_failure.filter(|error| !matches!(error, StorageError::Cancelled));
     let outcome = match result {
         Ok(Some(output)) => {
-            usage = output.usage;
             if cancel.is_cancelled() {
                 AttemptEnd::Cancelled
             } else {
@@ -520,7 +530,7 @@ fn execute(
         Ok(None) if failure.is_some() => AttemptEnd::Failed,
         Ok(None) => AttemptEnd::Cancelled,
         Err(fault) if fault.code == "LocalSynchronizationFailed" => {
-            return Err(synchronization_failure(fault.detail));
+            return Err(synchronization_failure(fault.detail, usage));
         }
         Err(fault) if fault.code == "LocalCancelled" => AttemptEnd::Cancelled,
         Err(fault) => {
@@ -539,7 +549,7 @@ fn execute(
     };
     Ok(CloseReport {
         outcome,
-        usage: observation(usage, job.upstream.clone()),
+        usage,
         failure,
     })
 }
@@ -662,10 +672,12 @@ impl OwnedInferenceSource for Source {
     }
 
     fn close(&mut self) -> Result<(), StorageError> {
-        self.close_with_report().map(|_| ())
+        self.close_with_report()
+            .map(|_| ())
+            .map_err(|failure| failure.error)
     }
 
-    fn close_with_report(&mut self) -> Result<Option<CloseReport>, StorageError> {
+    fn close_with_report(&mut self) -> Result<Option<CloseReport>, CloseFailure> {
         let Some(Running {
             events,
             space,
@@ -683,16 +695,21 @@ impl OwnedInferenceSource for Source {
             .map_err(|_| unavailable("local inference worker did not close cleanly".into()))?
         {
             Ok(report) => Ok(Some(report)),
-            Err(WorkerFailure::Unclosed(error)) => Err(error),
-            Err(WorkerFailure::Synchronization(error)) => {
-                if let StorageError::StorageUnavailable { diagnostic, .. } = &error {
+            Err(WorkerFailure::Unclosed(error)) => Err(error.into()),
+            Err(WorkerFailure::Synchronization(failure)) => {
+                if let StorageError::StorageUnavailable { diagnostic, .. } = &failure.error {
                     let mut result = self.result.locked();
                     result.attempt_id = Some(self.prepared.identity.attempt_id.clone());
                     result.binding = Some(self.prepared.identity.binding.clone());
                     result.outcome = Some(AttemptEnd::UnknownTail);
+                    result.effective_output_reservation_tokens = self
+                        .prepared
+                        .local
+                        .as_ref()
+                        .map(|request| request.max_new_tokens);
                     result.faults = vec![diagnostic.clone()];
                 }
-                Err(error)
+                Err(failure)
             }
         }
     }
