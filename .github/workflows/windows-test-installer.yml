@@ -33,6 +33,11 @@ on:
         type: choice
         options: [none, cuda, mlx]
         default: none
+      cuda_proof_runner:
+        description: Narrow CUDA package proof to the alternate registered runner label
+        type: choice
+        options: [real-weights, cuda-windows]
+        default: real-weights
   pull_request:
     paths:
       - '.github/workflows/windows-test-installer.yml'
@@ -359,7 +364,12 @@ jobs:
     name: Build the exact native Windows payload and tests
     needs: preflight
     if: inputs.proof_target != 'mlx'
-    runs-on: ${{ inputs.proof_target == 'cuda' && fromJSON('["self-hosted", "Windows", "X64", "devworks-cuda", "real-weights"]') || inputs.local_inference && fromJSON('["self-hosted", "Windows", "X64", "devworks-cuda"]') || (needs.preflight.outputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-2025') }}
+    runs-on: >-
+      ${{ inputs.proof_target == 'cuda' && inputs.cuda_proof_runner == 'cuda-windows' &&
+          fromJSON('["self-hosted", "Windows", "X64", "devworks-cuda", "real-weights", "cuda-windows"]') ||
+          inputs.proof_target == 'cuda' && fromJSON('["self-hosted", "Windows", "X64", "devworks-cuda", "real-weights"]') ||
+          inputs.local_inference && fromJSON('["self-hosted", "Windows", "X64", "devworks-cuda"]') ||
+          (needs.preflight.outputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-2025') }}
     concurrency:
       group: ${{ inputs.proof_target == 'cuda' && 'devworks-installed-proof-cuda' || github.run_id }}
     timeout-minutes: ${{ inputs.local_inference && 120 || (needs.preflight.outputs.architecture == 'arm64' && 100 || 85) }}
