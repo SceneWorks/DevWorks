@@ -1487,7 +1487,7 @@ impl NativeProviders {
         request: &InferenceRequest,
         attempt: &StoredInferenceAttempt,
         targets: Option<&[(Id, Vec<String>)]>,
-    ) -> Result<(PreparedRequest, StoredConnection), StorageError> {
+    ) -> Result<(PreparedRequest, StoredConnection, Option<i64>), StorageError> {
         let bound = devworks_core::services::usage::accounting::snapshot(attempt)?;
         let (connection, model) =
             read_snapshot(self.store.as_ref(), &ReadOptions::default(), |s| {
@@ -1720,7 +1720,7 @@ impl NativeProviders {
             });
         }
         prepared.skill_eligibility = skill_eligibility;
-        Ok((prepared, connection))
+        Ok((prepared, connection, model_revision))
     }
 }
 struct DreamMaterialSchemas;
@@ -1766,7 +1766,7 @@ impl OwnedInferenceSource for LazySource {
         attempt: &StoredInferenceAttempt,
         cancellation: &Cancellation,
     ) -> Result<(), StorageError> {
-        let (mut prepared, connection) = self.owner.prepare(
+        let (mut prepared, connection, model_revision) = self.owner.prepare(
             &self.context,
             &self.request,
             attempt,
@@ -1891,6 +1891,7 @@ impl OwnedInferenceSource for LazySource {
                                 .route_model(&captured.catalog_model_id)?
                                 .is_some_and(|model| {
                                     model.enabled
+                                        && Some(model.revision) == model_revision
                                         && model.connection_id.as_ref() == Some(&connection.id)
                                         && model.endpoint_profile == connection.profile
                                         && model.upstream_model_id
