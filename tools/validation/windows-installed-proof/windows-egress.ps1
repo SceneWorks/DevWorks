@@ -1,13 +1,16 @@
 # Verify owner-provisioned Windows Filtering Platform policy without changing the runner.
 param(
-    [Parameter(Mandatory)][ValidateSet('readiness','policy','process','audit')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('readiness','policy','process','audit','health')][string]$Mode,
     [Parameter(Mandatory)][string]$Desktop,
     [Parameter(Mandatory)][string]$Profile,
     [Parameter(Mandatory)][string]$DesktopSha,
     [string]$RuleName,
     [int]$AppPid,
     [long]$BeforeRecord,
-    [long]$StartedMs
+    [long]$StartedMs,
+    [string]$ExpectedOwnerSid,
+    [int]$ExpectedSession,
+    [string]$MarkerSha
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -46,11 +49,11 @@ public static class Dw472Egress {
             return args;
         } finally { LocalFree(ptr); }
     }
-    public static bool ConnectionAuditEnabled() {
+    public static uint ConnectionAuditFlags() {
         var id = new Guid("0cce9226-69ae-11d9-bed3-505054503030");
         IntPtr ptr;
         if (!AuditQuerySystemPolicy(ref id, 1, out ptr)) throw new Win32Exception();
-        try { return Marshal.PtrToStructure<AuditInfo>(ptr).flag == 3; }
+        try { return Marshal.PtrToStructure<AuditInfo>(ptr).flag; }
         finally { AuditFree(ptr); }
     }
 }
@@ -70,7 +73,7 @@ function Confirm-Policy {
     }
     if ((Get-Service BFE).Status -ne 'Running' -or (Get-Service MpsSvc).Status -ne 'Running' -or
         @((Get-NetFirewallProfile -PolicyStore ActiveStore) | Where-Object Enabled -ne True).Count -ne 0 -or
-        ![Dw472Egress]::ConnectionAuditEnabled()) {
+        [Dw472Egress]::ConnectionAuditFlags() -ne 3) {
         throw 'Windows Firewall and success/failure WFP auditing must be active on the test runner'
     }
     $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name $RuleName)
@@ -97,15 +100,25 @@ function Confirm-Policy {
 
 function Confirm-Process {
     $process = Get-CimInstance Win32_Process -Filter "ProcessId = $AppPid"
+    $session = if ($ExpectedSession) { $ExpectedSession } else { (Get-Process -Id $PID).SessionId }
+    $owner = if ($ExpectedOwnerSid) { $ExpectedOwnerSid } else { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
     if (!$process -or $process.ExecutablePath -ine $Desktop -or
-        $process.SessionId -ne (Get-Process -Id $PID).SessionId) { throw 'PID did not belong to the exact interactive installation' }
+        $process.SessionId -ne $session) { throw 'PID did not belong to the exact interactive installation' }
     $sid = (Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid).Sid
-    if ($sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { throw 'Unexpected desktop Windows owner' }
+    if ($sid -ne $owner) { throw 'Unexpected desktop Windows owner' }
     $argv = [Dw472Egress]::Args($process.CommandLine)
     if ($argv.Count -ne 3 -or $argv[0] -ine $Desktop -or $argv[1] -cne '--data-dir' -or
         [IO.Path]::GetFullPath($argv[2]) -ine [IO.Path]::GetFullPath($Profile)) {
         throw 'Installed PID was not opened against the exact disposable profile'
     }
+    [DateTimeOffset]::new($process.CreationDate).ToUnixTimeMilliseconds()
+}
+
+function Get-MarkerSha($Event) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Event.ToXml()))).Replace('-','').ToLowerInvariant()
+    } finally { $sha.Dispose() }
 }
 
 if ($Mode -eq 'readiness') {
@@ -116,32 +129,52 @@ if ($Mode -eq 'readiness') {
     try { $readiness.firewallService = (Get-Service MpsSvc).Status -eq 'Running' } catch {}
     try { $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
           $readiness.firewallProfiles = $profiles.Count -eq 3 -and @($profiles | Where-Object Enabled -ne True).Count -eq 0 } catch {}
-    try { $readiness.connectionAuditSuccessAndFailure = [Dw472Egress]::ConnectionAuditEnabled() } catch {}
+    try { $readiness.connectionAuditSuccessAndFailure = [Dw472Egress]::ConnectionAuditFlags() -eq 3 } catch {}
     try { $readiness.securityLogReadable = $null -ne (Get-WinEvent -LogName Security -MaxEvents 1) } catch {}
     ConvertTo-Json -InputObject $readiness -Compress
     exit
 }
 
+if ($Mode -eq 'health') {
+    # Read access alone is tested before the administrator changes the policy.
+    if (([Dw472Egress]::ConnectionAuditFlags() -band 3) -ne 0) { throw 'Health check requires connection auditing to be off' }
+    $mark = Get-WinEvent -LogName Security -MaxEvents 1
+    $same = Get-WinEvent -LogName Security -FilterXPath "*[System[EventRecordID=$($mark.RecordId)]]"
+    if ((Get-MarkerSha $mark) -cne (Get-MarkerSha $same)) { throw 'Security log marker was lost' }
+    $query = "*[System[(EventID=5156 or EventID=5157) and EventRecordID > $($mark.RecordId)] and EventData[Data[@Name='ProcessID']='0']]"
+    $events = @()
+    try { $events = @(Get-WinEvent -LogName Security -FilterXPath $query) }
+    catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw } }
+    if ($events.Count -ne 0) { throw 'Unexpected WFP events during audit-off health check' }
+    @{record=[long]$mark.RecordId; markerPresent=$true; auditOff=$true; events=@()} | ConvertTo-Json -Compress
+    exit
+}
+
 $addresses = @(Confirm-Policy)
-if ($Mode -eq 'process') { Confirm-Process }
 if ($Mode -eq 'policy') {
-    $record = (Get-WinEvent -LogName Security -MaxEvents 1).RecordId
-    @{addresses=$addresses; record=[long]$record} | ConvertTo-Json -Compress
+    $mark = Get-WinEvent -LogName Security -MaxEvents 1
+    @{addresses=$addresses; ruleName=$RuleName; record=[long]$mark.RecordId; markerSha=(Get-MarkerSha $mark)} |
+        ConvertTo-Json -Compress
     exit
 }
 if ($Mode -eq 'process') {
-    @{addresses=$addresses; processId=$AppPid} | ConvertTo-Json -Compress
+    $creation = Confirm-Process
+    @{addresses=$addresses; ruleName=$RuleName; processId=$AppPid; creationMs=$creation} | ConvertTo-Json -Compress
     exit
 }
 if ($AppPid -le 0 -or $BeforeRecord -le 0 -or $StartedMs -le 0) { throw 'Missing exact proof audit boundary' }
 $first = (Get-WinEvent -LogName Security -Oldest -MaxEvents 1).RecordId
 $last = (Get-WinEvent -LogName Security -MaxEvents 1).RecordId
 if ($first -gt $BeforeRecord -or $last -le $BeforeRecord) { throw 'Security audit interval was lost or reset' }
+if ($MarkerSha) {
+    $mark = Get-WinEvent -LogName Security -FilterXPath "*[System[EventRecordID=$BeforeRecord]]"
+    if ((Get-MarkerSha $mark) -cne $MarkerSha) { throw 'Security audit marker was replaced' }
+}
 $device = [Dw472Egress]::DevicePath($Desktop)
 $decimal = [string]$AppPid
 $variants = @($decimal, "0x$('{0:x}' -f $AppPid)", "0x$('{0:x8}' -f $AppPid)", "0x$('{0:x16}' -f $AppPid)")
 $pidFilters = ($variants | ForEach-Object { "Data[@Name='ProcessID']='$_'" }) -join " or "
-$query = "*[System[(EventID=5156 or EventID=5157) and EventRecordID > $BeforeRecord] and EventData[$pidFilters]]"
+$query = "*[System[(EventID=5156 or EventID=5157) and EventRecordID > $BeforeRecord and EventRecordID <= $last] and EventData[$pidFilters]]"
 try {
     $audit = @(Get-WinEvent -LogName Security -FilterXPath $query)
 } catch {
@@ -157,4 +190,4 @@ $events = @(
         @{id=$event.Id; atMs=$at; address=$fields['DestAddress']; port=[int]$fields['DestPort']; record=$event.RecordId}
     }
 )
-@{addresses=$addresses; events=$events; lastRecord=[long]$last} | ConvertTo-Json -Depth 4 -Compress
+@{addresses=$addresses; ruleName=$RuleName; events=$events; lastRecord=[long]$last} | ConvertTo-Json -Depth 4 -Compress

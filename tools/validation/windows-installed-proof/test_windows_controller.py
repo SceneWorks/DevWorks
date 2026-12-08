@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import runpy
 import tempfile
+import threading
+import time
 import unittest
 from urllib.request import ProxyHandler, build_opener
 from unittest.mock import patch
@@ -83,6 +85,43 @@ class WindowsCampaignSafety(unittest.TestCase):
             shard.symlink_to(shared)
             with self.assertRaises(ValueError):
                 self.safety["selected_shard"](profile, identity, member)
+
+
+class WindowsAuditWitness(unittest.TestCase):
+    def test_response_must_match_the_exact_request(self):
+        witness = runpy.run_path(Path(__file__).with_name("windows-witness.py"))["AuditWitness"]
+        for mismatch in (False, True):
+            with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                requests = root / "requests"
+                responses = root / "responses"
+                requests.mkdir()
+                responses.mkdir()
+                client = witness({"directory": str(root), "session": "a" * 32})
+                result = {"record": 17, "markerPresent": True, "events": []}
+
+                def answer():
+                    path = requests / "request.json"
+                    deadline = time.monotonic() + 3
+                    while not path.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    request = json.loads(path.read_text(encoding="utf-8"))
+                    if mismatch:
+                        request["nonce"] = "b" * 32
+                    pending = responses / "pending.json"
+                    pending.write_text(json.dumps({**request, "result": result}), encoding="utf-8")
+                    pending.replace(responses / "response.json")
+
+                operator = threading.Thread(target=answer)
+                operator.start()
+                try:
+                    if mismatch:
+                        with self.assertRaisesRegex(ValueError, "did not answer this request"):
+                            client.request("health", {})
+                    else:
+                        self.assertEqual(client.request("health", {}), result)
+                finally:
+                    operator.join()
 
 
 if __name__ == "__main__":

@@ -152,6 +152,7 @@ def inside(args):
             and args.desktop.parent.name == args.shortcut.stem, "shortcut, install and profile identities differ")
     mode = config["mode"]
     custody = None
+    audit_witness = None
     if mode == "campaign":
         require(all(gates(args.checkout).values()) and all(
             subprocess.run(["git", "merge-base", "--is-ancestor", revision, source], cwd=args.checkout).returncode == 0
@@ -168,6 +169,9 @@ def inside(args):
                 "egress custody did not approve this exact package, installed desktop and disposable profile")
         probes = custody["mixedProbeSteps" if args.prepared_plan else "offlineProbeSteps"]
         require(isinstance(probes, list) and 0 < len(probes) <= 40, "expected a bounded set of approved connection probes")
+        if "auditWitness" in custody:
+            witness = runpy.run_path(str(HERE / "windows-witness.py"))["AuditWitness"]
+            audit_witness = witness(custody["auditWitness"])
     steps = config["steps"]
     require(isinstance(steps, list) and 0 < len(steps) <= 1000, "expected a bounded, explicit desktop procedure")
     allowed_discovery = {"prepare", "launch", "close", "ui"}
@@ -196,6 +200,7 @@ def inside(args):
     observers = {}
     picker_invocations = {}
     active_egress = None
+    audit_mark = None
     egress_history = []
     probe_port = None
     probe_active = False
@@ -226,20 +231,34 @@ def inside(args):
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name), "expected a simple evidence filename")
         return evidence / name
 
-    def windows_egress(kind, pid=None, record=None, started=None):
-        call = [*powershell, "-File", HERE / "windows-egress.ps1", "-Mode", kind, "-Desktop", args.desktop,
-                "-Profile", profile, "-DesktopSha", receipt["desktop"]["sha256"], "-RuleName", custody["firewallRule"]]
-        if pid is not None:
-            call.extend(["-AppPid", pid])
-        if record is not None:
-            call.extend(["-BeforeRecord", record, "-StartedMs", started])
-        result = json.loads(run(call))
+    def windows_egress(kind, pid=None, record=None, started=None, final=False):
+        if audit_witness:
+            arguments = {}
+            if pid is not None:
+                arguments.update(pid=pid, startedMs=started)
+            if record is not None:
+                arguments.update(record=record, final=final)
+            result = audit_witness.request(kind, arguments)
+        else:
+            call = [*powershell, "-File", HERE / "windows-egress.ps1", "-Mode", kind, "-Desktop", args.desktop,
+                    "-Profile", profile, "-DesktopSha", receipt["desktop"]["sha256"], "-RuleName", custody["firewallRule"]]
+            if pid is not None:
+                call.extend(["-AppPid", pid])
+            if record is not None:
+                call.extend(["-BeforeRecord", record, "-StartedMs", started, "-MarkerSha", audit_mark["markerSha"]])
+            if final:
+                time.sleep(2)
+            result = json.loads(run(call))
+        require(result["ruleName"] == custody["firewallRule"],
+                "the observed Windows Firewall rule differed from the approved rule")
         SAFETY["verify_addresses"](result["addresses"])
         return result
 
     def run_connection_controls(record, started, number):
         nonlocal probe_active, probe_port
-        windows_egress("process", desktop_pid)
+        identity = windows_egress("process", desktop_pid, started=started)
+        require(identity["processId"] == desktop_pid and identity["creationMs"] >= started,
+                "the audit reader did not confirm the expected new desktop process")
         with SAFETY["control_responder"]() as (port, hit):
             probe_active = True
             probe_port = port
@@ -263,7 +282,7 @@ def inside(args):
         return {"pid": desktop_pid, "record": record, "startedMs": started, "positivePort": port}
 
     def close_egress():
-        data = windows_egress("audit", active_egress["pid"], active_egress["record"], active_egress["startedMs"])
+        data = windows_egress("audit", active_egress["pid"], active_egress["record"], active_egress["startedMs"], final=True)
         require(SAFETY["verify_audit"](data["events"], active_egress["positivePort"]),
                 "the final Windows audit did not retain both installed-process controls")
         result = {**active_egress, "endedMs": epoch_ms(), "lastRecord": data["lastRecord"],
@@ -333,7 +352,7 @@ def inside(args):
         return attempts[0]
 
     def action(instruction, number):
-        nonlocal desktop_pid, responder, endpoint, active_egress, disturbance, verified_shard, repaired_at
+        nonlocal desktop_pid, responder, endpoint, active_egress, audit_mark, disturbance, verified_shard, repaired_at
         op = instruction["op"]
         if mode == "campaign" and desktop_pid is not None and not probe_active:
             require(active_egress is not None, "the exact installed process did not pass egress admission")
@@ -370,14 +389,14 @@ def inside(args):
                 desktop_pid = None
             if op in {"launch", "restart"}:
                 require(desktop_pid is None and not app_window(), "the exact installed desktop is already open")
-                record = windows_egress("policy")["record"] if mode == "campaign" else None
+                audit_mark = windows_egress("policy") if mode == "campaign" else None
                 started = epoch_ms()
                 subprocess.run([*powershell, "-Command", "Start-Process -FilePath $env:DW472_EXACT_LINK"],
                                env=env, check=True)
                 desktop_pid = poll(app_window, 90, "ordinary CUDA Start shortcut did not become interactive")
                 process_ids.append({"pid": desktop_pid, "startedMs": started})
                 if mode == "campaign":
-                    active_egress = run_connection_controls(record, started, number)
+                    active_egress = run_connection_controls(audit_mark["record"], started, number)
         elif op == "egressWitness":
             require(mode == "campaign" and not desktop_pid and egress_history, "close all audited campaign boots first")
             write(output(instruction["file"]), {
