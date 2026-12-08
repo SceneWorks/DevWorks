@@ -226,7 +226,7 @@ jobs:
             $free = [int]$env:INPUT_FREE_MIB
             $catalogue = Get-Content -LiteralPath 'crates/devworks-adapters/src/local_inference/official_snapshots.json' -Raw | ConvertFrom-Json
             $floor = ($catalogue.snapshots | Where-Object backend -CEQ 'candle' |
-              ForEach-Object { [math]::Ceiling($_.estimated_load_floor.device_bytes / 1MiB) } | Measure-Object -Maximum).Maximum
+              ForEach-Object { [math]::Ceiling($_.estimated_load_floor.device_bytes / 1MB) } | Measure-Object -Maximum).Maximum
             if ($floor -le 0 -or $free -lt $floor) { throw 'The CUDA campaign request is below the exact catalogue load floor' }
           }
           & ../tools/validation/windows-installed-proof/windows-run.ps1 -Mode $env:PROOF_MODE -RequiredFreeMiB $free `
