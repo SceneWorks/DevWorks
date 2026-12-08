@@ -85,6 +85,28 @@ read access to the Security log must already be active. Preserve log
 retention over the entire job. The procedure queries the effective policy
 and logs, and performs no Firewall, auditing, or system network changes.
 
+If the interactive account cannot read Security, keep that account limited.
+The operator can run an administrator-owned copy of
+`windows-audit-witness.ps1` beside the same reviewed
+`windows-egress.ps1`. Give it the installed desktop path and SHA-256, exact
+profile and firewall rule, limited account SID and interactive session, a
+fresh directory under this host's managed runner storage, a 32-character
+lowercase hex session value, and a deadline in minutes. Bind the same
+`directory` and `session` in the optional `auditWitness` object in
+`custody.json` before sealing the campaign inputs. The operator owns the
+response files. The test account can only read them and submit requests for
+the bound install. The witness confirms the live process before the probes,
+then checks the same audit interval after it exits.
+
+Use `-HealthOnly` with a separate fresh directory for the preflight. A
+`health` request must read a real marker and complete an empty scoped query
+while auditing is off. This does not count as a positive or negative WFP
+control. For the learned test, arrange a separate host-side deadline to
+restore the original audit setting and remove the exact qualification
+firewall rule if the controller or SSH session ends. Stop the witness and
+remove its exchange directory after the test. Ordinary discovery uses
+neither the exchange directory nor the operator witness.
+
 Each new desktop boot uses normal **Settings → Provider connections → Add
 OpenAI-compatible endpoint**, then **New connection name**, **New connection
 endpoint**, **Add connection**, and the exact row's **Test connection**.
