@@ -380,7 +380,9 @@ def inside(args):
             if op in {"restart", "close"}:
                 require(desktop_pid is not None, "cannot close an unowned desktop")
                 close = "$p=Get-Process -Id " + str(desktop_pid) + (
-                    ";if($p.Path -ine $env:DW472_EXACT_EXE){throw 'Unexpected desktop owner'};"
+                    ";if($p.Path -ine $env:DW472_EXACT_EXE -or $p.SessionId -ne (Get-Process -Id $PID).SessionId)"
+                    "{throw 'Unexpected desktop owner'};"
+                    "$null=$p.Handle;"
                     "if(!$p.CloseMainWindow() -or !$p.WaitForExit(60000) -or $p.ExitCode -ne 0)"
                     "{throw 'The normal close did not settle cleanly'}")
                 subprocess.run([*powershell, "-Command", close], env=env, check=True)
