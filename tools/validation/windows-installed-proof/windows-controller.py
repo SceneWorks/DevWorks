@@ -211,10 +211,11 @@ def inside(args):
     env = {**os.environ, "DW472_EXACT_EXE": str(args.desktop), "DW472_EXACT_LINK": str(args.shortcut)}
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         env.pop(key, None)
-    host_expr = ("$p=Get-Process -Name devworks-desktop -ErrorAction SilentlyContinue | "
-                 "Where-Object {$_.Path -ieq $env:DW472_EXACT_EXE -and "
-                 "$_.SessionId -eq (Get-Process -Id $PID).SessionId -and $_.MainWindowTitle -eq 'DevWorks'}; "
-                 "if(@($p).Count -eq 1){$p.Id}elseif(@($p).Count -gt 1){throw 'Ambiguous installed app window'}")
+    host_expr = ("$session=(Get-Process -Id $PID).SessionId; "
+                 "$p=@([Diagnostics.Process]::GetProcessesByName('devworks-desktop') | "
+                 "Where-Object {$_.SessionId -eq $session -and $_.Path -ieq $env:DW472_EXACT_EXE -and "
+                 "$_.MainWindowTitle -eq 'DevWorks'}); "
+                 "if($p.Count -eq 1){$p[0].Id}elseif($p.Count -gt 1){throw 'Ambiguous installed app window'}")
     powershell = ["powershell.exe", "-NoProfile", "-NonInteractive"]
 
     def app_window():
