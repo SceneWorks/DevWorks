@@ -41,6 +41,10 @@ class WindowsInstalledDiscovery(unittest.TestCase):
 class WindowsCampaignSafety(unittest.TestCase):
     safety = controller["SAFETY"]
 
+    def test_connection_controls_can_open_only_the_two_synthetic_rows(self):
+        row_controls = {name for name in controller["PROBE_BUTTONS"] if name.startswith("Details of ")}
+        self.assertEqual(row_controls, {"Details of DW-472 blocked control", "Details of DW-472 loopback control"})
+
     def test_firewall_rule_must_cover_ipv4_and_ipv6_except_loopback(self):
         addresses = ["0.0.0.0-126.255.255.255", "128.0.0.0/1",
                      "::/128", "::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"]
