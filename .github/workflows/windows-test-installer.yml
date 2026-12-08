@@ -954,6 +954,7 @@ jobs:
           tool="$(find "$tool_dir" -type f -name cargo-cyclonedx -print)"
           test -x "$tool"
           before="$(shasum -a 256 Cargo.lock)"
+          cargo fetch --locked --target aarch64-apple-darwin
           CARGO_NET_OFFLINE=true SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" \
             "$tool" cyclonedx --manifest-path crates/devworks-desktop/Cargo.toml --format json --spec-version 1.6 \
             --features local-inference --target aarch64-apple-darwin --target-in-filename
