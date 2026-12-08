@@ -570,10 +570,11 @@ jobs:
           }
           $payload = Join-Path $env:RUNNER_TEMP 'unsigned-input'
           New-Item -ItemType Directory -Path $payload | Out-Null
+          $cudaImport = '^\s*(?:nv(?:cuda|rtc|jitlink)|cu(?:blas|rand|d[a-z]))[^\s]*\.dll\s*$'
           if ($env:UNSIGNED_CUDA_QUALIFICATION -eq 'true') {
             $launcher = Join-Path $env:RUNNER_TEMP 'cuda-shortcut-probe/devworks-test-launcher.exe'
             $launcherImports = @(dumpbin.exe /DEPENDENTS $launcher)
-            if ($LASTEXITCODE -ne 0 -or $launcherImports -match '^\s*(?:nv(?:cuda|rtc)|cu(?:blas|rand|d[a-z]))[^\s]*\.dll\s*$') {
+            if ($LASTEXITCODE -ne 0 -or $launcherImports -match $cudaImport) {
               throw 'The qualification Start launcher must load independently of CUDA'
             }
             $launcherImports | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'launcher-native-imports.txt') -Encoding utf8NoBOM
@@ -585,8 +586,13 @@ jobs:
             cargo rustc --locked --release -p devworks-desktop --bin devworks-pdf-worker -- -C link-arg=/SUBSYSTEM:WINDOWS -C link-arg=/ENTRY:mainCRTStartup
             if ($LASTEXITCODE -ne 0) { throw 'Windows release PDF worker build failed' }
             cargo rustc --locked --release -p devworks-desktop --bin devworks-desktop @desktopFeatures -- -C link-arg=/SUBSYSTEM:WINDOWS -C link-arg=/ENTRY:mainCRTStartup
+          } elseif ($env:LOCAL_INFERENCE -eq 'true') {
+            # The PDF worker runs in an isolated environment and has no CUDA work.
+            cargo build --locked --release -p devworks-desktop --bin devworks-pdf-worker
+            if ($LASTEXITCODE -ne 0) { throw 'Windows PDF worker build failed' }
+            cargo build --locked --release -p devworks-desktop --bin devworks-desktop @desktopFeatures
           } else {
-            cargo build --locked --release -p devworks-desktop --bins @desktopFeatures
+            cargo build --locked --release -p devworks-desktop --bins
           }
           if ($LASTEXITCODE -ne 0) { throw 'Windows desktop build failed' }
           $targetDirectory = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
@@ -612,6 +618,11 @@ jobs:
             dumpbin.exe /DEPENDENTS (Join-Path $payload 'devworks-desktop.exe') |
               Set-Content -LiteralPath (Join-Path $proof 'native-imports.txt') -Encoding utf8NoBOM
             if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect native CUDA library imports' }
+            $workerImports = @(dumpbin.exe /DEPENDENTS (Join-Path $payload 'devworks-pdf-worker.exe'))
+            if ($LASTEXITCODE -ne 0 -or $workerImports -match $cudaImport) {
+              throw 'The packaged PDF worker must load independently of CUDA'
+            }
+            $workerImports | Set-Content -LiteralPath (Join-Path $proof 'pdf-worker-native-imports.txt') -Encoding utf8NoBOM
             @{
               source = $env:DEVWORKS_RELEASE_BUILD
               target = $target.rust
