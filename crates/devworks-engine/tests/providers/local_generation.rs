@@ -1254,7 +1254,7 @@ fn native_sync_failure_retains_durable_custody_and_fences_tool_publication() {
 fn cancelled_cold_load_quarantines_and_replays_waiters_only_if_retirement_failed() {
     runtime().block_on(async {
         for fail_retirement in [false, true] {
-            let mut f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+            let mut f = local_session();
             let local = Arc::new(LocalFixture::new(ScriptFinish::Answer, false));
             let (release, resume) = mpsc::channel();
             let entered = Arc::new(tokio::sync::Notify::new());

@@ -17,8 +17,8 @@ use devworks_core::protocol::records::EffortName;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-pub const RUNTIME_TAG: &str = "runtime-2026.12.0";
-pub const RUNTIME_COMMIT: &str = "d8c63bc1c47a01dd8ca035d9b72250de6ef4b7ba";
+pub const RUNTIME_TAG: &str = "runtime-2026.12.1";
+pub const RUNTIME_COMMIT: &str = "86ef152765b07259cb11039bca4cc2fb107a5536";
 const MODEL_EVIDENCE_TAG: &str = "runtime-2026.12.0";
 const MODEL_EVIDENCE_COMMIT: &str = "d8c63bc1c47a01dd8ca035d9b72250de6ef4b7ba";
 const DATA: &str = include_str!("official_snapshots.json");
