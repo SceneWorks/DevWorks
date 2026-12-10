@@ -23,6 +23,10 @@ class Protocol(unittest.TestCase):
             root = Path(temporary)
             self.assertEqual(native.bind_ax_helper(root)["executableSha256"], c.digest(c.AX))
             runner = root / "hosts" / c.active_host() / "runner"
+            runner.mkdir(parents=True)
+            runner.chmod(0o775)
+            self.assertIsNone(native.bind_ax_helper(root)["cdHash"])
+            runner.chmod(0o700)
             folder = runner / "devworks-qualification"
             app = folder / "DevWorks Qualification Helper.app"
             executable = app / "Contents/MacOS" / native.AX_HELPER_EXECUTABLE
@@ -51,6 +55,12 @@ class Protocol(unittest.TestCase):
             self.assertEqual(native.bind_ax_helper(root)["cdHash"], receipt["cdHash"])
             self.assertEqual(native.c.AX, executable)
 
+            original_info = info.read_bytes()
+            info.write_bytes(b'<?xml version="1.0"?><plist><dict></plist>')
+            with self.assertRaisesRegex(ValueError, "invalid AX helper property list"):
+                native.bind_ax_helper(root)
+            info.write_bytes(original_info)
+
             mode = runner.stat().st_mode
             try:
                 runner.chmod(0o777)
@@ -58,6 +68,13 @@ class Protocol(unittest.TestCase):
                     native.bind_ax_helper(root)
             finally:
                 runner.chmod(mode)
+
+            subprocess.run(["/bin/chmod", "+a", "everyone allow add_file", root], check=True)
+            try:
+                with self.assertRaisesRegex(ValueError, "no extended ACL"):
+                    native.bind_ax_helper(root)
+            finally:
+                subprocess.run(["/bin/chmod", "-a#", "0", root], check=True)
 
             receipt_path.unlink()
             receipt_path.symlink_to(folder / "missing-receipt.json")

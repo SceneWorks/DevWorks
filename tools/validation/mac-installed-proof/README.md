@@ -60,8 +60,8 @@ the reviewed `ax.swift` SHA-256 as `sourceSha256`, the signed executable
 SHA-256 as `executableSha256`, and the `CDHash` from
 `codesign -d --verbose=4` as lowercase `cdHash`. The owning console user or
 the system administrator must own the directory, bundle, and receipt. Keep the
-path physical and remove group and other write access on the provisioned files
-and their directories. An incomplete provision fails admission. A host with
+path physical and remove group or other write access and extended ACLs from
+the provisioned paths up through the managed root. An incomplete provision fails admission. A host with
 no provisioned directory continues to use the workflow's compiled helper.
 
 The console owner adds the exact signed app under **System Settings → Privacy

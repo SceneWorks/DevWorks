@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
+from xml.parsers.expat import ExpatError
 
 # The native workflow copies these reviewed sources into a fresh host scratch directory.
 spec = importlib.util.spec_from_file_location("mac_campaign", Path(__file__).with_name("campaign.py"))
@@ -52,34 +53,42 @@ def safe_provisioned(path):
 
 
 def bind_ax_helper(root):
-    folder = root
-    for component in ("hosts", c.active_host(), "runner", "devworks-qualification"):
-        folder = folder / component
-        try:
-            folder.lstat()
-        except FileNotFoundError:
-            c.AX = c.HERE / "ax"
-            return {"executableSha256": c.digest(c.AX), "cdHash": None}
-        c.need(safe_provisioned(folder).is_dir(), "invalid provisioned AX helper directory")
-
-    receipt_path = safe_provisioned(folder / "helper-receipt.json")
-    c.need(receipt_path.is_file() and receipt_path.stat().st_size <= 4096, "invalid AX helper receipt")
+    host = root / "hosts" / c.active_host()
+    runner = host / "runner"
+    folder = runner / "devworks-qualification"
+    try:
+        folder.lstat()
+    except FileNotFoundError:
+        c.AX = c.HERE / "ax"
+        return {"executableSha256": c.digest(c.AX), "cdHash": None}
+    app = folder / "DevWorks Qualification Helper.app"
+    directories = (root, host.parent, host, runner, folder, app, app / "Contents", app / "Contents/MacOS")
+    receipt_path = folder / "helper-receipt.json"
+    info = app / "Contents/Info.plist"
+    executable = app / "Contents/MacOS" / AX_HELPER_EXECUTABLE
+    files = (receipt_path, info, executable)
+    for path in directories:
+        c.need(safe_provisioned(path).is_dir(), "invalid provisioned AX helper directory")
+    for path in files:
+        c.need(safe_provisioned(path).is_file(), "invalid provisioned AX helper file")
+    # BSD ls prints each extended ACL entry on an additional line. Mode bits alone omit those grants.
+    entries = c.output("/bin/ls", "-blde", *directories, *files, timeout=12).splitlines()
+    c.need(len(entries) == len(directories) + len(files), "provisioned AX helper paths must have no extended ACL")
+    c.need(receipt_path.stat().st_size <= 4096, "invalid AX helper receipt")
     receipt = c.read(receipt_path)
     c.need(type(receipt) is dict and set(receipt) == {"schemaVersion", "sourceSha256", "executableSha256", "cdHash"}
            and type(receipt["schemaVersion"]) is int and receipt["schemaVersion"] == 1
            and SOURCE.fullmatch(receipt["cdHash"]) and DIGEST.fullmatch(receipt["executableSha256"])
            and receipt["sourceSha256"] == c.digest(c.HERE / "ax.swift"), "invalid AX helper source custody")
 
-    app = safe_provisioned(folder / "DevWorks Qualification Helper.app")
-    for path in (app, app / "Contents", app / "Contents/MacOS"):
-        c.need(safe_provisioned(path).is_dir(), "invalid provisioned AX helper bundle")
-    info = safe_provisioned(app / "Contents/Info.plist")
-    c.need(info.is_file() and info.stat().st_size <= 65536, "invalid AX helper property list")
-    metadata = plistlib.loads(info.read_bytes())
+    c.need(info.stat().st_size <= 65536, "invalid AX helper property list")
+    try:
+        metadata = plistlib.loads(info.read_bytes())
+    except (plistlib.InvalidFileException, ExpatError) as error:
+        raise ValueError("invalid AX helper property list") from error
     c.need(metadata["CFBundleIdentifier"] == AX_HELPER_IDENTIFIER
            and metadata["CFBundleExecutable"] == AX_HELPER_EXECUTABLE, "wrong AX helper bundle identity")
-    executable = safe_provisioned(app / "Contents/MacOS" / AX_HELPER_EXECUTABLE)
-    c.need(executable.is_file() and os.access(executable, os.X_OK)
+    c.need(os.access(executable, os.X_OK)
            and c.digest(executable) == receipt["executableSha256"], "wrong AX helper executable")
     subprocess.run(["/usr/bin/codesign", "--verify", "--strict", app], check=True, capture_output=True, timeout=12)
     signature = subprocess.run(["/usr/bin/codesign", "-d", "--verbose=4", app], check=True,
@@ -481,7 +490,7 @@ def main():
         destination.mkdir(mode=0o700)
         public = destination
         code = prepared_run(args)
-    except (OSError, ValueError, KeyError, TypeError, StopIteration, plistlib.InvalidFileException, sqlite3.Error, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, sqlite3.Error, subprocess.SubprocessError) as error:
         print(f"DW-592 installed MLX: {error}", file=sys.stderr)
     if public is not None and public.is_dir():
         try:
