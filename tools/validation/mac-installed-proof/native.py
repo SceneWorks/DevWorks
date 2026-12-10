@@ -21,6 +21,8 @@ spec = importlib.util.spec_from_file_location("mac_campaign", Path(__file__).wit
 c = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(c)
 CONFIG_ENV = "DEVWORKS_MLX_PROOF_CONFIG_DIR"
+AX_HELPER_IDENTIFIER = "com.sceneworks.devworks.qualification.ax"
+AX_HELPER_EXECUTABLE = "devworks-qualification-ax"
 SOURCE = re.compile(r"[a-f0-9]{40}\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 RUN_OPERATIONS = {"session", "verify-snapshot", "capture", "restore", "fixture-start", "fixture-stop"}
@@ -47,6 +49,45 @@ def safe_provisioned(path):
            "campaign configuration must be physical and protected from group/other writes")
     c.need(path.stat().st_uid in (0, os.getuid()), "campaign configuration has an unexpected owner")
     return path
+
+
+def bind_ax_helper(root):
+    folder = root
+    for component in ("hosts", c.active_host(), "runner", "devworks-qualification"):
+        folder = folder / component
+        try:
+            folder.lstat()
+        except FileNotFoundError:
+            c.AX = c.HERE / "ax"
+            return {"executableSha256": c.digest(c.AX), "cdHash": None}
+        c.need(safe_provisioned(folder).is_dir(), "invalid provisioned AX helper directory")
+
+    receipt_path = safe_provisioned(folder / "helper-receipt.json")
+    c.need(receipt_path.is_file() and receipt_path.stat().st_size <= 4096, "invalid AX helper receipt")
+    receipt = c.read(receipt_path)
+    c.need(type(receipt) is dict and set(receipt) == {"schemaVersion", "sourceSha256", "executableSha256", "cdHash"}
+           and type(receipt["schemaVersion"]) is int and receipt["schemaVersion"] == 1
+           and SOURCE.fullmatch(receipt["cdHash"]) and DIGEST.fullmatch(receipt["executableSha256"])
+           and receipt["sourceSha256"] == c.digest(c.HERE / "ax.swift"), "invalid AX helper source custody")
+
+    app = safe_provisioned(folder / "DevWorks Qualification Helper.app")
+    for path in (app, app / "Contents", app / "Contents/MacOS"):
+        c.need(safe_provisioned(path).is_dir(), "invalid provisioned AX helper bundle")
+    info = safe_provisioned(app / "Contents/Info.plist")
+    c.need(info.is_file() and info.stat().st_size <= 65536, "invalid AX helper property list")
+    metadata = plistlib.loads(info.read_bytes())
+    c.need(metadata["CFBundleIdentifier"] == AX_HELPER_IDENTIFIER
+           and metadata["CFBundleExecutable"] == AX_HELPER_EXECUTABLE, "wrong AX helper bundle identity")
+    executable = safe_provisioned(app / "Contents/MacOS" / AX_HELPER_EXECUTABLE)
+    c.need(executable.is_file() and os.access(executable, os.X_OK)
+           and c.digest(executable) == receipt["executableSha256"], "wrong AX helper executable")
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", app], check=True, capture_output=True, timeout=12)
+    signature = subprocess.run(["/usr/bin/codesign", "-d", "--verbose=4", app], check=True,
+                               text=True, capture_output=True, timeout=12).stderr
+    c.need(f"Identifier={AX_HELPER_IDENTIFIER}" in signature.splitlines()
+           and f"CDHash={receipt['cdHash']}" in signature.splitlines(), "wrong AX helper code signature")
+    c.AX = executable
+    return {"executableSha256": receipt["executableSha256"], "cdHash": receipt["cdHash"]}
 
 
 def capacity(repo):
@@ -365,6 +406,7 @@ def public_projection(mode, work, exit_code):
 def prepared_run(args):
     work = c.owned(args.work)
     root = c.root_path()
+    helper = bind_ax_helper(root)
     facts = json.loads(c.output(c.AX, "trust", timeout=12))
     c.need(facts["trusted"] is True and facts["uid"] == facts["consoleUid"],
            "the actual workflow listener needs a trusted native AX process in its interactive console")
@@ -401,6 +443,7 @@ def prepared_run(args):
     # Task metadata stays separate from the plan so both platform verifiers use the same plan revision.
     c.write(work / "evidence/runner.json", {"kind": "DW-592MLXRunner", "mode": args.mode, "source": package["source"],
                                             "runtime": package["runtime"], "windowAuthority": facts, "volume": volume,
+                                            "axHelper": helper,
                                             "minimumCampaignFreeBytes": capacity(args.repo),
                                             "packageReceiptSha256": c.digest(args.package),
                                             "campaignConfigSha256": c.digest(configuration[0]) if configuration else None,
@@ -426,7 +469,9 @@ def main():
     try:
         if args.under_lease:
             c.check_lease()
-            c.owned(args.work)
+            work = c.owned(args.work)
+            c.need(bind_ax_helper(c.root_path()) == c.read(work / "evidence/runner.json")["axHelper"],
+                   "AX helper identity changed before the Metal lease")
             return (discovery if args.mode == "discovery" else campaign)(args)
         c.need(args.public is not None, "supply a fresh public receipt directory separate from the private campaign")
         destination = c.owned(args.public)
@@ -436,7 +481,7 @@ def main():
         destination.mkdir(mode=0o700)
         public = destination
         code = prepared_run(args)
-    except (OSError, ValueError, KeyError, TypeError, StopIteration, sqlite3.Error, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, plistlib.InvalidFileException, sqlite3.Error, subprocess.SubprocessError) as error:
         print(f"DW-592 installed MLX: {error}", file=sys.stderr)
     if public is not None and public.is_dir():
         try:

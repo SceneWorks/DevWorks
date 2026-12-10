@@ -43,6 +43,34 @@ python3.12 -B "$WORK/mlx-controller/native.py" --mode discovery \
 
 Use `--mode campaign` only for the learned target. Keep `mlx-run` on the host. The workflow uploads only `public-mlx/report.json`, a fresh projection containing validated package provenance, host admission facts, and case outcomes. It omits witness payloads, raw errors, account and endpoint fields, profile contents and host paths even on failure. The workflow supplies no operator command or path via dispatch arguments.
 
+### Approve a persistent Accessibility helper
+
+When the interactive runner requires an explicit Accessibility grant, provision
+`$DEV_HOST_ROOT/hosts/<local host name>/runner/devworks-qualification` on that
+Mac. Build the workflow's reviewed `ax.swift` with the native Swift compiler
+and place the executable at
+`DevWorks Qualification Helper.app/Contents/MacOS/devworks-qualification-ax`
+in that directory. Set the bundle identifier to
+`com.sceneworks.devworks.qualification.ax` and `CFBundleExecutable` to
+`devworks-qualification-ax`. Sign the app and verify it with
+`codesign --verify --strict` before asking for approval.
+
+In the same directory, create `helper-receipt.json` with `schemaVersion: 1`,
+the reviewed `ax.swift` SHA-256 as `sourceSha256`, the signed executable
+SHA-256 as `executableSha256`, and the `CDHash` from
+`codesign -d --verbose=4` as lowercase `cdHash`. The owning console user or
+the system administrator must own the directory, bundle, and receipt. Keep the
+path physical and remove group and other write access on the provisioned files
+and their directories. An incomplete provision fails admission. A host with
+no provisioned directory continues to use the workflow's compiled helper.
+
+The console owner adds the exact signed app under **System Settings → Privacy
+& Security → Accessibility**. Keep the approved bundle in place. After
+rebuilding or replacing it, update the receipt and recheck the grant. Run
+`local-mlx-discovery` to verify the helper reports trust from the actual
+workflow's interactive console. The controller checks that the same signed
+executable is still selected inside the Metal lease before the app starts.
+
 ## Host and candidate admission
 
 ```sh

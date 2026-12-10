@@ -1,6 +1,9 @@
+import io
 import json
 from pathlib import Path
+import plistlib
 import select
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -15,6 +18,103 @@ import native
 
 
 class Protocol(unittest.TestCase):
+    def test_provisioned_ax_helper_binds_reviewed_bytes_and_signature(self):
+        with tempfile.TemporaryDirectory(dir=c.HERE) as temporary, patch.object(native.c, "AX", c.HERE / "ax"):
+            root = Path(temporary)
+            self.assertEqual(native.bind_ax_helper(root)["executableSha256"], c.digest(c.AX))
+            runner = root / "hosts" / c.active_host() / "runner"
+            folder = runner / "devworks-qualification"
+            app = folder / "DevWorks Qualification Helper.app"
+            executable = app / "Contents/MacOS" / native.AX_HELPER_EXECUTABLE
+            executable.parent.mkdir(parents=True)
+            with self.assertRaises(FileNotFoundError):
+                native.bind_ax_helper(root)
+
+            info = app / "Contents/Info.plist"
+            metadata = {"CFBundleIdentifier": native.AX_HELPER_IDENTIFIER,
+                        "CFBundleExecutable": native.AX_HELPER_EXECUTABLE, "CFBundlePackageType": "APPL"}
+            info.write_bytes(plistlib.dumps(metadata))
+            shutil.copy2(c.HERE / "ax", executable)
+
+            def sign():
+                subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", app],
+                               check=True, capture_output=True)
+                signature = subprocess.run(["/usr/bin/codesign", "-d", "--verbose=4", app],
+                                           check=True, text=True, capture_output=True).stderr
+                return next(line.split("=")[1] for line in signature.splitlines() if line.startswith("CDHash="))
+
+            code_hash = sign()
+            receipt = {"schemaVersion": 1, "sourceSha256": c.digest(c.HERE / "ax.swift"),
+                       "executableSha256": c.digest(executable), "cdHash": code_hash}
+            receipt_path = folder / "helper-receipt.json"
+            receipt_path.write_text(json.dumps(receipt))
+            self.assertEqual(native.bind_ax_helper(root)["cdHash"], receipt["cdHash"])
+            self.assertEqual(native.c.AX, executable)
+
+            mode = runner.stat().st_mode
+            try:
+                runner.chmod(0o777)
+                with self.assertRaisesRegex(ValueError, "physical and protected"):
+                    native.bind_ax_helper(root)
+            finally:
+                runner.chmod(mode)
+
+            receipt_path.unlink()
+            receipt_path.symlink_to(folder / "missing-receipt.json")
+            with self.assertRaises(FileNotFoundError):
+                native.bind_ax_helper(root)
+            receipt_path.unlink()
+            receipt_path.write_text(json.dumps({**receipt, "sourceSha256": "0" * 64}))
+            with self.assertRaisesRegex(ValueError, "source custody"):
+                native.bind_ax_helper(root)
+
+            receipt_path.write_text(json.dumps(receipt))
+            shutil.copy2(c.HERE / "ax_fixture", executable)
+            with self.assertRaisesRegex(ValueError, "helper executable"):
+                native.bind_ax_helper(root)
+
+            new_hash = sign()
+            self.assertNotEqual(new_hash, receipt["cdHash"])
+            receipt_path.write_text(json.dumps({**receipt, "executableSha256": c.digest(executable)}))
+            with self.assertRaisesRegex(ValueError, "code signature"):
+                native.bind_ax_helper(root)
+
+            metadata["CFBundleIdentifier"] = "com.example.other"
+            info.write_bytes(plistlib.dumps(metadata))
+            sign()
+            with self.assertRaisesRegex(ValueError, "bundle identity"):
+                native.bind_ax_helper(root)
+
+    def test_ax_admission_requires_trusted_helper_on_current_console(self):
+        with tempfile.TemporaryDirectory(dir=c.HERE) as temporary, patch.object(native, "bind_ax_helper"):
+            original_output = native.c.output
+            for facts in ({"trusted": False, "uid": 501, "consoleUid": 501},
+                          {"trusted": True, "uid": 501, "consoleUid": 502}):
+                def output(*command, **kwargs):
+                    if command == (native.c.AX, "trust"):
+                        return json.dumps(facts)
+                    return original_output(*command, **kwargs)
+
+                with self.subTest(facts=facts), patch.object(native.c, "output", side_effect=output):
+                    with self.assertRaisesRegex(ValueError, "trusted native AX process"):
+                        native.prepared_run(SimpleNamespace(work=Path(temporary) / "work"))
+
+    def test_ax_helper_change_refused_inside_metal_lease(self):
+        with tempfile.TemporaryDirectory(dir=c.HERE) as temporary:
+            work = Path(temporary)
+            (work / "evidence").mkdir()
+            c.write(work / "evidence/runner.json", {"axHelper": {"cdHash": "a" * 40}})
+            arguments = ["native.py", "--under-lease", "--mode", "discovery"]
+            for name in ("repo", "runtime", "package", "work"):
+                arguments += [f"--{name}", temporary]
+            with (patch.object(sys, "argv", arguments), patch.object(sys, "stderr", new=io.StringIO()) as stderr,
+                  patch.object(native.os, "umask"), patch.object(native.c, "check_lease"),
+                  patch.object(native, "bind_ax_helper", return_value={"cdHash": "b" * 40}),
+                  patch.object(native, "discovery") as discovery):
+                self.assertEqual(native.main(), 2)
+                self.assertIn("AX helper identity changed", stderr.getvalue())
+                discovery.assert_not_called()
+
     def test_defensive_policies_on_synthetic_same_host_sockets(self):
         self.assertFalse(c.verify_policy("offline")["controls"]["nonLoopback"]["inheritingChildAllowed"])
         self.assertTrue(c.verify_policy("mixed")["controls"]["loopback"]["inheritingChildAllowed"])
