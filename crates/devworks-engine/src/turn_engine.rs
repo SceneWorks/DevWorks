@@ -633,6 +633,25 @@ impl TurnEngine {
         previous_binding: &devworks_core::protocol::provider::NativeBinding,
         targets: &[(Id, Vec<String>)],
     ) -> Result<devworks_core::protocol::provider::ArtifactRef, StorageError> {
+        self.adopt_generation_instructions(
+            ctx,
+            session_id,
+            previous_context,
+            previous_binding,
+            targets,
+            None,
+        )
+    }
+
+    pub(crate) fn adopt_generation_instructions(
+        &self,
+        ctx: &InvocationContext,
+        session_id: &Id,
+        previous_context: &devworks_core::protocol::provider::ArtifactRef,
+        previous_binding: &devworks_core::protocol::provider::NativeBinding,
+        targets: &[(Id, Vec<String>)],
+        multiple_tool_windows: Option<bool>,
+    ) -> Result<devworks_core::protocol::provider::ArtifactRef, StorageError> {
         if ctx.session_id() != Some(session_id) {
             return Err(StorageError::ScopeDenied);
         }
@@ -681,8 +700,12 @@ impl TurnEngine {
             base.instructions = rebound;
             role_changed = true;
         }
+        let notice_changed = multiple_tool_windows.is_some_and(|multiple| {
+            crate::agent_turns::set_tool_window_notice(&mut base.instructions, multiple)
+        });
         let rebound = self.bind_provider_instructions(ctx, base, targets)?;
         if !role_changed
+            && !notice_changed
             && rebound.instruction_stamps == old
             && rebound.skill_stamp == old_skills
             && rebound.lesson_stamp == old_lessons

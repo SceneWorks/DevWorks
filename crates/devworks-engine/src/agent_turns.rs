@@ -1,7 +1,9 @@
 //! The first provider input of a materialized agent turn comes from its durable assignment
 //! context. The agent cannot replace its role text, project or work brief through tool arguments.
+mod native_tool_windows;
+
 use devworks_core::context::{HostIngress, InvocationContext, PrincipalKind};
-use devworks_core::fingerprint::sha256_hex;
+use devworks_core::fingerprint::{is_sha256_hex, sha256_hex};
 use devworks_core::ports::IdKind;
 use devworks_core::ports::storage::{
     ActivationOutcome, ActivationPurpose, ApplicationStore, ArtifactScope, AssignmentPurpose,
@@ -10,7 +12,7 @@ use devworks_core::ports::storage::{
 };
 use devworks_core::ports::usage::{PriceQuery, PriceResolver};
 use devworks_core::protocol::provider::{
-    ArtifactRef, EndpointProfile, NativeBinding, TranscriptBody,
+    ArtifactRef, EndpointProfile, NativeBinding, ToolSchema, TranscriptBody,
 };
 use devworks_core::protocol::provider::{
     Attribution, EffortOption, InferenceInput, InferenceOptions, InferencePurpose,
@@ -606,6 +608,7 @@ async fn run_native_loop(
     };
     let mut recovered = recover_head(engine, ctx, session_id).await?;
     let mut sweep = ToolWindowSweep::default();
+    let mut previous_tool_windows = None;
     // The digest of the last context this turn compacted to.
     let mut compacted: Option<String> = None;
     // Consecutive stale-head refusals of one request against one context version.
@@ -795,8 +798,17 @@ async fn run_native_loop(
                 head.clone(),
                 is_plan_reviewer(agent),
             );
+            let previous = previous_tool_windows.clone();
             tokio::task::spawn_blocking(move || {
-                prepare_generation_context(&engine, &ctx, &session, head, binding, is_reviewer)
+                prepare_generation_context(
+                    &engine,
+                    &ctx,
+                    &session,
+                    head,
+                    binding,
+                    is_reviewer,
+                    previous.as_ref(),
+                )
             })
             .await
             .map_err(|error| TurnError::Worker(format!("generation context worker: {error}")))?
@@ -826,7 +838,8 @@ async fn run_native_loop(
         };
         head = prepared_head;
         binding = prepared_binding;
-        let window = sweep.window(windows);
+        let window = sweep.window(&windows);
+        previous_tool_windows = Some(windows.clone());
         if !is_plan_reviewer(agent) {
             acknowledge_native_instructions(engine, ctx).await?;
         }
@@ -838,8 +851,11 @@ async fn run_native_loop(
             && {
                 let (engine, ctx, route, head) =
                     (engine.clone(), ctx.clone(), route.clone(), head.clone());
-                store::blocking(move || compaction_due(&engine, &ctx, &route, &head, window))
-                    .await?
+                let windows = windows.clone();
+                store::blocking(move || {
+                    compaction_due(&engine, &ctx, &route, &head, &windows, window)
+                })
+                .await?
             };
         if due {
             match compact(
@@ -873,7 +889,9 @@ async fn run_native_loop(
                 route.clone(),
             );
             tokio::task::spawn_blocking(move || {
-                plan_generation_window(&engine, &ctx, &route, &binding, &head, window)
+                plan_prepared_generation_window(
+                    &engine, &ctx, &route, &binding, &head, &windows, window,
+                )
             })
             .await
             .map_err(|error| TurnError::Worker(format!("generation request worker: {error}")))??
@@ -1361,21 +1379,30 @@ pub(crate) fn prepare_generation_context(
     mut head: ArtifactRef,
     mut binding: NativeBinding,
     is_reviewer: bool,
-) -> Result<(ArtifactRef, NativeBinding, RouteChoice, usize), TurnError> {
+    previous: Option<&GenerationToolWindows>,
+) -> Result<
+    (
+        ArtifactRef,
+        NativeBinding,
+        RouteChoice,
+        GenerationToolWindows,
+    ),
+    TurnError,
+> {
+    if previous.is_none()
+        && ctx.root_id().is_some()
+        && binding.endpoint_profile == EndpointProfile::EmbeddedLocal
+    {
+        fence_managed_native_resume(engine, session_id, &head, &binding)?;
+    }
     let isolated_code_review = crate::code_review::bound(engine, ctx)?.is_some();
-    let selected_count = if isolated_code_review {
-        0
+    let selected = if isolated_code_review {
+        Vec::new()
     } else {
         head = engine.refresh_native_tool_context(ctx, session_id, &head)?;
-        engine
-            .providers()
-            .ok_or(StorageError::ScopeDenied)?
-            .schemas()
-            .selected_agent_tools(ctx)?
-            .len()
+        ordered_agent_tools(engine, ctx)?
     };
-    let tools_required = selected_count != 0;
-    let windows = tool_window_count(selected_count);
+    let tools_required = !selected.is_empty();
     let needs_images = context_head_has_images(engine, ctx, &head)?;
     let route = route_context_head(
         engine,
@@ -1387,6 +1414,11 @@ pub(crate) fn prepare_generation_context(
         needs_images,
     )?;
     let next = binding_for_route(engine, &route, binding.context_epoch.get())?;
+    let windows =
+        GenerationToolWindows::refresh(engine, ctx, &next.endpoint_profile, selected, previous)?;
+    let notice = (windows.is_native()
+        || binding.endpoint_profile == EndpointProfile::EmbeddedLocal)
+        .then(|| windows.len() > 1);
     if next.connection_id != binding.connection_id
         || next.model_id != binding.model_id
         || next.account_revision != binding.account_revision
@@ -1405,13 +1437,72 @@ pub(crate) fn prepare_generation_context(
         binding = next;
     }
     if !is_reviewer && !isolated_code_review {
-        head = engine.adopt_instruction_epoch(ctx, session_id, &head, &binding, &[])?;
+        head =
+            engine.adopt_generation_instructions(ctx, session_id, &head, &binding, &[], notice)?;
     }
     binding = engine
         .recover_native_context_head(ctx, session_id)?
         .ok_or(StorageError::ScopeDenied)?
         .1;
     Ok((head, binding, route, windows))
+}
+
+fn fence_managed_native_resume(
+    engine: &TurnEngine,
+    session: &Id,
+    head: &ArtifactRef,
+    binding: &NativeBinding,
+) -> Result<(), StorageError> {
+    use devworks_core::ports::storage::{AttemptState, UsageAttemptFilter};
+    read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+        let version = read
+            .artifacts()
+            .version(&head.version_id)?
+            .ok_or(StorageError::ScopeDenied)?;
+        let filter = UsageAttemptFilter {
+            session_id: Some(session.clone()),
+            start_ms: Some(version.created_at_ms),
+            ..UsageAttemptFilter::default()
+        };
+        let mut after = None;
+        loop {
+            let page = read
+                .usage()
+                .inference_attempts(&filter, after.as_ref(), 64)?;
+            for attempt in &page {
+                if attempt.endpoint_profile != "EmbeddedLocal"
+                    || attempt.purpose != "Conversation"
+                    || devworks_core::services::usage::accounting::snapshot(attempt)?.context_epoch
+                        != Some(binding.context_epoch.get())
+                {
+                    continue;
+                }
+                match attempt.state {
+                    AttemptState::Admitted | AttemptState::Dispatched => {
+                        return Err(StorageError::CommitUnknown);
+                    }
+                    AttemptState::UnknownTail => {
+                        let result = crate::providers::driver::NativeProviders::attempt_result(
+                            read.history(),
+                            attempt,
+                        )?;
+                        if result
+                            .source_context
+                            .as_ref()
+                            .is_none_or(|source| source == head)
+                        {
+                            return Err(StorageError::CommitUnknown);
+                        }
+                    }
+                    AttemptState::Settled | AttemptState::CancelledBeforeDispatch => {}
+                }
+            }
+            if page.len() < 64 {
+                return Ok(());
+            }
+            after = page.last().map(|attempt| attempt.attempt_id.clone());
+        }
+    })
 }
 
 /// MCP and SystemOne calls have their own deadlines. Wait for their results before refreshing
@@ -1614,6 +1705,7 @@ fn binding_for_route(
 
 const DEFAULT_OUTPUT_HEADROOM: i64 = 8_192;
 const MAX_ALIASES_PER_TURN: usize = 256;
+const EMBEDDED_TOOL_WINDOW_BYTES: usize = 48 * 1024;
 
 pub(crate) fn tool_window<T>(all: &[T], index: usize) -> Result<&[T], StorageError> {
     let start = index
@@ -1630,11 +1722,12 @@ pub(crate) fn tool_window_count(total: usize) -> usize {
 }
 
 /// Rotate through the selected tools until each window completes without a tool call.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct ToolWindowSweep {
     window: usize,
     completed: usize,
     total: usize,
+    partition: Option<Arc<str>>,
 }
 
 impl Default for ToolWindowSweep {
@@ -1643,18 +1736,31 @@ impl Default for ToolWindowSweep {
             window: 0,
             completed: 0,
             total: 1,
+            partition: None,
         }
     }
 }
 
 impl ToolWindowSweep {
-    pub(crate) fn checkpoint(self) -> (usize, usize, usize) {
+    pub(crate) fn checkpoint(&self) -> (usize, usize, usize) {
         (self.window, self.completed, self.total)
     }
 
-    pub(crate) fn restore(checkpoint: (usize, usize, usize)) -> Result<Self, StorageError> {
+    pub(crate) fn partition(&self) -> Option<&str> {
+        self.partition.as_deref()
+    }
+
+    pub(crate) fn restore(
+        checkpoint: (usize, usize, usize),
+        partition: Option<String>,
+    ) -> Result<Self, StorageError> {
         let (window, completed, total) = checkpoint;
-        if window >= total || completed >= total {
+        if window >= total
+            || completed >= total
+            || partition
+                .as_ref()
+                .is_some_and(|digest| !is_sha256_hex(digest))
+        {
             return Err(StorageError::InvalidRecord(
                 "invalid tool window checkpoint".into(),
             ));
@@ -1663,11 +1769,19 @@ impl ToolWindowSweep {
             window,
             completed,
             total,
+            partition: partition.map(Arc::from),
         })
     }
 
-    pub(crate) fn window(&mut self, total: usize) -> usize {
-        if self.total != total {
+    pub(crate) fn window(&mut self, windows: &GenerationToolWindows) -> usize {
+        let total = windows.len();
+        let partition = windows.native.as_ref().map(|plan| &plan.identity);
+        if self.partition.as_ref() != partition {
+            self.partition = partition.cloned();
+            self.window = 0;
+            self.total = total;
+            self.restart();
+        } else if self.total != total {
             self.total = total;
             self.window %= total;
             self.restart();
@@ -1679,7 +1793,7 @@ impl ToolWindowSweep {
         self.completed = 0;
     }
 
-    pub(crate) fn has_more_windows(self) -> bool {
+    pub(crate) fn has_more_windows(&self) -> bool {
         self.completed + 1 < self.total
     }
 
@@ -1702,11 +1816,10 @@ impl ToolWindowSweep {
     }
 }
 
-fn offered_tools(
+pub(crate) fn ordered_agent_tools(
     engine: &TurnEngine,
     ctx: &InvocationContext,
-    window: usize,
-) -> Result<Vec<devworks_core::protocol::provider::ToolSchema>, StorageError> {
+) -> Result<Vec<ToolSchema>, StorageError> {
     let mut selected = engine
         .providers()
         .ok_or(StorageError::ScopeDenied)?
@@ -1724,7 +1837,165 @@ fn offered_tools(
         id if workspace && crate::providers::schemas::builtin_operation(id).is_none() => 5,
         _ => 6,
     });
-    Ok(tool_window(&selected, window)?.to_vec())
+    Ok(selected)
+}
+
+#[derive(Clone)]
+pub(crate) struct GenerationToolWindows {
+    aliases: Arc<[ToolSchema]>,
+    native: Option<NativeToolWindows>,
+}
+
+#[derive(Clone)]
+struct NativeToolWindows {
+    windows: Arc<[native_tool_windows::Window]>,
+    identity: Arc<str>,
+    costs: Arc<[usize]>,
+}
+
+impl GenerationToolWindows {
+    pub(crate) fn new(
+        engine: &TurnEngine,
+        ctx: &InvocationContext,
+        profile: &EndpointProfile,
+        aliases: Vec<ToolSchema>,
+    ) -> Result<Self, StorageError> {
+        Self::refresh(engine, ctx, profile, aliases, None)
+    }
+
+    fn refresh(
+        engine: &TurnEngine,
+        ctx: &InvocationContext,
+        profile: &EndpointProfile,
+        aliases: Vec<ToolSchema>,
+        previous: Option<&Self>,
+    ) -> Result<Self, StorageError> {
+        use devworks_core::providers::materialize::SchemaDocuments;
+        let native = if *profile == EndpointProfile::EmbeddedLocal {
+            let prior = previous
+                .filter(|plan| {
+                    plan.aliases.len() == aliases.len()
+                        && plan.aliases.iter().zip(&aliases).all(|(old, new)| {
+                            old.wire_name == new.wire_name
+                                && old.capability_id == new.capability_id
+                                && old.input_schema == new.input_schema
+                        })
+                })
+                .and_then(|plan| plan.native.as_ref());
+            let documents = engine
+                .providers()
+                .ok_or(StorageError::ScopeDenied)?
+                .schemas()
+                .for_request(ctx);
+            let costs = aliases
+                .iter()
+                .enumerate()
+                .map(|(index, alias)| {
+                    if let Some(prior) = prior
+                        && crate::providers::schemas::builtin_operation(
+                            alias.capability_id.as_str(),
+                        )
+                        .is_some()
+                    {
+                        return Ok(prior.costs[index]);
+                    }
+                    let prepared = documents.tool(ctx, alias)?;
+                    native_tool_json_bytes(&prepared)
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| {
+                    StorageError::InvalidRecord(format!("native tool schemas: {error:?}"))
+                })?;
+            Some(Self::build_native(&aliases, &costs)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            aliases: aliases.into(),
+            native,
+        })
+    }
+
+    fn build_native(
+        aliases: &[ToolSchema],
+        costs: &[usize],
+    ) -> Result<NativeToolWindows, StorageError> {
+        let windows =
+            native_tool_windows::partition(costs, MAX_ALIASES_PER_TURN, EMBEDDED_TOOL_WINDOW_BYTES);
+        let cuts: Vec<_> = windows.iter().map(|window| window.range.end).collect();
+        let bytes =
+            serde_json::to_vec(&("embedded-tool-windows-v1", aliases, &cuts)).map_err(|error| {
+                StorageError::InvalidRecord(format!("native tool window identity: {error}"))
+            })?;
+        Ok(NativeToolWindows {
+            windows: windows.into(),
+            identity: Arc::from(sha256_hex(&bytes)),
+            costs: Arc::from(costs),
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.native.as_ref().map_or_else(
+            || tool_window_count(self.aliases.len()),
+            |plan| plan.windows.len(),
+        )
+    }
+
+    pub(crate) fn is_native(&self) -> bool {
+        self.native.is_some()
+    }
+
+    fn tools(&self, index: usize) -> Result<&[ToolSchema], StorageError> {
+        if let Some(plan) = &self.native {
+            let window = plan.windows.get(index).ok_or(StorageError::ScopeDenied)?;
+            return Ok(&self.aliases[window.range.clone()]);
+        }
+        tool_window(&self.aliases, index)
+    }
+
+    fn materialized_bytes(
+        &self,
+        engine: &TurnEngine,
+        ctx: &InvocationContext,
+        index: usize,
+    ) -> Result<i64, StorageError> {
+        if let Some(plan) = &self.native {
+            let window = plan.windows.get(index).ok_or(StorageError::ScopeDenied)?;
+            return i64::try_from(window.bytes).map_err(|_| StorageError::ScopeDenied);
+        }
+        selected_tool_bytes(engine, ctx, self.tools(index)?)
+    }
+}
+
+fn native_tool_json_bytes(
+    tool: &devworks_core::providers::PreparedTool,
+) -> Result<usize, devworks_core::providers::ProviderError> {
+    let native = json!({"type": "function", "function": {
+        "name": tool.wire_name,
+        "description": tool.description.as_deref().unwrap_or_default(),
+        "parameters": tool.schema,
+    }});
+    serde_json::to_vec(&native)
+        .map(|encoded| encoded.len())
+        .map_err(|_| devworks_core::providers::ProviderError::InvalidInput("native_tool_schema"))
+}
+
+pub(crate) fn verify_native_window_material(
+    tools: &[devworks_core::providers::PreparedTool],
+) -> Result<(), StorageError> {
+    if tools.len() <= 1 {
+        return Ok(());
+    }
+    let mut bytes = tools.len() + 1; // Brackets and separators.
+    for tool in tools {
+        bytes = bytes.saturating_add(native_tool_json_bytes(tool).map_err(|error| {
+            StorageError::InvalidRecord(format!("native tool schemas: {error:?}"))
+        })?);
+        if bytes > EMBEDDED_TOOL_WINDOW_BYTES {
+            return Err(StorageError::InvalidRecord("The selected native tool definitions changed or exceed the prepared window budget.".into()));
+        }
+    }
+    Ok(())
 }
 
 /// Estimated input tokens of the next request from `head` with tool window `window`: the context
@@ -1737,7 +2008,25 @@ pub fn context_tokens(
     head: &ArtifactRef,
     window: usize,
 ) -> Result<i64, StorageError> {
-    measure(engine, ctx, head, window).map(|size| size.tokens)
+    let endpoint = match ctx.session_id() {
+        Some(session) => engine
+            .recover_native_context_head(ctx, session)?
+            .map(|(_, binding, _)| binding.endpoint_profile),
+        None => None,
+    };
+    let windows = GenerationToolWindows::new(
+        engine,
+        ctx,
+        &endpoint.unwrap_or(EndpointProfile::CompatibleChat),
+        ordered_agent_tools(engine, ctx)?,
+    )?;
+    measure(
+        engine,
+        ctx,
+        head,
+        windows.materialized_bytes(engine, ctx, window)?,
+    )
+    .map(|size| size.tokens)
 }
 
 struct RequestSize {
@@ -1752,7 +2041,7 @@ struct RequestSize {
 fn selected_tool_bytes(
     engine: &TurnEngine,
     ctx: &InvocationContext,
-    window: usize,
+    offered: &[ToolSchema],
 ) -> Result<i64, StorageError> {
     use devworks_core::providers::materialize::SchemaDocuments;
     let schemas = engine
@@ -1760,9 +2049,8 @@ fn selected_tool_bytes(
         .ok_or(StorageError::ScopeDenied)?
         .schemas()
         .for_request(ctx);
-    let offered = offered_tools(engine, ctx, window)?;
     let mut tool_bytes = 0usize;
-    for alias in &offered {
+    for alias in offered {
         // The encoder sends the resolved definition; an unresolvable one is refused there.
         let bytes = match schemas.tool(ctx, alias) {
             Ok(tool) => serde_json::to_vec(&(&tool.schema, &tool.description, &tool.wire_name)),
@@ -1780,9 +2068,8 @@ fn measure(
     engine: &TurnEngine,
     ctx: &InvocationContext,
     head: &ArtifactRef,
-    window: usize,
+    tool_bytes: i64,
 ) -> Result<RequestSize, StorageError> {
-    let tool_bytes = selected_tool_bytes(engine, ctx, window)?;
     let (context_bytes, _) = engine
         .artifacts()
         .read_exact(engine.store().as_ref(), ctx, head, 32 * 1024 * 1024)
@@ -1859,6 +2146,7 @@ pub(crate) fn compaction_due(
     ctx: &InvocationContext,
     route: &RouteChoice,
     head: &ArtifactRef,
+    windows: &GenerationToolWindows,
     window: usize,
 ) -> Result<bool, StorageError> {
     let (limit, percent) =
@@ -1874,7 +2162,12 @@ pub(crate) fn compaction_due(
                 )?,
             ))
         })?;
-    let size = measure(engine, ctx, head, window)?;
+    let size = measure(
+        engine,
+        ctx,
+        head,
+        windows.materialized_bytes(engine, ctx, window)?,
+    )?;
     let reaches = |tokens: i64| {
         limit.is_some_and(|limit| tokens.saturating_mul(100) >= limit.saturating_mul(percent))
     };
@@ -2966,17 +3259,17 @@ fn publish_first_context_until(
     }
     let (binding, headroom, capacity) = initial_route_binding(engine, session_id, route)?;
     let mut prompt = initial_context(engine.store().as_ref(), ctx, agent)?;
-    let selected_count = engine
-        .providers()
-        .ok_or(StorageError::ScopeDenied)?
-        .schemas()
-        .selected_agent_tools(ctx)?
-        .len();
-    prepare_first_generation(
+    let windows = GenerationToolWindows::new(
+        engine,
+        ctx,
+        &binding.endpoint_profile,
+        ordered_agent_tools(engine, ctx)?,
+    )?;
+    prepare_generation_options(
         &mut prompt,
         &binding.endpoint_profile,
         headroom,
-        selected_count,
+        windows.len() > 1,
     );
     let code_review = if agent.role_id.as_str() == AgentRole::CodeReviewer.as_str() {
         crate::code_review::bound(engine, ctx)?
@@ -2998,7 +3291,7 @@ fn publish_first_context_until(
             .map_err(|error| StorageError::InvalidRecord(format!("agent context: {error}")))?;
         let used = i64::try_from(materialized.len())
             .unwrap_or(i64::MAX)
-            .saturating_add(selected_tool_bytes(engine, ctx, 0)?);
+            .saturating_add(windows.materialized_bytes(engine, ctx, 0)?);
         let mut room = capacity.map_or(4096, |tokens| {
             tokens
                 .saturating_sub(headroom)
@@ -3043,15 +3336,45 @@ pub(crate) fn prepare_first_generation(
     headroom: i64,
     selected_count: usize,
 ) {
-    if tool_window_count(selected_count) > 1 {
-        prompt.instructions.push(TextBlock {
-            text: TOOL_WINDOW_NOTICE.into(),
-            cache: None,
-        });
-    }
+    prepare_generation_options(
+        prompt,
+        endpoint_profile,
+        headroom,
+        tool_window_count(selected_count) > 1,
+    );
+}
+
+fn prepare_generation_options(
+    prompt: &mut ProviderContext,
+    endpoint_profile: &EndpointProfile,
+    headroom: i64,
+    multiple_windows: bool,
+) {
+    set_tool_window_notice(&mut prompt.instructions, multiple_windows);
     if *endpoint_profile != EndpointProfile::CodexSubscriptionResponses {
         prompt.parameters.max_output_tokens = Some(headroom as u32);
     }
+}
+
+pub(crate) fn set_tool_window_notice(
+    instructions: &mut Vec<TextBlock>,
+    multiple_windows: bool,
+) -> bool {
+    let contains_notice = instructions
+        .iter()
+        .any(|block| block.text == TOOL_WINDOW_NOTICE);
+    if contains_notice == multiple_windows {
+        return false;
+    }
+    if multiple_windows {
+        instructions.push(TextBlock {
+            text: TOOL_WINDOW_NOTICE.into(),
+            cache: None,
+        });
+    } else {
+        instructions.retain(|block| block.text != TOOL_WINDOW_NOTICE);
+    }
+    true
 }
 
 fn route_pin_matches(pin: &StoredPin, route: &RouteChoice) -> bool {
@@ -3145,7 +3468,25 @@ pub fn plan_generation_window(
     head: &ArtifactRef,
     window: usize,
 ) -> Result<NativeInvocation, StorageError> {
-    plan_request(engine, ctx, route, binding, head, Some(window))
+    let tools = if crate::code_review::bound(engine, ctx)?.is_some() {
+        Vec::new()
+    } else {
+        ordered_agent_tools(engine, ctx)?
+    };
+    let windows = GenerationToolWindows::new(engine, ctx, &binding.endpoint_profile, tools)?;
+    plan_prepared_generation_window(engine, ctx, route, binding, head, &windows, window)
+}
+
+pub(crate) fn plan_prepared_generation_window(
+    engine: &TurnEngine,
+    ctx: &InvocationContext,
+    route: &RouteChoice,
+    binding: &NativeBinding,
+    head: &ArtifactRef,
+    windows: &GenerationToolWindows,
+    window: usize,
+) -> Result<NativeInvocation, StorageError> {
+    plan_request(engine, ctx, route, binding, head, Some((windows, window)))
 }
 
 /// A compaction request for the agent's own pinned route: the exact `input` context, no tools,
@@ -3192,7 +3533,7 @@ fn plan_request(
     route: &RouteChoice,
     binding: &NativeBinding,
     head: &ArtifactRef,
-    window: Option<usize>,
+    window: Option<(&GenerationToolWindows, usize)>,
 ) -> Result<NativeInvocation, StorageError> {
     let session_id = ctx.session_id().ok_or(StorageError::ScopeDenied)?;
     let job = scheduled_job(ctx);
@@ -3219,9 +3560,7 @@ fn plan_request(
     let output_schema = reply_options.and_then(|reply| reply.output_schema.clone());
     let thinking_off = reply_options.is_some_and(|reply| reply.thinking_off_model.is_some());
     let tools = match window {
-        Some(window) if crate::code_review::bound(engine, ctx)?.is_none() => {
-            offered_tools(engine, ctx, window)?
-        }
+        Some((windows, window)) => windows.tools(window)?.to_vec(),
         _ => Vec::new(),
     };
     let compaction = window.is_none();
@@ -3254,7 +3593,7 @@ fn plan_request(
         head.sha256.as_str(),
         route.pin_id.as_str(),
         route.pin_revision.get(),
-        window.unwrap_or(0)
+        window.map_or(0, |(_, index)| index)
     );
     if compaction {
         // A compaction input republished after a restart has the same bytes under a new
@@ -3440,6 +3779,10 @@ fn plan_request(
     if readiness_planning {
         identity.push_str(":readiness-planning");
     }
+    if let Some(plan) = window.and_then(|(windows, _)| windows.native.as_ref()) {
+        identity.push(':');
+        identity.push_str(&plan.identity);
+    }
     let request_id = Id::new(format!(
         "agent-{}-{}",
         if compaction { "compaction" } else { "request" },
@@ -3600,6 +3943,26 @@ fn plan_request(
 mod window_tests {
     use super::*;
 
+    fn native_windows(costs: &[usize]) -> GenerationToolWindows {
+        let aliases: Vec<ToolSchema> = costs
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                serde_json::from_value(json!({
+                    "capabilityId": format!("test/tool-{index}"),
+                    "wireName": format!("tool_{index}"),
+                    "inputSchema": {"schemaId":"test/schema","revision":"1","sha256":"a".repeat(64)},
+                }))
+                .unwrap()
+            })
+            .collect();
+        let native = GenerationToolWindows::build_native(&aliases, costs).unwrap();
+        GenerationToolWindows {
+            aliases: aliases.into(),
+            native: Some(native),
+        }
+    }
+
     #[test]
     fn every_selected_alias_is_reachable_across_bounded_windows() {
         let selected: Vec<_> = (0..374).collect();
@@ -3612,5 +3975,77 @@ mod window_tests {
         assert_eq!(projected, selected);
         assert!(tool_window(&selected, 2).is_err());
         assert!(tool_window::<usize>(&[], 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn native_tool_windows_restart_on_same_count_repartition_and_on_legacy_checkpoints() {
+        let first = native_windows(&[40_000, 6_000, 40_000]);
+        let second = native_windows(&[40_000, 40_000, 6_000]);
+        assert_eq!(first.len(), second.len());
+        assert_ne!(
+            first.tools(0).unwrap().len(),
+            second.tools(0).unwrap().len()
+        );
+
+        let mut sweep = ToolWindowSweep::restore((1, 1, 2), None).unwrap();
+        assert_eq!(sweep.window(&first), 0);
+        assert!(!sweep.complete_window());
+        let mut recovered =
+            ToolWindowSweep::restore(sweep.checkpoint(), sweep.partition().map(str::to_owned))
+                .unwrap();
+        assert_eq!(recovered.window(&first), 1);
+        assert_eq!(recovered.window(&second), 0);
+        assert_eq!(recovered.checkpoint(), (0, 0, 2));
+        assert!(!recovered.complete_window());
+        assert!(recovered.complete_window());
+    }
+
+    #[test]
+    fn native_tool_windows_reach_aliases_past_the_remote_generation_limit() {
+        let windows = native_windows(&vec![EMBEDDED_TOOL_WINDOW_BYTES; 70]);
+        let mut sweep = ToolWindowSweep::default();
+        for index in 0..70 {
+            assert_eq!(sweep.window(&windows), index);
+            assert_eq!(
+                windows.tools(index).unwrap()[0].wire_name,
+                format!("tool_{index}")
+            );
+            assert_eq!(sweep.complete_window(), index == 69);
+        }
+    }
+
+    #[test]
+    fn native_tool_windows_update_the_notice_without_duplicating_or_removing_role_text() {
+        let role = TextBlock {
+            text: "A coordinator role".into(),
+            cache: None,
+        };
+        let mut instructions = vec![role.clone()];
+        assert!(set_tool_window_notice(&mut instructions, true));
+        assert!(!set_tool_window_notice(&mut instructions, true));
+        assert_eq!(instructions.len(), 2);
+        assert!(set_tool_window_notice(&mut instructions, false));
+        assert_eq!(instructions[0].text, role.text);
+        assert_eq!(instructions.len(), 1);
+    }
+
+    #[test]
+    fn native_tool_windows_refuse_oversized_material_after_a_catalog_refresh() {
+        let plan = native_windows(&[100, 100]);
+        let mut tools: Vec<_> = plan
+            .aliases
+            .iter()
+            .map(|alias| devworks_core::providers::PreparedTool {
+                wire_name: alias.wire_name.clone(),
+                capability_id: alias.capability_id.clone(),
+                input_schema: alias.input_schema.clone(),
+                schema: json!({"type": "object"}),
+                description: None,
+            })
+            .collect();
+        assert!(verify_native_window_material(&tools).is_ok());
+        tools[0].description = Some("a".repeat(EMBEDDED_TOOL_WINDOW_BYTES));
+        assert!(verify_native_window_material(&tools).is_err());
+        assert!(verify_native_window_material(&tools[..1]).is_ok());
     }
 }

@@ -4,7 +4,7 @@
 //! compaction and interruption recovery through the same loop. Each prepared request is recorded
 //! on the owning operation's attempt before admission, so a later attempt resumes the exact
 //! recorded request instead of sending a second one.
-use crate::agent_turns::ToolWindowSweep;
+use crate::agent_turns::{GenerationToolWindows, ToolWindowSweep};
 use crate::dispatch::EffectCapacity;
 use crate::providers::sink::ProviderResult;
 use crate::turn_engine::TurnEngine;
@@ -28,7 +28,8 @@ use serde_json::{Value, json};
 use std::future::Future;
 use std::pin::Pin;
 
-/// The most provider generations one turn drives before it gives up.
+/// Bound remote generations and native tool calls or repartitions. A stable native sweep can
+/// contain more windows than this and advances without charging its no-tool replies.
 const TURN_LIMIT: usize = 64;
 
 /// What a background turn answers: a saved workspace message, or a scheduled job's prompt.
@@ -311,15 +312,14 @@ pub(crate) fn prepared_turn(attempt: &AttemptRecord) -> Result<Option<PreparedTu
                 head: serde_json::from_value(value["head"].clone()).map_err(invalid)?,
                 compaction_source: serde_json::from_value(value["compactionSource"].clone())
                     .map_err(invalid)?,
-                sweep: value
-                    .get("toolWindowSweep")
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(invalid)?
-                    .map(ToolWindowSweep::restore)
-                    .transpose()?
-                    .unwrap_or_default(),
+                sweep: match value.get("toolWindowSweep") {
+                    Some(checkpoint) => ToolWindowSweep::restore(
+                        serde_json::from_value(checkpoint.clone()).map_err(invalid)?,
+                        serde_json::from_value(value["toolWindowPartition"].clone())
+                            .map_err(invalid)?,
+                    )?,
+                    None => ToolWindowSweep::default(),
+                },
             })
         })
         .transpose()
@@ -479,9 +479,12 @@ async fn save_prepared(
     prepared: &PreparedTurn,
 ) -> Result<(), StorageError> {
     let operation = operation.clone();
-    let value = json!({"requestId": prepared.request_id, "head": prepared.head,
+    let mut value = json!({"requestId": prepared.request_id, "head": prepared.head,
         "compactionSource": prepared.compaction_source,
         "toolWindowSweep": prepared.sweep.checkpoint()});
+    if let Some(partition) = prepared.sweep.partition() {
+        value["toolWindowPartition"] = json!(partition);
+    }
     crate::store::write(engine.store(), WriteOptions::observed(), move |tx| {
         dispatching_attempt(tx, &operation, attempt_no, "background_turn")?;
         tx.operations()
@@ -513,12 +516,21 @@ pub(crate) async fn drive(
         Err(end) => return end,
     };
     let unavailable = |detail: String, sent: bool| TurnEnd::Unavailable { detail, sent };
-    let mut generation =
-        match prepare(engine, ctx, source, stopping, capacity.as_mut(), &mut sent).await {
-            Ok(value) => value,
-            Err(_) if stopping.is_cancelled() => return TurnEnd::Stopped,
-            Err(error) => return unavailable(error, sent),
-        };
+    let mut generation = match prepare(
+        engine,
+        ctx,
+        source,
+        stopping,
+        capacity.as_mut(),
+        &mut sent,
+        None,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(_) if stopping.is_cancelled() => return TurnEnd::Stopped,
+        Err(error) => return unavailable(error, sent),
+    };
     let mut generations = 0;
     let mut hold_pace = HOLD_PACE.0;
     while generations < TURN_LIMIT {
@@ -530,14 +542,24 @@ pub(crate) async fn drive(
             ctx,
             &generation,
             (&operation.id, attempt_no),
-            sweep,
+            sweep.clone(),
             stopping,
             &mut sent,
         )
         .await
         {
             Ok(CompactionStep::Published) => {
-                match prepare(engine, ctx, source, stopping, capacity.as_mut(), &mut sent).await {
+                match prepare(
+                    engine,
+                    ctx,
+                    source,
+                    stopping,
+                    capacity.as_mut(),
+                    &mut sent,
+                    Some(&generation.windows),
+                )
+                .await
+                {
                     Ok(next) => generation = next,
                     Err(_) if stopping.is_cancelled() => return TurnEnd::Stopped,
                     Err(error) => return unavailable(error, sent),
@@ -547,13 +569,21 @@ pub(crate) async fn drive(
             Ok(CompactionStep::Unavailable(detail)) => return unavailable(detail, sent),
             Err(error) => return TurnEnd::Unknown(error.to_string()),
         }
-        let window = sweep.window(generation.windows);
-        let request = match crate::agent_turns::plan_generation_window(
+        let previous_partition = sweep.partition().map(str::to_owned);
+        let window = sweep.window(&generation.windows);
+        if previous_partition.as_deref() != sweep.partition() && previous_partition.is_some() {
+            generations += 1;
+            if generations >= TURN_LIMIT {
+                break;
+            }
+        }
+        let request = match crate::agent_turns::plan_prepared_generation_window(
             engine,
             ctx,
             &generation.route,
             &generation.binding,
             &generation.head,
+            &generation.windows,
             window,
         ) {
             Ok(request) => request,
@@ -563,7 +593,7 @@ pub(crate) async fn drive(
             request_id: request.logical.request_id.clone(),
             head: generation.head.clone(),
             compaction_source: None,
-            sweep,
+            sweep: sweep.clone(),
         };
         if let Err(error) = save_prepared(engine, &operation.id, attempt_no, &prepared).await {
             return TurnEnd::Unknown(error.to_string());
@@ -619,7 +649,11 @@ pub(crate) async fn drive(
             continue;
         }
         hold_pace = HOLD_PACE.0;
-        generations += 1;
+        if !generation.windows.is_native()
+            || progress.provider.result.outcome == Some(AttemptEnd::ToolCallsReady)
+        {
+            generations += 1;
+        }
         match progress.provider.result.outcome {
             Some(AttemptEnd::Completed) if progress.continuation.is_some() => {
                 if sweep.complete_window() {
@@ -670,7 +704,17 @@ pub(crate) async fn drive(
                 return unavailable(provider_fault(&progress.provider.result).into(), sent);
             }
         }
-        match prepare(engine, ctx, source, stopping, capacity.as_mut(), &mut sent).await {
+        match prepare(
+            engine,
+            ctx,
+            source,
+            stopping,
+            capacity.as_mut(),
+            &mut sent,
+            Some(&generation.windows),
+        )
+        .await
+        {
             Ok(next) => generation = next,
             Err(_) if stopping.is_cancelled() => return TurnEnd::Stopped,
             Err(error) => return unavailable(error, sent),
@@ -740,7 +784,7 @@ async fn resume_recorded_turn(
     };
     // An earlier attempt prepared a request: it may have been sent.
     *sent = true;
-    let mut sweep = prepared.sweep;
+    let mut sweep = prepared.sweep.clone();
     let Some(recorded) = recorded_turn(engine, &operation.id, source, &prepared)
         .await
         .map_err(unknown)?
@@ -863,7 +907,8 @@ async fn compact(
     cancellation: &Cancellation,
     sent: &mut bool,
 ) -> Result<CompactionStep, StorageError> {
-    let window = sweep.window(generation.windows);
+    let window = sweep.window(&generation.windows);
+    let windows = generation.windows.clone();
     let (worker, context, route, binding, head) = (
         engine.clone(),
         ctx.clone(),
@@ -872,7 +917,7 @@ async fn compact(
         generation.head.clone(),
     );
     let prepared = match tokio::task::spawn_blocking(move || {
-        if crate::agent_turns::compaction_due(&worker, &context, &route, &head, window)? {
+        if crate::agent_turns::compaction_due(&worker, &context, &route, &head, &windows, window)? {
             crate::agent_turns::prepare_compaction(&worker, &context, &route, &binding, &head)
                 .map(Some)
         } else {
@@ -1013,7 +1058,7 @@ struct Generation {
     route: RouteChoice,
     binding: NativeBinding,
     head: ArtifactRef,
-    windows: usize,
+    windows: GenerationToolWindows,
 }
 
 async fn prepare(
@@ -1023,6 +1068,7 @@ async fn prepare(
     cancel: &Cancellation,
     mut capacity: Option<&mut EffectCapacity<'_>>,
     sent: &mut bool,
+    previous: Option<&GenerationToolWindows>,
 ) -> Result<Generation, String> {
     if crate::auto_routing::needs_assignment(engine, ctx).map_err(|e| e.to_string())? {
         let (origin, material) =
@@ -1051,8 +1097,9 @@ async fn prepare(
     .map_err(|error| error.to_string())?;
     loop {
         let (worker, ctx, turn) = (engine.clone(), ctx.clone(), source.clone());
+        let previous = previous.cloned();
         let result = tokio::task::spawn_blocking(move || {
-            let generation = prepare_prompt(&worker, &ctx, &turn)?;
+            let generation = prepare_prompt(&worker, &ctx, &turn, previous.as_ref())?;
             if let TurnSource::Workspace(reply) = &turn
                 && (reply.output_schema.is_some() || reply.thinking_off_model.is_some())
             {
@@ -1123,6 +1170,7 @@ fn prepare_prompt(
     engine: &TurnEngine,
     ctx: &InvocationContext,
     source: &TurnSource,
+    previous: Option<&GenerationToolWindows>,
 ) -> Result<Generation, crate::turn_error::TurnError> {
     let session = source.session();
     let recovered = engine.recover_native_context_head(ctx, session)?;
@@ -1133,7 +1181,7 @@ fn prepare_prompt(
             |snapshot| source.check_recovered(snapshot),
         )?;
         let (head, binding, route, windows) = crate::agent_turns::prepare_generation_context(
-            engine, ctx, session, head, binding, false,
+            engine, ctx, session, head, binding, false, previous,
         )?;
         return Ok(Generation {
             route,
@@ -1158,31 +1206,21 @@ fn prepare_prompt(
         }),
         _ => false,
     });
-    let tool_count = engine
-        .providers()
-        .ok_or(StorageError::ScopeDenied)?
-        .schemas()
-        .selected_agent_tools(ctx)?
-        .len();
-    let windows = crate::agent_turns::tool_window_count(tool_count);
+    let tools = crate::agent_turns::ordered_agent_tools(engine, ctx)?;
     let route = crate::agent_turns::route_context_head(
         engine,
         ctx,
         session,
         source.context_epoch(),
         None,
-        tool_count > 0,
+        !tools.is_empty(),
         images,
     )?;
     let (binding, headroom, _) =
         crate::agent_turns::initial_route_binding(engine, session, &route)?;
+    let windows = GenerationToolWindows::new(engine, ctx, &binding.endpoint_profile, tools)?;
     let mut instructions = instructions(role.text);
-    if windows > 1 {
-        instructions.push(TextBlock {
-            text: crate::agent_turns::TOOL_WINDOW_NOTICE.into(),
-            cache: None,
-        });
-    }
+    crate::agent_turns::set_tool_window_notice(&mut instructions, windows.len() > 1);
     let mut context = ProviderContext {
         version: 1,
         instructions,

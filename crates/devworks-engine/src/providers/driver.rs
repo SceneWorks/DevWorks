@@ -2003,6 +2003,11 @@ impl OwnedInferenceSource for LazySource {
             self.instruction_targets.as_deref(),
         )?;
         if self.agent_turn
+            && let Some(local) = &prepared.local
+        {
+            crate::agent_turns::verify_native_window_material(&local.tools)?;
+        }
+        if self.agent_turn
             && self.request.options.deadline_ms == 120_000
             && let Some(local) = &mut prepared.local
         {
