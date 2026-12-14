@@ -1340,7 +1340,12 @@ impl NativeTrials {
                 score: None,
                 passed: None,
                 unavailable: Some(reason.into()),
+                outcome: TrialOutcome::InfrastructureFailure {
+                    infra_error_class: InfraErrorClass::WorkerProtocol,
+                    detail: reason.into(),
+                },
                 git_version: None,
+                base_commit: None,
             },
             Ok(worker) => {
                 // Grant creation is a human-scoped accounting operation. Trial tools receive no
@@ -1566,7 +1571,9 @@ impl NativeTrials {
                 score: receipt.score,
                 passed: receipt.passed,
                 unavailable: receipt.unavailable.clone(),
-                git_version: None,
+                outcome: outcome_from_receipt(&receipt),
+                git_version: receipt.configuration.git_version.clone(),
+                base_commit: None,
             });
             receipts.push(receipt);
         }
@@ -1579,12 +1586,40 @@ impl NativeTrials {
             scored: summary.scored,
             unavailable: summary.unavailable,
             contaminated: summary.contaminated,
+            outcomes: summary.outcomes,
             pass_share: summary.pass_share,
             every_run_passed: summary.every_run_passed,
             detection_limit: summary.detection_limit,
         })
     }
 }
+
+fn outcome_from_receipt(receipt: &TrialReceipt) -> TrialOutcome {
+    let turns = receipt.steps.len().min(u8::MAX as usize) as u8;
+    match receipt.unavailable.as_deref() {
+        Some("contaminated") => TrialOutcome::Contaminated {
+            contaminated_resources: vec![],
+            turn: turns.max(1),
+        },
+        Some("cancelled") => TrialOutcome::Cancelled {
+            cancellation_stage: CancellationStage::DuringInference,
+            turns_completed: turns,
+        },
+        Some("budget_exhausted") => TrialOutcome::BudgetExhausted {
+            budget_turns_used: receipt.configuration.max_turns,
+            budget_limit: receipt.configuration.max_turns,
+        },
+        Some(detail) => TrialOutcome::InfrastructureFailure {
+            infra_error_class: InfraErrorClass::InferenceTransport,
+            detail: detail.to_owned(),
+        },
+        None => TrialOutcome::Completed {
+            turns_used: turns.max(1),
+            budget_limit: receipt.configuration.max_turns.max(1),
+        },
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTrialReport {
@@ -1595,6 +1630,7 @@ pub struct NativeTrialReport {
     pub scored: usize,
     pub unavailable: usize,
     pub contaminated: usize,
+    pub outcomes: TrialOutcomeCounts,
     pub pass_share: Option<f64>,
     pub every_run_passed: Option<bool>,
     pub detection_limit: String,

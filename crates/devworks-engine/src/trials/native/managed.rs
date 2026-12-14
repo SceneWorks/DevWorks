@@ -141,7 +141,12 @@ impl NativeTrials {
             score: None,
             passed: None,
             unavailable: Some(reason.into()),
+            outcome: TrialOutcome::InfrastructureFailure {
+                infra_error_class: InfraErrorClass::WorkerProtocol,
+                detail: reason.into(),
+            },
             git_version: None,
+            base_commit: None,
         };
         let run = match opened {
             Err(reason) => unavailable(reason),
