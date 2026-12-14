@@ -3,12 +3,15 @@ import os
 from pathlib import Path
 import runpy
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import nullcontext
+from types import SimpleNamespace
 from urllib.request import ProxyHandler, build_opener
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 controller = runpy.run_path(Path(__file__).with_name("windows-controller.py"))
 PACKAGE_SOURCE = "331f44b2dc31cf806ceb35acf4b8386af2ec8109"
@@ -41,6 +44,82 @@ class WindowsInstalledDiscovery(unittest.TestCase):
 
 class WindowsCampaignSafety(unittest.TestCase):
     safety = controller["SAFETY"]
+
+    def test_observer_stop_requires_a_clean_exit(self):
+        process = Mock()
+        stop = Mock()
+        for exit_code, expected in ((0, None), (1, "UI observer exited unsuccessfully")):
+            with self.subTest(exit_code=exit_code):
+                process.wait.return_value = exit_code
+                self.assertEqual(controller["stop_ui_observer"](process, stop), expected)
+        stop.touch.assert_called_with(exist_ok=True)
+        process.kill.assert_not_called()
+
+    def test_stalled_observer_is_killed_and_failure_is_reported(self):
+        process = Mock()
+        process.poll.return_value = None
+        for second_wait, expected in ((1, "UI observer did not stop cleanly"),
+                                      (subprocess.TimeoutExpired("observer", 10), "UI observer could not be reaped")):
+            with self.subTest(expected=expected):
+                process.reset_mock()
+                process.wait.side_effect = (subprocess.TimeoutExpired("observer", 20), second_wait)
+                self.assertEqual(controller["stop_ui_observer"](process, Mock()), expected)
+                process.kill.assert_called_once_with()
+                self.assertEqual(process.wait.call_args_list, [call(timeout=20), call(timeout=10)])
+
+    def test_campaign_records_an_observer_stall_with_or_without_a_prior_failure(self):
+        inside = controller["inside"]
+        for final_step, primary in (({"op": "test-failure"}, "unsupported qualification step: test-failure"),
+                                    ({"op": "endObserve", "name": "proof"}, "UI observer did not stop cleanly")):
+            with self.subTest(final_step=final_step), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                stem = "DevWorks CUDA Qualification 123-1"
+                desktop = root / stem / "devworks-desktop.exe"
+                desktop.parent.mkdir()
+                desktop.write_bytes(b"synthetic desktop")
+                profile = root / f"{stem} Data"
+                evidence = root / "evidence"
+                evidence.mkdir()
+                config, package, custody = (root / f"{name}.json" for name in ("config", "package", "custody"))
+                write, sha256 = controller["write"], controller["sha256"]
+                write(package, {"source": PACKAGE_SOURCE, "platform": "cuda", "runtime": {"commit": "runtime"},
+                                "desktop": {"sha256": sha256(desktop)}})
+                write(config, {"mode": "campaign", "source": PACKAGE_SOURCE, "runtimeCommit": "runtime",
+                               "kind": "DW-592WindowsPhase", "schemaVersion": 1, "syntheticCaseOnly": True,
+                               "steps": [{"op": "launch"}, {"op": "startObserve", "name": "proof"}, final_step]})
+                write(custody, {"kind": "DW-592WindowsCustody", "schemaVersion": 1, "source": PACKAGE_SOURCE,
+                                "runtimeCommit": "runtime", "desktopSha256": sha256(desktop),
+                                "packageReceiptSha256": sha256(package), "profileName": profile.name,
+                                "ownerApproved": True, "firewallRule": "proof-rule",
+                                "offlineProbeSteps": [{"op": "ui", "action": "inventory"}]})
+                args = SimpleNamespace(mode="campaign", checkout=root, config=config, custody=custody,
+                                       package_receipt=package, desktop=desktop, profile=profile,
+                                       shortcut=root / f"{stem}.lnk", evidence=evidence, prepared_plan=None)
+                process = Mock()
+                process.poll.return_value = None
+                process.wait.side_effect = (subprocess.TimeoutExpired("observer", 20), 1)
+                commands = SimpleNamespace(
+                    TimeoutExpired=subprocess.TimeoutExpired,
+                    run=Mock(return_value=SimpleNamespace(returncode=0)),
+                    check_output=Mock(side_effect=("", "811", "811", '{"processId":811}')),
+                    Popen=Mock(return_value=process),
+                )
+                probe = {"ruleName": "proof-rule", "addresses": [], "record": 1, "markerSha": "test-marker", "processId": 811,
+                         "creationMs": 100, "events": []}
+                safety = dict(self.safety, verify_addresses=Mock(), verify_audit=Mock(return_value=True),
+                              control_responder=Mock(return_value=nullcontext((49991, Mock()))))
+                with patch.dict(inside.__globals__, {"platform": SimpleNamespace(system=lambda: "Windows"),
+                                                     "subprocess": commands, "SAFETY": safety,
+                                                     "gates": Mock(return_value={"ready": True}),
+                                                     "git": Mock(side_effect=(PACKAGE_SOURCE, "")),
+                                                     "epoch_ms": lambda: 100, "run": Mock(return_value=json.dumps(probe))}):
+                    with self.assertRaisesRegex(ValueError, primary):
+                        inside(args)
+                controller_report = controller["read"](evidence / "desktop-controller.json")
+                self.assertFalse(controller_report["completed"])
+                self.assertEqual(controller_report["lastStep"], 3)
+                self.assertEqual(controller_report["observerFailures"], {"proof": "UI observer did not stop cleanly"})
+                process.kill.assert_called_once_with()
 
     def test_model_selection_requires_the_verified_official_case(self):
         select = controller["verified_model_selector"]

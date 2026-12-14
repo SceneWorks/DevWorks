@@ -110,6 +110,22 @@ def poll(check, seconds, message):
     raise ValueError(message)
 
 
+def stop_ui_observer(process, stop):
+    try:
+        stop.touch(exist_ok=True)
+        if process.wait(timeout=20) == 0:
+            return None
+        return "UI observer exited unsuccessfully"
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return "UI observer could not be reaped"
+        return "UI observer did not stop cleanly"
+
+
 def fixture(args):
     def interrupt_on_marker():
         while not args.stop.exists():
@@ -287,6 +303,7 @@ def inside(args):
     owner_replies = {}
     process_ids = []
     observers = {}
+    observer_failures = {}
     picker_invocations = {}
     active_egress = None
     audit_mark = None
@@ -443,6 +460,13 @@ def inside(args):
         require(len(attempts) == 1, "the exact installed snapshot does not have one visibly running native attempt")
         return attempts[0]
 
+    def close_observer(name):
+        process, stop = observers.pop(name)
+        failure = stop_ui_observer(process, stop)
+        if failure is not None:
+            observer_failures[name] = failure
+        return failure
+
     def action(instruction, number):
         nonlocal desktop_pid, responder, endpoint, active_egress, audit_mark, disturbance, verified_shard, repaired_at
         op = instruction["op"]
@@ -597,9 +621,8 @@ def inside(args):
                                          "-Instruction", str(request)], stdout=samples)
             observers[name] = (proc, stop)
         elif op == "endObserve":
-            proc, stop = observers[instruction["name"]]
-            stop.touch(exist_ok=False)
-            require(proc.wait(timeout=20) == 0, "UI observer did not capture its bounded trace")
+            failure = close_observer(instruction["name"])
+            require(failure is None, failure)
         elif op == "verify":
             [case] = [item for item in read(plan)["cases"] if item["id"] == instruction["case"] and "snapshot" in item]
             target = output(instruction["file"])
@@ -776,6 +799,9 @@ def inside(args):
         for index, instruction in enumerate(steps, 1):
             action(instruction, index)
         require(desktop_pid is None and not picker_invocations, "join native pickers and close the installed desktop normally")
+        for name in tuple(observers):
+            failure = close_observer(name)
+            require(failure is None, failure)
         if mode == "discovery":
             package = runpy.run_path(str(args.checkout / "tools/ci/installed-local-package.py"))
             package["validate_profile"](profile, read(plan)["migrations"])
@@ -792,16 +818,15 @@ def inside(args):
                 proc.terminate()
                 proc.wait(timeout=10)
             request.unlink()
-        for proc, stop in observers.values():
-            if proc.poll() is None:
-                stop.touch(exist_ok=True)
-                proc.wait(timeout=20)
+        for name in tuple(observers):
+            close_observer(name)
         if responder is not None and responder.poll() is None:
             (evidence / "fixture.stop").touch(exist_ok=True)
             responder.wait(timeout=30)
         write(evidence / "desktop-controller.json", {"source": source, "mode": mode, "processes": process_ids,
                                                      "markersMs": marks, "desktopSha256": receipt["desktop"]["sha256"],
                                                      "completed": completed, "lastStep": index, "emptyProfile": empty_profile,
+                                                     "observerFailures": observer_failures,
                                                      "learnedCasesAllowed": mode == "campaign"})
 
 
