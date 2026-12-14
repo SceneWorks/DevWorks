@@ -60,6 +60,7 @@ def bind_ax_helper(root):
         folder.lstat()
     except FileNotFoundError:
         c.AX = c.HERE / "ax"
+        c.AX_BUNDLE = None
         return {"executableSha256": c.digest(c.AX), "cdHash": None}
     app = folder / "DevWorks Qualification Helper.app"
     directories = (root, host.parent, host, runner, folder, app, app / "Contents", app / "Contents/MacOS")
@@ -96,6 +97,7 @@ def bind_ax_helper(root):
     c.need(f"Identifier={AX_HELPER_IDENTIFIER}" in signature.splitlines()
            and f"CDHash={receipt['cdHash']}" in signature.splitlines(), "wrong AX helper code signature")
     c.AX = executable
+    c.AX_BUNDLE = app
     return {"executableSha256": receipt["executableSha256"], "cdHash": receipt["cdHash"]}
 
 
@@ -416,7 +418,7 @@ def prepared_run(args):
     work = c.owned(args.work)
     root = c.root_path()
     helper = bind_ax_helper(root)
-    facts = json.loads(c.output(c.AX, "trust", timeout=12))
+    facts = json.loads(c.ax_output("trust"))
     c.need(facts["trusted"] is True and facts["uid"] == facts["consoleUid"],
            "the actual workflow listener needs a trusted native AX process in its interactive console")
     facts.update(c.verify_policy("offline"))

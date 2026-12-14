@@ -65,11 +65,14 @@ the provisioned paths up through the managed root. An incomplete provision fails
 no provisioned directory continues to use the workflow's compiled helper.
 
 The console owner adds the exact signed app under **System Settings → Privacy
-& Security → Accessibility**. Keep the approved bundle in place. After
+& Security → Accessibility**. On macOS versions that call the pane **Device
+Control and Data Access**, use that pane. Keep the approved bundle in place. After
 rebuilding or replacing it, update the receipt and recheck the grant. Run
 `local-mlx-discovery` to verify the helper reports trust from the actual
 workflow's interactive console. The controller checks that the same signed
 executable is still selected inside the Metal lease before the app starts.
+It launches the provisioned bundle through macOS Launch Services. This lets
+macOS attribute Accessibility requests to the approved app.
 
 ## Host and candidate admission
 

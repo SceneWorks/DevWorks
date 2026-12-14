@@ -16,11 +16,14 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 HERE = Path(__file__).resolve().parent
 AX = HERE / "ax"
+AX_BUNDLE = None
+AX_LAUNCH_LOCK = threading.Lock()
 NET_OBSERVER = HERE / "net_observer"
 SANDBOX = "/usr/bin/sandbox-exec"
 LEASE_ENV = "SCENEWORKS_METAL_EXECUTION_LOCK_FD"
@@ -229,7 +232,7 @@ class OfflineObserver:
 def doctor(args):
     p = verifier(args.repo)
     root = root_path()
-    facts = json.loads(output(AX, "trust"))
+    facts = json.loads(ax_output("trust"))
     spec = p.case_plan("mlx")
     volume = owned(args.volume) if args.volume else root
     free = shutil.disk_usage(volume).free
@@ -285,9 +288,37 @@ def app_paths(work):
     return prepared, desktop
 
 
+def ax_output(*arguments, timeout=12):
+    if AX_BUNDLE is None:
+        return output(AX, *arguments, timeout=timeout)
+    with tempfile.TemporaryDirectory(prefix="ax-launch-", dir=owned(HERE)) as temporary:
+        directory = Path(temporary)
+        reply = directory / "stdout"
+        diagnostic = directory / "stderr"
+        reply.touch()
+        diagnostic.touch()
+        try:
+            with AX_LAUNCH_LOCK:
+                run("/usr/bin/open", "-n", "-g", "-W", "-a", AX_BUNDLE, "--stdout", reply,
+                    "--stderr", diagnostic, "--args", *arguments, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError("AX app did not exit before the timeout; action outcome is unknown") from error
+        except subprocess.CalledProcessError as error:
+            message = error.stderr.strip()
+            # A short-lived helper can exit before open attaches its wait event.
+            # In that case the helper's private response still determines the result.
+            if message != "Unable to block on applications (initial call to kevent() failed: No such process)":
+                raise ValueError(message or "could not launch the provisioned AX app") from error
+        failure = diagnostic.read_text(encoding="utf-8").strip()
+        result = reply.read_text(encoding="utf-8").strip()
+        need(not failure, failure)
+        need(result, "AX app exited without a response")
+        return result
+
+
 def ax(pid, *arguments, timeout=30):
     try:
-        return json.loads(output(AX, arguments[0], str(pid), *arguments[1:], timeout=timeout))
+        return json.loads(ax_output(arguments[0], str(pid), *arguments[1:], timeout=timeout))
     except subprocess.CalledProcessError as error:
         raise ValueError(error.stderr.strip() or "AX invocation failed") from error
 
@@ -427,7 +458,7 @@ def session(args):
     work = owned(args.work)
     prepared, desktop = app_paths(work)
     lease = check_lease()
-    facts = json.loads(output(AX, "trust"))
+    facts = json.loads(ax_output("trust"))
     need(facts["trusted"] and facts["uid"] == facts["consoleUid"], "run in the actual approved interactive AX process context")
     script = read(input_file(work, args.script))
     need(script["scope"] == args.mode and isinstance(script["steps"], list), "script does not identify the selected profile and network mode")

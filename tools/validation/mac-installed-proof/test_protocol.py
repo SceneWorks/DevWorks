@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 from pathlib import Path
@@ -19,7 +20,9 @@ import native
 
 class Protocol(unittest.TestCase):
     def test_provisioned_ax_helper_binds_reviewed_bytes_and_signature(self):
-        with tempfile.TemporaryDirectory(dir=c.HERE) as temporary, patch.object(native.c, "AX", c.HERE / "ax"):
+        with (tempfile.TemporaryDirectory(dir=c.HERE) as temporary,
+              patch.object(native.c, "AX", c.HERE / "ax"), patch.object(native.c, "AX_BUNDLE", None),
+              patch.object(native, "AX_HELPER_IDENTIFIER", "com.sceneworks.devworks.qualification.ax.protocol-test")):
             root = Path(temporary)
             self.assertEqual(native.bind_ax_helper(root)["executableSha256"], c.digest(c.AX))
             runner = root / "hosts" / c.active_host() / "runner"
@@ -54,6 +57,12 @@ class Protocol(unittest.TestCase):
             receipt_path.write_text(json.dumps(receipt))
             self.assertEqual(native.bind_ax_helper(root)["cdHash"], receipt["cdHash"])
             self.assertEqual(native.c.AX, executable)
+            self.assertEqual(native.c.AX_BUNDLE, app)
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                replies = list(executor.map(lambda _: json.loads(native.c.ax_output("trust")), range(2)))
+            for reply in replies:
+                self.assertIsInstance(reply["trusted"], bool)
+                self.assertEqual(reply["uid"], reply["consoleUid"])
 
             original_info = info.read_bytes()
             info.write_bytes(b'<?xml version="1.0"?><plist><dict></plist>')
@@ -101,6 +110,28 @@ class Protocol(unittest.TestCase):
             sign()
             with self.assertRaisesRegex(ValueError, "bundle identity"):
                 native.bind_ax_helper(root)
+
+    def test_ax_app_failure_does_not_retry_or_fall_back(self):
+        with (patch.object(c, "AX_BUNDLE", c.HERE / "fixture.app"),
+              patch.object(c, "owned", return_value=c.HERE), patch.object(c, "run") as launch):
+            with self.assertRaisesRegex(ValueError, "without a response"):
+                c.ax_output("trust")
+            launch.assert_called_once()
+            launch.reset_mock()
+            launch.side_effect = subprocess.TimeoutExpired("/usr/bin/open", 12)
+            with self.assertRaisesRegex(ValueError, "outcome is unknown"):
+                c.ax_output("trust")
+            launch.assert_called_once()
+
+            def exited_before_wait(*args, **_kwargs):
+                args[args.index("--stdout") + 1].write_text('{"trusted":true}')
+                raise subprocess.CalledProcessError(
+                    1, args, stderr="Unable to block on applications (initial call to kevent() failed: No such process)")
+
+            launch.reset_mock()
+            launch.side_effect = exited_before_wait
+            self.assertEqual(json.loads(c.ax_output("trust")), {"trusted": True})
+            launch.assert_called_once()
 
     def test_ax_admission_requires_trusted_helper_on_current_console(self):
         with tempfile.TemporaryDirectory(dir=c.HERE) as temporary, patch.object(native, "bind_ax_helper"):
