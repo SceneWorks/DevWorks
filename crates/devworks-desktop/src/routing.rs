@@ -27,11 +27,11 @@ use devworks_core::services::router::qualified_adapter::{
     ADAPTER_CAPABILITY_WITNESS_MISMATCH, ADAPTER_INSTALLED_BUILD_MISMATCH,
     ADAPTER_INSTALLED_BUILD_UNQUALIFIED, ADAPTER_MISSING_CAPABILITY_WITNESSES,
     ADAPTER_MISSING_INSTALLED_BUILD_QUALIFICATION, ADAPTER_MISSING_SEALED_COMPARISON,
-    ADAPTER_MISSING_SERVING_MATRIX, ADAPTER_NOT_QUALIFIED, ADAPTER_QWEN38_REQUIRES_BF16,
-    ADAPTER_REQUIRES_LOCAL_FREE_CONNECTION, ADAPTER_ROUTE_DISABLED, ADAPTER_ROUTE_UNVERIFIED,
-    ADAPTER_SEALED_COMPARISON_CORRUPT, ADAPTER_SEALED_COMPARISON_MISMATCH,
-    ADAPTER_SERVING_MATRIX_MISMATCH, ADAPTER_SERVING_MATRIX_UNQUALIFIED,
-    QualifiedAdapterRouteRecord,
+    ADAPTER_MISSING_SERVING_MATRIX, ADAPTER_NOT_QUALIFIED, ADAPTER_OPT_IN_ONLY,
+    ADAPTER_QWEN38_REQUIRES_BF16, ADAPTER_REQUIRES_LOCAL_FREE_CONNECTION, ADAPTER_ROUTE_DISABLED,
+    ADAPTER_ROUTE_UNVERIFIED, ADAPTER_SEALED_COMPARISON_CORRUPT,
+    ADAPTER_SEALED_COMPARISON_MISMATCH, ADAPTER_SERVING_MATRIX_MISMATCH,
+    ADAPTER_SERVING_MATRIX_UNQUALIFIED, QualifiedAdapterRouteRecord,
 };
 use devworks_core::services::router::{
     CLAUDE_SUBSCRIPTION_RETIRED, CLAUDE_SUBSCRIPTION_RETIRED_BINDING,
@@ -573,6 +573,7 @@ pub fn reason(code: &str) -> &'static str {
         }
         ADAPTER_ROUTE_DISABLED => "qualified adapter route is disabled or revoked",
         ADAPTER_ROUTE_UNVERIFIED => "qualified adapter route could not be verified",
+        ADAPTER_OPT_IN_ONLY => "qualified adapters must be selected explicitly by name",
         _ => "unavailable",
     }
 }
@@ -1027,6 +1028,10 @@ mod tests {
         assert!(
             line.contains("adapter artifact digest does not match qualified route"),
             "{line}"
+        );
+        assert_eq!(
+            reason(ADAPTER_OPT_IN_ONLY),
+            "qualified adapters must be selected explicitly by name"
         );
     }
 }

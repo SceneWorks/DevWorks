@@ -30,15 +30,17 @@ use devworks_core::services::evals::training_pilot::{
     canonical_adapter_digest,
 };
 use devworks_core::services::router::qualified_adapter::{
-    ADAPTER_ARTIFACT_TAMPERED, ADAPTER_BASE_CONFIG_TAMPERED, ADAPTER_INSTALLED_BUILD_UNQUALIFIED,
-    ADAPTER_MISSING_INSTALLED_BUILD_QUALIFICATION, ADAPTER_NOT_QUALIFIED,
-    ADAPTER_QWEN38_REQUIRES_BF16, ADAPTER_REQUIRES_LOCAL_FREE_CONNECTION, ADAPTER_ROUTE_DISABLED,
+    ADAPTER_ARTIFACT_TAMPERED, ADAPTER_BASE_CONFIG_TAMPERED, ADAPTER_INSTALLED_BUILD_MISMATCH,
+    ADAPTER_INSTALLED_BUILD_UNQUALIFIED, ADAPTER_MISSING_INSTALLED_BUILD_QUALIFICATION,
+    ADAPTER_NOT_QUALIFIED, ADAPTER_OPT_IN_ONLY, ADAPTER_QWEN38_REQUIRES_BF16,
+    ADAPTER_REQUIRES_LOCAL_FREE_CONNECTION, ADAPTER_ROUTE_DISABLED,
     ADAPTER_SEALED_COMPARISON_MISMATCH, ADAPTER_SERVING_MATRIX_UNQUALIFIED, AdapterCapabilityKind,
-    AdapterCapabilityWitnessSet, CapabilityWitness, InstalledBuildQualificationReceipt,
-    QUALIFIED_ADAPTER_ENDPOINT_PROFILE, QUALIFIED_ADAPTER_REFUSAL_AGGREGATE, QualifiedAdapterError,
-    QualifiedAdapterEvidence, QualifiedAdapterRouteCandidate, QualifiedAdapterRouteRecord,
-    ServingMatrixEntry, ServingMatrixSource, ServingQualificationMatrix,
-    admit_qualified_adapter_route, load_active_qualified_adapter_route,
+    AdapterCapabilityWitnessSet, CapabilityWitness, InstalledBuildIdentity,
+    InstalledBuildQualificationReceipt, QUALIFIED_ADAPTER_ENDPOINT_PROFILE,
+    QUALIFIED_ADAPTER_REFUSAL_AGGREGATE, QualifiedAdapterError, QualifiedAdapterEvidence,
+    QualifiedAdapterRouteCandidate, QualifiedAdapterRouteRecord, ServingMatrixEntry,
+    ServingMatrixSource, ServingQualificationMatrix, admit_qualified_adapter_route,
+    load_active_qualified_adapter_route, reverify_qualified_adapter_for_reload,
     revoke_qualified_adapter_route,
 };
 use devworks_core::services::usage::accounting;
@@ -64,7 +66,11 @@ struct DiskAdapterFixture {
 }
 
 fn create_disk_adapter_fixture(root: &std::path::Path, label: &str) -> DiskAdapterFixture {
-    let dir = root.join(format!("adapter-fixture-{label}"));
+    // Canonicalize the test temp root so OS-level temp symlinks (e.g. macOS `/var -> /private/var`)
+    // do not trip strict ancestor-symlink checks; dedicated symlink tests create symlinks explicitly
+    // beneath this canonical root.
+    let canonical_root = std::fs::canonicalize(root).unwrap();
+    let dir = canonical_root.join(format!("adapter-fixture-{label}"));
     let peft_dir = dir.join("peft");
     std::fs::create_dir_all(&peft_dir).unwrap();
 
@@ -93,6 +99,48 @@ fn create_disk_adapter_fixture(root: &std::path::Path, label: &str) -> DiskAdapt
         peft_dir,
         base_config_sha256,
         adapter_digest,
+    }
+}
+
+fn create_disk_adapter_fixture_sharing_base(
+    root: &std::path::Path,
+    label: &str,
+    shared_base_config_path: &std::path::Path,
+    shared_base_config_sha256: &str,
+) -> DiskAdapterFixture {
+    let canonical_root = std::fs::canonicalize(root).unwrap();
+    let dir = canonical_root.join(format!("adapter-fixture-{label}"));
+    let peft_dir = dir.join("peft");
+    std::fs::create_dir_all(&peft_dir).unwrap();
+
+    let peft_cfg_bytes =
+        format!(r#"{{"peft_type":"LORA","r":16,"lora_alpha":32,"fixture":"{label}"}}"#)
+            .into_bytes();
+    let peft_weights_bytes = format!("synthetic-peft-safetensors-{label}").into_bytes();
+    std::fs::write(peft_dir.join(PEFT_ADAPTER_CONFIG_FILENAME), &peft_cfg_bytes).unwrap();
+    std::fs::write(
+        peft_dir.join(PEFT_ADAPTER_WEIGHTS_FILENAME),
+        &peft_weights_bytes,
+    )
+    .unwrap();
+    let cfg_sha = devworks_core::fingerprint::sha256_hex(&peft_cfg_bytes);
+    let wt_sha = devworks_core::fingerprint::sha256_hex(&peft_weights_bytes);
+    let adapter_digest = canonical_adapter_digest(&cfg_sha, &wt_sha);
+
+    DiskAdapterFixture {
+        base_config_path: shared_base_config_path.to_path_buf(),
+        peft_dir,
+        base_config_sha256: shared_base_config_sha256.to_owned(),
+        adapter_digest,
+    }
+}
+
+fn build_live_build() -> InstalledBuildIdentity {
+    InstalledBuildIdentity {
+        installed_build_digest: digest_ref('8'),
+        platform: "macos-arm64".into(),
+        runtime_tag: "inference-v0.12.0".into(),
+        backend: "mlx".into(),
     }
 }
 
@@ -138,7 +186,10 @@ fn build_d5_report(
     let bindings = SealedComparisonBindings {
         base_model: base.clone(),
         adapter: AdapterBinding {
-            adapter_id: "qwen-harness-v1".into(),
+            adapter_id: match base.family {
+                BaseModelFamily::Qwen4Moe => "qwen4-harness-v1".into(),
+                BaseModelFamily::Qwen38Dense => "qwen38-harness-v1".into(),
+            },
             adapter_digest: adapter_digest.to_owned(),
             peft_config_digest: Some(digest_ref('3')),
             pilot_provenance_digest: Some(digest_ref('4')),
@@ -453,6 +504,7 @@ fn admit_qwen4_q4(
         efforts: vec!["High".into()],
     };
     let owner_ctx = owner.clone();
+    let live_build = build_live_build();
     write(store, move |tx| {
         admit_qualified_adapter_route(
             tx,
@@ -461,6 +513,7 @@ fn admit_qwen4_q4(
             &QualifiedAdapterEvidence {
                 serving_matrix: Some(&matrix),
                 d5_report: Some(&d5),
+                installed_build: Some(&live_build),
                 installed_build_receipt: Some(&receipt),
                 capability_witnesses: Some(&witnesses),
             },
@@ -738,6 +791,7 @@ fn ac1_opt_in_qualified_adapter_route_lifecycle_and_base_reselection() {
         let candidate = candidate.clone();
         let matrix = matrix.clone();
         let d5 = d5.clone();
+        let live_build = build_live_build();
         let receipt = receipt.clone();
         let witnesses = witnesses.clone();
         move |tx| {
@@ -748,6 +802,7 @@ fn ac1_opt_in_qualified_adapter_route_lifecycle_and_base_reselection() {
                 &QualifiedAdapterEvidence {
                     serving_matrix: Some(&matrix),
                     d5_report: Some(&d5),
+                    installed_build: Some(&live_build),
                     installed_build_receipt: Some(&receipt),
                     capability_witnesses: Some(&witnesses),
                 },
@@ -1039,6 +1094,7 @@ fn ac2_matrix_qwen38_bf16_only_d5_dw472_and_capability_witness_gates_fail_closed
         let cand = cand38_bf16.clone();
         let m = matrix38.clone();
         let d5 = d5_38.clone();
+        let live = build_live_build();
         let r = receipt_ok.clone();
         let w = witnesses38.clone();
         move |tx| {
@@ -1049,6 +1105,7 @@ fn ac2_matrix_qwen38_bf16_only_d5_dw472_and_capability_witness_gates_fail_closed
                 &QualifiedAdapterEvidence {
                     serving_matrix: Some(&m),
                     d5_report: Some(&d5),
+                    installed_build: Some(&live),
                     installed_build_receipt: Some(&r),
                     capability_witnesses: Some(&w),
                 },
@@ -1090,6 +1147,7 @@ fn ac2_matrix_qwen38_bf16_only_d5_dw472_and_capability_witness_gates_fail_closed
         let bad_witnesses = build_witnesses(base38.clone(), bad_tier, &disk38.adapter_digest, None);
         let res = write(f.store.as_ref(), {
             let human = human.clone();
+            let live = build_live_build();
             let r = receipt_ok.clone();
             move |tx| {
                 Ok(admit_qualified_adapter_route(
@@ -1099,6 +1157,7 @@ fn ac2_matrix_qwen38_bf16_only_d5_dw472_and_capability_witness_gates_fail_closed
                     &QualifiedAdapterEvidence {
                         serving_matrix: Some(&bad_matrix),
                         d5_report: Some(&bad_d5),
+                        installed_build: Some(&live),
                         installed_build_receipt: Some(&r),
                         capability_witnesses: Some(&bad_witnesses),
                     },
@@ -1191,6 +1250,7 @@ fn ac2_matrix_qwen38_bf16_only_d5_dw472_and_capability_witness_gates_fail_closed
                          expected_code: &'static str| {
         let m = matrix.cloned();
         let d = d5.cloned();
+        let live = build_live_build();
         let r = receipt.cloned();
         let w = witnesses.cloned();
         let h = human.clone();
@@ -1203,6 +1263,7 @@ fn ac2_matrix_qwen38_bf16_only_d5_dw472_and_capability_witness_gates_fail_closed
                 &QualifiedAdapterEvidence {
                     serving_matrix: m.as_ref(),
                     d5_report: d.as_ref(),
+                    installed_build: Some(&live),
                     installed_build_receipt: r.as_ref(),
                     capability_witnesses: w.as_ref(),
                 },
@@ -1482,7 +1543,12 @@ fn ac3_overlapping_base_and_adapted_requests_preserve_weight_and_kv_isolation_an
     setup_base_qwen_model(f.store.as_ref(), "qwen4-base", QWEN4_OFFICIAL_BASE_REPO);
     let human = principal(f.store.as_ref(), "owner-human", PrincipalKind::Human);
     let disk_a = create_disk_adapter_fixture(&f.h.root, "ac3-overlap-a");
-    let disk_b = create_disk_adapter_fixture(&f.h.root, "ac3-overlap-b");
+    let disk_b = create_disk_adapter_fixture_sharing_base(
+        &f.h.root,
+        "ac3-overlap-b",
+        &disk_a.base_config_path,
+        &disk_a.base_config_sha256,
+    );
     let record_a = admit_qwen4_q4(
         f.store.as_ref(),
         &human,
@@ -1513,7 +1579,7 @@ fn ac3_overlapping_base_and_adapted_requests_preserve_weight_and_kv_isolation_an
             peft_dir: disk_b.peft_dir.clone(),
         },
     );
-    let runtime = AdapterRuntimeManager::new(2, verifier);
+    let runtime = AdapterRuntimeManager::new(2, build_live_build(), verifier);
     runtime.register_base_route(BaseRuntimeConfig {
         base_route_model_id: id("qwen4-base"),
         base_model: qwen4_base_binding(&disk_a.base_config_sha256),
@@ -1760,6 +1826,21 @@ fn ac3_overlapping_base_and_adapted_requests_preserve_weight_and_kv_isolation_an
                     && d.detail.as_ref().map(|v| v.0.as_str())
                         == Some(record_a.route_digest.as_str())
             }));
+            assert!(snap.cache_diagnostics.iter().any(|d| {
+                d.kind.0 == "QualifiedAdapterInstalledBuildDigest"
+                    && d.detail.as_ref().map(|v| v.0.as_str())
+                        == Some(record_a.installed_build_digest.as_str())
+            }));
+            assert!(snap.cache_diagnostics.iter().any(|d| {
+                d.kind.0 == "QualifiedAdapterInstalledBuildQualificationDigest"
+                    && d.detail.as_ref().map(|v| v.0.as_str())
+                        == Some(record_a.installed_build_qualification_digest.as_str())
+            }));
+            assert!(snap.cache_diagnostics.iter().any(|d| {
+                d.kind.0 == "QualifiedAdapterCapabilityWitnessSetDigest"
+                    && d.detail.as_ref().map(|v| v.0.as_str())
+                        == Some(record_a.capability_witness_set_digest.as_str())
+            }));
         }
     }
     // After completion, zero in-flight leases remain.
@@ -1809,7 +1890,7 @@ fn ac3_eviction_reload_restart_tamper_refusal_and_clean_cancellation() {
             peft_dir: disk.peft_dir.clone(),
         },
     );
-    let runtime = AdapterRuntimeManager::new(1, verifier.clone());
+    let runtime = AdapterRuntimeManager::new(1, build_live_build(), verifier.clone());
     runtime.register_base_route(BaseRuntimeConfig {
         base_route_model_id: id("qwen4-base"),
         base_model: qwen4_base_binding(&disk.base_config_sha256),
@@ -1865,7 +1946,7 @@ fn ac3_eviction_reload_restart_tamper_refusal_and_clean_cancellation() {
 
     // 3. Simulate process restart with a brand-new AdapterRuntimeManager + NativeProviders reading
     //    the same durable SQLite store.
-    let restarted_runtime = AdapterRuntimeManager::new(1, verifier.clone());
+    let restarted_runtime = AdapterRuntimeManager::new(1, build_live_build(), verifier.clone());
     let restored = restarted_runtime
         .restore_after_restart(f.store.as_ref(), &id("qwen4-adapter-q4"))
         .unwrap();
@@ -2008,4 +2089,758 @@ fn ac3_eviction_reload_restart_tamper_refusal_and_clean_cancellation() {
         rt.block_on(restarted_driver.produce_cancellable(inv_pre_cancel, Some(pre_cancelled)));
     assert!(matches!(pre_res, Err(StorageError::Cancelled)));
     assert_eq!(restarted_runtime.snapshot().in_flight_adapted, 0);
+}
+
+#[test]
+fn fs_verifier_rejects_symlinks_parent_traversal_stray_files_oversized_config_and_streams_weights()
+{
+    let root = std::fs::canonicalize(
+        devworks_test_support::TempRoot::new("dw478-fs")
+            .created()
+            .path(),
+    )
+    .unwrap();
+    let work_dir = root.join("clean");
+    let peft_dir = work_dir.join("peft");
+    std::fs::create_dir_all(&peft_dir).unwrap();
+
+    // 1. Multi-chunk (> 64 KiB) safetensors file streams identically to direct sha256_hex.
+    let base_cfg_path = work_dir.join("config.json");
+    let base_cfg_bytes = br#"{"architectures":["Qwen4ForCausalLM"]}"#;
+    std::fs::write(&base_cfg_path, base_cfg_bytes).unwrap();
+    let peft_cfg_bytes = br#"{"peft_type":"LORA","r":16,"lora_alpha":32}"#;
+    let large_weights: Vec<u8> = (0..(200 * 1024usize))
+        .map(|i| ((i * 31 + 17) & 0xff) as u8)
+        .collect();
+    std::fs::write(peft_dir.join(PEFT_ADAPTER_CONFIG_FILENAME), peft_cfg_bytes).unwrap();
+    std::fs::write(peft_dir.join(PEFT_ADAPTER_WEIGHTS_FILENAME), &large_weights).unwrap();
+
+    let measured = FsAdapterArtifactVerifier::measure_paths(&InstalledAdapterPaths {
+        base_config_path: base_cfg_path.clone(),
+        peft_dir: peft_dir.clone(),
+    })
+    .unwrap();
+    let expected_cfg_sha = devworks_core::fingerprint::sha256_hex(peft_cfg_bytes);
+    let expected_wt_sha = devworks_core::fingerprint::sha256_hex(&large_weights);
+    assert_eq!(
+        measured.base_config_sha256,
+        devworks_core::fingerprint::sha256_hex(base_cfg_bytes)
+    );
+    assert_eq!(
+        measured.adapter_digest,
+        canonical_adapter_digest(&expected_cfg_sha, &expected_wt_sha)
+    );
+
+    // 2. Parent-directory traversal (`..`) rejected on both base_config_path and peft_dir.
+    let err_parent_base = FsAdapterArtifactVerifier::measure_paths(&InstalledAdapterPaths {
+        base_config_path: peft_dir.join("..").join("config.json"),
+        peft_dir: peft_dir.clone(),
+    });
+    assert!(matches!(
+        err_parent_base,
+        Err(QualifiedAdapterError::IntegrityViolation(_))
+    ));
+    let err_parent_peft = FsAdapterArtifactVerifier::measure_paths(&InstalledAdapterPaths {
+        base_config_path: base_cfg_path.clone(),
+        peft_dir: work_dir.join("peft").join("..").join("peft"),
+    });
+    assert!(matches!(
+        err_parent_peft,
+        Err(QualifiedAdapterError::IntegrityViolation(_))
+    ));
+
+    // 3. Stray file in PEFT directory rejected.
+    let stray = peft_dir.join("README.md");
+    std::fs::write(&stray, b"stray").unwrap();
+    let err_stray = FsAdapterArtifactVerifier::measure_paths(&InstalledAdapterPaths {
+        base_config_path: base_cfg_path.clone(),
+        peft_dir: peft_dir.clone(),
+    });
+    assert!(matches!(
+        err_stray,
+        Err(QualifiedAdapterError::IntegrityViolation(_))
+    ));
+    std::fs::remove_file(&stray).unwrap();
+
+    // 4. Oversized JSON config (> 4 MiB) rejected.
+    let oversized_base_cfg = work_dir.join("huge-config.json");
+    std::fs::write(&oversized_base_cfg, vec![b' '; 4 * 1024 * 1024 + 16]).unwrap();
+    let err_oversized = FsAdapterArtifactVerifier::measure_paths(&InstalledAdapterPaths {
+        base_config_path: oversized_base_cfg.clone(),
+        peft_dir: peft_dir.clone(),
+    });
+    assert!(matches!(
+        err_oversized,
+        Err(QualifiedAdapterError::IntegrityViolation(_))
+    ));
+
+    // 5. Leaf symlinks and ancestor symlinks rejected on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // Leaf symlink for base_config_path
+        let leaf_base_link = work_dir.join("config-link.json");
+        symlink(&base_cfg_path, &leaf_base_link).unwrap();
+        assert!(matches!(
+            FsAdapterArtifactVerifier::measure_paths(&InstalledAdapterPaths {
+                base_config_path: leaf_base_link,
+                peft_dir: peft_dir.clone(),
+            }),
+            Err(QualifiedAdapterError::IntegrityViolation(_))
+        ));
+
+        // Leaf symlink for peft_dir itself
+        let peft_dir_link = work_dir.join("peft-link");
+        symlink(&peft_dir, &peft_dir_link).unwrap();
+        assert!(matches!(
+            FsAdapterArtifactVerifier::measure_paths(&InstalledAdapterPaths {
+                base_config_path: base_cfg_path.clone(),
+                peft_dir: peft_dir_link,
+            }),
+            Err(QualifiedAdapterError::IntegrityViolation(_))
+        ));
+
+        // Leaf symlink for adapter_model.safetensors inside a fresh PEFT dir
+        let sym_peft = work_dir.join("peft-with-leaf-link");
+        std::fs::create_dir_all(&sym_peft).unwrap();
+        std::fs::write(sym_peft.join(PEFT_ADAPTER_CONFIG_FILENAME), peft_cfg_bytes).unwrap();
+        symlink(
+            peft_dir.join(PEFT_ADAPTER_WEIGHTS_FILENAME),
+            sym_peft.join(PEFT_ADAPTER_WEIGHTS_FILENAME),
+        )
+        .unwrap();
+        assert!(matches!(
+            FsAdapterArtifactVerifier::measure_paths(&InstalledAdapterPaths {
+                base_config_path: base_cfg_path.clone(),
+                peft_dir: sym_peft,
+            }),
+            Err(QualifiedAdapterError::IntegrityViolation(_))
+        ));
+
+        // Ancestor symlink: directory link pointing to `work_dir`
+        let ancestor_link = root.join("ancestor-link");
+        symlink(&work_dir, &ancestor_link).unwrap();
+        assert!(matches!(
+            FsAdapterArtifactVerifier::measure_paths(&InstalledAdapterPaths {
+                base_config_path: ancestor_link.join("config.json"),
+                peft_dir: peft_dir.clone(),
+            }),
+            Err(QualifiedAdapterError::IntegrityViolation(_))
+        ));
+        assert!(matches!(
+            FsAdapterArtifactVerifier::measure_paths(&InstalledAdapterPaths {
+                base_config_path: base_cfg_path.clone(),
+                peft_dir: ancestor_link.join("peft"),
+            }),
+            Err(QualifiedAdapterError::IntegrityViolation(_))
+        ));
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn concurrent_evict_and_prepare_generation_scoped_release_and_restart_guards() {
+    let f = Fx::new("CompatibleChat", Script::aggregate("{}"), false);
+    setup_base_qwen_model(f.store.as_ref(), "qwen4-base", QWEN4_OFFICIAL_BASE_REPO);
+    let human = principal(f.store.as_ref(), "owner-human", PrincipalKind::Human);
+    let disk_a = create_disk_adapter_fixture(&f.h.root, "conc-a");
+    let disk_b = create_disk_adapter_fixture_sharing_base(
+        &f.h.root,
+        "conc-b",
+        &disk_a.base_config_path,
+        &disk_a.base_config_sha256,
+    );
+    admit_qwen4_q4(
+        f.store.as_ref(),
+        &human,
+        &disk_a,
+        "qwen4-adapter-a",
+        "qwen4-base",
+    );
+    admit_qwen4_q4(
+        f.store.as_ref(),
+        &human,
+        &disk_b,
+        "qwen4-adapter-b",
+        "qwen4-base",
+    );
+
+    let verifier = FsAdapterArtifactVerifier::new();
+    verifier.register(
+        &id("qwen4-adapter-a"),
+        InstalledAdapterPaths {
+            base_config_path: disk_a.base_config_path.clone(),
+            peft_dir: disk_a.peft_dir.clone(),
+        },
+    );
+    verifier.register(
+        &id("qwen4-adapter-b"),
+        InstalledAdapterPaths {
+            base_config_path: disk_b.base_config_path.clone(),
+            peft_dir: disk_b.peft_dir.clone(),
+        },
+    );
+    let runtime = AdapterRuntimeManager::new(1, build_live_build(), verifier.clone());
+    runtime.register_base_route(BaseRuntimeConfig {
+        base_route_model_id: id("qwen4-base"),
+        base_model: qwen4_base_binding(&disk_a.base_config_sha256),
+        runtime_tag: "inference-v0.12.0".into(),
+        backend: "mlx".into(),
+        build_tier: BuildQuantizationTier::Q4,
+        base_weights_digest: digest_ref('e'),
+    });
+
+    // 1. Deterministic generation-scoped release: L1 on gen 1 is evicted while in flight,
+    //    L2 loads gen 2 and populates KV cache; dropping L1 MUST tear down ONLY gen 1 and NEVER
+    //    decrement, evict, or purge gen 2!
+    let lease_gen1 = runtime
+        .prepare_adapted_dispatch(
+            f.store.as_ref(),
+            &AttemptId(id("att-gen1")),
+            &id("qwen4-adapter-a"),
+            "sess-gen",
+            0,
+        )
+        .unwrap();
+    let gen1 = match &lease_gen1.weight_binding {
+        WeightBinding::Adapted {
+            slot_generation, ..
+        } => *slot_generation,
+        other => panic!("expected Adapted binding, got {other:?}"),
+    };
+    assert_eq!(
+        runtime.resident_slot_info(&id("qwen4-adapter-a")),
+        Some((gen1, 1))
+    );
+
+    assert!(runtime.evict_adapter(&id("qwen4-adapter-a")));
+    assert_eq!(runtime.resident_slot_info(&id("qwen4-adapter-a")), None);
+    assert_eq!(runtime.draining_slot_count(), 1);
+
+    let lease_gen2 = runtime
+        .prepare_adapted_dispatch(
+            f.store.as_ref(),
+            &AttemptId(id("att-gen2")),
+            &id("qwen4-adapter-a"),
+            "sess-gen",
+            0,
+        )
+        .unwrap();
+    let gen2 = match &lease_gen2.weight_binding {
+        WeightBinding::Adapted {
+            slot_generation, ..
+        } => *slot_generation,
+        other => panic!("expected Adapted binding, got {other:?}"),
+    };
+    assert!(gen2 > gen1);
+    assert_eq!(
+        runtime.resident_slot_info(&id("qwen4-adapter-a")),
+        Some((gen2, 1))
+    );
+    runtime
+        .put_kv_cache(&lease_gen2, "prefix-gen2", 64, "kv-state-gen2")
+        .unwrap();
+
+    // Drop L1 (gen 1) while L2 (gen 2) is active.
+    drop(lease_gen1);
+    assert_eq!(runtime.draining_slot_count(), 0);
+    assert_eq!(
+        runtime.resident_slot_info(&id("qwen4-adapter-a")),
+        Some((gen2, 1)),
+        "dropping gen 1 lease must NOT decrement or evict gen 2"
+    );
+    assert_eq!(
+        runtime
+            .lookup_kv_cache(&lease_gen2, "prefix-gen2")
+            .map(|e| e.opaque_state_tag),
+        Some("kv-state-gen2".to_owned()),
+        "gen 1 teardown must NOT purge gen 2 KV cache"
+    );
+    assert_eq!(runtime.snapshot().eviction_count, 1);
+
+    // 2. `restore_after_restart` MUST NOT clobber an active slot (`active_leases > 0`), and
+    //    MUST enforce `max_resident_adapters == 1` when all slots are active.
+    let restored_same = runtime
+        .restore_after_restart(f.store.as_ref(), &id("qwen4-adapter-a"))
+        .unwrap();
+    assert_eq!(restored_same.route_model_id, id("qwen4-adapter-a"));
+    assert_eq!(
+        runtime.resident_slot_info(&id("qwen4-adapter-a")),
+        Some((gen2, 1)),
+        "restore_after_restart must preserve active lease refcount and generation"
+    );
+
+    let err_full = runtime.restore_after_restart(f.store.as_ref(), &id("qwen4-adapter-b"));
+    assert!(
+        matches!(err_full, Err(QualifiedAdapterError::IntegrityViolation(_))),
+        "restore_after_restart must enforce max_resident_adapters when existing slot is active"
+    );
+
+    drop(lease_gen2);
+    assert_eq!(
+        runtime.resident_slot_info(&id("qwen4-adapter-a")),
+        Some((gen2, 0))
+    );
+
+    // Once idle, restoring adapter B evicts idle adapter A cleanly to preserve max_resident_adapters == 1.
+    runtime
+        .restore_after_restart(f.store.as_ref(), &id("qwen4-adapter-b"))
+        .unwrap();
+    let snap = runtime.snapshot();
+    assert_eq!(snap.resident_adapter_routes, vec![id("qwen4-adapter-b")]);
+
+    // 3. Multi-threaded race: concurrent `prepare_adapted_dispatch` + `evict_adapter` MUST NEVER
+    //    panic (no TOCTOU `.expect(...)`) and must leave 0 in-flight & 0 draining slots.
+    let barrier = Arc::new(Barrier::new(6));
+    let mut handles = Vec::new();
+    for worker in 0..4usize {
+        let runtime = runtime.clone();
+        let store = f.store.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for iter in 0..25usize {
+                let att = AttemptId(id(&format!("att-race-{worker}-{iter}")));
+                let lease = runtime
+                    .prepare_adapted_dispatch(
+                        store.as_ref(),
+                        &att,
+                        &id("qwen4-adapter-a"),
+                        "sess-race",
+                        0,
+                    )
+                    .expect("concurrent prepare must succeed without TOCTOU panic");
+                std::thread::yield_now();
+                drop(lease);
+            }
+        }));
+    }
+    for _ in 0..2usize {
+        let runtime = runtime.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..25usize {
+                let _ = runtime.evict_adapter(&id("qwen4-adapter-a"));
+                std::thread::yield_now();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker thread must not panic");
+    }
+    let after = runtime.snapshot();
+    assert_eq!(after.in_flight_adapted, 0);
+    assert_eq!(runtime.draining_slot_count(), 0);
+}
+
+#[test]
+fn live_installed_build_and_base_runtime_mismatch_fail_closed_on_reload_restart_and_dispatch() {
+    let f = Fx::new("CompatibleChat", Script::aggregate("{}"), false);
+    setup_base_qwen_model(f.store.as_ref(), "qwen4-base", QWEN4_OFFICIAL_BASE_REPO);
+    let human = principal(f.store.as_ref(), "owner-human", PrincipalKind::Human);
+    let disk = create_disk_adapter_fixture(&f.h.root, "live-build-mismatch");
+    let record = admit_qwen4_q4(
+        f.store.as_ref(),
+        &human,
+        &disk,
+        "qwen4-adapter-q4",
+        "qwen4-base",
+    );
+
+    let verifier = FsAdapterArtifactVerifier::new();
+    verifier.register(
+        &id("qwen4-adapter-q4"),
+        InstalledAdapterPaths {
+            base_config_path: disk.base_config_path.clone(),
+            peft_dir: disk.peft_dir.clone(),
+        },
+    );
+
+    // 1. Direct `reverify_qualified_adapter_for_reload` fails closed for each mismatched field of
+    //    `InstalledBuildIdentity`.
+    let base_live = build_live_build();
+    let mismatches = [
+        InstalledBuildIdentity {
+            installed_build_digest: digest_ref('f'),
+            ..base_live.clone()
+        },
+        InstalledBuildIdentity {
+            platform: "linux-x86_64".into(),
+            ..base_live.clone()
+        },
+        InstalledBuildIdentity {
+            runtime_tag: "inference-v0.13.0".into(),
+            ..base_live.clone()
+        },
+        InstalledBuildIdentity {
+            backend: "cuda".into(),
+            ..base_live.clone()
+        },
+    ];
+    for wrong_build in &mismatches {
+        let res = read(f.store.as_ref(), |s| {
+            Ok(reverify_qualified_adapter_for_reload(
+                s.history(),
+                s.router(),
+                &id("qwen4-adapter-q4"),
+                &record.adapter_digest,
+                &record.base_model.config_sha256,
+                wrong_build,
+            ))
+        });
+        match res {
+            Err(QualifiedAdapterError::Unavailable { block_codes, .. }) => {
+                assert!(block_codes.contains(&ADAPTER_INSTALLED_BUILD_MISMATCH));
+            }
+            other => panic!("expected AdapterInstalledBuildMismatch, got {other:?}"),
+        }
+
+        // 2. `AdapterRuntimeManager` running on mismatched host build fails closed on BOTH
+        //    `restore_after_restart` AND `prepare_adapted_dispatch`.
+        let wrong_mgr = AdapterRuntimeManager::new(1, wrong_build.clone(), verifier.clone());
+        let restore_err =
+            wrong_mgr.restore_after_restart(f.store.as_ref(), &id("qwen4-adapter-q4"));
+        match restore_err {
+            Err(QualifiedAdapterError::Unavailable { block_codes, .. }) => {
+                assert!(block_codes.contains(&ADAPTER_INSTALLED_BUILD_MISMATCH));
+            }
+            other => panic!("expected AdapterInstalledBuildMismatch on restart, got {other:?}"),
+        }
+        let dispatch_err = wrong_mgr.prepare_adapted_dispatch(
+            f.store.as_ref(),
+            &AttemptId(id("att-wrong-build")),
+            &id("qwen4-adapter-q4"),
+            "sess-wrong-build",
+            0,
+        );
+        match dispatch_err {
+            Err(StorageError::InvalidRecord(msg)) => {
+                assert!(
+                    msg.contains(ADAPTER_INSTALLED_BUILD_MISMATCH),
+                    "unexpected dispatch error: {msg}"
+                );
+            }
+            other => panic!("expected InvalidRecord(AdapterInstalledBuildMismatch), got {other:?}"),
+        }
+    }
+
+    // 3. Matching live `InstalledBuildIdentity` but mismatched registered `BaseRuntimeConfig`
+    //    (`build_tier`, `runtime_tag`, `backend`, or `base_model`) MUST fail closed on dispatch
+    //    and restart.
+    let valid_base_cfg = BaseRuntimeConfig {
+        base_route_model_id: id("qwen4-base"),
+        base_model: qwen4_base_binding(&disk.base_config_sha256),
+        runtime_tag: "inference-v0.12.0".into(),
+        backend: "mlx".into(),
+        build_tier: BuildQuantizationTier::Q4,
+        base_weights_digest: digest_ref('e'),
+    };
+    let bad_base_configs = [
+        BaseRuntimeConfig {
+            build_tier: BuildQuantizationTier::Q8,
+            ..valid_base_cfg.clone()
+        },
+        BaseRuntimeConfig {
+            runtime_tag: "inference-v0.99.0".into(),
+            ..valid_base_cfg.clone()
+        },
+        BaseRuntimeConfig {
+            backend: "cpu".into(),
+            ..valid_base_cfg.clone()
+        },
+        BaseRuntimeConfig {
+            base_model: qwen4_base_binding(&"0".repeat(64)),
+            ..valid_base_cfg.clone()
+        },
+    ];
+    for bad_base in bad_base_configs {
+        let mgr = AdapterRuntimeManager::new(1, build_live_build(), verifier.clone());
+        mgr.register_base_route(bad_base);
+        let dispatch_err = mgr.prepare_adapted_dispatch(
+            f.store.as_ref(),
+            &AttemptId(id("att-bad-base-cfg")),
+            &id("qwen4-adapter-q4"),
+            "sess-bad-base",
+            0,
+        );
+        match dispatch_err {
+            Err(StorageError::InvalidRecord(msg)) => {
+                assert!(
+                    msg.contains(ADAPTER_INSTALLED_BUILD_MISMATCH),
+                    "unexpected base mismatch error: {msg}"
+                );
+            }
+            other => panic!("expected base runtime mismatch refusal, got {other:?}"),
+        }
+        let restore_err = mgr.restore_after_restart(f.store.as_ref(), &id("qwen4-adapter-q4"));
+        assert!(matches!(
+            restore_err,
+            Err(QualifiedAdapterError::Unavailable { block_codes, .. })
+                if block_codes.contains(&ADAPTER_INSTALLED_BUILD_MISMATCH)
+        ));
+    }
+}
+
+#[test]
+fn settings_save_revision_tier_bypass_and_tier_auto_routing_opt_in_only_and_owner_store_epoch() {
+    let f = Fx::new("CompatibleChat", Script::aggregate("{}"), false);
+    setup_base_qwen_model(f.store.as_ref(), "qwen4-base", QWEN4_OFFICIAL_BASE_REPO);
+    let human = principal(f.store.as_ref(), "owner-human", PrincipalKind::Human);
+    let disk = create_disk_adapter_fixture(&f.h.root, "tier-bypass");
+    admit_qwen4_q4(
+        f.store.as_ref(),
+        &human,
+        &disk,
+        "qwen4-adapter-q4",
+        "qwen4-base",
+    );
+
+    // 1. Attempting to bypass `router.configure` by writing `routing.tierHigh.members` directly
+    //    through `settings.save_revision` MUST be refused!
+    let settings_service = Arc::new(devworks_core::services::settings::SettingsService {
+        roles: Arc::new(devworks_core::authority::HostRoles {
+            store: f.store.clone(),
+        }),
+        paths: Arc::new(devworks_adapters::paths::FsPathProbe),
+        ids: f.h.ids.clone(),
+    });
+    let router = Arc::new(InferenceRouter::new(
+        f.h.ids.clone(),
+        f.h.clock(),
+        f.connections.clone(),
+    ));
+    let cases = UseCases::new()
+        .with_settings(settings_service)
+        .with_router(router.clone())
+        .with_connections(f.connections.clone());
+    let gateway = devworks_core::gateway::Gateway {
+        authority: &Authority,
+        store: f.store.as_ref(),
+        ids: f.h.ids.as_ref(),
+    };
+    let tier_high_schema = devworks_core::settings::catalog::descriptor("routing.tierHigh.members")
+        .unwrap()
+        .schema_ref();
+    let tier_low_schema = devworks_core::settings::catalog::descriptor("routing.tierLow.members")
+        .unwrap()
+        .schema_ref();
+    let save_frame = json!({
+        "mode": "Command",
+        "protocol": "1.0-draft.1",
+        "requestKey": "idem-settings-tier-bypass",
+        "schemaRevision": 1,
+        "body": {
+            "kind": "settings.save_revision",
+            "scope": { "kind": "Workspace" },
+            "expectedRevision": "1",
+            "entries": [{
+                "key": "routing.tierHigh.members",
+                "value": {
+                    "schema": tier_high_schema,
+                    "value": ["qwen4-adapter-q4"]
+                }
+            }]
+        }
+    });
+    let save_reply = cases
+        .command(
+            &gateway,
+            &human,
+            "settings.save_revision",
+            save_frame.to_string().as_bytes(),
+        )
+        .expect("addressable");
+    assert!(
+        matches!(
+            &save_reply,
+            devworks_core::protocol::CommandReply::Recorded {
+                receipt: devworks_core::protocol::Receipt {
+                    decision: devworks_core::protocol::results::DomainDecision::Refused { fault },
+                    ..
+                },
+                ..
+            } if fault.code == devworks_core::protocol::DomainErrorCode::InvalidArgument
+        ),
+        "settings.save_revision must refuse adding a qualified adapter to a tier with InvalidArgument: {save_reply:?}"
+    );
+
+    // Also verify `settings.validate` reports the concrete `routing.qualifiedAdapterOptInOnly` issue.
+    let validate_frame = json!({
+        "mode": "Query",
+        "protocol": "1.0-draft.1",
+        "queryId": "q-settings-validate-tier-bypass",
+        "schemaRevision": 1,
+        "body": {
+            "kind": "settings.validate",
+            "scope": { "kind": "Workspace" },
+            "expectedRevision": "1",
+            "entries": [{
+                "key": "routing.tierHigh.members",
+                "value": {
+                    "schema": tier_high_schema,
+                    "value": ["qwen4-adapter-q4"]
+                }
+            }]
+        }
+    });
+    let validate_reply = cases
+        .query(
+            &gateway,
+            &human,
+            "settings.validate",
+            validate_frame.to_string().as_bytes(),
+        )
+        .expect("addressable");
+    let devworks_core::protocol::results::DomainQueryReply::Result {
+        result: devworks_core::protocol::results::OperationResult::SettingsValidate { value },
+        ..
+    } = validate_reply
+    else {
+        panic!("expected SettingsValidate result, got {validate_reply:?}");
+    };
+    assert!(!value.valid);
+    assert!(
+        value
+            .issues
+            .0
+            .iter()
+            .any(|i| i.code.0 == "routing.qualifiedAdapterOptInOnly"),
+        "expected routing.qualifiedAdapterOptInOnly issue, got {:?}",
+        value.issues.0
+    );
+
+    // 2. Defense in depth: even if a crafted configuration layer directly contained the qualified
+    //    adapter inside `routing.tierHigh.members` and `routing.tierLow.members`, tier availability,
+    //    tier routing, and `auto_low_candidates` MUST mark it ineligible with `ADAPTER_OPT_IN_ONLY`
+    //    and NEVER allocate it!
+    write(f.store.as_ref(), move |tx| {
+        tx.configuration().append_revision(
+            &devworks_core::ports::storage::ConfigScope::Workspace,
+            "settings",
+            1,
+            1,
+            json!({
+                "values": {
+                    "routing.tierHigh.members": {
+                        "schema": tier_high_schema,
+                        "value": ["qwen4-adapter-q4"]
+                    },
+                    "routing.tierLow.members": {
+                        "schema": tier_low_schema,
+                        "value": ["qwen4-adapter-q4"]
+                    }
+                }
+            }),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let tier_high_avail = read(f.store.as_ref(), |s| {
+        router
+            .availability_of(
+                s,
+                &RouteIntent::Tier {
+                    tier: devworks_core::protocol::records::TierName::High,
+                },
+                &EffortName::Default,
+                &[],
+                (None, None),
+                false,
+            )
+            .map_err(|_| StorageError::ViewUnavailable)
+    });
+    assert!(!tier_high_avail.available);
+    assert!(tier_high_avail.eligible_model_ids.0.is_empty());
+    assert!(
+        tier_high_avail
+            .blocked_reason_codes
+            .0
+            .iter()
+            .any(|c| c.0 == ADAPTER_OPT_IN_ONLY),
+        "expected {ADAPTER_OPT_IN_ONLY} in blocked_reason_codes, got {:?}",
+        tier_high_avail.blocked_reason_codes.0
+    );
+
+    // Direct `auto_low_candidates` also refuses to select the qualified adapter from Tier Low.
+    insert_session(f.store.as_ref(), "sess-auto-low", human.principal());
+    let auto_low_res = write(f.store.as_ref(), {
+        let router = router.clone();
+        move |tx| {
+            tx.router()
+                .begin_auto_route(&id("sess-auto-low"), &json!({"origin": "test"}))?;
+            router.auto_low_candidates(tx, &id("sess-auto-low"), &[], false, &[])
+        }
+    })
+    .unwrap();
+    match auto_low_res {
+        Err(blocked) => {
+            assert!(
+                blocked.codes.contains(&ADAPTER_OPT_IN_ONLY),
+                "expected {ADAPTER_OPT_IN_ONLY} in auto_low_candidates refusal, got {:?}",
+                blocked.codes
+            );
+        }
+        Ok(candidates) => {
+            panic!("auto_low_candidates must not allocate qualified adapter: {candidates:?}")
+        }
+    }
+
+    // Direct named selection (`RouteIntent::Model`) remains available!
+    let named_avail = read(f.store.as_ref(), |s| {
+        router
+            .availability_of(
+                s,
+                &RouteIntent::Model {
+                    model_id: id("qwen4-adapter-q4"),
+                },
+                &EffortName::Default,
+                &[],
+                (None, None),
+                false,
+            )
+            .map_err(|_| StorageError::ViewUnavailable)
+    });
+    assert!(named_avail.available);
+
+    // 3. `require_owner_authority` rejects mismatched `store_id` and mismatched `restore_epoch`.
+    let other_h = Harness::new();
+    let _ = other_h.ids.next_id(devworks_core::ports::IdKind::Store);
+    let other_store = other_h.open();
+    assert_ne!(other_store.info().store_id, f.store.info().store_id);
+    let wrong_store_ctx = devworks_core::context::HostIngress::new(other_store.as_ref()).context(
+        human.principal().clone(),
+        PrincipalKind::Human,
+        id("inv-wrong-store"),
+        id("ingress-wrong-store"),
+        human.restore_epoch().clone(),
+        human.policy_revision().clone(),
+    );
+    let wrong_epoch_ctx = devworks_core::context::HostIngress::new(f.store.as_ref()).context(
+        human.principal().clone(),
+        PrincipalKind::Human,
+        id("inv-wrong-epoch"),
+        id("ingress-wrong-epoch"),
+        devworks_core::protocol::Counter::new(human.restore_epoch().get() + 7).unwrap(),
+        human.policy_revision().clone(),
+    );
+    for bad_ctx in [wrong_store_ctx, wrong_epoch_ctx] {
+        let err = write(f.store.as_ref(), move |tx| {
+            Ok(revoke_qualified_adapter_route(
+                tx,
+                &bad_ctx,
+                &id("qwen4-adapter-q4"),
+                "should fail store/epoch check",
+                &Redactor::default(),
+            ))
+        })
+        .unwrap();
+        assert!(
+            matches!(err, Err(QualifiedAdapterError::PermissionDenied(_))),
+            "expected PermissionDenied for mismatched store_id/restore_epoch, got {err:?}"
+        );
+    }
 }

@@ -32,7 +32,8 @@ use crate::protocol::provider::Digest;
 use crate::protocol::{ActorId, EventId, Id};
 use crate::services::evals::sealed_comparison::{
     BaseModelBinding, BaseModelFamily, BuildQuantizationTier, QualificationDecision,
-    RuntimeBuildBinding, SealedComparisonReport, is_valid_digest_ref, is_valid_sha256_hex,
+    RuntimeBuildBinding, SEALED_COMPARISON_REPORT_SCHEMA_VERSION, SealedComparisonReport,
+    is_valid_digest_ref, is_valid_sha256_hex,
 };
 use crate::services::evals::training_pilot::assert_redaction_clean;
 use serde::{Deserialize, Serialize};
@@ -102,6 +103,7 @@ pub const ADAPTER_ARTIFACT_TAMPERED: &str = "AdapterArtifactTampered";
 pub const ADAPTER_BASE_CONFIG_TAMPERED: &str = "AdapterBaseConfigTampered";
 pub const ADAPTER_ROUTE_DISABLED: &str = "AdapterRouteDisabled";
 pub const ADAPTER_ROUTE_UNVERIFIED: &str = "AdapterRouteUnverified";
+pub const ADAPTER_OPT_IN_ONLY: &str = "AdapterOptInOnly";
 
 const MAX_SHORT_LABEL_BYTES: usize = 256;
 const MAX_DISPLAY_NAME_BYTES: usize = 256;
@@ -355,6 +357,103 @@ impl ServingQualificationMatrix {
 // ---------------------------------------------------------------------------
 // Accepted DW-472 exact installed-build qualification receipt
 // ---------------------------------------------------------------------------
+
+/// Live identity of the currently running installed native host/runtime build (`DW-472`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InstalledBuildIdentity {
+    /// Exact `sha256:<64-hex>` digest of the installed native DevWorks/runtime build.
+    pub installed_build_digest: String,
+    pub platform: String,
+    pub runtime_tag: String,
+    pub backend: String,
+}
+
+impl InstalledBuildIdentity {
+    pub fn validate(&self) -> Result<(), QualifiedAdapterError> {
+        if !is_valid_digest_ref(&self.installed_build_digest) {
+            return Err(QualifiedAdapterError::InvalidDigest {
+                field: "installed_build.installed_build_digest".into(),
+                value: self.installed_build_digest.clone(),
+            });
+        }
+        validate_bounded_str(
+            "installed_build.platform",
+            &self.platform,
+            MAX_SHORT_LABEL_BYTES,
+        )?;
+        validate_bounded_str(
+            "installed_build.runtime_tag",
+            &self.runtime_tag,
+            MAX_SHORT_LABEL_BYTES,
+        )?;
+        validate_bounded_str(
+            "installed_build.backend",
+            &self.backend,
+            MAX_SHORT_LABEL_BYTES,
+        )?;
+        Ok(())
+    }
+
+    /// Compare this live installed build against a candidate or admitted route's fields,
+    /// returning every mismatched field as `AdapterUnavailabilityReason::InstalledBuildMismatch`.
+    pub fn mismatch_reasons(
+        &self,
+        installed_build_digest: &str,
+        platform: &str,
+        runtime_tag: &str,
+        backend: &str,
+    ) -> Vec<AdapterUnavailabilityReason> {
+        let mut reasons = Vec::new();
+        if !is_valid_digest_ref(&self.installed_build_digest)
+            || self.installed_build_digest != installed_build_digest
+        {
+            reasons.push(AdapterUnavailabilityReason::InstalledBuildMismatch {
+                field: "installed_build_digest".into(),
+            });
+        }
+        if self.platform != platform {
+            reasons.push(AdapterUnavailabilityReason::InstalledBuildMismatch {
+                field: "platform".into(),
+            });
+        }
+        if self.runtime_tag != runtime_tag {
+            reasons.push(AdapterUnavailabilityReason::InstalledBuildMismatch {
+                field: "runtime_tag".into(),
+            });
+        }
+        if self.backend != backend {
+            reasons.push(AdapterUnavailabilityReason::InstalledBuildMismatch {
+                field: "backend".into(),
+            });
+        }
+        reasons
+    }
+
+    /// Verify that a durable [`QualifiedAdapterRouteRecord`] matches this live running host build,
+    /// failing closed with [`AdapterUnavailabilityReason::InstalledBuildMismatch`] /
+    /// [`ADAPTER_INSTALLED_BUILD_MISMATCH`] whenever any field differs.
+    pub fn verify_record(
+        &self,
+        record: &QualifiedAdapterRouteRecord,
+    ) -> Result<(), QualifiedAdapterError> {
+        let reasons = self.mismatch_reasons(
+            &record.installed_build_digest,
+            &record.platform,
+            &record.runtime_tag,
+            &record.backend,
+        );
+        if !reasons.is_empty() {
+            let block_codes = dedup_block_codes(&reasons);
+            return Err(QualifiedAdapterError::Unavailable {
+                reasons,
+                block_codes,
+                audit_digest: None,
+            });
+        }
+        Ok(())
+    }
+}
 
 /// Accepted `DW-472` installed-build qualification receipt binding the exact local
 /// `(installed_build_digest, platform, runtime_tag, backend)`.
@@ -1189,6 +1288,7 @@ impl QualifiedAdapterRouteRecord {
 pub struct QualifiedAdapterEvidence<'a> {
     pub serving_matrix: Option<&'a ServingQualificationMatrix>,
     pub d5_report: Option<&'a SealedComparisonReport>,
+    pub installed_build: Option<&'a InstalledBuildIdentity>,
     pub installed_build_receipt: Option<&'a InstalledBuildQualificationReceipt>,
     pub capability_witnesses: Option<&'a AdapterCapabilityWitnessSet>,
 }
@@ -1361,15 +1461,79 @@ pub fn assess_qualified_adapter_candidate(
             }),
             Ok(()) => {
                 let mut report_ok = true;
+                if report.schema_version != SEALED_COMPARISON_REPORT_SCHEMA_VERSION {
+                    reasons.push(AdapterUnavailabilityReason::D5ReportIntegrityFailed {
+                        detail: format!(
+                            "unsupported schema_version `{}` (expected `{SEALED_COMPARISON_REPORT_SCHEMA_VERSION}`)",
+                            report.schema_version
+                        ),
+                    });
+                    report_ok = false;
+                }
+                if !is_valid_digest_ref(&report.preregistration_digest) {
+                    reasons.push(AdapterUnavailabilityReason::D5ReportIntegrityFailed {
+                        detail: format!(
+                            "invalid preregistration_digest `{}`",
+                            report.preregistration_digest
+                        ),
+                    });
+                    report_ok = false;
+                }
+                if let Err(err) = report.bindings.validate() {
+                    reasons.push(AdapterUnavailabilityReason::D5ReportIntegrityFailed {
+                        detail: format!("invalid bindings: {err}"),
+                    });
+                    report_ok = false;
+                }
+                if let Err(err) = report.thresholds.validate() {
+                    reasons.push(AdapterUnavailabilityReason::D5ReportIntegrityFailed {
+                        detail: format!("invalid thresholds: {err}"),
+                    });
+                    report_ok = false;
+                }
+                if let Err(err) = report.efficiency_gate.validate() {
+                    reasons.push(AdapterUnavailabilityReason::D5ReportIntegrityFailed {
+                        detail: format!("invalid efficiency_gate: {err}"),
+                    });
+                    report_ok = false;
+                }
+                if let Err(err) = report.parity_gate.validate() {
+                    reasons.push(AdapterUnavailabilityReason::D5ReportIntegrityFailed {
+                        detail: format!("invalid parity_gate: {err}"),
+                    });
+                    report_ok = false;
+                }
                 if report.decision != QualificationDecision::Qualified {
                     reasons.push(AdapterUnavailabilityReason::D5NotQualified {
                         decision: report.decision,
                     });
                     report_ok = false;
+                } else {
+                    if !report.failed_gates.is_empty() {
+                        reasons.push(AdapterUnavailabilityReason::D5ReportIntegrityFailed {
+                            detail: format!(
+                                "qualified report cannot carry {} failed_gates",
+                                report.failed_gates.len()
+                            ),
+                        });
+                        report_ok = false;
+                    }
+                    if report.qualification_path.is_none() {
+                        reasons.push(AdapterUnavailabilityReason::D5ReportIntegrityFailed {
+                            detail: "qualified report is missing qualification_path".into(),
+                        });
+                        report_ok = false;
+                    }
                 }
                 if report.bindings.base_model != candidate.base_model {
                     reasons.push(AdapterUnavailabilityReason::D5BindingMismatch {
                         field: "bindings.base_model".into(),
+                    });
+                    report_ok = false;
+                }
+                if report.bindings.adapter.adapter_id != candidate.adapter_id {
+                    reasons.push(AdapterUnavailabilityReason::D5BindingMismatch {
+                        field: "bindings.adapter.adapter_id".into(),
                     });
                     report_ok = false;
                 }
@@ -1391,9 +1555,7 @@ pub fn assess_qualified_adapter_candidate(
                     });
                     report_ok = false;
                 }
-                if report.bindings.requires_build_parity()
-                    && (!report.build_parity.parity_present || !report.build_parity.parity_passed)
-                {
+                if report.bindings.requires_build_parity() && !d5_build_parity_is_valid(report) {
                     reasons.push(AdapterUnavailabilityReason::D5BuildParityMissingOrFailed);
                     report_ok = false;
                 }
@@ -1404,7 +1566,20 @@ pub fn assess_qualified_adapter_candidate(
         },
     }
 
-    // 3. Accepted DW-472 exact installed-build qualification receipt
+    // 3. Live installed-build identity & accepted DW-472 exact installed-build qualification receipt
+    match evidence.installed_build {
+        None => reasons.push(AdapterUnavailabilityReason::InstalledBuildMismatch {
+            field: "live_installed_build".into(),
+        }),
+        Some(live_build) => {
+            reasons.extend(live_build.mismatch_reasons(
+                &candidate.installed_build_digest,
+                &candidate.platform,
+                &candidate.runtime_tag,
+                &candidate.backend,
+            ));
+        }
+    }
     let mut verified_build_qual_digest: Option<String> = None;
     match evidence.installed_build_receipt {
         None => reasons.push(AdapterUnavailabilityReason::MissingInstalledBuildQualification),
@@ -1561,6 +1736,48 @@ pub fn assess_qualified_adapter_candidate(
     })
 }
 
+fn d5_build_parity_is_valid(report: &SealedComparisonReport) -> bool {
+    let bp = &report.build_parity;
+    if !bp.parity_required
+        || !bp.parity_present
+        || !bp.parity_passed
+        || !bp.failure_reasons.is_empty()
+    {
+        return false;
+    }
+    let Some(ev) = &bp.evidence else {
+        return false;
+    };
+    if ev.validate().is_err() {
+        return false;
+    }
+    if ev.offered_build != report.bindings.offered_build
+        || ev.offered_build.externally_merged
+        || ev.evaluated_build != report.bindings.evaluated_build
+        || ev.base_model != report.bindings.base_model
+        || ev.adapter_digest != report.bindings.adapter.adapter_digest
+        || ev.harness_revision != report.bindings.harness_revision
+        || ev.grader_digest != report.bindings.grader_digest
+    {
+        return false;
+    }
+    let gate = &report.parity_gate;
+    if ev.sample_count < gate.min_parity_samples
+        || ev.measured_pass_rate_delta > gate.max_pass_rate_delta
+        || ev.measured_output_divergence > gate.max_output_divergence
+    {
+        return false;
+    }
+    if let Some(max_logit) = gate.max_logit_delta
+        && !ev
+            .measured_max_logit_delta
+            .is_some_and(|measured| measured <= max_logit)
+    {
+        return false;
+    }
+    true
+}
+
 fn dedup_block_codes(reasons: &[AdapterUnavailabilityReason]) -> Vec<&'static str> {
     let mut codes: Vec<&'static str> = reasons.iter().map(|r| r.block_code()).collect();
     codes.sort_unstable();
@@ -1591,6 +1808,13 @@ fn require_owner_authority(
     tx: &mut dyn WriteTransaction,
     ctx: &InvocationContext,
 ) -> Result<(), QualifiedAdapterError> {
+    if &tx.store().store_id != ctx.store_id()
+        || tx.store().restore_epoch != ctx.restore_epoch().get()
+    {
+        return Err(QualifiedAdapterError::PermissionDenied(
+            "caller context store_id or restore_epoch does not match active store".into(),
+        ));
+    }
     if tx.actors().actor_kind(ctx.principal())? != Some(ctx.principal_kind()) {
         return Err(QualifiedAdapterError::PermissionDenied(
             "caller principal is not registered with declared kind".into(),
@@ -1941,13 +2165,15 @@ pub fn verify_catalog_adapter_eligibility(
 
 /// Fail-closed re-verification executed when reloading an evicted adapter or restoring after
 /// process restart (AC3). Verifies durable qualification admission, `LocalFree` connection, exact
-/// observed adapter artifact digest, and exact observed base `config.json` SHA-256.
+/// live installed-build identity (`DW-472`), exact observed adapter artifact digest, and exact
+/// observed base `config.json` SHA-256.
 pub fn reverify_qualified_adapter_for_reload(
     history: &dyn HistoryRead,
     router: &dyn RouterRead,
     route_model_id: &Id,
     observed_adapter_digest: &str,
     observed_base_config_sha256: &str,
+    live_installed_build: &InstalledBuildIdentity,
 ) -> Result<QualifiedAdapterRouteRecord, QualifiedAdapterError> {
     let Some(model) = router.route_model(route_model_id)? else {
         return Err(QualifiedAdapterError::Unavailable {
@@ -2002,12 +2228,17 @@ pub fn reverify_qualified_adapter_for_reload(
         });
     }
 
-    // Re-verify live base config SHA-256 and adapter artifact digest (tamper detection).
-    let mut tamper_reasons = Vec::new();
+    // Re-verify live installed-build identity (DW-472), base config SHA-256, and adapter digest.
+    let mut failure_reasons = live_installed_build.mismatch_reasons(
+        &record.installed_build_digest,
+        &record.platform,
+        &record.runtime_tag,
+        &record.backend,
+    );
     if !is_valid_sha256_hex(observed_base_config_sha256)
         || observed_base_config_sha256 != record.base_model.config_sha256
     {
-        tamper_reasons.push(AdapterUnavailabilityReason::BaseConfigTampered {
+        failure_reasons.push(AdapterUnavailabilityReason::BaseConfigTampered {
             expected: record.base_model.config_sha256.clone(),
             actual: observed_base_config_sha256.to_owned(),
         });
@@ -2015,15 +2246,15 @@ pub fn reverify_qualified_adapter_for_reload(
     if !is_valid_digest_ref(observed_adapter_digest)
         || observed_adapter_digest != record.adapter_digest
     {
-        tamper_reasons.push(AdapterUnavailabilityReason::AdapterArtifactTampered {
+        failure_reasons.push(AdapterUnavailabilityReason::AdapterArtifactTampered {
             expected: record.adapter_digest.clone(),
             actual: observed_adapter_digest.to_owned(),
         });
     }
-    if !tamper_reasons.is_empty() {
-        let codes = dedup_block_codes(&tamper_reasons);
+    if !failure_reasons.is_empty() {
+        let codes = dedup_block_codes(&failure_reasons);
         return Err(QualifiedAdapterError::Unavailable {
-            reasons: tamper_reasons,
+            reasons: failure_reasons,
             block_codes: codes,
             audit_digest: None,
         });
@@ -2406,6 +2637,15 @@ mod tests {
         .unwrap()
     }
 
+    fn make_live_build() -> InstalledBuildIdentity {
+        InstalledBuildIdentity {
+            installed_build_digest: digest_ref('8'),
+            platform: "macos-arm64".into(),
+            runtime_tag: "inference-v0.12.0".into(),
+            backend: "mlx".into(),
+        }
+    }
+
     fn make_receipt(accepted: bool) -> InstalledBuildQualificationReceipt {
         InstalledBuildQualificationReceipt::build(
             digest_ref('8'),
@@ -2478,6 +2718,7 @@ mod tests {
         let base_row = base_route_row("qwen-base-route");
         let actor = ActorId(id("owner-human"));
         let adapter_digest = digest_ref('b');
+        let live_build = make_live_build();
 
         for tier in [
             BuildQuantizationTier::Q4,
@@ -2504,6 +2745,7 @@ mod tests {
                 &QualifiedAdapterEvidence {
                     serving_matrix: Some(&matrix),
                     d5_report: Some(&d5),
+                    installed_build: Some(&live_build),
                     installed_build_receipt: Some(&receipt),
                     capability_witnesses: Some(&witnesses),
                 },
@@ -2542,6 +2784,7 @@ mod tests {
         let base_row = base_route_row("qwen-base-route");
         let actor = ActorId(id("owner-human"));
         let adapter_digest = digest_ref('c');
+        let live_build = make_live_build();
 
         // Qwen 3.8 bf16 succeeds.
         let bf16_matrix = make_matrix(vec![qwen38_matrix_entry(BuildQuantizationTier::Bf16, true)]);
@@ -2569,6 +2812,7 @@ mod tests {
             &QualifiedAdapterEvidence {
                 serving_matrix: Some(&bf16_matrix),
                 d5_report: Some(&bf16_d5),
+                installed_build: Some(&live_build),
                 installed_build_receipt: Some(&receipt),
                 capability_witnesses: Some(&bf16_witnesses),
             },
@@ -2600,6 +2844,7 @@ mod tests {
                 &QualifiedAdapterEvidence {
                     serving_matrix: Some(&bad_matrix),
                     d5_report: Some(&bad_d5),
+                    installed_build: Some(&live_build),
                     installed_build_receipt: Some(&receipt),
                     capability_witnesses: Some(&bad_witnesses),
                 },
@@ -2637,6 +2882,7 @@ mod tests {
             true,
             true,
         );
+        let live_build = make_live_build();
         let receipt = make_receipt(true);
         let witnesses = make_witnesses(qwen4_base(), tier, &adapter_digest, None);
 
@@ -2649,6 +2895,7 @@ mod tests {
             &QualifiedAdapterEvidence {
                 serving_matrix: Some(&unqual_matrix),
                 d5_report: Some(&d5),
+                installed_build: Some(&live_build),
                 installed_build_receipt: Some(&receipt),
                 capability_witnesses: Some(&witnesses),
             },
@@ -2679,6 +2926,7 @@ mod tests {
             &QualifiedAdapterEvidence {
                 serving_matrix: Some(&matrix),
                 d5_report: Some(&bad_d5),
+                installed_build: Some(&live_build),
                 installed_build_receipt: Some(&receipt),
                 capability_witnesses: Some(&witnesses),
             },
@@ -2706,6 +2954,7 @@ mod tests {
             &QualifiedAdapterEvidence {
                 serving_matrix: Some(&matrix),
                 d5_report: Some(&bf16_only_d5),
+                installed_build: Some(&live_build),
                 installed_build_receipt: Some(&receipt),
                 capability_witnesses: Some(&witnesses),
             },
@@ -2729,6 +2978,7 @@ mod tests {
             &QualifiedAdapterEvidence {
                 serving_matrix: Some(&matrix),
                 d5_report: Some(&d5),
+                installed_build: Some(&live_build),
                 installed_build_receipt: Some(&unaccepted_receipt),
                 capability_witnesses: Some(&witnesses),
             },
@@ -2753,6 +3003,7 @@ mod tests {
                 &QualifiedAdapterEvidence {
                     serving_matrix: Some(&matrix),
                     d5_report: Some(&d5),
+                    installed_build: Some(&live_build),
                     installed_build_receipt: Some(&receipt),
                     capability_witnesses: Some(&failing_witnesses),
                 },
@@ -2775,6 +3026,7 @@ mod tests {
             &QualifiedAdapterEvidence {
                 serving_matrix: Some(&matrix),
                 d5_report: Some(&d5),
+                installed_build: Some(&live_build),
                 installed_build_receipt: Some(&receipt),
                 capability_witnesses: Some(&witnesses),
             },
@@ -2787,6 +3039,154 @@ mod tests {
         assert!(
             res.block_codes
                 .contains(&ADAPTER_REQUIRES_LOCAL_FREE_CONNECTION)
+        );
+    }
+
+    #[test]
+    fn forged_or_inconsistent_d5_reports_and_mismatched_live_build_fail_closed() {
+        use crate::services::evals::sealed_comparison::QualificationGateFailure;
+
+        let redactor = Redactor::default();
+        let conn = local_free_connection();
+        let base_row = base_route_row("qwen-base-route");
+        let actor = ActorId(id("owner-human"));
+        let adapter_digest = digest_ref('e');
+        let tier = BuildQuantizationTier::Q4;
+        let candidate = make_candidate(qwen4_base(), tier, &adapter_digest);
+        let matrix = make_matrix(vec![qwen4_matrix_entry(tier, true)]);
+        let live_build = make_live_build();
+        let receipt = make_receipt(true);
+        let witnesses = make_witnesses(qwen4_base(), tier, &adapter_digest, None);
+
+        let base_valid_d5 = make_d5_report(
+            qwen4_base(),
+            &adapter_digest,
+            BuildQuantizationTier::Bf16,
+            tier,
+            true,
+            true,
+        );
+        let assess_with = |report: &SealedComparisonReport,
+                           live: Option<&InstalledBuildIdentity>| {
+            assess_qualified_adapter_candidate(
+                &candidate,
+                Some(&conn),
+                Some(&base_row),
+                &QualifiedAdapterEvidence {
+                    serving_matrix: Some(&matrix),
+                    d5_report: Some(report),
+                    installed_build: live,
+                    installed_build_receipt: Some(&receipt),
+                    capability_witnesses: Some(&witnesses),
+                },
+                &actor,
+                5000,
+                &redactor,
+            )
+            .unwrap()
+        };
+
+        // 1. Wrong schema_version (even with recomputed digest)
+        let mut bad_schema = base_valid_d5.clone();
+        bad_schema.schema_version = "devworks.sealed_comparison_report.v999".into();
+        bad_schema.report_digest = bad_schema.compute_digest().unwrap();
+        let res = assess_with(&bad_schema, Some(&live_build));
+        assert!(!res.available);
+        assert!(res.block_codes.contains(&ADAPTER_SEALED_COMPARISON_CORRUPT));
+
+        // 2. Non-empty failed_gates while claiming Qualified (with recomputed digest)
+        let mut with_failed_gate = base_valid_d5.clone();
+        with_failed_gate
+            .failed_gates
+            .push(QualificationGateFailure::InsufficientPairedSample {
+                paired_evaluable: 2,
+                required: 10,
+            });
+        with_failed_gate.report_digest = with_failed_gate.compute_digest().unwrap();
+        let res = assess_with(&with_failed_gate, Some(&live_build));
+        assert!(!res.available);
+        assert!(res.block_codes.contains(&ADAPTER_SEALED_COMPARISON_CORRUPT));
+
+        // 3. Missing qualification_path while claiming Qualified (with recomputed digest)
+        let mut missing_path = base_valid_d5.clone();
+        missing_path.qualification_path = None;
+        missing_path.report_digest = missing_path.compute_digest().unwrap();
+        let res = assess_with(&missing_path, Some(&live_build));
+        assert!(!res.available);
+        assert!(res.block_codes.contains(&ADAPTER_SEALED_COMPARISON_CORRUPT));
+
+        // 4. Mismatched adapter_id (with recomputed digest)
+        let mut wrong_adapter_id = base_valid_d5.clone();
+        wrong_adapter_id.bindings.adapter.adapter_id = "different-adapter-id".into();
+        wrong_adapter_id.report_digest = wrong_adapter_id.compute_digest().unwrap();
+        let res = assess_with(&wrong_adapter_id, Some(&live_build));
+        assert!(!res.available);
+        assert!(
+            res.block_codes
+                .contains(&ADAPTER_SEALED_COMPARISON_MISMATCH)
+        );
+
+        // 5. Forged cross-build parity claiming passed with missing BuildParityEvidence
+        let mut missing_parity_ev = base_valid_d5.clone();
+        missing_parity_ev.build_parity.evidence = None;
+        missing_parity_ev.report_digest = missing_parity_ev.compute_digest().unwrap();
+        let res = assess_with(&missing_parity_ev, Some(&live_build));
+        assert!(!res.available);
+        assert!(res.block_codes.contains(&ADAPTER_BUILD_PARITY_FAILED));
+
+        // 6. Forged cross-build parity claiming passed while measured_pass_rate_delta exceeds limit
+        let mut out_of_band_parity = base_valid_d5.clone();
+        out_of_band_parity
+            .build_parity
+            .evidence
+            .as_mut()
+            .unwrap()
+            .measured_pass_rate_delta = 0.25;
+        out_of_band_parity.report_digest = out_of_band_parity.compute_digest().unwrap();
+        let res = assess_with(&out_of_band_parity, Some(&live_build));
+        assert!(!res.available);
+        assert!(res.block_codes.contains(&ADAPTER_BUILD_PARITY_FAILED));
+
+        // 7. Forged cross-build parity with mismatched harness_revision
+        let mut bad_parity_harness = base_valid_d5.clone();
+        bad_parity_harness
+            .build_parity
+            .evidence
+            .as_mut()
+            .unwrap()
+            .harness_revision = "forged-harness".into();
+        bad_parity_harness.report_digest = bad_parity_harness.compute_digest().unwrap();
+        let res = assess_with(&bad_parity_harness, Some(&live_build));
+        assert!(!res.available);
+        assert!(res.block_codes.contains(&ADAPTER_BUILD_PARITY_FAILED));
+
+        // 8. Missing or mismatched live InstalledBuildIdentity fails closed
+        let res_none = assess_with(&base_valid_d5, None);
+        assert!(!res_none.available);
+        assert!(
+            res_none
+                .block_codes
+                .contains(&ADAPTER_INSTALLED_BUILD_MISMATCH)
+        );
+
+        let mut wrong_build = live_build.clone();
+        wrong_build.installed_build_digest = digest_ref('f');
+        let res_digest = assess_with(&base_valid_d5, Some(&wrong_build));
+        assert!(!res_digest.available);
+        assert!(
+            res_digest
+                .block_codes
+                .contains(&ADAPTER_INSTALLED_BUILD_MISMATCH)
+        );
+
+        let mut wrong_backend = live_build.clone();
+        wrong_backend.backend = "vulkan".into();
+        let res_backend = assess_with(&base_valid_d5, Some(&wrong_backend));
+        assert!(!res_backend.available);
+        assert!(
+            res_backend
+                .block_codes
+                .contains(&ADAPTER_INSTALLED_BUILD_MISMATCH)
         );
     }
 }

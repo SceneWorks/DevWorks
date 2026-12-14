@@ -603,6 +603,15 @@ impl Facts {
                 Some(&pin.connection_id),
             );
             assessed.apply_adapter_block(self.adapter_blocks.get(pin.model_id.as_str()).copied());
+            let is_adapter = self.models.get(pin.model_id.as_str()).is_some_and(|m| {
+                qualified_adapter::is_qualified_adapter_upstream(&m.upstream_model_id)
+            }) || pin
+                .upstream_model_id
+                .as_deref()
+                .is_some_and(qualified_adapter::is_qualified_adapter_upstream);
+            if is_adapter && !matches!(intent, RouteIntent::Model { .. }) {
+                assessed.apply_adapter_block(Some(qualified_adapter::ADAPTER_OPT_IN_ONLY));
+            }
             assessed
         })
     }
@@ -684,6 +693,13 @@ impl Facts {
                     conn,
                 );
                 candidate.apply_adapter_block(self.adapter_blocks.get(id.as_str()).copied());
+                if !matches!(intent, RouteIntent::Model { .. })
+                    && self.models.get(id.as_str()).is_some_and(|m| {
+                        qualified_adapter::is_qualified_adapter_upstream(&m.upstream_model_id)
+                    })
+                {
+                    candidate.apply_adapter_block(Some(qualified_adapter::ADAPTER_OPT_IN_ONLY));
+                }
                 if undiscovered && candidate.eligible() {
                     candidate.connection = None;
                     candidate.blocks.push(select::Block::NotDiscovered);
@@ -1811,6 +1827,15 @@ impl InferenceRouter {
                 Some(&pin.connection_id),
             );
             a.apply_adapter_block(f.adapter_blocks.get(pin.model_id.as_str()).copied());
+            let pin_is_adapter = f.models.get(pin.model_id.as_str()).is_some_and(|m| {
+                qualified_adapter::is_qualified_adapter_upstream(&m.upstream_model_id)
+            }) || pin
+                .upstream_model_id
+                .as_deref()
+                .is_some_and(qualified_adapter::is_qualified_adapter_upstream);
+            if pin_is_adapter && !matches!(intent_of(&pin.intent)?, RouteIntent::Model { .. }) {
+                a.apply_adapter_block(Some(qualified_adapter::ADAPTER_OPT_IN_ONLY));
+            }
             if a.eligible()
                 && a.model.as_ref().is_some_and(|m| pin_matches_model(&pin, m))
                 && (!vision || f.contains_pin(&intent_of(&pin.intent)?, &pin))

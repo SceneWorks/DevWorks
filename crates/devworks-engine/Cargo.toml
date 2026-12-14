@@ -36,7 +36,12 @@ scip = "=0.10.0"
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { version = "=1.54.1", default-features = false, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "process", "net", "io-util"] }
+
+[target.'cfg(unix)'.dependencies]
+# Open local adapter artifacts without following symlinks (`O_NOFOLLOW | O_NONBLOCK`); already in lockfile.
+libc = "=0.2.191"
 
 # Integration tests compose the real SQLite adapter (STORE-11).
 [dev-dependencies]

@@ -27,15 +27,22 @@ use devworks_core::services::evals::training_pilot::{
     PEFT_ADAPTER_CONFIG_FILENAME, PEFT_ADAPTER_WEIGHTS_FILENAME, canonical_adapter_digest,
 };
 use devworks_core::services::router::qualified_adapter::{
-    AdapterUnavailabilityReason, QualifiedAdapterError, QualifiedAdapterRouteRecord,
-    load_qualified_adapter_state, reverify_qualified_adapter_for_reload,
-    verify_catalog_adapter_eligibility,
+    ADAPTER_INSTALLED_BUILD_MISMATCH, AdapterUnavailabilityReason, InstalledBuildIdentity,
+    QualifiedAdapterError, QualifiedAdapterRouteRecord, load_qualified_adapter_state,
+    reverify_qualified_adapter_for_reload, verify_catalog_adapter_eligibility,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// Maximum permitted size for local JSON metadata files (`config.json` / `adapter_config.json`).
+const MAX_CONFIG_JSON_BYTES: u64 = 4 * 1024 * 1024;
+/// Streaming read chunk size when hashing `adapter_model.safetensors` without loading it into RAM.
+const STREAM_HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Non-secret wire headers carrying exact per-request weight and KV-cache isolation identity
 /// to the local serving runtime.
@@ -102,16 +109,20 @@ impl FsAdapterArtifactVerifier {
     }
 
     /// Measure `(adapter_digest, base_config_sha256)` directly from disk without trusting any
-    /// cached metadata.
+    /// cached metadata. Rejects `..`, leaf and ancestor symlinks, special files, oversized JSON
+    /// configs, and stray files in the PEFT directory, and streams `adapter_model.safetensors` in
+    /// bounded 64 KiB chunks.
     pub fn measure_paths(
         paths: &InstalledAdapterPaths,
     ) -> Result<ObservedAdapterArtifacts, QualifiedAdapterError> {
-        reject_parent_components(&paths.base_config_path, "base_config_path")?;
-        reject_parent_components(&paths.peft_dir, "peft_dir")?;
-
-        let base_config_bytes = read_regular_no_symlink(&paths.base_config_path)?;
+        let base_config_bytes = read_bounded_regular_no_symlink(
+            &paths.base_config_path,
+            "base_config_path",
+            MAX_CONFIG_JSON_BYTES,
+        )?;
         let base_config_sha256 = sha256_hex(&base_config_bytes);
 
+        reject_unsafe_path_and_ancestor_symlinks(&paths.peft_dir, "peft_dir")?;
         let peft_meta = fs::symlink_metadata(&paths.peft_dir).map_err(|e| {
             QualifiedAdapterError::IntegrityViolation(format!(
                 "cannot stat PEFT adapter directory `{}`: {e}",
@@ -168,12 +179,16 @@ impl FsAdapterArtifactVerifier {
             ));
         }
 
-        let config_bytes =
-            read_regular_no_symlink(&paths.peft_dir.join(PEFT_ADAPTER_CONFIG_FILENAME))?;
-        let weights_bytes =
-            read_regular_no_symlink(&paths.peft_dir.join(PEFT_ADAPTER_WEIGHTS_FILENAME))?;
+        let config_bytes = read_bounded_regular_no_symlink(
+            &paths.peft_dir.join(PEFT_ADAPTER_CONFIG_FILENAME),
+            PEFT_ADAPTER_CONFIG_FILENAME,
+            MAX_CONFIG_JSON_BYTES,
+        )?;
         let config_sha256 = sha256_hex(&config_bytes);
-        let weights_sha256 = sha256_hex(&weights_bytes);
+        let weights_sha256 = stream_sha256_regular_no_symlink(
+            &paths.peft_dir.join(PEFT_ADAPTER_WEIGHTS_FILENAME),
+            PEFT_ADAPTER_WEIGHTS_FILENAME,
+        )?;
         let adapter_digest = canonical_adapter_digest(&config_sha256, &weights_sha256);
 
         Ok(ObservedAdapterArtifacts {
@@ -203,16 +218,89 @@ impl AdapterArtifactVerifier for FsAdapterArtifactVerifier {
     }
 }
 
-fn reject_parent_components(path: &Path, label: &str) -> Result<(), QualifiedAdapterError> {
+fn reject_unsafe_path_and_ancestor_symlinks(
+    path: &Path,
+    label: &str,
+) -> Result<(), QualifiedAdapterError> {
+    if path.as_os_str().is_empty() {
+        return Err(QualifiedAdapterError::IntegrityViolation(format!(
+            "{label} cannot be empty"
+        )));
+    }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(QualifiedAdapterError::IntegrityViolation(format!(
             "{label} cannot contain parent-directory traversal (`..`)"
         )));
     }
+
+    let mut cur = PathBuf::new();
+    if !path.is_absolute() {
+        let cwd = std::env::current_dir().map_err(|e| {
+            QualifiedAdapterError::IntegrityViolation(format!(
+                "cannot resolve current directory for {label}: {e}"
+            ))
+        })?;
+        for component in cwd.components() {
+            match component {
+                Component::Prefix(p) => cur.push(p.as_os_str()),
+                Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    return Err(QualifiedAdapterError::IntegrityViolation(format!(
+                        "{label} current directory contains parent traversal"
+                    )));
+                }
+                Component::Normal(part) => {
+                    cur.push(part);
+                    let meta = fs::symlink_metadata(&cur).map_err(|e| {
+                        QualifiedAdapterError::IntegrityViolation(format!(
+                            "cannot stat ancestor `{}` for {label}: {e}",
+                            cur.display()
+                        ))
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        return Err(QualifiedAdapterError::IntegrityViolation(format!(
+                            "{label} cannot traverse ancestor symlink `{}`",
+                            cur.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    for component in path.components() {
+        match component {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(QualifiedAdapterError::IntegrityViolation(format!(
+                    "{label} cannot contain parent-directory traversal (`..`)"
+                )));
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                let meta = fs::symlink_metadata(&cur).map_err(|e| {
+                    QualifiedAdapterError::IntegrityViolation(format!(
+                        "cannot stat `{}` for {label}: {e}",
+                        cur.display()
+                    ))
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(QualifiedAdapterError::IntegrityViolation(format!(
+                        "{label} cannot traverse or reference symlink `{}`",
+                        cur.display()
+                    )));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
-fn read_regular_no_symlink(path: &Path) -> Result<Vec<u8>, QualifiedAdapterError> {
+fn open_regular_no_symlink(path: &Path, label: &str) -> Result<fs::File, QualifiedAdapterError> {
+    reject_unsafe_path_and_ancestor_symlinks(path, label)?;
     let meta = fs::symlink_metadata(path).map_err(|e| {
         QualifiedAdapterError::IntegrityViolation(format!("cannot stat `{}`: {e}", path.display()))
     })?;
@@ -222,9 +310,98 @@ fn read_regular_no_symlink(path: &Path) -> Result<Vec<u8>, QualifiedAdapterError
             path.display()
         )));
     }
-    fs::read(path).map_err(|e| {
-        QualifiedAdapterError::IntegrityViolation(format!("cannot read `{}`: {e}", path.display()))
-    })
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a link itself, never its target.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path).map_err(|e| {
+        QualifiedAdapterError::IntegrityViolation(format!("cannot open `{}`: {e}", path.display()))
+    })?;
+    // Verify via fstat on the opened file handle that the descriptor is a regular file.
+    let opened_meta = file.metadata().map_err(|e| {
+        QualifiedAdapterError::IntegrityViolation(format!(
+            "cannot fstat opened file `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    if !opened_meta.file_type().is_file() {
+        return Err(QualifiedAdapterError::IntegrityViolation(format!(
+            "opened descriptor for `{}` is not a regular file",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+fn read_bounded_regular_no_symlink(
+    path: &Path,
+    label: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, QualifiedAdapterError> {
+    let file = open_regular_no_symlink(path, label)?;
+    let len = file
+        .metadata()
+        .map_err(|e| {
+            QualifiedAdapterError::IntegrityViolation(format!(
+                "cannot fstat `{}`: {e}",
+                path.display()
+            ))
+        })?
+        .len();
+    if len > max_bytes {
+        return Err(QualifiedAdapterError::IntegrityViolation(format!(
+            "`{}` exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            QualifiedAdapterError::IntegrityViolation(format!(
+                "cannot read `{}`: {e}",
+                path.display()
+            ))
+        })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(QualifiedAdapterError::IntegrityViolation(format!(
+            "`{}` grew past maximum size of {max_bytes} bytes while reading",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn stream_sha256_regular_no_symlink(
+    path: &Path,
+    label: &str,
+) -> Result<String, QualifiedAdapterError> {
+    let mut file = open_regular_no_symlink(path, label)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_HASH_CHUNK_BYTES];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            QualifiedAdapterError::IntegrityViolation(format!(
+                "cannot stream `{}`: {e}",
+                path.display()
+            ))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -362,6 +539,10 @@ struct ManagerState {
     max_resident_adapters: usize,
     base_routes: BTreeMap<String, BaseRuntimeConfig>,
     resident_adapters: BTreeMap<String, ResidentAdapterSlot>,
+    /// Evicted/superseded slots that still have active in-flight leases, keyed by
+    /// `(route_model_id, slot_generation)`. Keeping draining generations separate ensures
+    /// deferred teardown of generation N can never decrement or clobber generation N+1.
+    draining_adapters: BTreeMap<(String, u64), ResidentAdapterSlot>,
     /// Tracks adapters previously loaded at least once so subsequent loads count as reloads.
     ever_loaded_adapters: BTreeSet<String>,
     /// Active in-flight attempt leases keyed by `attempt_id`.
@@ -408,8 +589,10 @@ impl Drop for ActiveDispatchLease {
 }
 
 /// Local serving runtime adapter manager enforcing weight isolation, KV-cache separation,
-/// LRU/explicit eviction, and fail-closed reload & restart re-verification (AC3).
+/// live installed-build verification (`DW-472`), LRU/explicit eviction, and fail-closed reload
+/// & restart re-verification (AC3).
 pub struct AdapterRuntimeManager {
+    installed_build: InstalledBuildIdentity,
     verifier: Arc<dyn AdapterArtifactVerifier>,
     state: Mutex<ManagerState>,
 }
@@ -417,14 +600,17 @@ pub struct AdapterRuntimeManager {
 impl AdapterRuntimeManager {
     pub fn new(
         max_resident_adapters: usize,
+        installed_build: InstalledBuildIdentity,
         verifier: Arc<dyn AdapterArtifactVerifier>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            installed_build,
             verifier,
             state: Mutex::new(ManagerState {
                 max_resident_adapters: max_resident_adapters.max(1),
                 base_routes: BTreeMap::new(),
                 resident_adapters: BTreeMap::new(),
+                draining_adapters: BTreeMap::new(),
                 ever_loaded_adapters: BTreeSet::new(),
                 in_flight: BTreeMap::new(),
                 kv_cache: BTreeMap::new(),
@@ -437,12 +623,31 @@ impl AdapterRuntimeManager {
         })
     }
 
+    /// Live installed native host/runtime build identity verified on reload, restart, and dispatch.
+    pub fn installed_build(&self) -> &InstalledBuildIdentity {
+        &self.installed_build
+    }
+
     /// Register a local base model route served by this runtime instance.
     pub fn register_base_route(&self, config: BaseRuntimeConfig) {
         self.state
             .locked()
             .base_routes
             .insert(config.base_route_model_id.as_str().to_owned(), config);
+    }
+
+    /// Number of evicted/superseded adapter generations currently draining in-flight leases.
+    pub fn draining_slot_count(&self) -> usize {
+        self.state.locked().draining_adapters.len()
+    }
+
+    /// Current `(slot_generation, active_leases)` for a resident adapter route, if loaded.
+    pub fn resident_slot_info(&self, route_model_id: &Id) -> Option<(u64, usize)> {
+        self.state
+            .locked()
+            .resident_adapters
+            .get(route_model_id.as_str())
+            .map(|slot| (slot.generation, slot.active_leases))
     }
 
     /// Acquire a `BaseOnly` execution lease for a base model request. Returns `Ok(None)` when
@@ -501,7 +706,8 @@ impl AdapterRuntimeManager {
     }
 
     /// Acquire an isolated `Adapted` execution lease for a qualified adapter route, reloading and
-    /// re-verifying durable qualification + on-disk digests after eviction or process restart.
+    /// re-verifying durable qualification, live installed-build identity (`DW-472`), registered
+    /// base runtime compatibility, and on-disk digests after eviction or process restart.
     pub fn prepare_adapted_dispatch(
         self: &Arc<Self>,
         store: &dyn ApplicationStore,
@@ -510,7 +716,7 @@ impl AdapterRuntimeManager {
         session_key: &str,
         context_epoch: i64,
     ) -> Result<ActiveDispatchLease, StorageError> {
-        // 1. Always verify durable router admission & LocalFree status against current storage.
+        // 1. Always verify durable router admission, LocalFree status, and live installed build.
         let record = read_snapshot(store, &ReadOptions::default(), |read| {
             let model = read
                 .router()
@@ -531,63 +737,88 @@ impl AdapterRuntimeManager {
                 Err(code) => Err(StorageError::InvalidRecord(code.into())),
             }
         })?;
+        self.installed_build
+            .verify_record(&record)
+            .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
 
-        // 2. Check if an un-evicted resident slot already holds this exact qualified route.
-        let needs_load = {
-            let st = self.state.locked();
-            !st.resident_adapters
+        // 2. Fast path: atomically reuse an un-evicted matching resident slot under lock so no
+        //    TOCTOU race with concurrent `evict_adapter` is possible.
+        {
+            let mut st = self.state.locked();
+            let resident_matches = st
+                .resident_adapters
                 .get(route_model_id.as_str())
                 .is_some_and(|slot| {
                     !slot.evict_pending
                         && slot.record.route_digest == record.route_digest
                         && slot.record.adapter_digest == record.adapter_digest
-                })
-        };
+                });
+            if resident_matches {
+                verify_base_runtime_compat(&st.base_routes, &record)
+                    .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
+                let use_seq = st.next_use_seq;
+                st.next_use_seq += 1;
+                if let Some(slot) = st.resident_adapters.get_mut(route_model_id.as_str()) {
+                    slot.active_leases += 1;
+                    slot.last_used_seq = use_seq;
+                    let slot_generation = slot.generation;
+                    let verified_record = slot.record.clone();
+                    return Ok(self.finish_adapted_lease(
+                        &mut st,
+                        attempt_id,
+                        &verified_record,
+                        slot_generation,
+                        session_key,
+                        context_epoch,
+                    ));
+                }
+            }
+        }
 
-        // 3. On cold start, eviction reload, or restart, re-verify live on-disk artifacts & durable
-        //    qualification via `reverify_qualified_adapter_for_reload` BEFORE mounting any weights.
-        let verified_record = if needs_load {
-            let observed = self
-                .verifier
-                .verify_artifacts(&record)
-                .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
-            read_snapshot(store, &ReadOptions::default(), |read| {
-                reverify_qualified_adapter_for_reload(
-                    read.history(),
-                    read.router(),
-                    route_model_id,
-                    &observed.adapter_digest,
-                    &observed.base_config_sha256,
-                )
-                .map_err(|e| StorageError::InvalidRecord(e.to_string()))
-            })?
-        } else {
-            record
-        };
+        // 3. Slow path (cold start, eviction reload, or restart): re-verify live on-disk artifacts,
+        //    live installed-build identity, and durable qualification BEFORE mounting any weights.
+        let observed = self
+            .verifier
+            .verify_artifacts(&record)
+            .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
+        let verified_record = read_snapshot(store, &ReadOptions::default(), |read| {
+            reverify_qualified_adapter_for_reload(
+                read.history(),
+                read.router(),
+                route_model_id,
+                &observed.adapter_digest,
+                &observed.base_config_sha256,
+                &self.installed_build,
+            )
+            .map_err(|e| StorageError::InvalidRecord(e.to_string()))
+        })?;
 
-        // 4. Mount (or reuse) resident slot under lock, enforcing LRU eviction if at capacity.
+        // 4. Mount (or reuse if another thread concurrently loaded the exact same verified route)
+        //    under lock, enforcing registered base runtime compatibility and LRU eviction.
         let mut st = self.state.locked();
+        verify_base_runtime_compat(&st.base_routes, &verified_record)
+            .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
+
         let use_seq = st.next_use_seq;
         st.next_use_seq += 1;
 
-        let slot_generation = if needs_load {
-            // Evict least-recently-used idle adapter if at resident capacity.
-            if !st.resident_adapters.contains_key(route_model_id.as_str())
-                && st.resident_adapters.len() >= st.max_resident_adapters
-            {
-                let victim = st
-                    .resident_adapters
-                    .iter()
-                    .filter(|(_, slot)| slot.active_leases == 0)
-                    .min_by_key(|(_, slot)| slot.last_used_seq)
-                    .map(|(k, _)| k.clone());
-                if let Some(victim_key) = victim
-                    && let Some(removed) = st.resident_adapters.remove(&victim_key)
-                {
-                    purge_adapter_kv_cache(&mut st.kv_cache, &removed.record.adapter_digest);
-                    st.eviction_count += 1;
-                }
-            }
+        let slot_generation = if let Some(slot) = st
+            .resident_adapters
+            .get_mut(route_model_id.as_str())
+            .filter(|slot| {
+                !slot.evict_pending
+                    && slot.record.route_digest == verified_record.route_digest
+                    && slot.record.adapter_digest == verified_record.adapter_digest
+            }) {
+            slot.active_leases += 1;
+            slot.last_used_seq = use_seq;
+            slot.generation
+        } else {
+            // If an older generation or different digest occupies this key, demote it cleanly
+            // without clobbering any active in-flight leases.
+            demote_existing_resident_slot(&mut st, route_model_id.as_str());
+            evict_lru_idle_if_at_capacity(&mut st, route_model_id.as_str());
+
             let generation = st.next_generation;
             st.next_generation += 1;
             let is_reload = !st
@@ -608,16 +839,27 @@ impl AdapterRuntimeManager {
                 },
             );
             generation
-        } else {
-            let slot = st
-                .resident_adapters
-                .get_mut(route_model_id.as_str())
-                .expect("resident slot verified above");
-            slot.active_leases += 1;
-            slot.last_used_seq = use_seq;
-            slot.generation
         };
 
+        Ok(self.finish_adapted_lease(
+            &mut st,
+            attempt_id,
+            &verified_record,
+            slot_generation,
+            session_key,
+            context_epoch,
+        ))
+    }
+
+    fn finish_adapted_lease(
+        self: &Arc<Self>,
+        st: &mut ManagerState,
+        attempt_id: &AttemptId,
+        verified_record: &QualifiedAdapterRouteRecord,
+        slot_generation: u64,
+        session_key: &str,
+        context_epoch: i64,
+    ) -> ActiveDispatchLease {
         let base_weights_digest = st
             .base_routes
             .get(verified_record.base_route_model_id.as_str())
@@ -687,7 +929,7 @@ impl AdapterRuntimeManager {
             (HEADER_BACKEND.to_owned(), verified_record.backend.clone()),
         ];
 
-        Ok(ActiveDispatchLease {
+        ActiveDispatchLease {
             manager: self.clone(),
             attempt_id: attempt_id.clone(),
             weight_binding,
@@ -695,24 +937,28 @@ impl AdapterRuntimeManager {
             kv_namespace_digest,
             wire_headers,
             released: false,
-        })
+        }
     }
 
     /// Evict a resident adapter slot and immediately purge its isolated KV cache.
+    /// If leases are still active on this slot, it is moved into the generation-scoped draining
+    /// table so deferred teardown completes cleanly without interfering with future reloads.
     /// Base weights and base KV cache are never disturbed.
     pub fn evict_adapter(&self, route_model_id: &Id) -> bool {
         let mut st = self.state.locked();
-        let Some(slot) = st.resident_adapters.get_mut(route_model_id.as_str()) else {
+        let Some(mut slot) = st.resident_adapters.remove(route_model_id.as_str()) else {
             return false;
         };
         let adapter_digest = slot.record.adapter_digest.clone();
+        let generation = slot.generation;
+        purge_adapter_kv_cache_for_generation(&mut st.kv_cache, &adapter_digest, generation);
         if slot.active_leases == 0 {
-            st.resident_adapters.remove(route_model_id.as_str());
             st.eviction_count += 1;
         } else {
             slot.evict_pending = true;
+            st.draining_adapters
+                .insert((route_model_id.as_str().to_owned(), generation), slot);
         }
-        purge_adapter_kv_cache(&mut st.kv_cache, &adapter_digest);
         true
     }
 
@@ -778,7 +1024,9 @@ impl AdapterRuntimeManager {
     }
 
     /// Explicitly verify on restart that a previously persisted durable adapter route can be
-    /// restored cleanly and passes artifact integrity & qualification verification.
+    /// restored cleanly and passes live installed-build (`DW-472`), artifact integrity, base
+    /// runtime compatibility, and qualification verification. Never clobbers an active slot
+    /// (`active_leases > 0`) and enforces `max_resident_adapters` consistently.
     pub fn restore_after_restart(
         &self,
         store: &dyn ApplicationStore,
@@ -799,6 +1047,7 @@ impl AdapterRuntimeManager {
             audit_digest: None,
         })?;
 
+        self.installed_build.verify_record(&record)?;
         let observed = self.verifier.verify_artifacts(&record)?;
         let verified = read_snapshot(store, &ReadOptions::default(), |read| {
             Ok(reverify_qualified_adapter_for_reload(
@@ -807,15 +1056,49 @@ impl AdapterRuntimeManager {
                 route_model_id,
                 &observed.adapter_digest,
                 &observed.base_config_sha256,
+                &self.installed_build,
             ))
         })
         .map_err(|e| QualifiedAdapterError::Storage(e.to_string()))??;
 
         let mut st = self.state.locked();
-        let generation = st.next_generation;
-        st.next_generation += 1;
+        verify_base_runtime_compat(&st.base_routes, &verified)?;
+
         let use_seq = st.next_use_seq;
         st.next_use_seq += 1;
+
+        if let Some(existing) = st.resident_adapters.get_mut(route_model_id.as_str()) {
+            if existing.active_leases > 0 {
+                if !existing.evict_pending
+                    && existing.record.route_digest == verified.route_digest
+                    && existing.record.adapter_digest == verified.adapter_digest
+                {
+                    existing.last_used_seq = use_seq;
+                    return Ok(verified);
+                }
+                return Err(QualifiedAdapterError::IntegrityViolation(format!(
+                    "cannot restore route `{}` while {} active lease(s) remain in flight",
+                    route_model_id.as_str(),
+                    existing.active_leases
+                )));
+            }
+            if let Some(removed) = st.resident_adapters.remove(route_model_id.as_str()) {
+                purge_adapter_kv_cache_for_generation(
+                    &mut st.kv_cache,
+                    &removed.record.adapter_digest,
+                    removed.generation,
+                );
+            }
+        } else if !evict_lru_idle_if_at_capacity(&mut st, route_model_id.as_str()) {
+            return Err(QualifiedAdapterError::IntegrityViolation(format!(
+                "cannot restore route `{}`: resident adapter capacity ({}) is full with active leases",
+                route_model_id.as_str(),
+                st.max_resident_adapters
+            )));
+        }
+
+        let generation = st.next_generation;
+        st.next_generation += 1;
         let is_reload = !st
             .ever_loaded_adapters
             .insert(route_model_id.as_str().to_owned());
@@ -869,30 +1152,149 @@ impl AdapterRuntimeManager {
     fn release_lease(&self, attempt_id: &AttemptId, weight_binding: &WeightBinding) {
         let mut st = self.state.locked();
         st.in_flight.remove(attempt_id.0.as_str());
-        if let WeightBinding::Adapted { route_model_id, .. } = weight_binding {
-            let mut should_remove = false;
-            let mut adapter_digest = None;
-            if let Some(slot) = st.resident_adapters.get_mut(route_model_id.as_str()) {
+        if let WeightBinding::Adapted {
+            route_model_id,
+            slot_generation,
+            ..
+        } = weight_binding
+        {
+            let draining_key = (route_model_id.as_str().to_owned(), *slot_generation);
+            let mut remove_draining = false;
+            if let Some(slot) = st.draining_adapters.get_mut(&draining_key) {
+                slot.active_leases = slot.active_leases.saturating_sub(1);
+                if slot.active_leases == 0 {
+                    remove_draining = true;
+                }
+                if remove_draining && let Some(removed) = st.draining_adapters.remove(&draining_key)
+                {
+                    st.eviction_count += 1;
+                    purge_adapter_kv_cache_for_generation(
+                        &mut st.kv_cache,
+                        &removed.record.adapter_digest,
+                        *slot_generation,
+                    );
+                }
+                return;
+            }
+
+            let mut remove_resident = false;
+            if let Some(slot) = st.resident_adapters.get_mut(route_model_id.as_str())
+                && slot.generation == *slot_generation
+            {
                 slot.active_leases = slot.active_leases.saturating_sub(1);
                 if slot.evict_pending && slot.active_leases == 0 {
-                    should_remove = true;
-                    adapter_digest = Some(slot.record.adapter_digest.clone());
+                    remove_resident = true;
                 }
             }
-            if should_remove {
-                st.resident_adapters.remove(route_model_id.as_str());
+            if remove_resident
+                && let Some(removed) = st.resident_adapters.remove(route_model_id.as_str())
+            {
                 st.eviction_count += 1;
-                if let Some(digest) = adapter_digest {
-                    purge_adapter_kv_cache(&mut st.kv_cache, &digest);
-                }
+                purge_adapter_kv_cache_for_generation(
+                    &mut st.kv_cache,
+                    &removed.record.adapter_digest,
+                    *slot_generation,
+                );
             }
         }
     }
 }
 
-fn purge_adapter_kv_cache(
+fn verify_base_runtime_compat(
+    base_routes: &BTreeMap<String, BaseRuntimeConfig>,
+    record: &QualifiedAdapterRouteRecord,
+) -> Result<(), QualifiedAdapterError> {
+    let Some(base_cfg) = base_routes.get(record.base_route_model_id.as_str()) else {
+        return Ok(());
+    };
+    let mut reasons = Vec::new();
+    if base_cfg.base_model != record.base_model {
+        reasons.push(AdapterUnavailabilityReason::InstalledBuildMismatch {
+            field: "base_runtime.base_model".into(),
+        });
+    }
+    if base_cfg.runtime_tag != record.runtime_tag {
+        reasons.push(AdapterUnavailabilityReason::InstalledBuildMismatch {
+            field: "base_runtime.runtime_tag".into(),
+        });
+    }
+    if base_cfg.backend != record.backend {
+        reasons.push(AdapterUnavailabilityReason::InstalledBuildMismatch {
+            field: "base_runtime.backend".into(),
+        });
+    }
+    if base_cfg.build_tier != record.build_tier {
+        reasons.push(AdapterUnavailabilityReason::InstalledBuildMismatch {
+            field: "base_runtime.build_tier".into(),
+        });
+    }
+    if !reasons.is_empty() {
+        return Err(QualifiedAdapterError::Unavailable {
+            reasons,
+            block_codes: vec![ADAPTER_INSTALLED_BUILD_MISMATCH],
+            audit_digest: None,
+        });
+    }
+    Ok(())
+}
+
+fn demote_existing_resident_slot(st: &mut ManagerState, route_key: &str) {
+    if let Some(mut old) = st.resident_adapters.remove(route_key) {
+        purge_adapter_kv_cache_for_generation(
+            &mut st.kv_cache,
+            &old.record.adapter_digest,
+            old.generation,
+        );
+        if old.active_leases > 0 {
+            old.evict_pending = true;
+            st.draining_adapters
+                .insert((route_key.to_owned(), old.generation), old);
+        } else {
+            st.eviction_count += 1;
+        }
+    }
+}
+
+fn evict_lru_idle_if_at_capacity(st: &mut ManagerState, incoming_route_key: &str) -> bool {
+    if st.resident_adapters.contains_key(incoming_route_key)
+        || st.resident_adapters.len() < st.max_resident_adapters
+    {
+        return true;
+    }
+    let victim = st
+        .resident_adapters
+        .iter()
+        .filter(|(_, slot)| slot.active_leases == 0)
+        .min_by_key(|(_, slot)| slot.last_used_seq)
+        .map(|(k, _)| k.clone());
+    if let Some(victim_key) = victim
+        && let Some(removed) = st.resident_adapters.remove(&victim_key)
+    {
+        purge_adapter_kv_cache_for_generation(
+            &mut st.kv_cache,
+            &removed.record.adapter_digest,
+            removed.generation,
+        );
+        st.eviction_count += 1;
+        true
+    } else {
+        false
+    }
+}
+
+fn purge_adapter_kv_cache_for_generation(
     kv_cache: &mut BTreeMap<(String, String), KvCacheEntry>,
     adapter_digest: &str,
+    slot_generation: u64,
 ) {
-    kv_cache.retain(|_, entry| entry.weight_binding.adapter_digest() != Some(adapter_digest));
+    kv_cache.retain(|_, entry| {
+        !matches!(
+            &entry.weight_binding,
+            WeightBinding::Adapted {
+                adapter_digest: d,
+                slot_generation: g,
+                ..
+            } if d == adapter_digest && *g == slot_generation
+        )
+    });
 }

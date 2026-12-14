@@ -946,7 +946,15 @@ impl NativeProviders {
                 ),
                 (
                     "QualifiedAdapterInstalledBuildDigest",
+                    record.installed_build_digest.as_str(),
+                ),
+                (
+                    "QualifiedAdapterInstalledBuildQualificationDigest",
                     record.installed_build_qualification_digest.as_str(),
+                ),
+                (
+                    "QualifiedAdapterCapabilityWitnessSetDigest",
+                    record.capability_witness_set_digest.as_str(),
                 ),
             ] {
                 if attempt.cache_diagnostics.len() < 128 {
@@ -1770,6 +1778,17 @@ impl OwnedInferenceSource for LazySource {
             attempt,
             self.instruction_targets.as_deref(),
         )?;
+        let leased_adapter_pin =
+            adapter_lease
+                .as_ref()
+                .and_then(|lease| match &lease.weight_binding {
+                    super::qualified_adapter::WeightBinding::Adapted {
+                        route_digest,
+                        adapter_digest,
+                        ..
+                    } => Some((route_digest.clone(), adapter_digest.clone())),
+                    super::qualified_adapter::WeightBinding::BaseOnly { .. } => None,
+                });
         self.adapter_lease = adapter_lease;
         if self.dream_reserve_input.is_some_and(|reserved| {
             u64::try_from(reserved).is_err() || prepared.body.len() as u64 > reserved as u64
@@ -1845,6 +1864,7 @@ impl OwnedInferenceSource for LazySource {
             let source_fences = source_fences.clone();
             let custody = custody.clone();
             let context_head_fence = context_head_fence.clone();
+            let leased_adapter_pin = leased_adapter_pin.clone();
             owner
                 .usage
                 .accounting_fence()
@@ -1912,17 +1932,30 @@ impl OwnedInferenceSource for LazySource {
                     if devworks_core::services::router::qualified_adapter::is_qualified_adapter_upstream(
                         &publication.identity.upstream_model,
                     ) {
+                        let Some((leased_route_digest, leased_adapter_digest)) =
+                            leased_adapter_pin.as_ref()
+                        else {
+                            return Err(StorageError::ScopeDenied);
+                        };
                         let model = tx
                             .router()
                             .route_model(&captured.catalog_model_id)?
                             .ok_or(StorageError::ScopeDenied)?;
-                        if !model.enabled
-                            || devworks_core::services::router::qualified_adapter::verify_catalog_adapter_eligibility(
-                                &model,
-                                Some(&connection),
-                                tx.history(),
-                            )
-                            .is_err()
+                        if !model.enabled {
+                            return Err(StorageError::ScopeDenied);
+                        }
+                        let rec = match devworks_core::services::router::qualified_adapter::verify_catalog_adapter_eligibility(
+                            &model,
+                            Some(&connection),
+                            tx.history(),
+                        ) {
+                            Ok(Some(rec)) => rec,
+                            _ => return Err(StorageError::ScopeDenied),
+                        };
+                        if rec.upstream_model_id != publication.identity.upstream_model
+                            || &rec.route_digest != leased_route_digest
+                            || &rec.adapter_digest != leased_adapter_digest
+                            || tx.router().route_model(&rec.base_route_model_id)?.is_none()
                         {
                             return Err(StorageError::ScopeDenied);
                         }

@@ -174,7 +174,9 @@ impl InferenceRouter {
         let mut candidates = Vec::new();
         for eligible in pool.iter().filter(|a| a.eligible()) {
             let model = eligible.model.as_ref().expect("eligible model");
-            if crate::ports::router::is_open_router_auto(&model.upstream_model_id) {
+            if crate::ports::router::is_open_router_auto(&model.upstream_model_id)
+                || super::qualified_adapter::is_qualified_adapter_upstream(&model.upstream_model_id)
+            {
                 continue;
             }
             let connection_id = eligible.connection.as_ref().expect("eligible connection");
