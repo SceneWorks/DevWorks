@@ -1380,15 +1380,19 @@ fn cancelled_cold_load_quarantines_and_replays_waiters_only_if_retirement_failed
                         attempt.request_id == waiting.request_id
                     );
                 }
-                assert!(f.transcript().iter().all(|row| {
-                    row.kind != "ToolCallRecorded"
-                        && row
-                            .body
-                            .get("visibleText")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .is_empty()
-                }));
+                for session in [id("session"), waiting_session] {
+                    let transcript =
+                        read(f.store.as_ref(), |s| s.sessions().entries(&session, 0, 500));
+                    assert!(transcript.iter().all(|row| {
+                        row.kind != "ToolCallRecorded"
+                            && row
+                                .body
+                                .get("visibleText")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .is_empty()
+                    }));
+                }
                 assert_eq!(local.loads.load(Ordering::SeqCst), 1);
                 assert!(local.runs.lock().unwrap().is_empty());
             } else {
