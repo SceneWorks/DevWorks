@@ -749,6 +749,17 @@ impl Shell {
                         }
                     }
                 }
+                Effect::AdoptChatAttachmentDraft(session) => {
+                    if let Some((route, draft)) = self
+                        .attachment_dialog
+                        .as_mut()
+                        .and_then(|picker| picker.origin.as_mut())
+                        && *route == self.route
+                        && draft == crate::chat::NEW_DRAFT
+                    {
+                        *draft = session;
+                    }
+                }
                 Effect::ArtifactsChanged => self
                     .with_typed(|a: &mut crate::artifacts_screen::ArtifactsScreen, _| a.changed()),
                 Effect::OpenConnections => {

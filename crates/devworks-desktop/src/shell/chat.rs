@@ -2568,6 +2568,11 @@ impl ChatCtl<'_, '_> {
                             self.chat.select_workspace(Some(id.clone()));
                         }
                         self.chat.adopt_new_draft(&id);
+                        if reason == Some(StartReason::ForDraft) && self.chat.draft_key() == id {
+                            self.cx
+                                .effects
+                                .push(Effect::AdoptChatAttachmentDraft(id.clone()));
+                        }
                         self.load_transcript(&id);
                         self.store_waiting(&id);
                         if reason == Some(StartReason::NewChat) {
