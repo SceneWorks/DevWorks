@@ -2678,13 +2678,34 @@ impl Backend for DesktopBackend {
         mut revisions: [u64; 2],
     ) -> Result<TextPreviewRead, String> {
         use devworks_engine::providers::live::PreviewOutcome;
+        use devworks_engine::providers::preview_trace::{self, Details, Event};
 
         let record = crate::ops::session_record(self.query(
             "sessions.get",
             &crate::ops::session_get(self, session.as_str()),
         ))
-        .map_err(|e| e.describe())?;
+        .map_err(|e| {
+            preview_trace::session(
+                session.as_str(),
+                None,
+                Event::DesktopSessionFailed,
+                Details {
+                    requested: Some(revisions[1]),
+                    ..Details::default()
+                },
+            );
+            e.describe()
+        })?;
         if record.closed || record.id != *session {
+            preview_trace::session(
+                session.as_str(),
+                None,
+                Event::DesktopSessionDenied,
+                Details {
+                    requested: Some(revisions[1]),
+                    ..Details::default()
+                },
+            );
             return Ok(TextPreviewRead {
                 revisions,
                 epoch: None,
@@ -2714,6 +2735,12 @@ impl Backend for DesktopBackend {
             PreviewOutcome::Current(Some(turn))
                 if turn.session_id != record.id || turn.context_epoch != epoch =>
             {
+                preview_trace::session(
+                    session.as_str(),
+                    Some(turn.attempt_id.0.as_str()),
+                    Event::DesktopScopeDenied,
+                    Details::turn(turn),
+                );
                 outcome = PreviewOutcome::Denied;
             }
             PreviewOutcome::Failed { handover, .. }

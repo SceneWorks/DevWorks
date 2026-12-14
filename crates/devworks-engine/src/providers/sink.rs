@@ -282,6 +282,10 @@ impl ProviderSink {
         self
     }
 
+    pub(super) fn trace_attempt_id(&self) -> &str {
+        self.prepared.identity.attempt_id.0.as_str()
+    }
+
     fn accept_preview_delta(
         &mut self,
         attempt: &StoredInferenceAttempt,
@@ -289,7 +293,16 @@ impl ProviderSink {
         fence: &WriteFence,
         cancellation: &Cancellation,
     ) -> Result<(), StorageError> {
+        use super::preview_trace::{self, Details, Event};
+        let trace =
+            |event| preview_trace::attempt(attempt.attempt_id.as_str(), event, Details::default());
+        match &delta {
+            PreviewDelta::Answer(text) if !text.is_empty() => trace(Event::SinkAnswer),
+            PreviewDelta::Reasoning(text) if !text.is_empty() => trace(Event::SinkReasoning),
+            _ => {}
+        }
         let (Some(live), Some(session)) = (&self.live, &attempt.session_id) else {
+            trace(Event::NoLiveSession);
             return cancellation.while_active(|| Ok(()));
         };
         let should_watch = matches!(&delta, PreviewDelta::Reasoning(text) if !text.is_empty());
@@ -298,14 +311,18 @@ impl ProviderSink {
         let binding = self.prepared.identity.binding.clone();
         let epoch = binding.context_epoch.get();
         let attempt_id = &self.prepared.identity.attempt_id;
-        fence.publication(|| {
+        let result = fence.publication(|| {
             run_write(self.store.as_ref(), WriteOptions::observed(), move |tx| {
                 validate(tx, &context, &current)?;
                 validate_binding(tx, &binding)
             })?;
             // Validation can wait on the writer. Let Stop win if the delta has yet to commit.
             cancellation.while_active(|| live.append(session, attempt_id, epoch, delta))
-        })?;
+        });
+        if result.is_err() {
+            trace(Event::PublicationRejected);
+        }
+        result?;
         self.live_session = Some(session.clone());
         if should_watch && self.reasoning_cancel.is_none() {
             self.reasoning_cancel =

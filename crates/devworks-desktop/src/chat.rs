@@ -25,6 +25,7 @@ use devworks_core::protocol::provider::{
 use devworks_core::protocol::records::{HostedAgentSelection, RouteIntent, SessionRecord};
 use devworks_core::protocol::{Id, ProjectId};
 use devworks_engine::hosted_agent::{ChatState, ChatStop};
+use devworks_engine::providers::preview_trace::{self, Details, Event};
 use eframe::egui::{self, Align, Key, Layout, Modifiers, RichText, TextureHandle, Ui};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use std::borrow::Cow;
@@ -536,6 +537,12 @@ impl Chat {
             || caught_up
             || hosted_stop
         {
+            preview_trace::session(
+                turn.session_id.as_str(),
+                Some(turn.attempt_id.0.as_str()),
+                Event::DesktopReconciled,
+                Details::turn(turn),
+            );
             self.text_preview = None;
         }
     }
@@ -1206,7 +1213,22 @@ fn transcript_state(
         .text_preview
         .as_ref()
         .filter(|p| p.session_id.as_str() == id);
+    let note_row = |event, visible| {
+        if let Some(turn) = preview {
+            preview_trace::session(
+                &id,
+                Some(turn.attempt_id.0.as_str()),
+                event,
+                Details {
+                    visible,
+                    home: Some(surface == Surface::Home),
+                    ..Details::turn(turn)
+                },
+            );
+        }
+    };
     let Some(t) = chat.transcripts.get_mut(&id) else {
+        note_row(Event::RowNotReady, None);
         widgets::state_block(
             ui,
             &ViewState::Loading {
@@ -1230,6 +1252,7 @@ fn transcript_state(
             actions.push(ChatAction::RetryTranscript);
         }
         if !t.loaded {
+            note_row(Event::RowNotReady, None);
             return;
         }
     }
@@ -1278,6 +1301,7 @@ fn transcript_state(
     let notice_texts = &chat.notice_texts;
     let markdown = &mut chat.markdown;
     let width = ui.available_width();
+    let mut preview_laid_out = false;
     t.blocks.show(
         ui,
         &mut chat.scrolls,
@@ -1296,27 +1320,45 @@ fn transcript_state(
                     }
                 });
             } else if let Some(preview) = preview {
+                preview_laid_out = true;
                 egui::Frame::new()
                     .fill(theme::PANEL)
                     .inner_margin(12.0)
                     .show(ui, |ui| {
+                        let mut visible = [false; 2];
                         if !preview.reasoning.is_empty() {
-                            egui::CollapsingHeader::new(
+                            let response = egui::CollapsingHeader::new(
                                 RichText::new("Reasoning").color(theme::MUTED),
                             )
                             .id_salt((surface.salt(), &id, preview.attempt_id.0.as_str()))
                             .show(ui, |ui| {
                                 ui.add(egui::Label::new(&preview.reasoning).selectable(true));
                             });
+                            if preview_trace::enabled() {
+                                visible[1] = ui.is_rect_visible(response.header_response.rect);
+                            }
                         }
                         if !preview.text.is_empty() {
-                            widgets::caption(ui, "Streaming response");
+                            let response = widgets::caption_response(ui, "Streaming response");
+                            if preview_trace::enabled() {
+                                visible[0] = ui.is_rect_visible(response.rect);
+                            }
                             assistant_markdown(ui, markdown, &preview.text);
+                        }
+                        note_row(Event::RowLaidOut, Some(visible));
+                        if visible[0] {
+                            note_row(Event::RowAnswerVisible, Some(visible));
+                        }
+                        if visible[1] {
+                            note_row(Event::RowReasoningVisible, Some(visible));
                         }
                     });
             }
         },
     );
+    if !preview_laid_out {
+        note_row(Event::RowCulled, None);
+    }
 }
 
 fn empty_invitation(ui: &mut Ui, surface: Surface) {

@@ -256,6 +256,7 @@ fn main() -> eframe::Result {
         control,
         version: VERSION.to_owned(),
     });
+    devworks_engine::providers::preview_trace::begin();
     let result = eframe::run_native(
         "DevWorks",
         options,
@@ -271,6 +272,7 @@ fn main() -> eframe::Result {
             }))
         }),
     );
+    devworks_engine::providers::preview_trace::finish();
     eprintln!("devworks: exited");
     result
 }

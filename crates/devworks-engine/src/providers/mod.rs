@@ -15,6 +15,8 @@ pub mod driver;
 pub mod live;
 pub(crate) mod local;
 pub mod managed_turn;
+#[doc(hidden)]
+pub mod preview_trace;
 pub mod schemas;
 pub mod sink;
 pub mod source;

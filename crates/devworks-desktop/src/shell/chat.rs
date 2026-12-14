@@ -2236,6 +2236,18 @@ impl ChatCtl<'_, '_> {
                     .map(TaskOutput::TextPreview)
             })
         {
+            use devworks_engine::providers::preview_trace::{self, Details, Event};
+            if let Some(id) = self.chat.preview_target.as_deref() {
+                preview_trace::session(
+                    id,
+                    None,
+                    Event::ReadRequested,
+                    Details {
+                        requested: Some(revisions[1]),
+                        ..Details::default()
+                    },
+                );
+            }
             self.chat.preview_revisions = revisions;
             self.chat.preview_retry = if changed {
                 PreviewRetry::Available
@@ -2246,10 +2258,27 @@ impl ChatCtl<'_, '_> {
     }
 
     fn apply_live_text(&mut self, id: &str, generation: u64, result: Result<TaskOutput, String>) {
+        use devworks_engine::providers::preview_trace::{self, Details, Event};
         if generation != self.chat.preview_generation
             || self.chat.preview_target.as_deref() != Some(id)
             || self.live_text_target() != Some(id)
         {
+            let (attempt, details) = match &result {
+                Ok(TaskOutput::TextPreview(read)) => match &read.outcome {
+                    PreviewOutcome::Current(Some(turn)) => {
+                        (Some(turn.attempt_id.0.as_str()), Details::turn(turn))
+                    }
+                    _ => (
+                        None,
+                        Details {
+                            revision: Some(read.revisions[1]),
+                            ..Details::default()
+                        },
+                    ),
+                },
+                _ => (None, Details::default()),
+            };
+            preview_trace::session(id, attempt, Event::DesktopStale, details);
             return;
         }
         match result {
@@ -2268,21 +2297,51 @@ impl ChatCtl<'_, '_> {
                 {
                     self.chat.text_preview = None;
                 }
+                let details = Details {
+                    revision: Some(read.revisions[1]),
+                    ..Details::default()
+                };
                 match read.outcome {
                     PreviewOutcome::Current(turn) => {
+                        let candidate = if preview_trace::enabled() {
+                            turn.as_ref()
+                                .map(|t| (t.attempt_id.clone(), Details::turn(t)))
+                        } else {
+                            None
+                        };
                         self.chat.preview_retry = PreviewRetry::None;
                         self.chat.apply_text_preview(turn);
+                        if let Some((attempt, details)) = candidate {
+                            let applied = self.chat.text_preview.as_ref().is_some_and(|current| {
+                                current.attempt_id == attempt
+                                    && Some(current.revision) == details.revision
+                            });
+                            let event = match (applied, details.channels) {
+                                (true, Some([true, true])) => Event::DesktopAppliedBoth,
+                                (true, Some([true, false])) => Event::DesktopAppliedAnswer,
+                                (true, Some([false, true])) => Event::DesktopAppliedReasoning,
+                                _ => Event::DesktopNotApplied,
+                            };
+                            preview_trace::session(id, Some(attempt.0.as_str()), event, details);
+                        } else {
+                            preview_trace::session(id, None, Event::DesktopEmpty, details);
+                        }
                     }
                     PreviewOutcome::Denied => {
+                        preview_trace::session(id, None, Event::DesktopDenied, details);
                         self.chat.preview_retry = PreviewRetry::None;
                         self.chat.text_preview = None;
                     }
                     PreviewOutcome::Failed { handover, .. } => {
+                        preview_trace::session(id, None, Event::DesktopFailed, details);
                         self.fail_live_text(handover.as_ref());
                     }
                 }
             }
-            _ => self.fail_live_text(None),
+            _ => {
+                preview_trace::session(id, None, Event::DesktopFailed, Details::default());
+                self.fail_live_text(None);
+            }
         }
         if self
             .chat
