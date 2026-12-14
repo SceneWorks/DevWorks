@@ -124,10 +124,30 @@ def inventory(profile, marks):
     return {"attempts": attempts, "approvals": approvals, "markersMs": marks}
 
 
-def settled_local_reply(profile, started, snapshot, pid):
+def settled_local_reply(profile, started, snapshot, pid, prompt):
     path = profile / "workspace.sqlite"
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as database:
+            database.execute("BEGIN")
+            intents = database.execute("""
+                SELECT o.id
+                FROM operations o
+                JOIN transcript_chunks t
+                  ON t.session_id = json_extract(o.payload_json, '$.sessionId')
+                 AND t.entry_id = json_extract(o.payload_json, '$.userEntryId')
+                WHERE o.capability = 'workspace.reply' AND o.created_at >= ?
+                  AND json_type(o.payload_json, '$.watcherSource') IS NULL AND t.kind = 'UserMessage'
+                  AND EXISTS (
+                      SELECT 1 FROM json_each(t.payload_json, '$.content') AS part
+                      WHERE CASE WHEN part.type = 'object' THEN
+                          CASE WHEN json_extract(part.value, '$.kind') = 'Text'
+                              THEN json_extract(part.value, '$.text') END
+                          END = ?
+                  )
+            """, (started, prompt)).fetchall()
+            require(len(intents) <= 1, "multiple owner operations match the marked synthetic prompt")
+            if not intents:
+                return None
             observed = database.execute("""
                 WITH owner_replies AS (
                     SELECT json_extract(o.payload_json, '$.sessionId') AS session_id,
@@ -140,8 +160,8 @@ def settled_local_reply(profile, started, snapshot, pid):
                     FROM operations o
                     JOIN operation_attempts a ON a.operation_id = o.id
                     JOIN json_each(a.observations_json) AS entry
-                    WHERE o.capability = 'workspace.reply' AND o.state = 'ObservedComplete'
-                      AND a.state = 'ObservedComplete' AND o.created_at >= ? AND entry.type = 'object'
+                    WHERE o.id = ? AND o.state = 'ObservedComplete'
+                      AND a.state = 'ObservedComplete' AND entry.type = 'object'
                 )
                 SELECT DISTINCT u.attempt_id
                 FROM owner_replies r
@@ -151,7 +171,7 @@ def settled_local_reply(profile, started, snapshot, pid):
                   AND u.state = 'Settled' AND b.local_quiescent = 1
                   AND json_extract(b.summary_json, '$.outcome') = 'Completed'
                   AND json_extract(u.pricing_snapshot_json, '$.host_process.pid') = ?
-            """, (started, started, snapshot, pid)).fetchall()
+            """, (intents[0][0], started, snapshot, pid)).fetchall()
     except sqlite3.OperationalError as fault:
         if "locked" in str(fault):
             return None
@@ -239,6 +259,7 @@ def inside(args):
     responder = None
     endpoint = None
     marks = {}
+    owner_prompts = {}
     owner_replies = {}
     process_ids = []
     observers = {}
@@ -475,6 +496,11 @@ def inside(args):
                 request["value"] = selector_text(request)
                 for key in ("preparedFile", "snapshotFolder"):
                     request.pop(key, None)
+                if request["selector"]["name"] == "Message the workspace coordinator" and "tag" in instruction:
+                    tag = instruction["tag"]
+                    require(isinstance(tag, str) and tag and tag not in owner_prompts,
+                            "use a unique tag for the synthetic owner prompt")
+                    owner_prompts[tag] = request["value"].strip()
             if request["action"] == "invoke":
                 name = request["selector"]["name"]
                 require(name not in {"Download", "Repair by download"}, "controller admits only prepositioned snapshot imports")
@@ -619,7 +645,9 @@ def inside(args):
             require(isinstance(name, str) and name and name not in owner_replies and started >= process_ids[-1]["startedMs"],
                     "record one owner reply after a mark in the current installed boot")
             [case] = [entry for entry in read(plan)["cases"] if entry["id"] == instruction["case"] and "snapshot" in entry]
-            attempt = poll(lambda: settled_local_reply(profile, started, case["snapshot"]["identity"], desktop_pid),
+            prompt = owner_prompts[instruction["promptTag"]]
+            require(prompt, "the tagged owner prompt must contain synthetic text")
+            attempt = poll(lambda: settled_local_reply(profile, started, case["snapshot"]["identity"], desktop_pid, prompt),
                            instruction.get("seconds", 1800), "the marked local owner reply did not settle")
             require(app_window() == desktop_pid, "the verified desktop exited while waiting for its owner reply")
             owner_replies[name] = attempt

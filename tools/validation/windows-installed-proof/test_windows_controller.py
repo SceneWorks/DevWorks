@@ -102,10 +102,18 @@ class WindowsOwnerReply(unittest.TestCase):
                 database.executescript("""
                     CREATE TABLE operations (id, capability, state, created_at, payload_json);
                     CREATE TABLE operation_attempts (operation_id, state, observations_json);
+                    CREATE TABLE transcript_chunks (session_id, entry_id, kind, payload_json);
                     CREATE TABLE usage_attempts
                         (attempt_id, session_id, catalog_model_id, endpoint_profile, state, created_at, pricing_snapshot_json);
                     CREATE TABLE usage_attempt_balances (attempt_id, local_quiescent, summary_json);
-                    INSERT INTO operations VALUES ('reply','workspace.reply','ObservedComplete',50,'{"sessionId":"home"}');
+                    INSERT INTO operations VALUES
+                        ('reply','workspace.reply','Dispatching',50,'{"sessionId":"home","userEntryId":"intended"}'),
+                        ('watcher','workspace.reply','ObservedComplete',52,'{"sessionId":"home","userEntryId":"watch","watcherSource":"watch"}'),
+                        ('another','workspace.reply','ObservedComplete',53,'{"sessionId":"home","userEntryId":"other"}');
+                    INSERT INTO transcript_chunks VALUES
+                        ('home','intended','UserMessage','{"content":[{"kind":"Text","text":"Synthetic prompt."}]}'),
+                        ('home','watch','UserMessage','{"content":[{"kind":"Text","text":"Synthetic prompt."}]}'),
+                        ('home','other','UserMessage','{"content":[{"kind":"Text","text":"Another prompt."}]}');
                     INSERT INTO usage_attempts VALUES
                         ('intermediate','home','snap','EmbeddedLocal','Settled',51,'{"host_process":{"pid":44}}'),
                         ('final','home','snap','EmbeddedLocal','Settled',55,'{"host_process":{"pid":44}}');
@@ -114,18 +122,26 @@ class WindowsOwnerReply(unittest.TestCase):
                 """)
                 database.execute("INSERT INTO operation_attempts VALUES ('reply','ObservedComplete',?)",
                                  (json.dumps([{"requestId":"intermediate"}, {"replySettlement":settlement}]),))
+                unrelated = json.dumps([{"replySettlement": {"kind": "WorkspaceReplyCompleted",
+                                                               "attemptId": "intermediate"}}])
+                database.executemany("INSERT INTO operation_attempts VALUES (?,'ObservedComplete',?)",
+                                     [("watcher", unrelated), ("another", unrelated)])
             find = controller["settled_local_reply"]
-            self.assertEqual(find(profile, 50, "snap", 44), "final")
-            self.assertIsNone(find(profile, 51, "snap", 44))
-            self.assertIsNone(find(profile, 50, "other-snap", 44))
-            self.assertIsNone(find(profile, 50, "snap", 45))
+            prompt = "Synthetic prompt."
+            self.assertIsNone(find(profile, 50, "snap", 44, prompt))
+            with sqlite3.connect(path) as database:
+                database.execute("UPDATE operations SET state='ObservedComplete' WHERE id='reply'")
+            self.assertEqual(find(profile, 50, "snap", 44, prompt), "final")
+            self.assertIsNone(find(profile, 51, "snap", 44, prompt))
+            self.assertIsNone(find(profile, 50, "other-snap", 44, prompt))
+            self.assertIsNone(find(profile, 50, "snap", 45, prompt))
             with sqlite3.connect(path) as database:
                 database.execute("UPDATE operation_attempts SET observations_json=? WHERE operation_id='reply'",
                                  (json.dumps([{"reconciliation":{"evidence":settlement}}]),))
-            self.assertEqual(find(profile, 50, "snap", 44), "final")
+            self.assertEqual(find(profile, 50, "snap", 44, prompt), "final")
             with sqlite3.connect(path) as database:
                 database.execute("UPDATE usage_attempt_balances SET local_quiescent=0 WHERE attempt_id='final'")
-            self.assertIsNone(find(profile, 50, "snap", 44))
+            self.assertIsNone(find(profile, 50, "snap", 44, prompt))
 
 
 class WindowsAuditWitness(unittest.TestCase):

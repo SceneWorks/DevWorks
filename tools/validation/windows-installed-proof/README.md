@@ -39,8 +39,9 @@ the installed app before submitting the configured path. A completed picker
 confirms selection. Use the snapshot verifier to confirm the import. Use the
 ordinary modal selectors for attachment pickers.
 
-Mark the start of an ordinary local Home turn before sending. Use
-`{"op":"awaitOwnerReply","name":"q4-stream","startedMark":"q4-stream-start","case":"qwen4-q4"}`
+Give the `set` action for **Message the workspace coordinator** a unique
+`tag` such as `q4-stream-prompt`. Mark the start of the turn before sending. Use
+`{"op":"awaitOwnerReply","name":"q4-stream","startedMark":"q4-stream-start","promptTag":"q4-stream-prompt","case":"qwen4-q4"}`
 to wait for the exact local attempt that settles the owner reply. A normal
 reply can complete intermediate provider windows before its final settlement.
 After a clean close, a capture role can use `{"ownerReply":"q4-stream"}` in
