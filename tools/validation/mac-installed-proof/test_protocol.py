@@ -290,8 +290,8 @@ time.sleep(15)
                     CREATE TABLE operations (id, capability, state, created_at, payload_json);
                     CREATE TABLE transcript_chunks (session_id, entry_id, kind, payload_json);
                     INSERT INTO transcript_chunks VALUES
-                        ('owner','requested','UserMessage','{"content":[{"kind":"Text","text":"Synthetic request."}]}'),
-                        ('owner','unrelated','UserMessage','{"content":[{"kind":"Text","text":"Different request."}]}');
+                        ('owner','requested','UserMessage','{"content":[{"kind":"Text","text":"  Synthetic request.  "}]}'),
+                        ('owner','unrelated','UserMessage','{"content":[{"kind":"Text","text":"Synthetic request."}]}');
                     INSERT INTO operations VALUES
                         ('old','workspace.reply','ObservedComplete',5,'{"sessionId":"owner","userEntryId":"requested"}'),
                         ('watcher','workspace.reply','ObservedComplete',11,'{"sessionId":"owner","userEntryId":"requested","watcherSource":"synthetic"}'),
@@ -305,7 +305,7 @@ time.sleep(15)
                         ('current','ObservedComplete','[{"requestId":"first-request"},{"replySettlement":{"kind":"WorkspaceReplyCompleted","attemptId":"final"}}]');
                 """)
                 row = {"purpose": "Conversation", "snapshot": "snap", "outcome": "Completed",
-                       "ownerReply": True, "ownerPrompt": "Synthetic request."}
+                       "ownerReply": True, "ownerPrompt": "  Synthetic request.  "}
                 self.assertEqual(c.finished_attempts(profile, row, 10), [])
                 database.execute("UPDATE operations SET state='ObservedComplete' WHERE id='current'")
             self.assertEqual(c.await_attempt(profile, row, 10)["attempt_id"], "final")

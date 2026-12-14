@@ -406,7 +406,8 @@ def selected(row, attempt):
 def finished_attempts(profile, row, cutoff):
     owner_prompt = row.get("ownerPrompt")
     if row.get("ownerReply"):
-        need(isinstance(owner_prompt, str) and owner_prompt, "observe the accepted synthetic Home prompt before its owner reply")
+        need(isinstance(owner_prompt, str) and owner_prompt.strip(),
+             "observe the accepted synthetic Home prompt before its owner reply")
     candidates = [attempt for attempt in select_attempts(profile, cutoff)
                   if selected(row, attempt) and attempt["finishedMs"] is not None]
     if not candidates or not row.get("ownerReply"):
@@ -594,7 +595,7 @@ def session(args):
                             payload = input_file(work, row["file"]).read_bytes()
                             need(hashlib.sha256(payload).hexdigest() == result["valueSha256"],
                                  "the synthetic Home prompt changed while the native composer read it")
-                            owner_prompt = payload.decode("utf-8").strip()
+                            owner_prompt = payload.decode("utf-8")
                     elif op == "mark":
                         cutoff, result = now(), None
                     elif op == "observe":

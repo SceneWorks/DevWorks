@@ -500,7 +500,7 @@ def inside(args):
                     tag = instruction["tag"]
                     require(isinstance(tag, str) and tag and tag not in owner_prompts,
                             "use a unique tag for the synthetic owner prompt")
-                    owner_prompts[tag] = request["value"].strip()
+                    owner_prompts[tag] = request["value"]
             if request["action"] == "invoke":
                 name = request["selector"]["name"]
                 require(name not in {"Download", "Repair by download"}, "controller admits only prepositioned snapshot imports")
@@ -646,7 +646,7 @@ def inside(args):
                     "record one owner reply after a mark in the current installed boot")
             [case] = [entry for entry in read(plan)["cases"] if entry["id"] == instruction["case"] and "snapshot" in entry]
             prompt = owner_prompts[instruction["promptTag"]]
-            require(prompt, "the tagged owner prompt must contain synthetic text")
+            require(prompt.strip(), "the tagged owner prompt must contain synthetic text")
             attempt = poll(lambda: settled_local_reply(profile, started, case["snapshot"]["identity"], desktop_pid, prompt),
                            instruction.get("seconds", 1800), "the marked local owner reply did not settle")
             require(app_window() == desktop_pid, "the verified desktop exited while waiting for its owner reply")

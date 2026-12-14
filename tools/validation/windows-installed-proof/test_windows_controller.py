@@ -111,9 +111,9 @@ class WindowsOwnerReply(unittest.TestCase):
                         ('watcher','workspace.reply','ObservedComplete',52,'{"sessionId":"home","userEntryId":"watch","watcherSource":"watch"}'),
                         ('another','workspace.reply','ObservedComplete',53,'{"sessionId":"home","userEntryId":"other"}');
                     INSERT INTO transcript_chunks VALUES
-                        ('home','intended','UserMessage','{"content":[{"kind":"Text","text":"Synthetic prompt."}]}'),
-                        ('home','watch','UserMessage','{"content":[{"kind":"Text","text":"Synthetic prompt."}]}'),
-                        ('home','other','UserMessage','{"content":[{"kind":"Text","text":"Another prompt."}]}');
+                        ('home','intended','UserMessage','{"content":[{"kind":"Text","text":"  Synthetic prompt.  "}]}'),
+                        ('home','watch','UserMessage','{"content":[{"kind":"Text","text":"  Synthetic prompt.  "}]}'),
+                        ('home','other','UserMessage','{"content":[{"kind":"Text","text":"Synthetic prompt."}]}');
                     INSERT INTO usage_attempts VALUES
                         ('intermediate','home','snap','EmbeddedLocal','Settled',51,'{"host_process":{"pid":44}}'),
                         ('final','home','snap','EmbeddedLocal','Settled',55,'{"host_process":{"pid":44}}');
@@ -127,7 +127,7 @@ class WindowsOwnerReply(unittest.TestCase):
                 database.executemany("INSERT INTO operation_attempts VALUES (?,'ObservedComplete',?)",
                                      [("watcher", unrelated), ("another", unrelated)])
             find = controller["settled_local_reply"]
-            prompt = "Synthetic prompt."
+            prompt = "  Synthetic prompt.  "
             self.assertIsNone(find(profile, 50, "snap", 44, prompt))
             with sqlite3.connect(path) as database:
                 database.execute("UPDATE operations SET state='ObservedComplete' WHERE id='reply'")
