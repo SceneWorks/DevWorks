@@ -164,7 +164,28 @@ def inventory(profile, marks):
     return {"attempts": attempts, "approvals": approvals, "markersMs": marks}
 
 
-def native_preview_witness(samples, attempt, case, plan_sha, desktop_sha):
+def require_exclusive_preview(profile, attempt):
+    database = profile / "workspace.sqlite"
+    wal = database.with_name(database.name + "-wal")
+    require(database.is_file() and not database.is_symlink() and (not wal.exists() or wal.stat().st_size == 0),
+            "preview attribution needs the stopped, checkpointed profile")
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
+        native = connection.execute("SELECT boot_id FROM operation_attempts WHERE id = ?", (attempt["attempt_id"],)).fetchone()
+        require(native and native[0] == attempt["boot"], "preview attempt belongs to another application boot")
+        overlap = connection.execute("""
+            SELECT 1 FROM usage_attempts a
+            JOIN operation_attempts o ON o.id = a.attempt_id
+            LEFT JOIN usage_attempt_balances b USING(attempt_id)
+            WHERE o.boot_id = ? AND a.attempt_id <> ? AND a.purpose = 'Conversation'
+                AND a.created_at < ? AND a.state <> 'CancelledBeforeDispatch'
+                AND (json_extract(b.summary_json, '$.finished_at_ms') IS NULL
+                     OR json_extract(b.summary_json, '$.finished_at_ms') > ?)
+            LIMIT 1
+        """, (attempt["boot"], attempt["attempt_id"], attempt["finishedAtMs"], attempt["created_at"])).fetchone()
+    require(overlap is None, "another live conversation overlapped the preview attempt")
+
+
+def native_preview_witnesses(samples, attempt, case, plan_sha, desktop_sha):
     started, finished, pid = (attempt[key] for key in ("created_at", "finishedAtMs", "processId"))
     require(type(started) is int and type(finished) is int and started < finished
             and type(pid) is int and pid > 0 and attempt["endpoint_profile"] == "EmbeddedLocal"
@@ -173,6 +194,7 @@ def native_preview_witness(samples, attempt, case, plan_sha, desktop_sha):
             and attempt["outcome"] == "Completed" and attempt["ownerReply"]["completed"] == 1,
             "preview witness needs one final, settled owner attempt for the exact model")
     observed = {"streaming": set(), "reasoning": set()}
+    anchors = {"streaming": set(), "reasoning": set()}
     first_answer_ms = None
     for sample in samples:
         begin, end = sample.get("timeMs"), sample.get("sampleEndedMs")
@@ -180,24 +202,32 @@ def native_preview_witness(samples, attempt, case, plan_sha, desktop_sha):
                 or not started <= begin <= end <= finished or begin == finished):
             continue
         stream, reason = sample.get("streaming"), sample.get("reasoning")
-        if not isinstance(stream, list) or len(stream) != 1 or not isinstance(stream[0], str) or not stream[0]:
+        if not all(isinstance(candidates, list) and len(candidates) <= 1 for candidates in (stream, reason)):
             continue
-        answer_hash = sample.get("streamingTextSha256")
-        if isinstance(answer_hash, str) and re.fullmatch(r"[0-9a-f]{64}", answer_hash):
-            observed["streaming"].add(answer_hash)
-            first_answer_ms = begin if first_answer_ms is None else min(first_answer_ms, begin)
-        reason_hash = sample.get("reasoningTextSha256")
-        if (isinstance(reason, list) and len(reason) == 1 and isinstance(reason[0], str) and reason[0]
-                and reason[0] != stream[0] and isinstance(reason_hash, str) and re.fullmatch(r"[0-9a-f]{64}", reason_hash)):
-            observed["reasoning"].add(reason_hash)
+        if stream == reason:
+            reason = []
+        for section, candidates in (("streaming", stream), ("reasoning", reason)):
+            digest = sample.get(f"{section}TextSha256")
+            if (candidates and isinstance(candidates[0], str) and candidates[0]
+                    and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+                observed[section].add(digest)
+                anchors[section].add(candidates[0])
+                if section == "streaming":
+                    first_answer_ms = begin if first_answer_ms is None else min(first_answer_ms, begin)
+    require(all(len(ids) <= 1 for ids in anchors.values()) and anchors["streaming"].isdisjoint(anchors["reasoning"]),
+            "the observed live preview changed accessible identities")
     answer_updates = len(observed["streaming"])
     reasoning_updates = len(observed["reasoning"])
     require(answer_updates >= 2 and (case["scope"] != "full" or reasoning_updates > 0),
             "the exact attempt did not show enough separately observed live preview states")
-    return {"kind": "DW-472Observation", "check": "stream", "case": case["id"],
-            "planSha256": plan_sha, "desktopSha256": desktop_sha, "attemptId": attempt["attempt_id"],
-            "previewUpdates": answer_updates, "firstPreviewMs": first_answer_ms, "finalMs": finished,
-            "reasoningPreviewUpdates": reasoning_updates, "separateFromAnswer": reasoning_updates > 0}
+    common = {"kind": "DW-472Observation", "case": case["id"], "planSha256": plan_sha,
+              "desktopSha256": desktop_sha, "attemptId": attempt["attempt_id"]}
+    witnesses = {"stream": {**common, "check": "stream", "previewUpdates": answer_updates,
+                             "firstPreviewMs": first_answer_ms, "finalMs": finished}}
+    if case["scope"] == "full":
+        witnesses["reasoning"] = {**common, "check": "reasoning", "reasoningPreviewUpdates": reasoning_updates,
+                                  "separateFromAnswer": True}
+    return witnesses
 
 
 def settled_local_reply(profile, started, snapshot, pid, prompt):
@@ -793,9 +823,18 @@ def inside(args):
             roles = read(output(capture.name + ".roles"))
             [case] = [row for row in read(plan)["cases"] if row["id"] == instruction["case"] and "snapshot" in row]
             attempt = captured["attempts"][roles[instruction["attemptRole"]]]
+            require(owner_replies.get(instruction["ownerReply"]) == attempt["attempt_id"],
+                    "preview attempt must match the tagged native owner reply")
+            require_exclusive_preview(profile, attempt)
             with trace.open(encoding="utf-8-sig") as stream:
-                witness = native_preview_witness((json.loads(line) for line in stream), attempt, case, plan_sha, desktop_sha)
-            write(output(instruction["file"]), witness)
+                witnesses = native_preview_witnesses((json.loads(line) for line in stream), attempt, case, plan_sha, desktop_sha)
+            destinations = {"stream": output(instruction["file"])}
+            if "reasoning" in witnesses:
+                destinations["reasoning"] = output(instruction["reasoningFile"])
+            require(len(set(destinations.values())) == len(destinations) and not any(path.exists() for path in destinations.values()),
+                    "preview witnesses need distinct fresh output paths")
+            for role, witness in witnesses.items():
+                write(destinations[role], witness)
         elif op == "collectWitness":
             name = instruction["file"]
             root = Path(os.environ["DEVWORKS_CUDA_PROOF_WITNESS_DIR"]).resolve(strict=True)

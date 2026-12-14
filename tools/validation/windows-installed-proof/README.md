@@ -51,8 +51,10 @@ as the initial tool call or a rooted Work attempt.
 Use `startObserve` before sending the preview prompt and `endObserve` after the
 owner reply settles. Expand **Reasoning** during the full model cases. After a
 clean close and `capture`, use `previewWitness` with the observer name, profile
-capture, attempt role, case and output file. It counts distinct section hashes
-only within the selected attempt and leaves the UI journal private.
+capture, attempt role, the name recorded by `awaitOwnerReply` as `ownerReply`,
+case and output `file`. Supply a distinct `reasoningFile` for full cases. The
+witness requires one live conversation in the observed interval and counts
+distinct section hashes without copying the private UI journal.
 
 For a separately approved learned dispatch, select `local-cuda-campaign`
 and include an approved `cuda_free_mib` at or above the exact catalogue load

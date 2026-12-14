@@ -306,11 +306,11 @@ if ($mode -eq 'watch') {
                     $c = $el.Current
                     if ($c.IsOffscreen -or !$c.Name) { continue }
                     $labels += $c.Name
-                    if ($c.Name -ceq 'Streaming response') {
+                    if ($c.Name -ceq 'Streaming response' -and $c.ControlType -eq [Windows.Automation.ControlType]::Text) {
                         $streaming += $el
                         $sample.streaming += $el.GetRuntimeId() -join '.'
                     }
-                    if ($c.Name -ceq 'Reasoning') {
+                    if ($c.Name -ceq 'Reasoning' -and $c.ControlType -eq [Windows.Automation.ControlType]::Button) {
                         $reasoning += $el
                         $sample.reasoning += $el.GetRuntimeId() -join '.'
                     }
@@ -318,9 +318,10 @@ if ($mode -eq 'watch') {
             }
             if ($streaming.Count -eq 1) {
                 $sample.streamingTextSha256 = GetPreviewTextHash $streaming[0] $null $walker $digest
-                if ($reasoning.Count -eq 1) {
-                    $sample.reasoningTextSha256 = GetPreviewTextHash $reasoning[0] $streaming[0] $walker $digest
-                }
+            }
+            if ($reasoning.Count -eq 1 -and $streaming.Count -le 1) {
+                $answerBoundary = if ($streaming.Count -eq 1) { $streaming[0] } else { $null }
+                $sample.reasoningTextSha256 = GetPreviewTextHash $reasoning[0] $answerBoundary $walker $digest
             }
             $sample.visibleLabels = $labels.Count
             $sample.labelSetHash = [BitConverter]::ToString(
