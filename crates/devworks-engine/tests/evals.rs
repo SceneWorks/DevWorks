@@ -9,6 +9,8 @@ mod rollout_capture;
 mod task_qualification;
 #[path = "evals/training_dataset.rs"]
 mod training_dataset;
+#[path = "evals/training_pilot.rs"]
+mod training_pilot;
 use common::*;
 use devworks_adapters::fs::NativeFilesystem;
 use devworks_adapters::fs::artifacts::NativeArtifactFiles;

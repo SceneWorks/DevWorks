@@ -10,6 +10,7 @@ pub mod runs;
 mod scope;
 pub mod task_qualification;
 pub mod training_dataset;
+pub mod training_pilot;
 use crate::store;
 use crate::workers::Ticker;
 use devworks_core::context::InvocationContext;

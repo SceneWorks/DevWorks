@@ -24,6 +24,7 @@ mod suite_run_evidence;
 mod suite_run_history;
 pub mod task_qualification;
 pub mod training_dataset;
+pub mod training_pilot;
 pub(crate) mod treatment;
 pub mod trial;
 
