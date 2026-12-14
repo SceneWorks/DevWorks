@@ -611,7 +611,7 @@ impl NativeProviders {
         cancellation: Option<Cancellation>,
         intermediate: bool,
     ) -> Result<ProviderInvocation, StorageError> {
-        self.produce_with_private_dreaming(invocation, cancellation, None, None, intermediate)
+        self.produce_with_private_dreaming(invocation, cancellation, None, None, Some(intermediate))
             .await
     }
 
@@ -621,7 +621,7 @@ impl NativeProviders {
         cancellation: Option<Cancellation>,
         custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     ) -> Result<ProviderInvocation, StorageError> {
-        self.produce_with_private_dreaming(invocation, cancellation, None, custody, false)
+        self.produce_with_private_dreaming(invocation, cancellation, None, custody, None)
             .await
     }
 
@@ -631,7 +631,7 @@ impl NativeProviders {
         cancellation: Cancellation,
         lease: devworks_core::services::dreaming::SweepLease,
     ) -> Result<ProviderInvocation, StorageError> {
-        self.produce_with_private_dreaming(invocation, Some(cancellation), Some(lease), None, false)
+        self.produce_with_private_dreaming(invocation, Some(cancellation), Some(lease), None, None)
             .await
     }
 
@@ -641,7 +641,7 @@ impl NativeProviders {
         cancellation: Option<Cancellation>,
         dream_lease: Option<devworks_core::services::dreaming::SweepLease>,
         custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
-        intermediate: bool,
+        agent_tool_window: Option<bool>,
     ) -> Result<ProviderInvocation, StorageError> {
         let dreaming = dream_lease.is_some();
         let NativeInvocation {
@@ -1071,6 +1071,7 @@ impl NativeProviders {
             source_fences: source_fences.clone(),
             context_head_fence,
             instruction_targets: instruction_targets.clone(),
+            agent_turn: agent_tool_window.is_some(),
             dream_reserve_input: dreaming.then_some(attempt.input_tokens),
             dream_lease,
         };
@@ -1096,7 +1097,7 @@ impl NativeProviders {
             turn_start_sequence,
             managed_tools,
             private_route_health: custody.is_some(),
-            intermediate,
+            intermediate: agent_tool_window.unwrap_or(false),
             detached,
             inner: None,
         };
@@ -1913,6 +1914,7 @@ struct LazySource {
     source_fences: Vec<devworks_core::ports::AuthorityFence>,
     context_head_fence: Option<crate::tool_turn::ContextHeadFence>,
     instruction_targets: Option<InstructionTargets>,
+    agent_turn: bool,
     dream_lease: Option<devworks_core::services::dreaming::SweepLease>,
     dream_reserve_input: Option<i64>,
 }
@@ -1969,6 +1971,16 @@ impl OwnedInferenceSource for LazySource {
             attempt,
             self.instruction_targets.as_deref(),
         )?;
+        if self.agent_turn
+            && self.request.options.deadline_ms == 120_000
+            && let Some(local) = &mut prepared.local
+        {
+            // Native load and prefill need time before the first token. Keep the
+            // journaled request and disclosure digest stable across upgrades.
+            Arc::get_mut(local)
+                .ok_or_else(|| invalid("prepared local request already shared"))?
+                .deadline_ms = 300_000;
+        }
         if self.dream_reserve_input.is_some_and(|reserved| {
             u64::try_from(reserved).is_err() || prepared.body.len() as u64 > reserved as u64
         }) {

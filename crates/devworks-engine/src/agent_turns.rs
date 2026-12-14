@@ -3480,12 +3480,7 @@ fn plan_request(
                 })
             },
             output_schema,
-            // Embedded requests also spend this budget on native load and prefill.
-            deadline_ms: if binding.endpoint_profile == EndpointProfile::EmbeddedLocal {
-                300_000
-            } else {
-                120_000
-            },
+            deadline_ms: 120_000,
         },
         authority_revision: ctx.policy_revision().clone(),
         control_generation: revision(generation)?,
