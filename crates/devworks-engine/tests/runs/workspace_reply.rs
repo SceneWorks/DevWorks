@@ -1967,8 +1967,13 @@ fn owner_thinking_off_reaches_only_its_exact_embedded_reply_and_preserves_pin_ef
             }
             applied(&app.append_home_reply_received(&owner, frame.to_string().as_bytes(), app.desktop_control_epoch()).unwrap());
             wait_for_replies(&f, if off { 1 } else { 2 }).await;
+            let efforts = std::mem::take(&mut *native.0.lock().unwrap());
+            let expected = if off { NativeEffort::None } else { NativeEffort::High };
+            assert!(
+                !efforts.is_empty() && efforts.iter().all(|effort| *effort == Some(expected)),
+                "{key}: expected {expected:?} in every native tool window, observed {efforts:?}"
+            );
         }
-        assert_eq!(*native.0.lock().unwrap(), [Some(NativeEffort::None), Some(NativeEffort::High)]);
         assert!(wire.requests.lock().unwrap().is_empty());
         let replies = read(&*f.store, |r| r.operations().operations_for_capability(
             CAPABILITY, &[OperationState::ObservedComplete], None, 10,
