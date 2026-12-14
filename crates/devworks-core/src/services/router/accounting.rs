@@ -172,7 +172,7 @@ impl InferenceRouter {
                 .map_err(StorageError::InvalidRecord)?;
                 let members = tier_members(tx.configuration())?;
                 let now = tx.now_ms();
-                let facts = facts_with(members, tx.router(), now)?;
+                let facts = facts_from_tx(members, tx, now)?;
                 let current_pin = session
                     .map(|id| tx.router().session_pin(id))
                     .transpose()?
@@ -415,6 +415,17 @@ impl InferenceRouter {
         {
             return Ok(Admission::SourceChanged(
                 "the conversational classifier must target Low directly".into(),
+            ));
+        }
+        if request
+            .query
+            .provider_model_id
+            .as_deref()
+            .is_some_and(qualified_adapter::is_qualified_adapter_upstream)
+            && request.quote.classification != crate::ports::usage::CostClassification::LocalFree
+        {
+            return Ok(Admission::SourceChanged(
+                qualified_adapter::ADAPTER_REQUIRES_LOCAL_FREE_CONNECTION.into(),
             ));
         }
         crate::services::usage::accounting::admit_attempt(

@@ -33,7 +33,7 @@ use crate::gateway::{AdmittedCommand, AdmittedQuery};
 use crate::operations::{OperationInput, settings as ops};
 use crate::ports::storage::{
     ConfigRevision, ConfigScope, ConfigurationRead, NewEvent, NewProposal, ProposalChange,
-    ProposalRecord, ProposalState, ReadSnapshot, StorageError, WriteTransaction,
+    ProposalRecord, ProposalState, ReadSnapshot, RouterRead, StorageError, WriteTransaction,
 };
 use crate::ports::{
     CommandHandler, Decided, HandlerFailure, IdKind, IdSource, QueryAnswer, QueryHandler,
@@ -197,8 +197,52 @@ fn event(
     Ok(())
 }
 
-/// Fresh writer-time credential checks supplement pure shape validation. A retired or
-/// expired stage is a recorded validation refusal, never a retryable storage outage.
+/// Reject any `routing.tier*.members` assignment referencing a qualified local adapter route:
+/// qualified adapters are strictly opt-in named routes and can never enter default tiers or
+/// `DevWorksAuto` via `settings.save_revision` or `approvals.propose`.
+fn tier_adapter_member_issues(
+    router: &dyn RouterRead,
+    planned: &Plan,
+) -> Result<Vec<Issue>, StorageError> {
+    let mut issues = Vec::new();
+    for (_, tier_key) in crate::services::router::TIERS {
+        let Some(entries) = planned
+            .values
+            .get(tier_key)
+            .and_then(|v| v.get("value"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for member in entries {
+            let Some(raw_id) = member.as_str() else {
+                continue;
+            };
+            let Ok(model_id) = Id::new(raw_id) else {
+                continue;
+            };
+            if let Some(model) = router.route_model(&model_id)?
+                && crate::services::router::qualified_adapter::is_qualified_adapter_upstream(
+                    &model.upstream_model_id,
+                )
+            {
+                issues.push(Issue::blocking(
+                    tier_key,
+                    "routing.qualifiedAdapterOptInOnly",
+                    format!(
+                        "Qualified adapter route `{}` is opt-in only and cannot be added to `{tier_key}`.",
+                        model_id.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(issues)
+}
+
+/// Fresh writer-time credential and routing-policy checks supplement pure shape validation. A
+/// retired or expired stage, or an opt-in-only qualified adapter added to a tier, is a recorded
+/// validation refusal, never a retryable storage outage.
 fn plan_for_write(
     tx: &mut dyn WriteTransaction,
     current: &Layer,
@@ -238,6 +282,9 @@ fn plan_for_write(
             ));
         }
     }
+    planned
+        .issues
+        .extend(tier_adapter_member_issues(tx.router(), &planned)?);
     Ok(planned)
 }
 
@@ -1247,6 +1294,7 @@ impl SettingsService {
     fn validate(
         &self,
         read: &dyn ConfigurationRead,
+        router: &dyn RouterRead,
         scope: &ConfigScope,
         input: &ops::ValidateInput,
     ) -> Result<(OperationResult, i64), Failure> {
@@ -1264,6 +1312,7 @@ impl SettingsService {
         }
         let planned = plan(&current, &input.entries.0);
         issues.extend(planned.issues.iter().cloned());
+        issues.extend(tier_adapter_member_issues(router, &planned)?);
         for a in &input.entries.0 {
             let Some(d) = descriptor(&a.key.0) else {
                 continue;
@@ -1388,7 +1437,7 @@ impl QueryHandler for SettingsService {
         }
         .and_then(|()| match input {
             ops::Input::ReadEffective(i) => self.read_effective(read, &scope, i),
-            ops::Input::Validate(i) => self.validate(read, &scope, i),
+            ops::Input::Validate(i) => self.validate(read, snapshot.router(), &scope, i),
             ops::Input::ExplainSource(i) => self.explain(read, &scope, i),
             ops::Input::SaveRevision(_) => unreachable!("refused above"),
         });

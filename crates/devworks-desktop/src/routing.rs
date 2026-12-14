@@ -18,7 +18,21 @@ use crate::paged::Paged;
 use devworks_core::protocol::records::{
     EffortName, RouteAvailability, RouteCatalogModel, RouteChoice, RouteIntent, TierName,
 };
-use devworks_core::protocol::wire_name;
+use devworks_core::protocol::{Id, wire_name};
+use devworks_core::services::router::qualified_adapter::{
+    self, ADAPTER_ARTIFACT_TAMPERED, ADAPTER_BASE_CONFIG_TAMPERED, ADAPTER_BASE_ROUTE_MISSING,
+    ADAPTER_BUILD_PARITY_FAILED, ADAPTER_CAPABILITY_CANCELLATION_FAILED,
+    ADAPTER_CAPABILITY_IMAGES_FAILED, ADAPTER_CAPABILITY_REASONING_FAILED,
+    ADAPTER_CAPABILITY_STRUCTURED_OUTPUT_FAILED, ADAPTER_CAPABILITY_TOOLS_FAILED,
+    ADAPTER_CAPABILITY_WITNESS_MISMATCH, ADAPTER_INSTALLED_BUILD_MISMATCH,
+    ADAPTER_INSTALLED_BUILD_UNQUALIFIED, ADAPTER_MISSING_CAPABILITY_WITNESSES,
+    ADAPTER_MISSING_INSTALLED_BUILD_QUALIFICATION, ADAPTER_MISSING_SEALED_COMPARISON,
+    ADAPTER_MISSING_SERVING_MATRIX, ADAPTER_NOT_QUALIFIED, ADAPTER_OPT_IN_ONLY,
+    ADAPTER_QWEN38_REQUIRES_BF16, ADAPTER_REQUIRES_LOCAL_FREE_CONNECTION, ADAPTER_ROUTE_DISABLED,
+    ADAPTER_ROUTE_UNVERIFIED, ADAPTER_SEALED_COMPARISON_CORRUPT,
+    ADAPTER_SEALED_COMPARISON_MISMATCH, ADAPTER_SERVING_MATRIX_MISMATCH,
+    ADAPTER_SERVING_MATRIX_UNQUALIFIED, QualifiedAdapterRouteRecord,
+};
 use devworks_core::services::router::{
     CLAUDE_SUBSCRIPTION_RETIRED, CLAUDE_SUBSCRIPTION_RETIRED_BINDING,
     CLAUDE_SUBSCRIPTION_RETIRED_TARGET, HISTORICAL_ROUTE_UNVERIFIED,
@@ -196,10 +210,157 @@ pub fn selectable(m: &RouteCatalogModel) -> bool {
         && (is_latest(m) || (m.enabled && (is_open_router_auto(m) || m.available != Some(false))))
 }
 
+/// Whether a catalog model is a qualified local adapter opt-in route.
+pub fn is_qualified_adapter(m: &RouteCatalogModel) -> bool {
+    qualified_adapter::is_qualified_adapter_upstream(&m.upstream_model_id.0)
+}
+
 /// Whether a catalog model is an automatic route at OpenRouter.
 pub fn is_open_router_auto(m: &RouteCatalogModel) -> bool {
     wire_name(&m.endpoint_profile) == "OpenRouterChat"
         && devworks_core::ports::router::is_open_router_auto(&m.upstream_model_id.0)
+}
+
+/// View-model projection for a qualified (or unavailable) local adapter route in desktop routing
+/// and Settings, preserving clear opt-in identity, base re-selection, and structured unavailable
+/// reasons.
+#[derive(Clone, Debug)]
+pub struct AdapterRouteView {
+    pub route_model_id: Id,
+    pub display_name: String,
+    pub base_route_model_id: Option<Id>,
+    pub build_tier: Option<String>,
+    pub adapter_digest_short: Option<String>,
+    pub selectable: bool,
+    pub unavailable_reason: Option<String>,
+    pub intent: RouteIntent,
+}
+
+/// Selectable opt-in qualified adapter routes exposed by the current catalog.
+pub fn qualified_adapter_options(catalog: &[RouteCatalogModel]) -> Vec<(String, RouteIntent)> {
+    catalog
+        .iter()
+        .filter(|m| is_qualified_adapter(m) && selectable(m))
+        .map(concrete_model_option)
+        .collect()
+}
+
+/// Unavailable adapter catalog entries paired with their human-readable unavailability reason,
+/// keeping unqualified combinations inspectable without offering them in active selection.
+pub fn unavailable_adapter_entries(catalog: &[RouteCatalogModel]) -> Vec<(String, String)> {
+    catalog
+        .iter()
+        .filter(|m| is_qualified_adapter(m) && !selectable(m))
+        .map(|m| {
+            let why = m
+                .availability_reason
+                .as_ref()
+                .map(|r| reason(&r.0))
+                .unwrap_or_else(|| {
+                    if !m.enabled {
+                        reason("Disabled")
+                    } else {
+                        "unavailable"
+                    }
+                });
+            (m.display_name.0.clone(), why.to_owned())
+        })
+        .collect()
+}
+
+/// Build structured desktop view models for all adapter routes in `catalog`, enriched with any
+/// known durable [`QualifiedAdapterRouteRecord`] bindings (such as `base_route_model_id`).
+pub fn adapter_route_views(
+    catalog: &[RouteCatalogModel],
+    records: &[QualifiedAdapterRouteRecord],
+) -> Vec<AdapterRouteView> {
+    catalog
+        .iter()
+        .filter(|m| is_qualified_adapter(m))
+        .map(|m| {
+            let record = records.iter().find(|r| r.route_model_id == m.id);
+            let is_selectable = selectable(m);
+            let unavailable_reason = (!is_selectable).then(|| {
+                m.availability_reason
+                    .as_ref()
+                    .map(|r| reason(&r.0))
+                    .unwrap_or_else(|| {
+                        if !m.enabled {
+                            reason("Disabled")
+                        } else {
+                            "unavailable"
+                        }
+                    })
+                    .to_owned()
+            });
+            AdapterRouteView {
+                route_model_id: m.id.clone(),
+                display_name: m.display_name.0.clone(),
+                base_route_model_id: record.map(|r| r.base_route_model_id.clone()),
+                build_tier: record
+                    .map(|r| r.build_tier.as_str().to_owned())
+                    .or_else(|| {
+                        qualified_adapter::parse_upstream_build_tier(&m.upstream_model_id.0)
+                            .map(str::to_owned)
+                    }),
+                adapter_digest_short: record
+                    .map(|r| {
+                        r.adapter_digest
+                            .strip_prefix("sha256:")
+                            .unwrap_or(&r.adapter_digest)
+                            .chars()
+                            .take(12)
+                            .collect()
+                    })
+                    .or_else(|| {
+                        qualified_adapter::parse_upstream_adapter_digest_short(
+                            &m.upstream_model_id.0,
+                        )
+                        .map(str::to_owned)
+                    }),
+                selectable: is_selectable,
+                unavailable_reason,
+                intent: intent_of(m),
+            }
+        })
+        .collect()
+}
+
+/// Construct an explicit opt-in selection for a qualified adapter route (only when selectable).
+pub fn opt_in_adapter_selection(
+    catalog: &[RouteCatalogModel],
+    adapter_model_id: &Id,
+    effort: EffortName,
+) -> Option<Selection> {
+    let model = catalog
+        .iter()
+        .find(|m| &m.id == adapter_model_id && is_qualified_adapter(m) && selectable(m))?;
+    Some(Selection {
+        intent: intent_of(model),
+        effort,
+    })
+}
+
+/// Find the clean base route re-selection option for an opted-in adapter route so the owner can
+/// switch back to the base model at any time.
+pub fn base_reselection_option(
+    catalog: &[RouteCatalogModel],
+    base_route_model_id: &Id,
+) -> Option<(String, RouteIntent)> {
+    let base = catalog
+        .iter()
+        .find(|m| &m.id == base_route_model_id && !is_qualified_adapter(m) && selectable(m))?;
+    Some(concrete_model_option(base))
+}
+
+/// Construct a clean base route selection returning off an opt-in adapter route.
+pub fn return_to_base_selection(
+    catalog: &[RouteCatalogModel],
+    base_route_model_id: &Id,
+    effort: EffortName,
+) -> Option<Selection> {
+    let (_, intent) = base_reselection_option(catalog, base_route_model_id)?;
+    Some(Selection { intent, effort })
 }
 
 /// The intent a catalog entry selects: Open Router Auto is its own intent, every other model is
@@ -252,7 +413,16 @@ pub fn options(catalog: &[RouteCatalogModel]) -> Vec<(String, RouteIntent)> {
 }
 
 fn concrete_model_option(model: &RouteCatalogModel) -> (String, RouteIntent) {
-    let label = if model.available.is_none() {
+    let label = if is_qualified_adapter(model) {
+        if model.available.is_none() {
+            format!(
+                "{} (Opt-in adapter; availability unknown)",
+                model.display_name.0
+            )
+        } else {
+            format!("{} (Opt-in adapter)", model.display_name.0)
+        }
+    } else if model.available.is_none() {
         format!("{} (availability unknown)", model.display_name.0)
     } else {
         model.display_name.0.clone()
@@ -362,6 +532,48 @@ pub fn reason(code: &str) -> &'static str {
         "NoInventory" => "waiting for complete provider inventory",
         "AutoNeedsFirstInput" => "the first request will classify the conversation",
         "AutoRequiresNewSession" => "start a new conversation to use DevWorks Auto",
+        ADAPTER_QWEN38_REQUIRES_BF16 => "Qwen 3.8 adapters require a bf16 build",
+        ADAPTER_MISSING_SERVING_MATRIX => "no matching qualified entry in the serving matrix",
+        ADAPTER_SERVING_MATRIX_UNQUALIFIED => {
+            "serving matrix marks this build combination unqualified"
+        }
+        ADAPTER_SERVING_MATRIX_MISMATCH => "serving matrix entry does not match this build",
+        ADAPTER_MISSING_SEALED_COMPARISON => "missing qualifying sealed comparison evidence",
+        ADAPTER_SEALED_COMPARISON_CORRUPT => {
+            "sealed comparison evidence failed integrity verification"
+        }
+        ADAPTER_NOT_QUALIFIED => "adapter did not pass sealed comparison qualification",
+        ADAPTER_SEALED_COMPARISON_MISMATCH => {
+            "sealed comparison does not match this exact build or adapter"
+        }
+        ADAPTER_BUILD_PARITY_FAILED => "cross-build parity evidence is missing or failed",
+        ADAPTER_MISSING_INSTALLED_BUILD_QUALIFICATION => {
+            "installed build qualification evidence is missing"
+        }
+        ADAPTER_INSTALLED_BUILD_UNQUALIFIED => "installed build qualification was not accepted",
+        ADAPTER_INSTALLED_BUILD_MISMATCH => "installed build receipt does not match this runtime",
+        ADAPTER_MISSING_CAPABILITY_WITNESSES => "required capability witnesses are missing",
+        ADAPTER_CAPABILITY_WITNESS_MISMATCH => {
+            "capability witnesses do not match this installed build"
+        }
+        ADAPTER_CAPABILITY_TOOLS_FAILED => "tool-calling capability witness failed",
+        ADAPTER_CAPABILITY_REASONING_FAILED => "reasoning capability witness failed",
+        ADAPTER_CAPABILITY_STRUCTURED_OUTPUT_FAILED => {
+            "structured-output capability witness failed"
+        }
+        ADAPTER_CAPABILITY_IMAGES_FAILED => "image-input capability witness failed",
+        ADAPTER_CAPABILITY_CANCELLATION_FAILED => "clean-cancellation capability witness failed",
+        ADAPTER_REQUIRES_LOCAL_FREE_CONNECTION => {
+            "qualified adapter requires a local-free connection"
+        }
+        ADAPTER_BASE_ROUTE_MISSING => "base model route is not configured",
+        ADAPTER_ARTIFACT_TAMPERED => "adapter artifact digest does not match qualified route",
+        ADAPTER_BASE_CONFIG_TAMPERED => {
+            "base model configuration digest does not match qualified route"
+        }
+        ADAPTER_ROUTE_DISABLED => "qualified adapter route is disabled or revoked",
+        ADAPTER_ROUTE_UNVERIFIED => "qualified adapter route could not be verified",
+        ADAPTER_OPT_IN_ONLY => "qualified adapters must be selected explicitly by name",
         _ => "unavailable",
     }
 }
@@ -676,6 +888,150 @@ mod tests {
         assert!(
             text.contains("Astra Latest") && text.contains("Pinned: astra-v1"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn qualified_adapter_opt_in_selection_unavailable_reasons_and_base_reselection() {
+        let mut base = model("qwen4-base");
+        base.display_name =
+            serde_json::from_value(serde_json::json!("Qwen4-35B-A3B Base")).unwrap();
+        base.available = Some(true);
+
+        let digest_hex = "a".repeat(64);
+        let mut qualified_adapter = model("qwen4-adapter-q4");
+        qualified_adapter.display_name =
+            serde_json::from_value(serde_json::json!("Qwen4 Harness Adapter (q4)")).unwrap();
+        qualified_adapter.upstream_model_id = serde_json::from_value(serde_json::json!(format!(
+            "devworks-adapter://qwen4_moe/Qwen/Qwen4-35B-A3B@rev1/q4/{digest_hex}"
+        )))
+        .unwrap();
+        qualified_adapter.available = Some(true);
+
+        let mut unqual_qwen38_q4 = model("qwen38-adapter-q4");
+        unqual_qwen38_q4.display_name =
+            serde_json::from_value(serde_json::json!("Qwen3.8 Adapter (q4)")).unwrap();
+        unqual_qwen38_q4.upstream_model_id = serde_json::from_value(serde_json::json!(format!(
+            "devworks-adapter://qwen38_dense/Qwen/Qwen3.8-27B@rev2/q4/{digest_hex}"
+        )))
+        .unwrap();
+        unqual_qwen38_q4.available = Some(false);
+        unqual_qwen38_q4.availability_reason =
+            Some(serde_json::from_value(serde_json::json!(ADAPTER_QWEN38_REQUIRES_BF16)).unwrap());
+
+        let catalog = vec![
+            base.clone(),
+            qualified_adapter.clone(),
+            unqual_qwen38_q4.clone(),
+        ];
+
+        // Default selection never auto-switches to an adapter.
+        assert!(same_intent(
+            &Selection::default().intent,
+            &RouteIntent::Tier {
+                tier: TierName::High,
+            }
+        ));
+
+        // Selectable opt-in qualified adapter appears clearly labelled; unqualified Qwen 3.8 q4 does not.
+        let all_opts = options(&catalog);
+        assert!(
+            all_opts
+                .iter()
+                .any(|(label, _)| label == "Qwen4 Harness Adapter (q4) (Opt-in adapter)")
+        );
+        assert!(!all_opts.iter().any(|(label, _)| label.contains("Qwen3.8")));
+
+        let adapter_opts = qualified_adapter_options(&catalog);
+        assert_eq!(adapter_opts.len(), 1);
+        assert_eq!(
+            adapter_opts[0].0,
+            "Qwen4 Harness Adapter (q4) (Opt-in adapter)"
+        );
+
+        // Unavailable adapter remains inspectable with its concrete human reason.
+        let unavail = unavailable_adapter_entries(&catalog);
+        assert_eq!(
+            unavail,
+            vec![(
+                "Qwen3.8 Adapter (q4)".to_owned(),
+                "Qwen 3.8 adapters require a bf16 build".to_owned()
+            )]
+        );
+
+        let views = adapter_route_views(&catalog, &[]);
+        assert_eq!(views.len(), 2);
+        assert!(views[0].selectable);
+        assert_eq!(views[0].build_tier.as_deref(), Some("q4"));
+        assert_eq!(
+            views[0].adapter_digest_short.as_deref(),
+            Some("aaaaaaaaaaaa")
+        );
+        assert!(!views[1].selectable);
+        assert_eq!(
+            views[1].unavailable_reason.as_deref(),
+            Some("Qwen 3.8 adapters require a bf16 build")
+        );
+
+        // Opting into the qualified adapter succeeds; opting into the unqualified one is refused.
+        let opted_in = opt_in_adapter_selection(&catalog, &qualified_adapter.id, EffortName::High)
+            .expect("qualified adapter is selectable");
+        assert!(matches!(
+            &opted_in.intent,
+            RouteIntent::Model { model_id } if model_id == &qualified_adapter.id
+        ));
+        assert!(
+            opt_in_adapter_selection(&catalog, &unqual_qwen38_q4.id, EffortName::Default).is_none()
+        );
+
+        // Owner can return to the base route cleanly at any time.
+        let back_to_base = return_to_base_selection(&catalog, &base.id, EffortName::Default)
+            .expect("base route remains cleanly re-selectable");
+        assert!(matches!(
+            &back_to_base.intent,
+            RouteIntent::Model { model_id } if model_id == &base.id
+        ));
+
+        // Status line renders concrete adapter unavailability reasons cleanly.
+        let blocked_status = Status {
+            availability: Some(
+                serde_json::from_value(serde_json::json!({
+                    "intent": {"kind": "Model", "modelId": "qwen38-adapter-q4"},
+                    "available": false,
+                    "eligibleModelIds": [],
+                    "blockedReasonCodes": [
+                        ADAPTER_QWEN38_REQUIRES_BF16,
+                        ADAPTER_CAPABILITY_TOOLS_FAILED,
+                        ADAPTER_ARTIFACT_TAMPERED
+                    ]
+                }))
+                .unwrap(),
+            ),
+            error: None,
+        };
+        let line = status_line(
+            &catalog,
+            &Selection {
+                intent: intent_of(&unqual_qwen38_q4),
+                effort: EffortName::Default,
+            },
+            Some(&blocked_status),
+        );
+        assert!(
+            line.contains("Qwen 3.8 adapters require a bf16 build"),
+            "{line}"
+        );
+        assert!(
+            line.contains("tool-calling capability witness failed"),
+            "{line}"
+        );
+        assert!(
+            line.contains("adapter artifact digest does not match qualified route"),
+            "{line}"
+        );
+        assert_eq!(
+            reason(ADAPTER_OPT_IN_ONLY),
+            "qualified adapters must be selected explicitly by name"
         );
     }
 }

@@ -14,6 +14,7 @@
 pub mod driver;
 pub mod live;
 pub mod managed_turn;
+pub mod qualified_adapter;
 pub mod schemas;
 pub mod sink;
 pub mod source;
