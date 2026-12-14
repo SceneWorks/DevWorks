@@ -255,29 +255,79 @@ if ($mode -cin @('checkFolderClosed', 'selectFolder')) {
         timeMs=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()} -Compress
     exit 0
 }
+function GetPreviewTextHash($anchor, $nextAnchor, $walker, $digest) {
+    try {
+        # The preview renders its text immediately after its caption. Never scan across
+        # another control or into the rest of the transcript for possible preview text.
+        $body = $walker.GetNextSibling($anchor)
+        if (!$body -or $body.Current.ProcessId -ne $ProcessId -or $body.Current.IsOffscreen) { return $null }
+        if ($nextAnchor) {
+            $following = $walker.GetNextSibling($body)
+            if (!$following -or !$following.Equals($nextAnchor)) { return $null }
+        }
+        $textType = [Windows.Automation.ControlType]::Text
+        if ($body.Current.ControlType -eq $textType) {
+            $labels = @($body)
+        } elseif ($body.Current.ControlType -in @([Windows.Automation.ControlType]::Group, [Windows.Automation.ControlType]::Pane)) {
+            $condition = [Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, $textType)
+            $labels = @($body.FindAll($T::Descendants, $condition))
+        } else {
+            return $null
+        }
+        $text = @($labels | Where-Object {
+            $_.Current.ProcessId -eq $ProcessId -and !$_.Current.IsOffscreen -and $_.Current.Name -and
+            $_.Current.Name -cnotin @('Streaming response', 'Reasoning')
+        } | ForEach-Object { $_.Current.Name })
+        if ($text.Count -eq 0) { return $null }
+        $bytes = [Text.Encoding]::UTF8.GetBytes($text -join "`n")
+        return [BitConverter]::ToString($digest.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+    } catch [Windows.Automation.ElementNotAvailableException] {
+        # A live redraw can retire an element before UIA reads its text.
+        return $null
+    }
+}
+
 if ($mode -eq 'watch') {
     $duration = [int]$data.durationSeconds
     if ($duration -lt 1 -or $duration -gt 1800 -or !$data.stopFile) { throw 'Expected a bounded observer interval.' }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $digest = [Security.Cryptography.SHA256]::Create()
+    $walker = [Windows.Automation.TreeWalker]::RawViewWalker
     try {
         while ($clock.Elapsed.TotalSeconds -lt $duration -and !(Test-Path -LiteralPath $data.stopFile)) {
             $sample = [ordered]@{timeMs=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); processId=$ProcessId;
-                streaming=@(); reasoning=@(); visibleLabels=0; labelSetHash=$null}
+                streaming=@(); reasoning=@(); visibleLabels=0; labelSetHash=$null;
+                streamingTextSha256=$null; reasoningTextSha256=$null; sampleEndedMs=$null}
+            $streaming = @()
+            $reasoning = @()
             $labels = @()
             foreach ($window in @(AppWindows)) {
                 foreach ($el in @($window.FindAll($T::Descendants, [Windows.Automation.Condition]::TrueCondition))) {
                     $c = $el.Current
                     if ($c.IsOffscreen -or !$c.Name) { continue }
                     $labels += $c.Name
-                    if ($c.Name -ceq 'Streaming response') { $sample.streaming += $el.GetRuntimeId() -join '.' }
-                    if ($c.Name -ceq 'Reasoning') { $sample.reasoning += $el.GetRuntimeId() -join '.' }
+                    if ($c.Name -ceq 'Streaming response' -and $c.ControlType -eq [Windows.Automation.ControlType]::Text) {
+                        $streaming += $el
+                        $sample.streaming += $el.GetRuntimeId() -join '.'
+                    }
+                    if ($c.Name -ceq 'Reasoning' -and $c.ControlType -eq [Windows.Automation.ControlType]::Button) {
+                        $reasoning += $el
+                        $sample.reasoning += $el.GetRuntimeId() -join '.'
+                    }
                 }
+            }
+            if ($streaming.Count -eq 1) {
+                $sample.streamingTextSha256 = GetPreviewTextHash $streaming[0] $null $walker $digest
+            }
+            if ($reasoning.Count -eq 1 -and $streaming.Count -le 1) {
+                $answerBoundary = if ($streaming.Count -eq 1) { $streaming[0] } else { $null }
+                $sample.reasoningTextSha256 = GetPreviewTextHash $reasoning[0] $answerBoundary $walker $digest
             }
             $sample.visibleLabels = $labels.Count
             $sample.labelSetHash = [BitConverter]::ToString(
                 $digest.ComputeHash([Text.Encoding]::UTF8.GetBytes($labels -join "
 "))).Replace('-', '').ToLowerInvariant()
+            $sample.sampleEndedMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
             ConvertTo-Json -InputObject $sample -Depth 4 -Compress
             Start-Sleep -Milliseconds 100
         }

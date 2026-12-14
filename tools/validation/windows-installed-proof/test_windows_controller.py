@@ -83,6 +83,81 @@ class WindowsInstalledDiscovery(unittest.TestCase):
         self.assertFalse(regex.fullmatch("https://127.0.0.1:48888/v1"))
 
 
+class WindowsPreviewEvidence(unittest.TestCase):
+    def setUp(self):
+        self.case = {"id": "qwen4-q4", "scope": "full", "snapshot": {"identity": "offline-q4"}}
+        self.attempt = {"attempt_id": "owner-terminal", "created_at": 100, "finishedAtMs": 200, "processId": 433,
+                        "boot": "test-boot", "endpoint_profile": "EmbeddedLocal", "catalog_model_id": "offline-q4", "purpose": "Conversation",
+                        "state": "Settled", "outcome": "Completed", "ownerReply": {"completed": 1}}
+
+    def sample(self, begun, ended, answer, reason, **changes):
+        return {"timeMs": begun, "sampleEndedMs": ended, "processId": 433, "streaming": ["1.2"],
+                "reasoning": ["1.3"], "streamingTextSha256": answer * 64, "reasoningTextSha256": reason * 64,
+                **changes}
+
+    def witness(self, samples):
+        return controller["native_preview_witnesses"](samples, self.attempt, self.case, "a" * 64, "b" * 64)
+
+    def test_binds_separate_preview_states_to_the_whole_sample_interval(self):
+        observes = [
+            self.sample(99, 105, "1", "1"),
+            self.sample(110, 115, "a", "c"),
+            self.sample(120, 126, "a", "c", labelSetHash="an unrelated update"),
+            self.sample(130, 134, "2", "2", processId=721),
+            self.sample(140, 150, "3", "3", streaming=["1.9", "1.10"]),
+            self.sample(160, 163, "b", "d"),
+            self.sample(190, 201, "4", "4"),
+        ]
+        receipts = self.witness(observes)
+        stream, reasoning = (receipts[name] for name in ("stream", "reasoning"))
+        self.assertEqual((stream["attemptId"], stream["previewUpdates"], reasoning["reasoningPreviewUpdates"]),
+                         ("owner-terminal", 2, 2))
+        self.assertEqual((stream["firstPreviewMs"], stream["finalMs"]), (110, 200))
+        self.assertTrue(reasoning["separateFromAnswer"])
+        self.assertNotIn("an unrelated update", json.dumps(receipts))
+        checker = runpy.run_path(Path(__file__).resolve().parents[1] / "installed_local_proof.py")["check_witnesses"]
+        checker(self.case, {}, {"stream": self.attempt}, receipts, "a" * 64, "b" * 64)
+
+    def test_requires_multiple_answer_contents_and_independent_reasoning(self):
+        first = self.sample(110, 115, "a", "", reasoning=[])
+        alias = self.sample(120, 123, "b", "c", reasoning=["1.2"])
+        with self.assertRaisesRegex(ValueError, "separately observed"):
+            self.witness([first, alias])
+        self.case["scope"] = "short"
+        self.assertEqual(set(self.witness([first, alias])), {"stream"})
+        with self.assertRaisesRegex(ValueError, "separately observed"):
+            self.witness([first, self.sample(135, 140, "a", "d", labelSetHash="changed elsewhere")])
+
+    def test_reasoning_only_frame_counts_and_swapping_anchor_cannot_count(self):
+        reasoning = self.sample(110, 115, "", "c", streaming=[])
+        first = self.sample(130, 135, "a", "", reasoning=[])
+        second = self.sample(150, 155, "b", "", reasoning=[])
+        self.assertEqual(self.witness([reasoning, first, second])["reasoning"]["reasoningPreviewUpdates"], 1)
+        with self.assertRaisesRegex(ValueError, "changed accessible identities"):
+            self.witness([reasoning, first, {**second, "streaming": ["1.9"]}])
+
+    def test_stopped_profile_excludes_concurrent_conversation_attempts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary).resolve()
+            with sqlite3.connect(profile / "workspace.sqlite") as database:
+                database.executescript("""
+                    CREATE TABLE operation_attempts (id TEXT, boot_id TEXT);
+                    CREATE TABLE usage_attempts (attempt_id TEXT, purpose TEXT, state TEXT, created_at INTEGER);
+                    CREATE TABLE usage_attempt_balances (attempt_id TEXT, summary_json TEXT);
+                    INSERT INTO operation_attempts VALUES ('owner-terminal','test-boot'), ('previous','test-boot'),
+                        ('earlier-interrupted','old-boot'), ('not-dispatched','test-boot');
+                    INSERT INTO usage_attempts VALUES ('owner-terminal','Conversation','Settled',100),
+                        ('previous','Conversation','Settled',75), ('earlier-interrupted','Conversation','UnknownTail',80),
+                        ('not-dispatched','Conversation','CancelledBeforeDispatch',110);
+                    INSERT INTO usage_attempt_balances VALUES ('previous','{"finished_at_ms": 100}');
+                """)
+                exclusive = controller["require_exclusive_preview"]
+                exclusive(profile, self.attempt)
+                database.execute("UPDATE usage_attempt_balances SET summary_json = '{\"finished_at_ms\": 101}'")
+            with self.assertRaisesRegex(ValueError, "another live conversation"):
+                exclusive(profile, self.attempt)
+
+
 class WindowsCampaignSafety(unittest.TestCase):
     safety = controller["SAFETY"]
 
