@@ -418,7 +418,20 @@ def inside(args):
         elif op == "ui":
             require(desktop_pid is not None, "no previously verified DevWorks window")
             request = {key: val for key, val in instruction.items() if key not in {"op", "tag"}}
-            require(request["action"] in {"invoke", "set", "check", "wait", "inventory"}, "unsupported UI action")
+            require(request["action"] in {"invoke", "set", "check", "wait", "inventory", "selectFolder"},
+                    "unsupported UI action")
+            if request["action"] == "selectFolder":
+                key = request.get("picker")
+                require(mode == "campaign" and set(request) <= {"action", "picker", "snapshotFolder", "timeoutSeconds"}
+                        and isinstance(request.get("snapshotFolder"), str) and request["snapshotFolder"]
+                        and isinstance(key, str) and set(picker_invocations) == {key},
+                        "selectFolder requires one pending model picker and a provisioned snapshot")
+                picker, picker_request, _ = picker_invocations[key]
+                require(picker.poll() is None and read(picker_request)["selector"]["name"] in
+                        {"Import folder", "Repair by import"},
+                        "selectFolder requires an active model import or repair picker")
+                request["value"] = selector_text(request)
+                del request["picker"], request["snapshotFolder"]
             if request["action"] == "set":
                 request["value"] = selector_text(request)
                 for key in ("preparedFile", "snapshotFolder"):

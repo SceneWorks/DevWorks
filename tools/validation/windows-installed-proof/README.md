@@ -22,7 +22,22 @@ Pair it with the control's exact name and type, such as `Import folder` and
 `Button`. The operator selects the control between that heading and the next
 model heading or **Provider models** in the same window. A hidden or ambiguous
 row fails selection.
-Use the ordinary modal selectors for the file picker that opens afterward.
+Open an import or repair folder picker with `pickerInvoke`, select the source
+by its `snapshotImportRoots` key, then join the picker before checking files.
+For example, after opening **Settings → Models**:
+
+```json
+[
+  {"op":"ui","action":"invoke","selector":{"name":"Import folder","type":"Button","modelRow":"Qwen4-35B-A3B Q4"},"pickerInvoke":"q4"},
+  {"op":"ui","action":"selectFolder","picker":"q4","snapshotFolder":"qwen4-q4"},
+  {"op":"joinPicker","name":"q4"}
+]
+```
+
+The controller verifies the visible folder dialog and its controls belong to
+the installed app before submitting the configured path. A completed picker
+confirms selection. Use the snapshot verifier to confirm the import. Use the
+ordinary modal selectors for attachment pickers.
 
 For a separately approved learned dispatch, select `local-cuda-campaign`
 and include an approved `cuda_free_mib` at or above the exact catalogue load

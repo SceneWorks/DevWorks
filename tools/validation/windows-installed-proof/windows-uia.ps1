@@ -90,7 +90,91 @@ function FindTarget($selector) {
     throw "UI selector was not visible before timeout: $($selector.name)"
 }
 
+function SelectModelFolder($folder) {
+    if ($folder -isnot [string] -or $folder -notmatch '^[a-zA-Z]:[\\/]' -or
+        !(Test-Path -LiteralPath $folder -PathType Container)) {
+        throw 'Expected an existing absolute local model source directory.'
+    }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $dialogs = @(AppWindows | Where-Object {
+            $_.Current.ClassName -ceq '#32770' -and $_.Current.Name -ceq 'Choose a directory' -and
+            !$_.Current.IsOffscreen
+        })
+        if ($dialogs.Count -gt 1) { throw 'The native model folder picker is ambiguous.' }
+        if ($dialogs.Count -eq 1) { break }
+        Start-Sleep -Milliseconds 100
+    } while ($timer.Elapsed.TotalSeconds -lt $timeout)
+    if (!$dialogs.Count) { throw 'The exact native model folder picker was not visible.' }
+    $dialog = $dialogs[0]
+
+    # The Windows shell may expose these HWNDs as Pane elements without Value or Invoke patterns.
+    $children = @($dialog.FindAll($T::Descendants, [Windows.Automation.Condition]::TrueCondition) |
+        Where-Object { !$_.Current.IsOffscreen -and $_.Current.IsEnabled })
+    $edit = @($children | Where-Object { $_.Current.ClassName -ceq 'Edit' -and $_.Current.AutomationId -ceq '1152' })
+    $submit = @($children | Where-Object {
+        $_.Current.ClassName -ceq 'Button' -and $_.Current.AutomationId -ceq '1' -and
+        $_.Current.Name -ceq 'Select Folder'
+    })
+    if ($edit.Count -ne 1 -or $submit.Count -ne 1) { throw 'The native model folder controls are absent or ambiguous.' }
+
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class DevWorksFolderPicker {
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)]
+    public static extern IntPtr SetText(IntPtr window, uint message, UIntPtr wParam, string text,
+                                       uint flags, uint timeout, out UIntPtr result);
+    [DllImport("user32.dll", EntryPoint = "PostMessageW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool PostMessage(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetParent(IntPtr window);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsChild(IntPtr parent, IntPtr child);
+}
+'@
+    $dialogHwnd = [IntPtr]$dialog.Current.NativeWindowHandle
+    $editHwnd = [IntPtr]$edit[0].Current.NativeWindowHandle
+    $submitHwnd = [IntPtr]$submit[0].Current.NativeWindowHandle
+    foreach ($hwnd in @($dialogHwnd, $editHwnd, $submitHwnd)) {
+        $ownerId = [uint32]0
+        $null = [DevWorksFolderPicker]::GetWindowThreadProcessId($hwnd, [ref]$ownerId)
+        if ($ownerId -ne $ProcessId) { throw 'The native folder controls left the verified process.' }
+    }
+    $receiver = [DevWorksFolderPicker]::GetParent($submitHwnd)
+    if (![DevWorksFolderPicker]::IsChild($dialogHwnd, $editHwnd) -or
+        ![DevWorksFolderPicker]::IsChild($dialogHwnd, $submitHwnd) -or
+        ($receiver -ne $dialogHwnd -and ![DevWorksFolderPicker]::IsChild($dialogHwnd, $receiver))) {
+        throw 'The native folder controls left the verified dialog.'
+    }
+    $wmSetText = 0x000c
+    $abortIfHung = 2
+    $changed = [UIntPtr]::Zero
+    if ([DevWorksFolderPicker]::SetText($editHwnd, $wmSetText, [UIntPtr]::Zero, $folder,
+                                      $abortIfHung, 3000, [ref]$changed) -eq [IntPtr]::Zero -or
+        $changed -eq [UIntPtr]::Zero) {
+        throw 'The verified model folder field rejected its value.'
+    }
+
+    # BN_CLICKED is zero, so the low word contains only the Select Folder control ID.
+    $wmCommand = 0x0111
+    if (![DevWorksFolderPicker]::PostMessage($receiver, $wmCommand, [UIntPtr]1, $submitHwnd)) {
+        throw 'The verified model folder picker rejected selection.'
+    }
+}
+
 $mode = [string]$data.action
+if ($mode -ceq 'selectFolder') {
+    SelectModelFolder $data.value
+    ConvertTo-Json -InputObject @{action=$mode; processId=$ProcessId;
+        timeMs=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()} -Compress
+    exit 0
+}
 if ($mode -eq 'watch') {
     $duration = [int]$data.durationSeconds
     if ($duration -lt 1 -or $duration -gt 1800 -or !$data.stopFile) { throw 'Expected a bounded observer interval.' }
