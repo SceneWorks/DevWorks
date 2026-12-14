@@ -37,12 +37,26 @@ pub const TRAINING_DATASET_SCHEMA_VERSION: &str = "devworks.training_dataset.v1"
 /// Storage key under `eval_evidence` for the immutable dataset manifest.
 pub const TRAINING_DATASET_MANIFEST_EVIDENCE_KEY: &str = "training_dataset/manifest";
 
-/// Storage key under `eval_evidence` for the sanitized quarantine/exclusion audit record.
+/// Storage key under `eval_evidence` for the sanitized quarantine/exclusion audit record attached
+/// to a frozen dataset (`refused == false`).
 pub const TRAINING_DATASET_QUARANTINE_EVIDENCE_KEY: &str = "training_dataset/quarantine";
+
+/// Storage key prefix under `eval_evidence` for standalone content-addressed refusal audit records
+/// (`refused == true`), keyed by `audit_digest` so repeat refusals never collide and frozen
+/// datasets can never be poisoned by later refused requests.
+pub const TRAINING_DATASET_REFUSAL_EVIDENCE_PREFIX: &str = "training_dataset/refusal";
 
 /// Storage key prefix under `eval_evidence` for exportable split bundles (`training`, `development`).
 /// `sealed_final` payloads are never persisted under this prefix.
 pub const TRAINING_DATASET_SPLIT_EVIDENCE_PREFIX: &str = "training_dataset/split";
+
+/// Content-addressed storage key for a standalone refusal audit record.
+pub fn refusal_evidence_key(audit_digest: &Digest) -> String {
+    format!(
+        "{TRAINING_DATASET_REFUSAL_EVIDENCE_PREFIX}/{}",
+        audit_digest.as_str()
+    )
+}
 
 const MAX_TARGET_IDENTIFIER_BYTES: usize = 256;
 const MAX_COMMIT_BYTES: usize = 128;
@@ -676,6 +690,20 @@ impl TrainingSplitExport {
         if self.split.is_sealed() {
             return Err(TrainingDatasetError::SealedSplitExportRefused);
         }
+        for exported in &self.cases {
+            if exported.record.split != self.split {
+                return Err(TrainingDatasetError::IntegrityViolation(
+                    "exported case split mismatch".into(),
+                ));
+            }
+            let expected_surfaces = compute_surface_digests(&exported.surfaces)?;
+            if expected_surfaces != exported.record.surface_digests {
+                return Err(TrainingDatasetError::IntegrityViolation(
+                    "exported case surface digests mismatch".into(),
+                ));
+            }
+            verify_case_record_digest(&exported.record)?;
+        }
         let body = SplitExportBody {
             schema_version: &self.schema_version,
             dataset_id: &self.dataset_id,
@@ -995,6 +1023,84 @@ pub fn freeze_training_dataset(
     })
 }
 
+/// Verify cross-component integrity across a [`FrozenTrainingDataset`] (manifest, training and
+/// development split exports, and attached quarantine audit).
+pub fn verify_frozen_dataset_consistency(
+    frozen: &FrozenTrainingDataset,
+) -> Result<(), TrainingDatasetError> {
+    frozen.manifest.verify_digest()?;
+    frozen.training_export.verify_digest()?;
+    frozen.development_export.verify_digest()?;
+    frozen.quarantine_audit.verify_digest()?;
+
+    if frozen.training_export.split != DatasetSplit::Training
+        || frozen.development_export.split != DatasetSplit::Development
+    {
+        return Err(TrainingDatasetError::IntegrityViolation(
+            "split export kind mismatch".into(),
+        ));
+    }
+    let dataset_id = &frozen.manifest.dataset_id;
+    let destination = frozen.manifest.destination;
+    if &frozen.training_export.dataset_id != dataset_id
+        || &frozen.development_export.dataset_id != dataset_id
+        || &frozen.quarantine_audit.dataset_id != dataset_id
+    {
+        return Err(TrainingDatasetError::IntegrityViolation(
+            "dataset_id mismatch across frozen dataset components".into(),
+        ));
+    }
+    if frozen.training_export.destination != destination
+        || frozen.development_export.destination != destination
+        || frozen.quarantine_audit.destination != destination
+    {
+        return Err(TrainingDatasetError::IntegrityViolation(
+            "destination mismatch across frozen dataset components".into(),
+        ));
+    }
+    if frozen.training_export.manifest_digest != frozen.manifest.manifest_digest
+        || frozen.development_export.manifest_digest != frozen.manifest.manifest_digest
+    {
+        return Err(TrainingDatasetError::IntegrityViolation(
+            "split export manifest_digest mismatch".into(),
+        ));
+    }
+    if frozen.quarantine_audit.refused
+        || frozen.quarantine_audit.exclusions != frozen.manifest.exclusions
+    {
+        return Err(TrainingDatasetError::IntegrityViolation(
+            "quarantine audit does not match frozen manifest exclusions".into(),
+        ));
+    }
+    if frozen.training_export.graders != frozen.manifest.splits.training.graders
+        || frozen.development_export.graders != frozen.manifest.splits.development.graders
+    {
+        return Err(TrainingDatasetError::IntegrityViolation(
+            "split export graders do not match manifest".into(),
+        ));
+    }
+    for (export, inventory) in [
+        (&frozen.training_export, &frozen.manifest.splits.training),
+        (
+            &frozen.development_export,
+            &frozen.manifest.splits.development,
+        ),
+    ] {
+        if export.cases.len() != inventory.cases.len()
+            || export
+                .cases
+                .iter()
+                .zip(&inventory.cases)
+                .any(|(exported, expected)| &exported.record != expected)
+        {
+            return Err(TrainingDatasetError::IntegrityViolation(
+                "split export cases do not match manifest inventory".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Persist an approved frozen training dataset (manifest, exportable `training`/`development`
 /// splits, and quarantine audit when non-empty) via `EvalRepository::insert_eval_evidence`.
 ///
@@ -1007,21 +1113,7 @@ pub fn persist_frozen_dataset(
     frozen: &FrozenTrainingDataset,
     redactor: &Redactor,
 ) -> Result<(), StorageError> {
-    frozen
-        .manifest
-        .verify_digest()
-        .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
-    frozen
-        .training_export
-        .verify_digest()
-        .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
-    frozen
-        .development_export
-        .verify_digest()
-        .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
-    frozen
-        .quarantine_audit
-        .verify_digest()
+    verify_frozen_dataset_consistency(frozen)
         .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
 
     let manifest_canonical = frozen
@@ -1047,7 +1139,7 @@ pub fn persist_frozen_dataset(
         &dev_canonical,
         &audit_canonical,
     ] {
-        if text_has_secret(text, redactor) {
+        if assert_canonical_redaction_clean(text, redactor).is_err() {
             return Err(StorageError::ScopeDenied);
         }
     }
@@ -1097,30 +1189,40 @@ pub fn persist_frozen_dataset(
     Ok(())
 }
 
-/// Persist ONLY the sanitized quarantine audit record for a refused dataset freeze.
-/// Never stores any manifest, split bundle, denied project payload, or secret bytes.
+/// Persist ONLY the sanitized, content-addressed refusal audit record for a refused dataset
+/// freeze under `training_dataset/refusal/<audit_digest>`.
+///
+/// Never writes to `training_dataset/manifest`, `training_dataset/quarantine`, or split keys,
+/// so clean frozen datasets cannot be poisoned by later refused requests and repeat refusals
+/// with differing exclusions never collide. Never stores denied project payloads or secret bytes.
 pub fn persist_quarantine_audit(
     tx: &mut dyn WriteTransaction,
     project: &ProjectId,
     audit: &QuarantineAuditRecord,
     redactor: &Redactor,
 ) -> Result<(), StorageError> {
+    if !audit.refused {
+        return Err(StorageError::InvalidRecord(
+            "standalone refusal audit must have refused=true".into(),
+        ));
+    }
     audit
         .verify_digest()
         .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
     let canonical = audit
         .canonical_json()
         .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
-    if text_has_secret(&canonical, redactor) {
+    if assert_canonical_redaction_clean(&canonical, redactor).is_err() {
         return Err(StorageError::ScopeDenied);
     }
+    let key = refusal_evidence_key(&audit.audit_digest);
     put_evidence_idempotent(
         tx,
         project,
         &audit.dataset_id,
-        TRAINING_DATASET_QUARANTINE_EVIDENCE_KEY,
+        &key,
         serde_json::to_value(audit)
-            .map_err(|_| StorageError::InvalidRecord("cannot serialize quarantine audit".into()))?,
+            .map_err(|_| StorageError::InvalidRecord("cannot serialize refusal audit".into()))?,
     )
 }
 
@@ -1146,7 +1248,7 @@ pub fn load_manifest(
     Ok(Some(manifest))
 }
 
-/// Read and verify a stored sanitized quarantine audit record.
+/// Read and verify the sanitized quarantine audit record attached to a frozen dataset.
 pub fn load_quarantine_audit(
     read: &dyn EvalRead,
     project: &ProjectId,
@@ -1162,7 +1264,29 @@ pub fn load_quarantine_audit(
     };
     let audit: QuarantineAuditRecord = serde_json::from_value(value)
         .map_err(|_| StorageError::InvalidRecord("corrupt quarantine audit record".into()))?;
-    if &audit.dataset_id != dataset_id {
+    if &audit.dataset_id != dataset_id || audit.refused {
+        return Err(StorageError::ScopeDenied);
+    }
+    audit
+        .verify_digest()
+        .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
+    Ok(Some(audit))
+}
+
+/// Read and verify a content-addressed standalone refusal audit record by its `audit_digest`.
+pub fn load_refusal_audit(
+    read: &dyn EvalRead,
+    project: &ProjectId,
+    dataset_id: &Id,
+    audit_digest: &Digest,
+) -> Result<Option<QuarantineAuditRecord>, StorageError> {
+    let key = refusal_evidence_key(audit_digest);
+    let Some(value) = read.eval_evidence(project, dataset_id, &key)? else {
+        return Ok(None);
+    };
+    let audit: QuarantineAuditRecord = serde_json::from_value(value)
+        .map_err(|_| StorageError::InvalidRecord("corrupt refusal audit record".into()))?;
+    if &audit.dataset_id != dataset_id || !audit.refused || &audit.audit_digest != audit_digest {
         return Err(StorageError::ScopeDenied);
     }
     audit
@@ -1449,11 +1573,15 @@ fn evaluate_candidate(
     match request.destination {
         DatasetDestination::LocalTraining => {}
         DatasetDestination::ExternalTraining => {
-            let approved = candidate
-                .permissions
+            let approved = request
                 .external_training_approval
                 .as_ref()
-                .is_some_and(|a| a.is_valid_for(DatasetDestination::ExternalTraining, redactor));
+                .zip(candidate.permissions.external_training_approval.as_ref())
+                .is_some_and(|(req_approval, case_approval)| {
+                    case_approval.is_valid_for(DatasetDestination::ExternalTraining, redactor)
+                        && case_approval.target_identifier == req_approval.target_identifier
+                        && case_approval.policy_digest == req_approval.policy_digest
+                });
             if !approved {
                 push_exclusion(
                     &mut exclusions,
@@ -1464,11 +1592,15 @@ fn evaluate_candidate(
             }
         }
         DatasetDestination::PublicDistribution => {
-            let approved = candidate
-                .permissions
+            let approved = request
                 .public_distribution_approval
                 .as_ref()
-                .is_some_and(|a| a.is_valid_for(DatasetDestination::PublicDistribution, redactor));
+                .zip(candidate.permissions.public_distribution_approval.as_ref())
+                .is_some_and(|(req_approval, case_approval)| {
+                    case_approval.is_valid_for(DatasetDestination::PublicDistribution, redactor)
+                        && case_approval.target_identifier == req_approval.target_identifier
+                        && case_approval.policy_digest == req_approval.policy_digest
+                });
             if !approved {
                 push_exclusion(
                     &mut exclusions,
@@ -1544,21 +1676,22 @@ fn scan_candidate_secrets(
             text_fingerprint(&candidate.harness.harness_version),
         );
     }
-    if let Some(ref approval) = candidate.permissions.external_training_approval
-        && text_has_secret(&approval.target_identifier, redactor)
+    for approval in [
+        candidate.permissions.external_training_approval.as_ref(),
+        candidate.permissions.public_distribution_approval.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
     {
-        record_secret(
-            "destination_approval",
-            text_fingerprint(&approval.target_identifier),
-        );
-    }
-    if let Some(ref approval) = candidate.permissions.public_distribution_approval
-        && text_has_secret(&approval.target_identifier, redactor)
-    {
-        record_secret(
-            "destination_approval",
-            text_fingerprint(&approval.target_identifier),
-        );
+        for text in [
+            approval.target_identifier.as_str(),
+            approval.approval_id.as_str(),
+            approval.approver.0.as_str(),
+        ] {
+            if text_has_secret(text, redactor) {
+                record_secret("destination_approval", text_fingerprint(text));
+            }
+        }
     }
 }
 
@@ -1590,6 +1723,16 @@ fn identifiers_have_secret(candidate: &DatasetCaseCandidate, redactor: &Redactor
     }
     if let Some(ref id) = candidate.harness.model_identity {
         ids.push(id.as_str());
+    }
+    for approval in [
+        candidate.permissions.external_training_approval.as_ref(),
+        candidate.permissions.public_distribution_approval.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ids.push(approval.approval_id.as_str());
+        ids.push(approval.approver.0.as_str());
     }
     ids.into_iter().any(|s| text_has_secret(s, redactor))
 }
@@ -1760,43 +1903,62 @@ impl DisjointSet {
     }
 }
 
-fn build_frozen_case_record(
-    candidate: &DatasetCaseCandidate,
-) -> Result<FrozenDatasetCaseRecord, TrainingDatasetError> {
-    let surface_digests = SurfaceDigests {
-        source_payload: canonical_value_digest(&candidate.surfaces.source_payload)?,
-        fixture_provenance: canonical_value_digest(&candidate.surfaces.fixture_provenance)?,
-        resolved_prompts: candidate
-            .surfaces
+fn compute_surface_digests(
+    surfaces: &CaseDataSurfaces,
+) -> Result<SurfaceDigests, TrainingDatasetError> {
+    Ok(SurfaceDigests {
+        source_payload: canonical_value_digest(&surfaces.source_payload)?,
+        fixture_provenance: canonical_value_digest(&surfaces.fixture_provenance)?,
+        resolved_prompts: surfaces
             .resolved_prompts
             .as_ref()
             .map(canonical_value_digest)
             .transpose()?,
-        broker_output: candidate
-            .surfaces
+        broker_output: surfaces
             .broker_output
             .as_ref()
             .map(canonical_value_digest)
             .transpose()?,
-        sampled_tokens: candidate
-            .surfaces
+        sampled_tokens: surfaces
             .sampled_tokens
             .as_ref()
             .map(canonical_value_digest)
             .transpose()?,
-        rewards: candidate
-            .surfaces
+        rewards: surfaces
             .rewards
             .as_ref()
             .map(canonical_value_digest)
             .transpose()?,
-        derived_artifacts: candidate
-            .surfaces
+        derived_artifacts: surfaces
             .derived_artifacts
             .as_ref()
             .map(canonical_value_digest)
             .transpose()?,
+    })
+}
+
+fn verify_case_record_digest(case: &FrozenDatasetCaseRecord) -> Result<(), TrainingDatasetError> {
+    let body = FrozenCaseRecordBody {
+        split: case.split,
+        lineage: &case.lineage,
+        identities: &case.identities,
+        repository_work_state: &case.repository_work_state,
+        harness: &case.harness,
+        permissions: &case.permissions,
+        surface_digests: &case.surface_digests,
     };
+    if canonical_struct_digest(&body)? != case.record_digest {
+        return Err(TrainingDatasetError::IntegrityViolation(
+            "case record digest mismatch".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn build_frozen_case_record(
+    candidate: &DatasetCaseCandidate,
+) -> Result<FrozenDatasetCaseRecord, TrainingDatasetError> {
+    let surface_digests = compute_surface_digests(&candidate.surfaces)?;
 
     let body = FrozenCaseRecordBody {
         split: candidate.split,
@@ -1934,20 +2096,7 @@ fn verify_split_inventory_digest(
                 "case split mismatch inside inventory".into(),
             ));
         }
-        let body = FrozenCaseRecordBody {
-            split: case.split,
-            lineage: &case.lineage,
-            identities: &case.identities,
-            repository_work_state: &case.repository_work_state,
-            harness: &case.harness,
-            permissions: &case.permissions,
-            surface_digests: &case.surface_digests,
-        };
-        if canonical_struct_digest(&body)? != case.record_digest {
-            return Err(TrainingDatasetError::IntegrityViolation(
-                "case record digest mismatch".into(),
-            ));
-        }
+        verify_case_record_digest(case)?;
     }
     if canonical_struct_digest(&inventory.cases)? != inventory.cases_digest {
         return Err(TrainingDatasetError::IntegrityViolation(
@@ -2059,7 +2208,17 @@ fn text_has_secret(text: &str, redactor: &Redactor) -> bool {
 }
 
 fn value_has_secret(value: &Value, redactor: &Redactor) -> bool {
-    redactor.redact_json(value) != *value
+    redactor.redact_json(value) != *value || json_keys_have_secret(value, redactor)
+}
+
+fn json_keys_have_secret(value: &Value, redactor: &Redactor) -> bool {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| text_has_secret(k, redactor) || json_keys_have_secret(v, redactor)),
+        Value::Array(items) => items.iter().any(|v| json_keys_have_secret(v, redactor)),
+        _ => false,
+    }
 }
 
 fn assert_canonical_redaction_clean(
@@ -2976,6 +3135,294 @@ mod tests {
         tampered_export.cases.clear();
         assert!(matches!(
             tampered_export.verify_digest(),
+            Err(TrainingDatasetError::IntegrityViolation(_))
+        ));
+    }
+
+    #[test]
+    fn review_f3_candidate_external_and_public_approval_must_match_target_and_policy() {
+        let redactor = Redactor::new();
+
+        // ExternalTraining: candidate target_identifier mismatch must be refused.
+        let req_ext = approval(
+            DatasetDestination::ExternalTraining,
+            "partner-cluster://pool-a",
+        );
+        let mut wrong_ext_target = req_ext.clone();
+        wrong_ext_target.target_identifier = "partner-cluster://pool-b".into();
+        let mut ext_cases = base_three_split_candidates();
+        for c in &mut ext_cases {
+            c.permissions
+                .allowed_destinations
+                .insert(DatasetDestination::ExternalTraining);
+            c.permissions.external_training_approval = Some(req_ext.clone());
+        }
+        ext_cases[0].permissions.external_training_approval = Some(wrong_ext_target);
+        let err = freeze_training_dataset(
+            &DatasetFreezeRequest {
+                dataset_id: id("ds-ext-target-mismatch"),
+                destination: DatasetDestination::ExternalTraining,
+                external_training_approval: Some(req_ext.clone()),
+                public_distribution_approval: None,
+                enforce_project_disjoint_splits: false,
+                allowed_projects: None,
+                refusal_policy: RefusalPolicy::FailClosed,
+                candidates: ext_cases,
+            },
+            &redactor,
+        )
+        .expect_err("mismatched external target_identifier must be refused");
+        assert!(matches!(
+            err,
+            TrainingDatasetError::Refused { ref reasons, .. }
+            if reasons.contains(&ExclusionReason::ExternalUseUnapproved)
+        ));
+
+        // ExternalTraining: candidate policy_digest mismatch must be refused.
+        let mut wrong_ext_policy = req_ext.clone();
+        wrong_ext_policy.policy_digest = digest("different-policy-v2");
+        let mut ext_cases = base_three_split_candidates();
+        for c in &mut ext_cases {
+            c.permissions
+                .allowed_destinations
+                .insert(DatasetDestination::ExternalTraining);
+            c.permissions.external_training_approval = Some(req_ext.clone());
+        }
+        ext_cases[1].permissions.external_training_approval = Some(wrong_ext_policy);
+        let err = freeze_training_dataset(
+            &DatasetFreezeRequest {
+                dataset_id: id("ds-ext-policy-mismatch"),
+                destination: DatasetDestination::ExternalTraining,
+                external_training_approval: Some(req_ext),
+                public_distribution_approval: None,
+                enforce_project_disjoint_splits: false,
+                allowed_projects: None,
+                refusal_policy: RefusalPolicy::FailClosed,
+                candidates: ext_cases,
+            },
+            &redactor,
+        )
+        .expect_err("mismatched external policy_digest must be refused");
+        assert!(matches!(
+            err,
+            TrainingDatasetError::Refused { ref reasons, .. }
+            if reasons.contains(&ExclusionReason::ExternalUseUnapproved)
+        ));
+
+        // PublicDistribution: mismatched target_identifier & policy_digest must be refused.
+        let req_pub = approval(
+            DatasetDestination::PublicDistribution,
+            "public-release://v1",
+        );
+        for (tag, mut bad_pub) in [
+            ("target", {
+                let mut a = req_pub.clone();
+                a.target_identifier = "public-release://v2".into();
+                a
+            }),
+            ("policy", {
+                let mut a = req_pub.clone();
+                a.policy_digest = digest("different-public-policy");
+                a
+            }),
+        ] {
+            bad_pub.approval_id = id(&format!("approval-{tag}"));
+            let mut pub_cases = base_three_split_candidates();
+            for c in &mut pub_cases {
+                c.permissions
+                    .allowed_destinations
+                    .insert(DatasetDestination::PublicDistribution);
+                c.permissions.public_distribution_approval = Some(req_pub.clone());
+            }
+            pub_cases[0].permissions.public_distribution_approval = Some(bad_pub);
+            let err = freeze_training_dataset(
+                &DatasetFreezeRequest {
+                    dataset_id: id(&format!("ds-pub-{tag}-mismatch")),
+                    destination: DatasetDestination::PublicDistribution,
+                    external_training_approval: None,
+                    public_distribution_approval: Some(req_pub.clone()),
+                    enforce_project_disjoint_splits: false,
+                    allowed_projects: None,
+                    refusal_policy: RefusalPolicy::FailClosed,
+                    candidates: pub_cases,
+                },
+                &redactor,
+            )
+            .expect_err("mismatched public approval must be refused");
+            assert!(matches!(
+                err,
+                TrainingDatasetError::Refused { ref reasons, .. }
+                if reasons.contains(&ExclusionReason::PublicDistributionUnapproved)
+            ));
+        }
+    }
+
+    #[test]
+    fn review_f4_detects_json_key_seeded_secrets_including_sealed_final_and_approval_ids() {
+        let key_secret = "DW_JSON_KEY_SECRET_473";
+        let approval_secret = "DW_APPROVAL_SECRET_473";
+        let mut redactor = Redactor::new();
+        redactor.register(key_secret);
+        redactor.register(approval_secret);
+
+        // 1. Seeded secret placed in a JSON object KEY on a sealed_final candidate under QuarantineIneligible.
+        let mut candidates = base_three_split_candidates();
+        let mut map = serde_json::Map::new();
+        map.insert(key_secret.to_owned(), json!("harmless-value"));
+        candidates[3].surfaces.source_payload = json!({
+            "nested": [Value::Object(map)]
+        });
+        let frozen = freeze_training_dataset(
+            &DatasetFreezeRequest {
+                dataset_id: id("ds-json-key-secret"),
+                destination: DatasetDestination::LocalTraining,
+                external_training_approval: None,
+                public_distribution_approval: None,
+                enforce_project_disjoint_splits: false,
+                allowed_projects: None,
+                refusal_policy: RefusalPolicy::QuarantineIneligible,
+                candidates,
+            },
+            &redactor,
+        )
+        .expect("quarantine mode should exclude sealed_final candidate carrying JSON-key secret");
+        assert_eq!(frozen.manifest.splits.sealed_final.cases.len(), 0);
+        assert!(frozen.manifest.exclusions.iter().any(|e| {
+            e.case_id == id("case-sealed-1")
+                && e.reason == ExclusionReason::SecretDetected
+                && e.surface == "source_payload"
+        }));
+        for out in [
+            frozen.manifest.canonical_json().unwrap(),
+            frozen.training_export.canonical_json().unwrap(),
+            frozen.development_export.canonical_json().unwrap(),
+            frozen.quarantine_audit.canonical_json().unwrap(),
+        ] {
+            assert!(!out.contains(key_secret));
+        }
+
+        // 2. Secret in candidate approval_id is caught (even under LocalTraining & QuarantineIneligible).
+        let mut cases_app_id = base_three_split_candidates();
+        let mut bad_app_id = approval(DatasetDestination::ExternalTraining, "cluster://a");
+        bad_app_id.approval_id = id(approval_secret);
+        cases_app_id[0].permissions.external_training_approval = Some(bad_app_id);
+        let err = freeze_training_dataset(
+            &DatasetFreezeRequest {
+                dataset_id: id("ds-secret-approval-id"),
+                destination: DatasetDestination::LocalTraining,
+                external_training_approval: None,
+                public_distribution_approval: None,
+                enforce_project_disjoint_splits: false,
+                allowed_projects: None,
+                refusal_policy: RefusalPolicy::QuarantineIneligible,
+                candidates: cases_app_id,
+            },
+            &redactor,
+        )
+        .expect_err("secret in approval_id must fail closed");
+        assert_eq!(err, TrainingDatasetError::RedactionInvariantViolated);
+
+        // 3. Secret in candidate approver is caught.
+        let mut cases_approver = base_three_split_candidates();
+        let mut bad_approver = approval(DatasetDestination::PublicDistribution, "public://a");
+        bad_approver.approver = ActorId(id(approval_secret));
+        cases_approver[0].permissions.public_distribution_approval = Some(bad_approver);
+        let err = freeze_training_dataset(
+            &DatasetFreezeRequest {
+                dataset_id: id("ds-secret-approver"),
+                destination: DatasetDestination::LocalTraining,
+                external_training_approval: None,
+                public_distribution_approval: None,
+                enforce_project_disjoint_splits: false,
+                allowed_projects: None,
+                refusal_policy: RefusalPolicy::QuarantineIneligible,
+                candidates: cases_approver,
+            },
+            &redactor,
+        )
+        .expect_err("secret in approver must fail closed");
+        assert_eq!(err, TrainingDatasetError::RedactionInvariantViolated);
+    }
+
+    #[test]
+    fn review_f7_cross_component_and_per_case_surface_verification() {
+        let redactor = Redactor::new();
+        let frozen_a = freeze_training_dataset(
+            &DatasetFreezeRequest {
+                dataset_id: id("ds-f7-a"),
+                destination: DatasetDestination::LocalTraining,
+                external_training_approval: None,
+                public_distribution_approval: None,
+                enforce_project_disjoint_splits: false,
+                allowed_projects: None,
+                refusal_policy: RefusalPolicy::FailClosed,
+                candidates: base_three_split_candidates(),
+            },
+            &redactor,
+        )
+        .unwrap();
+        let frozen_b = freeze_training_dataset(
+            &DatasetFreezeRequest {
+                dataset_id: id("ds-f7-b"),
+                destination: DatasetDestination::LocalTraining,
+                external_training_approval: None,
+                public_distribution_approval: None,
+                enforce_project_disjoint_splits: false,
+                allowed_projects: None,
+                refusal_policy: RefusalPolicy::FailClosed,
+                candidates: base_three_split_candidates(),
+            },
+            &redactor,
+        )
+        .unwrap();
+
+        verify_frozen_dataset_consistency(&frozen_a).expect("valid frozen dataset passes");
+
+        // 1. Tampered surface payload with recomputed export_digest must fail TrainingSplitExport::verify_digest.
+        let mut forged_export = frozen_a.training_export.clone();
+        forged_export.cases[0].surfaces.source_payload = json!({"task": "TAMPERED"});
+        let body = SplitExportBody {
+            schema_version: &forged_export.schema_version,
+            dataset_id: &forged_export.dataset_id,
+            manifest_digest: &forged_export.manifest_digest,
+            destination: forged_export.destination,
+            split: forged_export.split,
+            cases: &forged_export.cases,
+            graders: &forged_export.graders,
+        };
+        forged_export.export_digest = canonical_struct_digest(&body).unwrap();
+        assert!(matches!(
+            forged_export.verify_digest(),
+            Err(TrainingDatasetError::IntegrityViolation(_))
+        ));
+
+        // 2. Swapped training/development exports fail consistency.
+        let mut swapped = frozen_a.clone();
+        swapped.training_export = frozen_a.development_export.clone();
+        assert!(matches!(
+            verify_frozen_dataset_consistency(&swapped),
+            Err(TrainingDatasetError::IntegrityViolation(_))
+        ));
+
+        // 3. Mismatched dataset_id / manifest_digest from another dataset fails consistency.
+        let mut cross_ds = frozen_a.clone();
+        cross_ds.training_export = frozen_b.training_export.clone();
+        assert!(matches!(
+            verify_frozen_dataset_consistency(&cross_ds),
+            Err(TrainingDatasetError::IntegrityViolation(_))
+        ));
+
+        // 4. Refused quarantine audit attached to frozen dataset fails consistency.
+        let mut refused_audit = frozen_a.clone();
+        refused_audit.quarantine_audit = QuarantineAuditRecord::new(
+            frozen_a.manifest.dataset_id.clone(),
+            frozen_a.manifest.destination,
+            true,
+            vec![],
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_frozen_dataset_consistency(&refused_audit),
             Err(TrainingDatasetError::IntegrityViolation(_))
         ));
     }
