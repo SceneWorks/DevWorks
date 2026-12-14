@@ -450,7 +450,10 @@ fn execute(
     let send = |frame| {
         job.events.send(cancel, job.deadline, frame);
     };
-    let send_delta = |nonempty, frame, queued, rejected| {
+    let send_delta = |nonempty, frame, started, queued, rejected| {
+        if nonempty {
+            trace(started);
+        }
         let sent = job.events.send(cancel, job.deadline, frame);
         if nonempty {
             trace(if sent { queued } else { rejected });
@@ -512,6 +515,7 @@ fn execute(
                                 content_index: 0,
                                 text,
                             },
+                            Event::AnswerQueueStarted,
                             Event::AnswerQueued,
                             Event::AnswerQueueRejected,
                         );
@@ -524,6 +528,7 @@ fn execute(
                             send_delta(
                                 !text.is_empty(),
                                 DecodedFrame::ReasoningDelta { text },
+                                Event::ReasoningQueueStarted,
                                 Event::ReasoningQueued,
                                 Event::ReasoningQueueRejected,
                             );

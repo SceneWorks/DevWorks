@@ -537,10 +537,10 @@ impl Chat {
             || caught_up
             || hosted_stop
         {
-            preview_trace::session(
-                turn.session_id.as_str(),
-                Some(turn.attempt_id.0.as_str()),
-                Event::DesktopReconciled,
+            // Shared conversation state can reconcile independently of either view.
+            preview_trace::attempt(
+                turn.attempt_id.0.as_str(),
+                Event::SharedPreviewReconciled,
                 Details::turn(turn),
             );
             self.text_preview = None;
@@ -1122,6 +1122,13 @@ impl Surface {
             Self::Sidebar => "sidebar",
         }
     }
+    pub(super) fn preview_trace_surface(self) -> preview_trace::Surface {
+        match self {
+            Self::Home => preview_trace::Surface::Home,
+            Self::Sidebar => preview_trace::Surface::Sidebar,
+        }
+    }
+
     fn index(self) -> usize {
         match self {
             Self::Home => 0,
@@ -1189,6 +1196,68 @@ fn transcript_view(
     }
 }
 
+#[derive(Clone)]
+struct PendingPreviewRow {
+    session: Id,
+    attempt: devworks_core::protocol::AttemptId,
+    surface: preview_trace::Surface,
+    event: Event,
+    details: Details,
+}
+
+fn preview_rows_id() -> egui::Id {
+    static ID: std::sync::OnceLock<egui::Id> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| egui::Id::unique("dw611_preview_rows"))
+}
+
+/// Measure whether egui kept the pass after all the view's widgets ran. Clip intersection
+/// and a retained pass are prerequisites for the separate operating system AX observation.
+#[doc(hidden)]
+pub fn install_preview_trace(ctx: &egui::Context) {
+    if !preview_trace::enabled() {
+        return;
+    }
+    ctx.on_end_pass(
+        "dw611_preview",
+        std::sync::Arc::new(|ui| {
+            let ctx = ui.ctx();
+            let pass = preview_trace::EguiPass {
+                frame: ctx.cumulative_frame_nr(),
+                pass: ctx.cumulative_pass_nr(),
+                will_discard: ctx.will_discard(),
+            };
+            ctx.data_mut(|data| {
+                let rows =
+                    data.get_temp_mut_or_default::<Vec<PendingPreviewRow>>(preview_rows_id());
+                for row in rows.drain(..) {
+                    let details = Details {
+                        egui_pass: Some(pass),
+                        ..row.details
+                    };
+                    let trace = |event| {
+                        preview_trace::view(
+                            row.session.as_str(),
+                            Some(row.attempt.0.as_str()),
+                            row.surface,
+                            event,
+                            details,
+                        )
+                    };
+                    trace(row.event);
+                    if let Some([answer_clip, reasoning_clip]) = details.clip_intersections {
+                        if answer_clip {
+                            trace(Event::AnswerCaptionClipIntersection);
+                        }
+                        if reasoning_clip {
+                            trace(Event::ReasoningHeaderClipIntersection);
+                        }
+                    }
+                }
+            });
+        }),
+    );
+}
+
 fn transcript_state(
     ui: &mut Ui,
     chat: &mut Chat,
@@ -1213,22 +1282,34 @@ fn transcript_state(
         .text_preview
         .as_ref()
         .filter(|p| p.session_id.as_str() == id);
-    let note_row = |event, visible| {
-        if let Some(turn) = preview {
-            preview_trace::session(
-                &id,
-                Some(turn.attempt_id.0.as_str()),
-                event,
-                Details {
-                    visible,
-                    home: Some(surface == Surface::Home),
-                    ..Details::turn(turn)
-                },
-            );
+    let trace_enabled = preview_trace::enabled();
+    let note_row = |ctx: &egui::Context, event, clip_intersections| {
+        if trace_enabled && let Some(turn) = preview {
+            let retained = ctx.data_mut(|data| {
+                let rows =
+                    data.get_temp_mut_or_default::<Vec<PendingPreviewRow>>(preview_rows_id());
+                if rows.len() >= 8 {
+                    return false;
+                }
+                rows.push(PendingPreviewRow {
+                    session: turn.session_id.clone(),
+                    attempt: turn.attempt_id.clone(),
+                    surface: surface.preview_trace_surface(),
+                    event,
+                    details: Details {
+                        clip_intersections,
+                        ..Details::turn(turn)
+                    },
+                });
+                true
+            });
+            if !retained {
+                preview_trace::drop_pass_row();
+            }
         }
     };
     let Some(t) = chat.transcripts.get_mut(&id) else {
-        note_row(Event::RowNotReady, None);
+        note_row(ui.ctx(), Event::RowNotReady, None);
         widgets::state_block(
             ui,
             &ViewState::Loading {
@@ -1252,7 +1333,7 @@ fn transcript_state(
             actions.push(ChatAction::RetryTranscript);
         }
         if !t.loaded {
-            note_row(Event::RowNotReady, None);
+            note_row(ui.ctx(), Event::RowNotReady, None);
             return;
         }
     }
@@ -1325,7 +1406,7 @@ fn transcript_state(
                     .fill(theme::PANEL)
                     .inner_margin(12.0)
                     .show(ui, |ui| {
-                        let mut visible = [false; 2];
+                        let mut intersections = [false; 2];
                         if !preview.reasoning.is_empty() {
                             let response = egui::CollapsingHeader::new(
                                 RichText::new("Reasoning").color(theme::MUTED),
@@ -1334,30 +1415,25 @@ fn transcript_state(
                             .show(ui, |ui| {
                                 ui.add(egui::Label::new(&preview.reasoning).selectable(true));
                             });
-                            if preview_trace::enabled() {
-                                visible[1] = ui.is_rect_visible(response.header_response.rect);
+                            if trace_enabled {
+                                intersections[1] =
+                                    ui.clip_rect().intersects(response.header_response.rect);
                             }
                         }
                         if !preview.text.is_empty() {
                             let response = widgets::caption_response(ui, "Streaming response");
-                            if preview_trace::enabled() {
-                                visible[0] = ui.is_rect_visible(response.rect);
+                            if trace_enabled {
+                                intersections[0] = ui.clip_rect().intersects(response.rect);
                             }
                             assistant_markdown(ui, markdown, &preview.text);
                         }
-                        note_row(Event::RowLaidOut, Some(visible));
-                        if visible[0] {
-                            note_row(Event::RowAnswerVisible, Some(visible));
-                        }
-                        if visible[1] {
-                            note_row(Event::RowReasoningVisible, Some(visible));
-                        }
+                        note_row(ui.ctx(), Event::RowLaidOut, Some(intersections));
                     });
             }
         },
     );
     if !preview_laid_out {
-        note_row(Event::RowCulled, None);
+        note_row(ui.ctx(), Event::RowCulled, None);
     }
 }
 

@@ -2209,7 +2209,27 @@ impl ChatCtl<'_, '_> {
         }
     }
 
+    fn trace_preview(
+        &self,
+        id: &str,
+        attempt: Option<&str>,
+        event: devworks_engine::providers::preview_trace::Event,
+        details: devworks_engine::providers::preview_trace::Details,
+    ) {
+        use devworks_engine::providers::preview_trace::{self, Surface};
+        if self.route == Route::Chat {
+            preview_trace::view(id, attempt, Surface::Home, event, details);
+        } else if self.chat.coordinator_open {
+            preview_trace::view(id, attempt, Surface::Sidebar, event, details);
+        } else if let Some(attempt) = attempt {
+            preview_trace::attempt(attempt, event, details);
+        } else {
+            preview_trace::session(id, event, details);
+        }
+    }
+
     fn refresh_live_text(&mut self) {
+        use devworks_engine::providers::preview_trace::{Details, Event};
         let target = self.live_text_target().map(str::to_owned);
         if target != self.chat.preview_target {
             self.chat.preview_target = target.clone();
@@ -2230,30 +2250,32 @@ impl ChatCtl<'_, '_> {
         let revisions = backend.text_preview_revisions(&id);
         let changed = revisions != self.chat.preview_revisions;
         // Read the newest revision first. A failed older read cannot spend its retry.
-        if (changed || self.chat.preview_retry == PreviewRetry::Pending)
-            && self.cx.task(slot, "Reading the live response", move |b| {
+        if changed || self.chat.preview_retry == PreviewRetry::Pending {
+            let details = Details {
+                requested: Some(revisions[1]),
+                ..Details::default()
+            };
+            self.trace_preview(&id, None, Event::ReadSubmitStarted, details);
+            let submitted = self.cx.task(slot, "Reading the live response", move |b| {
                 b.read_text_preview(&Id::try_from(id).map_err(str::to_owned)?, revisions)
                     .map(TaskOutput::TextPreview)
-            })
-        {
-            use devworks_engine::providers::preview_trace::{self, Details, Event};
+            });
             if let Some(id) = self.chat.preview_target.as_deref() {
-                preview_trace::session(
-                    id,
-                    None,
-                    Event::ReadRequested,
-                    Details {
-                        requested: Some(revisions[1]),
-                        ..Details::default()
-                    },
-                );
+                let event = if submitted {
+                    Event::ReadSubmitted
+                } else {
+                    Event::ReadSubmitRefused
+                };
+                self.trace_preview(id, None, event, details);
             }
-            self.chat.preview_revisions = revisions;
-            self.chat.preview_retry = if changed {
-                PreviewRetry::Available
-            } else {
-                PreviewRetry::None
-            };
+            if submitted {
+                self.chat.preview_revisions = revisions;
+                self.chat.preview_retry = if changed {
+                    PreviewRetry::Available
+                } else {
+                    PreviewRetry::None
+                };
+            }
         }
     }
 
@@ -2278,7 +2300,7 @@ impl ChatCtl<'_, '_> {
                 },
                 _ => (None, Details::default()),
             };
-            preview_trace::session(id, attempt, Event::DesktopStale, details);
+            self.trace_preview(id, attempt, Event::DesktopStale, details);
             return;
         }
         match result {
@@ -2322,24 +2344,24 @@ impl ChatCtl<'_, '_> {
                                 (true, Some([false, true])) => Event::DesktopAppliedReasoning,
                                 _ => Event::DesktopNotApplied,
                             };
-                            preview_trace::session(id, Some(attempt.0.as_str()), event, details);
+                            self.trace_preview(id, Some(attempt.0.as_str()), event, details);
                         } else {
-                            preview_trace::session(id, None, Event::DesktopEmpty, details);
+                            self.trace_preview(id, None, Event::DesktopEmpty, details);
                         }
                     }
                     PreviewOutcome::Denied => {
-                        preview_trace::session(id, None, Event::DesktopDenied, details);
+                        self.trace_preview(id, None, Event::DesktopDenied, details);
                         self.chat.preview_retry = PreviewRetry::None;
                         self.chat.text_preview = None;
                     }
                     PreviewOutcome::Failed { handover, .. } => {
-                        preview_trace::session(id, None, Event::DesktopFailed, details);
+                        self.trace_preview(id, None, Event::DesktopFailed, details);
                         self.fail_live_text(handover.as_ref());
                     }
                 }
             }
             _ => {
-                preview_trace::session(id, None, Event::DesktopFailed, Details::default());
+                self.trace_preview(id, None, Event::DesktopFailed, Details::default());
                 self.fail_live_text(None);
             }
         }

@@ -260,7 +260,8 @@ fn main() -> eframe::Result {
     let result = eframe::run_native(
         "DevWorks",
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            devworks_desktop::chat::install_preview_trace(&cc.egui_ctx);
             Ok(Box::new(App {
                 shell,
                 launched: Instant::now(),

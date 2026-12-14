@@ -559,7 +559,6 @@ impl NativeProviders {
             let Some(preview) = candidate else {
                 preview_trace::session(
                     session.as_str(),
-                    None,
                     Event::RegistryEmpty,
                     Details {
                         revision: Some(revision),
@@ -598,11 +597,7 @@ impl NativeProviders {
             preview_trace::attempt(
                 preview.attempt_id.0.as_str(),
                 event,
-                Details {
-                    revision: Some(revision),
-                    finalized: Some(preview.finalized_through.is_some()),
-                    ..Details::default()
-                },
+                Details::turn(&preview),
             );
             let outcome = match current {
                 Ok(true) => PreviewOutcome::Current(Some(preview)),

@@ -2687,8 +2687,7 @@ impl Backend for DesktopBackend {
         .map_err(|e| {
             preview_trace::session(
                 session.as_str(),
-                None,
-                Event::DesktopSessionFailed,
+                Event::HostSessionFailed,
                 Details {
                     requested: Some(revisions[1]),
                     ..Details::default()
@@ -2699,8 +2698,7 @@ impl Backend for DesktopBackend {
         if record.closed || record.id != *session {
             preview_trace::session(
                 session.as_str(),
-                None,
-                Event::DesktopSessionDenied,
+                Event::HostSessionDenied,
                 Details {
                     requested: Some(revisions[1]),
                     ..Details::default()
@@ -2735,10 +2733,9 @@ impl Backend for DesktopBackend {
             PreviewOutcome::Current(Some(turn))
                 if turn.session_id != record.id || turn.context_epoch != epoch =>
             {
-                preview_trace::session(
-                    session.as_str(),
-                    Some(turn.attempt_id.0.as_str()),
-                    Event::DesktopScopeDenied,
+                preview_trace::attempt(
+                    turn.attempt_id.0.as_str(),
+                    Event::HostScopeDenied,
                     Details::turn(turn),
                 );
                 outcome = PreviewOutcome::Denied;

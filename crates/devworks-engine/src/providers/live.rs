@@ -288,14 +288,7 @@ impl LiveTurns {
                 turn.revision = *revision;
             });
             use super::preview_trace::{self, Details, Event};
-            preview_trace::attempt(
-                attempt.0.as_str(),
-                Event::Finalized,
-                Details {
-                    revision: Some(turn.revision),
-                    ..Details::default()
-                },
-            );
+            preview_trace::attempt(attempt.0.as_str(), Event::Finalized, Details::turn(turn));
         }
     }
     pub fn discard(&self, session: &Id, attempt: &AttemptId) {
@@ -321,10 +314,7 @@ impl LiveTurns {
             preview_trace::attempt(
                 removed.attempt_id.0.as_str(),
                 Event::Discarded,
-                Details {
-                    revision: Some(removed.revision),
-                    ..Details::default()
-                },
+                Details::turn(&removed),
             );
         }
     }
