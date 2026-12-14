@@ -419,10 +419,12 @@ def public_projection(mode, work, exit_code):
                                restoredSnapshotSha256=device["restoredSnapshotSha256"])
         if case == "owner-mixed-route" and status == "verified":
             mixed = row["mixed"]
+            remote_requests = mixed["authorizedRemoteRequests"]
             c.need(DIGEST.fullmatch(mixed["responderTraceSha256"]) and mixed["preApprovalRemoteRequests"] == 0
-                   and mixed["authorizedRemoteRequests"] == 1, "invalid mixed route projection")
+                   and type(remote_requests) is int and remote_requests > 0
+                   and remote_requests == len(mixed["remoteAttemptIds"]), "invalid mixed route projection")
             cases[case].update(responderTraceSha256=mixed["responderTraceSha256"], preApprovalRemoteRequests=0,
-                               authorizedRemoteRequests=1)
+                               authorizedRemoteRequests=remote_requests)
     result.update(cases=cases, planSha256=receipt["planSha256"],
                   passed=exit_code == 0 and receipt["passed"] and all(row["state"] == "verified" for row in cases.values()))
     return result

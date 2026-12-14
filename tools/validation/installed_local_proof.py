@@ -620,7 +620,7 @@ def read_disclosure(database, approval_id, attempts, store):
     require(re.fullmatch(r"disclosure-[a-f0-9]{64}", approval_id), "invalid protected route approval ID")
     approval = database.execute("""
         SELECT a.target_id, a.content_digest, a.scope_digest, a.payload_json, a.restore_epoch, a.created_at, a.decided_at,
-               h.reviewed_snapshot_json
+               h.reviewed_snapshot_json, h.actor_id
         FROM decision_approvals a
         JOIN human_decisions h ON h.proposal_id = a.id AND h.source = 'Generic'
         JOIN protected_route_dispatches d ON d.approval_id = a.id
@@ -664,10 +664,19 @@ def read_disclosure(database, approval_id, attempts, store):
     owner = remote["ownerReply"]
     require(owner and text_id(owner["id"]) and text_id(owner["user_entry_id"]),
             "approved request lacks its exact workspace reply")
+    exact_owner = database.execute("""
+        SELECT 1 FROM operations o JOIN transcript_chunks t ON t.session_id = ? AND t.entry_id = ?
+        WHERE o.id = ? AND o.capability = 'workspace.reply' AND t.kind = 'UserMessage'
+          AND json_extract(o.payload_json,'$.sessionId') = t.session_id
+          AND json_extract(o.payload_json,'$.userEntryId') = t.entry_id
+          AND json_extract(o.payload_json,'$.creatorId') = ?
+    """, (session, owner["user_entry_id"], owner["id"], approval["actor_id"])).fetchone()
+    require(exact_owner is not None, "disclosure approver did not own the workspace reply")
     windows = sorted((row for row in attempts.values() if row["endpoint_profile"] == "CompatibleChat"
                       and (row["ownerReply"] or {}).get("id") == owner["id"]),
                      key=lambda row: (row["created_at"], row["attempt_id"]))
-    require(windows and windows[0] == remote and [row for row in windows if row["ownerReply"]["completed"]] == [windows[-1]],
+    require(windows and windows[0] == remote and [row for row in windows if row["ownerReply"]["completed"]] == [windows[-1]]
+            and all(a["finishedAtMs"] <= b["created_at"] for a, b in zip(windows, windows[1:])),
             "mixed request chain does not end in the exact durable workspace reply")
     keys = ("session_id", "connection_id", "catalog_model_id", "provider_model_id", "contextEpoch", "providerAccountRevision")
     for row in windows:
@@ -676,7 +685,8 @@ def read_disclosure(database, approval_id, attempts, store):
         """, (row["attempt_id"],)).fetchone()
         require(fence and fence["lineage_sha256"] == stamp
                 and all(row[key] == remote[key] for key in keys) and row["purpose"] == "Conversation"
-                and row["ownerReply"]["user_entry_id"] == owner["user_entry_id"] and row["outcome"] == "Completed",
+                and row["ownerReply"]["user_entry_id"] == owner["user_entry_id"]
+                and (row["state"], row["outcome"]) == ("Settled", "Completed"),
                 "attempt lacks the matching final disclosure dispatch fence")
     return {
         "approvalId": approval_id, "createdMs": approval["created_at"], "approvedMs": approval["decided_at"],
@@ -786,8 +796,13 @@ def verify_mixed(native, attempts, witness, root):
     local, final = attempts["local"], attempts["remote"]
     require(disclosure and disclosure["approvalId"] == witness["approvalId"],
             "mixed route did not consume the owner's exact persisted disclosure")
-    windows = [native["attempts"][attempt_id] for attempt_id in disclosure["remoteAttemptIds"]]
-    require(windows and windows[-1] == final, "mixed route does not end at the selected remote reply")
+    window_ids = disclosure["remoteAttemptIds"]
+    windows = [native["attempts"][attempt_id] for attempt_id in window_ids]
+    require(windows and windows[-1] == final and len(set(window_ids)) == len(window_ids)
+            and [row["attempt_id"] for row in windows] == window_ids
+            and all((row["state"], row["outcome"]) == ("Settled", "Completed") for row in windows)
+            and all(a["finishedAtMs"] <= b["created_at"] for a, b in zip(windows, windows[1:])),
+            "mixed route does not have distinct settled attempts ending at the selected remote reply")
     remote = windows[0]
     require((disclosure["attemptId"], disclosure["requestId"], disclosure["sessionId"], disclosure["connectionId"],
                  disclosure["modelId"], disclosure["sourceContextSha256"], disclosure["localSnapshot"],
@@ -812,17 +827,23 @@ def verify_mixed(native, attempts, witness, root):
             and events[0]["unixNs"] <= local["created_at"] * 1_000_000
             and final["finishedAtMs"] * 1_000_000 <= events[-1]["unixNs"],
             "responder trace does not span the whole mixed case at the approved destination")
-    ordered = [row for row in events if row["event"] in ("chat_request_received", "admitted", "terminal", "closed")]
-    kinds = ["chat_request_received", "admitted", "terminal", "closed"]
-    require([row["event"] for row in ordered] == kinds * len(windows),
+    received = [row for row in events if row["event"] == "chat_request_received"]
+    kinds = ["admitted", "terminal", "closed"]
+    by_request = {}
+    for row in events:
+        if row["event"] in kinds:
+            by_request.setdefault(row["request"], []).append(row)
+    require(len(received) == len(windows) and set(by_request) == set(range(1, len(windows) + 1))
+            and all([row["event"] for row in group] == kinds for group in by_request.values()),
             "responder did not record exactly one remote request and completed stream per captured attempt")
-    for index, attempt in enumerate(windows, 1):
-        received, admitted, terminal, closed = ordered[(index - 1) * len(kinds):index * len(kinds)]
-        require(disclosure["approvedMs"] * 1_000_000 <= received["unixNs"]
-                and attempt["created_at"] <= received["unixNs"] // 1_000_000
-                <= terminal["unixNs"] // 1_000_000 <= attempt["finishedAtMs"]
-                and all(row["model"] == attempt["provider_model_id"] and row["request"] == index
-                        for row in (admitted, terminal, closed)) and closed["outcome"] == "completed"
+    for index, (attempt, post) in enumerate(zip(windows, received, strict=True), 1):
+        admitted, terminal, closed = by_request[index]
+        require(disclosure["approvedMs"] * 1_000_000 <= post["unixNs"]
+                and attempt["created_at"] <= post["unixNs"] // 1_000_000 <= attempt["finishedAtMs"]
+                and post["sequence"] < admitted["sequence"]
+                and (index == len(received) or admitted["sequence"] < received[index]["sequence"])
+                and all(row["model"] == attempt["provider_model_id"] for row in (admitted, terminal, closed))
+                and closed["outcome"] == "completed"
                 and all(integer(terminal[key], 1) and terminal[key] == attempt["usage"][quantity]
                         for key, quantity in (("promptTokens", "input_tokens"), ("completionTokens", "output_tokens"))),
                 "remote request was sent before approval or did not complete for the approved model")

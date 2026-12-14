@@ -418,13 +418,19 @@ time.sleep(15)
                 "volume": {"solidState": True, "filesystem": "APFS", "freeBytes": 1, "volumePath": "raw path"}})
             cases = {name: {"state": "unverified", "reason": "raw witness error", "extra": "raw data", "remoteUrl": "raw url"}
                      for name in native.CASE_IDS}
+            cases["owner-mixed-route"] = {"state": "verified", "mixed": {
+                "responderTraceSha256": checksum, "preApprovalRemoteRequests": 0, "authorizedRemoteRequests": 2,
+                "remoteAttemptIds": ["raw first ID", "raw final ID"],
+            }}
             c.write(private / "receipt.json", {"kind": "DW-472Receipt", "schemaVersion": 1, "passed": False, "platform": "mlx",
                 "source": source, "runtime": runtime, "packageReceiptSha256": checksum, "planSha256": "d" * 64,
                 "cases": cases, "privateData": "raw receipt data"})
             c.write(private / "unreferenced.json", {"privateData": "raw prompt and secret"})
             report = native.public_projection("campaign", work, 2)
             self.assertFalse(report["passed"])
-            self.assertEqual(report["cases"]["owner-mixed-route"], {"state": "unverified"})
+            self.assertEqual(report["cases"]["owner-mixed-route"], {"state": "verified", "responderTraceSha256": checksum,
+                "preApprovalRemoteRequests": 0, "authorizedRemoteRequests": 2})
+            self.assertEqual(report["cases"]["qwen4-q4"], {"state": "unverified"})
             self.assertNotIn("raw", json.dumps(report))
 
     def test_offlinewitness_checks_each_actual_attempt_interval(self):

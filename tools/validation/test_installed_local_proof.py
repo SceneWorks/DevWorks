@@ -351,6 +351,8 @@ class InstalledLocalProofTest(unittest.TestCase):
             CREATE TABLE actors(id, kind);
             CREATE TABLE protected_attempt_routes(attempt_id, lineage_sha256);
             CREATE TABLE session_context_epochs(session_id, epoch, previous_epoch, reason, seq, created_at, context_json);
+            CREATE TABLE operations(id, capability, payload_json);
+            CREATE TABLE transcript_chunks(session_id, entry_id, kind);
         """)
         artifact = {"artifactId": "private-context", "versionId": "one", "sha256": "a" * 64,
                     "byteLength": "32", "mediaType": "application/json"}
@@ -360,7 +362,7 @@ class InstalledLocalProofTest(unittest.TestCase):
                   "connection_id": "remote-connection", "endpoint_profile": "CompatibleChat", "catalog_model_id": "catalogue",
                   "provider_model_id": "w03-stream-0", "contextEpoch": 2, "providerAccountRevision": "4",
                   "usage": {"input_tokens": 12, "output_tokens": 2},
-                  "created_at": 304, "finishedAtMs": 500, "outcome": "Completed",
+                  "created_at": 304, "finishedAtMs": 500, "state": "Settled", "outcome": "Completed",
                   "ownerReply": {"id": "owner-reply", "user_entry_id": "user-entry", "completed": 1},
                   "sourceContextSha256": proof.digest_json(artifact)}
         endpoint = "http://127.0.0.1:25213/v1"
@@ -388,6 +390,10 @@ class InstalledLocalProofTest(unittest.TestCase):
             "actors": ("owner", "human"),
             "protected_attempt_routes": ("remote", proof.digest_json(["session", [["session", 4, ["pin", 2]]]])),
             "session_context_epochs": ("session", 2, 1, "ProviderChange", 8, 215, json.dumps(artifact)),
+            "operations": ("owner-reply", "workspace.reply", json.dumps({
+                "sessionId": "session", "userEntryId": "user-entry", "creatorId": "owner",
+            })),
+            "transcript_chunks": ("session", "user-entry", "UserMessage"),
         }.items():
             connection.execute("INSERT INTO " + table + " VALUES (" + ",".join("?" for _ in values) + ")", values)
         store = {"store_id": "mixed-store", "restore_epoch": 0}
@@ -398,6 +404,10 @@ class InstalledLocalProofTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "consumed disclosure"):
             proof.read_disclosure(connection, approval_id, {"remote": remote}, store)
         connection.execute("UPDATE actors SET kind = 'human' WHERE id = 'owner'")
+        connection.execute("UPDATE operations SET payload_json = json_set(payload_json, '$.creatorId', 'different-human')")
+        with self.assertRaisesRegex(ValueError, "did not own the workspace reply"):
+            proof.read_disclosure(connection, approval_id, {"remote": remote}, store)
+        connection.execute("UPDATE operations SET payload_json = json_set(payload_json, '$.creatorId', 'owner')")
         with self.assertRaisesRegex(ValueError, "exact dispatched session"):
             proof.read_disclosure(connection, approval_id, {"remote": {**remote, "sourceContextSha256": "1" * 64}}, store)
         connection.execute("UPDATE session_context_epochs SET reason = 'Compaction'")
@@ -412,6 +422,10 @@ class InstalledLocalProofTest(unittest.TestCase):
         bad_final = {**final, "ownerReply": {**final["ownerReply"], "user_entry_id": "other-message"}}
         with self.assertRaisesRegex(ValueError, "dispatch fence"):
             proof.read_disclosure(connection, approval_id, {"remote": first, "final": bad_final}, store)
+        with self.assertRaisesRegex(ValueError, "durable workspace reply"):
+            proof.read_disclosure(connection, approval_id, {"remote": first, "final": {**final, "created_at": 499}}, store)
+        with self.assertRaisesRegex(ValueError, "dispatch fence"):
+            proof.read_disclosure(connection, approval_id, {"remote": {**first, "state": "Admitted"}, "final": final}, store)
         connection.execute("DELETE FROM protected_route_dispatches")
         with self.assertRaisesRegex(ValueError, "consumed disclosure"):
             proof.read_disclosure(connection, approval_id, {"remote": remote}, store)
@@ -443,8 +457,11 @@ class InstalledLocalProofTest(unittest.TestCase):
                 verify([records[0], ("chat_request_received", 299, {}), *records[1:]])
             second = [(event, ms + 205 if event != "terminal" and event != "closed" else ms + 170,
                        {**fields, "request": 2} if fields else fields) for event, ms, fields in records[1:-1]]
-            self.assertEqual(verify([*records[:-1], *second, records[-1]], multiple,
+            late_close = ("closed", 530, records[-2][2])
+            self.assertEqual(verify([*records[:-2], *second[:2], late_close, *second[2:], records[-1]], multiple,
                                     {"remote": first, "final": final}, final)["authorizedRemoteRequests"], 2)
+            with self.assertRaisesRegex(ValueError, "distinct settled attempts"):
+                verify(records, {**multiple, "remoteAttemptIds": ["final", "final"]}, {"final": final}, final)
 
     def test_protected_responder_counts_refusals_and_reports_synthetic_usage(self):
         trace = io.StringIO()
