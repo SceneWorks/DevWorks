@@ -42,6 +42,16 @@ class WindowsInstalledDiscovery(unittest.TestCase):
 class WindowsCampaignSafety(unittest.TestCase):
     safety = controller["SAFETY"]
 
+    def test_model_selection_requires_the_verified_official_case(self):
+        select = controller["verified_model_selector"]
+        step = {"action": "selectModel", "case": "qwen4-q4", "timeoutSeconds": 10}
+        self.assertEqual(select(step, {"qwen4-q4"}), {"name": "Qwen/Qwen4-35B-A3B Q4 (candle)", "type": "Button"})
+        for bad in ({**step, "case": []}, {**step, "case": "remote"}, {**step, "selector": {"name": "other"}}):
+            with self.assertRaisesRegex(ValueError, "verified official model"):
+                select(bad, {"qwen4-q4", "remote"})
+        with self.assertRaisesRegex(ValueError, "verified official model"):
+            select(step, {"qwen4-q8"})
+
     def test_connection_controls_can_open_only_the_two_synthetic_rows(self):
         row_controls = {name for name in controller["PROBE_BUTTONS"] if name.startswith("Details of ")}
         self.assertEqual(row_controls, {"Details of DW-472 blocked control", "Details of DW-472 loopback control"})

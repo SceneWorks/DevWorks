@@ -189,7 +189,7 @@ function WaitDisclosure($pattern, $state, [int]$milliseconds) {
     return $false
 }
 
-function SendDisclosureSpace($element) {
+function SendVerifiedSpace($element) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -223,8 +223,20 @@ public static class DevWorksDisclosureInput {
     if ($app.Path -ine $Desktop -or $app.SessionId -ne (Get-Process -Id $PID).SessionId -or
         $window -eq [IntPtr]::Zero -or !$focused -or !$focused.Equals($element) -or
         ![DevWorksDisclosureInput]::PostSpace($window, [uint32]$ProcessId)) {
-        throw 'The verified desktop window did not accept the disclosure key.'
+        throw 'The verified desktop window did not accept the selection key.'
     }
+}
+
+function FocusVerifiedControl($element) {
+    $element.SetFocus()
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $focused = $A::FocusedElement
+        if ($focused -and $focused.Equals($element) -and !$element.Current.IsOffscreen -and
+            $element.Current.IsEnabled -and $element.Current.ProcessId -eq $ProcessId) { return }
+        Start-Sleep -Milliseconds 50
+    } while ($clock.ElapsedMilliseconds -lt 1000)
+    throw 'The exact enabled control did not acquire keyboard focus.'
 }
 
 $mode = [string]$data.action
@@ -308,6 +320,28 @@ switch ($mode) {
         } else { throw 'The control has no Invoke, SelectionItem, Toggle or ExpandCollapse pattern.' }
         break
     }
+    'selectModel' {
+        $name = $data.selector.name
+        $choices = @('Qwen/Qwen4-35B-A3B Q4 (candle)', 'Qwen/Qwen4-35B-A3B Q8 (candle)',
+                     'Qwen/Qwen4-35B-A3B BF16 (candle)', 'Qwen/Qwen3.8-27B BF16 (candle)')
+        if ($name -cnotin $choices -or $data.selector.type -cne 'Button' -or
+            $element.Current.ProcessId -ne $ProcessId -or $element.Current.IsOffscreen -or
+            !$element.Current.IsEnabled) { throw 'Expected an exact visible official CUDA model choice.' }
+        $combo = FindTarget @{name='Model or tier'; type='ComboBox'}
+        if (!$combo.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+            throw 'The exact model picker did not expose its selected value.'
+        }
+        # Selectable popup rows expose ExpandCollapse on Windows, but leaf rows cannot expand.
+        FocusVerifiedControl $element
+        SendVerifiedSpace $element
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while ($pattern.Current.Value -cne $name) {
+            if ($clock.ElapsedMilliseconds -ge 2000) { throw 'The model picker did not confirm the requested model.' }
+            Start-Sleep -Milliseconds 50
+        }
+        $receipt.selectedModel = $name
+        break
+    }
     'disclosure' {
         $names = @('Details of DW-472 loopback control', 'Details of DW-472 blocked control')
         if ($data.selector.name -cnotin $names -or $data.selector.type -cne 'Button' -or
@@ -328,21 +362,11 @@ switch ($mode) {
             if (!(WaitDisclosure $pattern $desired 800)) {
                 # A pinned older app can report native expansion without consuming it.
                 # Space is the ordinary keyboard activation for the exact focused button.
-                $element.SetFocus()
-                $clock = [Diagnostics.Stopwatch]::StartNew()
-                do {
-                    $focused = $A::FocusedElement
-                    if ($focused -and $focused.Equals($element)) { break }
-                    Start-Sleep -Milliseconds 50
-                } while ($clock.ElapsedMilliseconds -lt 1000)
-                if (!$focused -or !$focused.Equals($element) -or $element.Current.IsOffscreen -or
-                    !$element.Current.IsEnabled -or $element.Current.ProcessId -ne $ProcessId) {
-                    throw 'The exact connection disclosure did not acquire keyboard focus.'
-                }
+                FocusVerifiedControl $element
                 $state = $pattern.Current.ExpandCollapseState
                 if ($state -notin $open, $closed) { throw 'The exact connection disclosure lost its stable state.' }
                 if ($state -ne $desired) {
-                    SendDisclosureSpace $element
+                    SendVerifiedSpace $element
                     $receipt.activation = 'keyboard'
                 }
                 if (!(WaitDisclosure $pattern $desired 2000)) {

@@ -22,6 +22,12 @@ CHAT_PATH = "crates/devworks-desktop/src/chat.rs"
 SAFETY = runpy.run_path(str(HERE / "windows-safety.py"))
 REQUIRED_CAMPAIGN_COMMITS = ("88d8c8b99a27c8a33b1806709febed699feb0efd", "5ae57bcd4149166beb1b28d822b7924a3bfa9a5c")
 MODEL_FOLDER_PICKERS = {"Import folder", "Repair by import"}
+MODEL_CHOICES = {
+    "qwen4-q4": "Qwen/Qwen4-35B-A3B Q4 (candle)",
+    "qwen4-q8": "Qwen/Qwen4-35B-A3B Q8 (candle)",
+    "qwen4-bf16": "Qwen/Qwen4-35B-A3B BF16 (candle)",
+    "qwen38-bf16": "Qwen/Qwen3.8-27B BF16 (candle)",
+}
 PROBE_DISCLOSURES = {"Details of DW-472 blocked control", "Details of DW-472 loopback control"}
 PROBE_BUTTONS = {"Settings", "Provider connections settings", "Chat", "Edit", "Close editor", "New connection",
                  "Add connection", "Save connection", "Test connection", "Remove connection",
@@ -43,6 +49,14 @@ def is_probe_disclosure(instruction):
             and isinstance(selector, dict) and set(selector) == {"name", "type"}
             and isinstance(selector["name"], str) and selector["type"] == "Button"
             and selector["name"] in PROBE_DISCLOSURES and type(instruction.get("value")) is bool)
+
+
+def verified_model_selector(request, verified_models):
+    case = request.get("case")
+    require(set(request) <= {"action", "case", "timeoutSeconds"} and isinstance(case, str)
+            and case in MODEL_CHOICES and case in verified_models,
+            "selectModel requires one exact verified official model")
+    return {"name": MODEL_CHOICES[case], "type": "Button"}
 
 
 def read(path):
@@ -281,6 +295,7 @@ def inside(args):
     probe_active = False
     disturbance = None
     verified_shard = None
+    verified_models = set()
     repaired_at = None
     # Windows command paths are passed via environment rather than PowerShell expression interpolation.
     env = {**os.environ, "DW472_EXACT_EXE": str(args.desktop), "DW472_EXACT_LINK": str(args.shortcut)}
@@ -489,8 +504,12 @@ def inside(args):
             require(desktop_pid is not None, "no previously verified DevWorks window")
             request = {key: val for key, val in instruction.items() if key not in {"op", "tag"}}
             require(request["action"] in {"invoke", "set", "check", "wait", "inventory", "checkFolderClosed", "selectFolder"}
+                    or (mode == "campaign" and not probe_active and request["action"] == "selectModel")
                     or (probe_active and is_probe_disclosure(instruction)),
                     "unsupported UI action")
+            if request["action"] == "selectModel":
+                request["selector"] = verified_model_selector(request, verified_models)
+                del request["case"]
             if request["action"] == "selectFolder":
                 key = request.get("picker")
                 require(mode == "campaign" and set(request) <= {"action", "picker", "snapshotFolder", "timeoutSeconds"}
@@ -545,8 +564,11 @@ def inside(args):
                 picker_invocations[key] = (proc, instruction_path, actions_dir / f"{number}.json")
             else:
                 try:
-                    result = run(command)
-                    write(actions_dir / f"{number}.json", json.loads(result))
+                    result = json.loads(run(command))
+                    if request["action"] == "selectModel":
+                        require(result.get("selectedModel") == request["selector"]["name"]
+                                and result.get("processId") == desktop_pid, "the exact window did not confirm its model selection")
+                    write(actions_dir / f"{number}.json", result)
                 finally:
                     instruction_path.unlink()
         elif op == "joinPicker":
@@ -583,6 +605,7 @@ def inside(args):
             target = output(instruction["file"])
             local_tool("verify-snapshot", *bound_plan(), "--case", case["id"], "--snapshot",
                        profile / "model-snapshots" / case["snapshot"]["identity"], "--output", target)
+            verified_models.add(case["id"])
             if case["id"] == "qwen4-q4" and mode == "campaign" and not args.prepared_plan and disturbance is None:
                 shard, size, digest = pinned_shard(case)
                 require(shard.stat().st_size == size, "verified managed position table changed")
