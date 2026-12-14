@@ -14,7 +14,45 @@ from urllib.request import ProxyHandler, build_opener
 from unittest.mock import Mock, call, patch
 
 controller = runpy.run_path(Path(__file__).with_name("windows-controller.py"))
+evidence_assembler = runpy.run_path(Path(__file__).with_name("windows-evidence.py"))
 PACKAGE_SOURCE = "331f44b2dc31cf806ceb35acf4b8386af2ec8109"
+
+
+class WindowsMixedEvidence(unittest.TestCase):
+    def test_mixed_profile_preserves_only_captured_opaque_attempt_references(self):
+        plan_sha, desktop_sha = "a" * 64, "b" * 64
+        chain = ["attempt-remote-first", "attempt-remote-last"]
+        profile = dict(kind="DW-472InstalledProfile", planSha256=plan_sha, desktopSha256=desktop_sha,
+                       storeId="store", disclosure=None, boots=[], snapshotStates={},
+                       attempts={attempt: {"attempt_id": attempt} for attempt in chain})
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary).resolve()
+            destination = source / "seal-input"
+            destination.mkdir()
+            name = "mixed-profile.json"
+            path = source / name
+            make_reference = evidence_assembler["make_reference"]
+            for disclosure, allowed in (
+                (None, True),
+                ({"approvalId": "approval", "attemptId": chain[0], "remoteAttemptIds": chain}, True),
+                ({"remoteAttemptIds": chain, "rawSessionText": "private"}, False),
+                ({"remoteAttemptIds": [chain[0], {"rawSessionText": "private"}]}, False),
+                ({"remoteAttemptIds": [chain[0], "attempt-missing"]}, False),
+                ({"remoteAttemptIds": [chain[0], chain[0]]}, False),
+                ({"remoteAttemptIds": chain[0]}, False),
+            ):
+                with self.subTest(disclosure=disclosure):
+                    profile["disclosure"] = disclosure
+                    path.write_text(json.dumps(profile), encoding="utf-8")
+                    if allowed:
+                        value, reference = make_reference(source, destination, name, profile["kind"], plan_sha, desktop_sha)
+                        self.assertEqual(value["disclosure"], disclosure)
+                        self.assertEqual((destination / reference["file"]).read_bytes(), path.read_bytes())
+                        (destination / name).unlink()
+                    else:
+                        with self.assertRaisesRegex(ValueError, "redacted"):
+                            make_reference(source, destination, name, profile["kind"], plan_sha, desktop_sha)
+                        self.assertFalse((destination / name).exists())
 
 
 class WindowsInstalledDiscovery(unittest.TestCase):
