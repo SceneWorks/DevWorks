@@ -378,13 +378,20 @@ time.sleep(15)
                     CREATE TABLE usage_attempts (request_id, endpoint_profile, attempt_id);
                     INSERT INTO decision_approvals VALUES ('approved','Approved','router.disclose_context',
                         '{"reviewed":{"intent":{"request":"remote-request"}}}');
-                    INSERT INTO usage_attempts VALUES ('remote-request','CompatibleChat','remote'),
+                    INSERT INTO usage_attempts VALUES ('remote-request','CompatibleChat','approved-window'),
+                        ('remote-final-request','CompatibleChat','remote'),
                         ('local-request','EmbeddedLocal','local');
                     INSERT INTO protected_route_dispatches VALUES ('approved');
                 """)
-            self.assertEqual(native.approval_for_attempts(work, ["local", "remote"]), "approved")
-            with self.assertRaisesRegex(ValueError, "no unique consumed native approval"):
-                native.approval_for_attempts(work, ["local"])
+            def add_windows(_database, selected):
+                if "remote" in selected:
+                    selected["approved-window"] = {}
+
+            capture = SimpleNamespace(read_attempt=lambda _database, _attempt: {}, mixed_reply_attempts=add_windows)
+            with patch.object(native.c, "verifier", return_value=capture):
+                self.assertEqual(native.approval_for_attempts(work, c.HERE, ["local", "remote"]), "approved")
+                with self.assertRaisesRegex(ValueError, "no unique consumed native approval"):
+                    native.approval_for_attempts(work, c.HERE, ["local"])
 
     def test_prelaunch_source_gate_preserves_weightless_discovery(self):
         package = {"source": "a" * 40}

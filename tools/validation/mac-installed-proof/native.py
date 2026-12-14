@@ -157,16 +157,20 @@ def attested_attempt(work, value):
     return row.get("attemptId") or row.get("attempt_id") or row["candidate"]["attempt_id"]
 
 
-def approval_for_attempts(work, attempts):
+def approval_for_attempts(work, repo, attempts):
     path = work / "mixed-profile/workspace.sqlite"
-    placeholders = ",".join("?" for _ in attempts)
     with c.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as cx:
+        cx.row_factory = sqlite3.Row
+        verifier = c.verifier(repo)
+        windows = {attempt: verifier.read_attempt(cx, attempt) for attempt in attempts}
+        verifier.mixed_reply_attempts(cx, windows)
+        placeholders = ",".join("?" for _ in windows)
         rows = cx.execute(f"""
             SELECT d.approval_id FROM protected_route_dispatches d JOIN decision_approvals a ON d.approval_id = a.id
             JOIN usage_attempts u ON u.request_id = json_extract(a.payload_json, '$.reviewed.intent.request')
             WHERE a.state = 'Approved' AND a.operation_kind = 'router.disclose_context'
               AND u.endpoint_profile = 'CompatibleChat' AND u.attempt_id IN ({placeholders})
-        """, attempts).fetchall()
+        """, tuple(windows)).fetchall()
     c.need(len(rows) == 1, "no unique consumed native approval was found for the selected fixture attempts")
     return rows[0][0]
 
@@ -330,7 +334,7 @@ def campaign(args):
                 approval = step.get("approvalId")
                 if approval == "from-capture-attempts":
                     c.need(step["mode"] == "mixed", "disclosure lookup is limited to the disposable mixed profile")
-                    approval = approval_for_attempts(args.work, attempts)
+                    approval = approval_for_attempts(args.work, args.repo, attempts)
                 params.update(attempt=attempts, approval_id=approval)
                 c.capture(SimpleNamespace(**params))
             elif operation == "fixture-start":

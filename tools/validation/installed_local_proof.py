@@ -497,17 +497,25 @@ def read_attempt(database, attempt_id):
     row["faults"] = [fault for fault in body.get("faults", []) if isinstance(fault, str)
                      and re.fullmatch(r"[A-Za-z0-9_]+:[A-Za-z0-9_-]+", fault)]
     replies = database.execute("""
-        SELECT DISTINCT o.id, json_extract(o.payload_json,'$.thinkingOffModel') AS thinking_off_model,
+        SELECT o.id, json_extract(o.payload_json,'$.thinkingOffModel') AS thinking_off_model,
                json_extract(o.payload_json,'$.userEntryId') AS user_entry_id,
                json_extract(o.payload_json,'$.outputSchema.schemaId') AS schema_id,
                json_extract(o.payload_json,'$.outputSchema.revision') AS schema_revision,
-               json_extract(o.payload_json,'$.outputSchema.sha256') AS schema_sha256
+               json_extract(o.payload_json,'$.outputSchema.sha256') AS schema_sha256,
+               max(CASE WHEN o.state = 'ObservedComplete' AND a.state = 'ObservedComplete' AND (
+                   (json_extract(entry.value,'$.replySettlement.kind') = 'WorkspaceReplyCompleted'
+                    AND json_extract(entry.value,'$.replySettlement.attemptId') = ?)
+                   OR (json_extract(entry.value,'$.reconciliation.evidence.kind') = 'WorkspaceReplyCompleted'
+                       AND json_extract(entry.value,'$.reconciliation.evidence.attemptId') = ?)
+               ) THEN 1 ELSE 0 END) AS completed
         FROM operations o JOIN operation_attempts a ON o.id = a.operation_id
         JOIN json_each(a.observations_json) AS entry
         WHERE o.capability = 'workspace.reply' AND json_extract(o.payload_json,'$.sessionId') = ? AND entry.type = 'object'
           AND (json_extract(entry.value,'$.requestId') = ?
-               OR json_extract(entry.value,'$.replySettlement.attemptId') = ?)
-    """, (row["session_id"], row["request_id"], attempt_id)).fetchall()
+               OR json_extract(entry.value,'$.replySettlement.attemptId') = ?
+               OR json_extract(entry.value,'$.reconciliation.evidence.attemptId') = ?)
+        GROUP BY o.id
+    """, (attempt_id, attempt_id, row["session_id"], row["request_id"], attempt_id, attempt_id)).fetchall()
     require(len(replies) <= 1, f"attempt was bound to multiple owner replies: {attempt_id}")
     row["ownerReply"] = dict(replies[0]) if replies else None
     if row["ownerReply"]:
@@ -573,6 +581,41 @@ def observe_owner_content(database, row):
     reply["answerMatched"] = isinstance(parsed, dict) and set(parsed) == {"reply"} and isinstance(parsed["reply"], str)
 
 
+def transitioned_source(database, head, remote, proposed_ms):
+    sealed = head["sealedContext"]
+    epoch = remote["contextEpoch"]
+    require(sealed and sealed[2] <= head["transcriptSequence"] and head["epoch"] == epoch,
+            "owner grant does not match the exact dispatched session, destination, and sealed input")
+    if sealed[1] == epoch:
+        return digest_json(sealed[3])
+    transition = database.execute("""
+        SELECT context_json FROM session_context_epochs
+        WHERE session_id = ? AND epoch = ? AND previous_epoch = ? AND reason = 'ProviderChange'
+          AND seq > ? AND seq <= ? AND created_at <= ?
+    """, (remote["session_id"], epoch, sealed[1], sealed[2], head["transcriptSequence"], proposed_ms)).fetchone()
+    require(transition is not None and epoch == sealed[1] + 1,
+            "owner grant lacks the exact provider context transition")
+    return digest_json(json.loads(transition["context_json"]))
+
+
+def mixed_reply_attempts(database, attempts):
+    replies = [attempt for attempt in attempts.values() if attempt["endpoint_profile"] == "CompatibleChat"
+               and (attempt["ownerReply"] or {}).get("completed")]
+    require(len(replies) == 1, "mixed capture needs the exact completed remote workspace reply")
+    reply = replies[0]
+    for row in database.execute("""
+        SELECT DISTINCT u.attempt_id
+        FROM operation_attempts a JOIN json_each(a.observations_json) AS entry
+        JOIN usage_attempts u ON u.request_id = json_extract(entry.value, '$.requestId')
+        WHERE a.operation_id = ? AND u.session_id = ? AND u.purpose = 'Conversation'
+          AND u.endpoint_profile = 'CompatibleChat' AND entry.type = 'object'
+    """, (reply["ownerReply"]["id"], reply["session_id"])):
+        attempt_id = row["attempt_id"]
+        if attempt_id not in attempts:
+            attempts[attempt_id] = read_attempt(database, attempt_id)
+    return reply
+
+
 def read_disclosure(database, approval_id, attempts, store):
     require(re.fullmatch(r"disclosure-[a-f0-9]{64}", approval_id), "invalid protected route approval ID")
     approval = database.execute("""
@@ -581,7 +624,7 @@ def read_disclosure(database, approval_id, attempts, store):
         FROM decision_approvals a
         JOIN human_decisions h ON h.proposal_id = a.id AND h.source = 'Generic'
         JOIN protected_route_dispatches d ON d.approval_id = a.id
-        JOIN actors owner ON owner.id = h.actor_id AND owner.kind = 'Human'
+        JOIN actors owner ON owner.id = h.actor_id AND owner.kind = 'human'
         WHERE a.id = ? AND a.operation_kind = 'router.disclose_context'
           AND a.state = 'Approved' AND h.decision = 'Approved'
           AND a.content_digest = h.content_digest AND a.scope_digest = h.scope_digest
@@ -597,7 +640,6 @@ def read_disclosure(database, approval_id, attempts, store):
     session = remote["session_id"]
     lineage = reviewed["lineage"]
     [head] = [entry for entry in lineage if entry["session"] == session]
-    sealed = head["sealedContext"]
     destination = reviewed["destination"]
     provider = destination["provider"]
     endpoint = provider["endpoint"]
@@ -613,17 +655,29 @@ def read_disclosure(database, approval_id, attempts, store):
             == (remote["connection_id"], remote["endpoint_profile"], remote["catalog_model_id"], str(remote["providerAccountRevision"]))
             and re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/v1", endpoint)
             and hex_id(reviewed["inputSha256"])
-            and sealed and sealed[1] == head["epoch"] == remote["contextEpoch"]
-            and sealed[2] <= head["transcriptSequence"] and digest_json(sealed[3]) == remote["sourceContextSha256"],
+            and transitioned_source(database, head, remote, approval["created_at"]) == remote["sourceContextSha256"],
             "owner grant does not match the exact dispatched session, destination, and sealed input")
     # Consuming this Conversation grant increments just the source session's protection revision.
     pins = [[entry["session"], entry["protectionRevision"] + int(entry["session"] == session),
              entry["pin"][:2] if entry["pin"] else None] for entry in lineage]
-    stamp = database.execute("""
-        SELECT lineage_sha256 FROM protected_attempt_routes WHERE attempt_id = ?
-    """, (remote["attempt_id"],)).fetchone()
-    require(stamp and stamp["lineage_sha256"] == digest_json([session, pins]),
-            "attempt lacks the matching final disclosure dispatch fence")
+    stamp = digest_json([session, pins])
+    owner = remote["ownerReply"]
+    require(owner and text_id(owner["id"]) and text_id(owner["user_entry_id"]),
+            "approved request lacks its exact workspace reply")
+    windows = sorted((row for row in attempts.values() if row["endpoint_profile"] == "CompatibleChat"
+                      and (row["ownerReply"] or {}).get("id") == owner["id"]),
+                     key=lambda row: (row["created_at"], row["attempt_id"]))
+    require(windows and windows[0] == remote and [row for row in windows if row["ownerReply"]["completed"]] == [windows[-1]],
+            "mixed request chain does not end in the exact durable workspace reply")
+    keys = ("session_id", "connection_id", "catalog_model_id", "provider_model_id", "contextEpoch", "providerAccountRevision")
+    for row in windows:
+        fence = database.execute("""
+            SELECT lineage_sha256 FROM protected_attempt_routes WHERE attempt_id = ?
+        """, (row["attempt_id"],)).fetchone()
+        require(fence and fence["lineage_sha256"] == stamp
+                and all(row[key] == remote[key] for key in keys) and row["purpose"] == "Conversation"
+                and row["ownerReply"]["user_entry_id"] == owner["user_entry_id"] and row["outcome"] == "Completed",
+                "attempt lacks the matching final disclosure dispatch fence")
     return {
         "approvalId": approval_id, "createdMs": approval["created_at"], "approvedMs": approval["decided_at"],
         "requestId": remote["request_id"], "attemptId": remote["attempt_id"], "sessionId": session,
@@ -631,7 +685,8 @@ def read_disclosure(database, approval_id, attempts, store):
         "connectionId": remote["connection_id"], "modelId": remote["catalog_model_id"],
         "endpointSha256": hashlib.sha256(endpoint.encode("ascii")).hexdigest(),
         "transcriptSequence": head["transcriptSequence"], "sourceContextSha256": remote["sourceContextSha256"],
-        "inputSha256": reviewed["inputSha256"], "dispatchLineageSha256": stamp["lineage_sha256"],
+        "inputSha256": reviewed["inputSha256"], "dispatchLineageSha256": stamp,
+        "remoteAttemptIds": [row["attempt_id"] for row in windows],
     }
 
 
@@ -655,6 +710,8 @@ def capture(args):
         require(boots and boots[0]["stopped_at"] is not None and boots[0]["shutdown_state"] == "Clean",
                 "latest installed desktop boot did not close cleanly")
         attempts = {attempt_id: read_attempt(connection, attempt_id) for attempt_id in args.attempt}
+        if args.approval_id:
+            mixed_reply_attempts(connection, attempts)
         require({attempt["boot"] for attempt in attempts.values()} <= {row["id"] for row in boots},
                 "attempts did not belong to the captured profile boots")
         store = connection.execute("SELECT store_id, restore_epoch FROM store_meta WHERE singleton = 1").fetchone()
@@ -726,16 +783,20 @@ def profile_capture(root, reference, plan_sha, desktop_sha):
 
 def verify_mixed(native, attempts, witness, root):
     disclosure = native["disclosure"]
-    local, remote = attempts["local"], attempts["remote"]
-    require(disclosure and disclosure["approvalId"] == witness["approvalId"]
-            and (disclosure["attemptId"], disclosure["requestId"], disclosure["sessionId"], disclosure["connectionId"],
+    local, final = attempts["local"], attempts["remote"]
+    require(disclosure and disclosure["approvalId"] == witness["approvalId"],
+            "mixed route did not consume the owner's exact persisted disclosure")
+    windows = [native["attempts"][attempt_id] for attempt_id in disclosure["remoteAttemptIds"]]
+    require(windows and windows[-1] == final, "mixed route does not end at the selected remote reply")
+    remote = windows[0]
+    require((disclosure["attemptId"], disclosure["requestId"], disclosure["sessionId"], disclosure["connectionId"],
                  disclosure["modelId"], disclosure["sourceContextSha256"], disclosure["localSnapshot"],
                  disclosure["localConnectionId"])
             == (remote["attempt_id"], remote["request_id"], remote["session_id"], remote["connection_id"],
                 remote["catalog_model_id"], remote["sourceContextSha256"], local["catalog_model_id"], local["connection_id"])
             and integer(disclosure["transcriptSequence"], 1)
             and all(hex_id(disclosure[key]) for key in ("sourceContextSha256", "inputSha256", "dispatchLineageSha256"))
-            and local["finishedAtMs"] <= disclosure["createdMs"] <= disclosure["approvedMs"] <= remote["finishedAtMs"],
+            and local["finishedAtMs"] <= disclosure["createdMs"] <= disclosure["approvedMs"] <= remote["created_at"],
             "mixed route did not consume the owner's exact persisted disclosure")
     trace = witness["responderTrace"]
     with verify_file(root, trace).open(encoding="utf-8") as handle:
@@ -749,21 +810,24 @@ def verify_mixed(native, attempts, witness, root):
             and all(a["monotonicNs"] <= b["monotonicNs"] and a["unixNs"] <= b["unixNs"]
                     for a, b in zip(events, events[1:]))
             and events[0]["unixNs"] <= local["created_at"] * 1_000_000
-            and remote["finishedAtMs"] * 1_000_000 <= events[-1]["unixNs"],
+            and final["finishedAtMs"] * 1_000_000 <= events[-1]["unixNs"],
             "responder trace does not span the whole mixed case at the approved destination")
     ordered = [row for row in events if row["event"] in ("chat_request_received", "admitted", "terminal", "closed")]
-    require([row["event"] for row in ordered] == ["chat_request_received", "admitted", "terminal", "closed"],
-            "responder did not record exactly one remote request and completed stream")
-    received, admitted, terminal, closed = ordered
-    require(disclosure["approvedMs"] * 1_000_000 <= received["unixNs"]
-            and received["unixNs"] // 1_000_000 <= remote["finishedAtMs"]
-            and all(row["model"] == remote["provider_model_id"] and row["request"] == 1
-                    for row in (admitted, terminal, closed)) and closed["outcome"] == "completed"
-            and all(integer(terminal[key], 1) and terminal[key] == remote["usage"][quantity]
-                    for key, quantity in (("promptTokens", "input_tokens"), ("completionTokens", "output_tokens"))),
-            "remote request was sent before approval or did not complete for the approved model")
+    kinds = ["chat_request_received", "admitted", "terminal", "closed"]
+    require([row["event"] for row in ordered] == kinds * len(windows),
+            "responder did not record exactly one remote request and completed stream per captured attempt")
+    for index, attempt in enumerate(windows, 1):
+        received, admitted, terminal, closed = ordered[(index - 1) * len(kinds):index * len(kinds)]
+        require(disclosure["approvedMs"] * 1_000_000 <= received["unixNs"]
+                and attempt["created_at"] <= received["unixNs"] // 1_000_000
+                <= terminal["unixNs"] // 1_000_000 <= attempt["finishedAtMs"]
+                and all(row["model"] == attempt["provider_model_id"] and row["request"] == index
+                        for row in (admitted, terminal, closed)) and closed["outcome"] == "completed"
+                and all(integer(terminal[key], 1) and terminal[key] == attempt["usage"][quantity]
+                        for key, quantity in (("promptTokens", "input_tokens"), ("completionTokens", "output_tokens"))),
+                "remote request was sent before approval or did not complete for the approved model")
     return {**disclosure, "responderTraceSha256": trace["sha256"],
-            "preApprovalRemoteRequests": 0, "authorizedRemoteRequests": 1}
+            "preApprovalRemoteRequests": 0, "authorizedRemoteRequests": len(windows)}
 
 
 def verify_snapshot_repair(native, attempts, witness, repaired, spec, root, plan_sha, desktop_sha):
