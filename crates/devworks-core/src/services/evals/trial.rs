@@ -178,6 +178,10 @@ pub struct TrialReceipt {
     pub score: Option<f64>,
     pub passed: Option<bool>,
     pub unavailable: Option<String>,
+    /// Typed trial outcome preserved from the executing harness (`Completed`, `BudgetExhausted`,
+    /// `Cancelled`, `InfrastructureFailure`, `Contaminated`). Absent only on legacy receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<super::task_qualification::TrialOutcome>,
     pub detection_limit: String,
     pub steps: Vec<Id>,
 }

@@ -135,18 +135,32 @@ impl NativeTrials {
             )
             .await;
         let mut launch = None;
-        let unavailable = |reason: &str| TrialRun {
-            repetition,
-            steps: vec![],
-            score: None,
-            passed: None,
-            unavailable: Some(reason.into()),
-            outcome: TrialOutcome::InfrastructureFailure {
-                infra_error_class: InfraErrorClass::WorkerProtocol,
-                detail: reason.into(),
-            },
-            git_version: None,
-            base_commit: None,
+        let unavailable = |reason: &str| {
+            let is_cancelled = cancel.is_cancelled() || reason == "cancelled";
+            TrialRun {
+                repetition,
+                steps: vec![],
+                score: None,
+                passed: None,
+                unavailable: Some(if is_cancelled {
+                    "cancelled".into()
+                } else {
+                    reason.into()
+                }),
+                outcome: if is_cancelled {
+                    TrialOutcome::Cancelled {
+                        cancellation_stage: CancellationStage::DuringSetup,
+                        turns_completed: 0,
+                    }
+                } else {
+                    TrialOutcome::InfrastructureFailure {
+                        infra_error_class: InfraErrorClass::WorkerProtocol,
+                        detail: reason.into(),
+                    }
+                },
+                git_version: None,
+                base_commit: None,
+            }
         };
         let run = match opened {
             Err(reason) => unavailable(reason),

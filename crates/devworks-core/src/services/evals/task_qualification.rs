@@ -41,6 +41,7 @@ pub const TASK_QUALIFICATION_WITNESS_EVIDENCE_PREFIX: &str = "training_qualifica
 const MAX_PRODUCER_REVISION_BYTES: usize = 128;
 const MAX_RESOURCE_LOCATOR_BYTES: usize = 256;
 const MAX_INFRA_DETAIL_BYTES: usize = 512;
+const MIN_SUBSTRING_LEAK_FRAGMENT_BYTES: usize = 6;
 
 /// Content-addressed storage key under `eval_evidence` for a case's qualified reward witness.
 pub fn witness_evidence_key(case_identity: &Digest) -> String {
@@ -945,6 +946,22 @@ fn validate_control_verdicts(
         });
     }
 
+    // 1b. Every control arm must start from the exact same clean-reset initial fixture/repo state.
+    for verdict in verdicts {
+        if verdict.initial_state_digest != reference.initial_state_digest {
+            if verdict.arm == ControlArmKind::ReplayReference {
+                return Err(TaskQualificationError::NonReproducibleReplay(
+                    "replay clean-reset initial_state_digest diverged from reference".into(),
+                ));
+            }
+            return Err(TaskQualificationError::ControlArmFailed {
+                arm: verdict.arm,
+                reason: "control arm clean-reset initial_state_digest diverged from reference"
+                    .into(),
+            });
+        }
+    }
+
     // 2. Optional AlternateValid must complete cleanly and pass when supplied.
     let alternate_solution_verified = if let Some(alt) = alternate {
         if !alt.outcome.is_completed() || alt.passed != Some(true) {
@@ -1127,9 +1144,12 @@ fn verify_witness_leak_free(
         }
         let needle_lower = needle.to_ascii_lowercase();
         for &(surface, haystack) in &surfaces {
-            if haystack.contains(needle)
-                || (needle.len() >= 6 && haystack.to_ascii_lowercase().contains(&needle_lower))
-            {
+            let matched = if needle.len() >= MIN_SUBSTRING_LEAK_FRAGMENT_BYTES {
+                haystack.contains(needle) || haystack.to_ascii_lowercase().contains(&needle_lower)
+            } else {
+                haystack == needle
+            };
+            if matched {
                 return Err(TaskQualificationError::LeakDetected {
                     surface: surface.to_owned(),
                 });
@@ -1731,5 +1751,78 @@ mod tests {
         let witness = build_qualified_task_reward_witness(&without_alt, &manifest, &redactor)
             .expect("optional alternate valid may be omitted");
         assert!(!witness.alternate_solution_verified);
+    }
+
+    #[test]
+    fn short_expected_answers_do_not_false_positive_while_real_leaks_stay_refused() {
+        let manifest = frozen_manifest_with_splits();
+        let redactor = Redactor::new();
+
+        // Short answers ("0", "1", "a", "42", "json", "txt") appear as substrings of hex
+        // producer_revision ("f0643468c") or probe locators ("private/grader.json") and MUST NOT
+        // cause false-positive refusals.
+        let mut short_answers = qualification_input(&manifest, DatasetSplit::Training, "train");
+        short_answers.producer_revision = "f0643468c1a42".into();
+        short_answers.forbidden_plaintext_fragments = vec![
+            "0".into(),
+            "1".into(),
+            "a".into(),
+            "42".into(),
+            "json".into(),
+            "txt".into(),
+        ];
+        build_qualified_task_reward_witness(&short_answers, &manifest, &redactor)
+            .expect("short expected answers must publish cleanly");
+
+        // Exact equality on a short fragment (e.g., producer_revision literally equals the answer)
+        // is still refused.
+        let mut exact_short_leak = qualification_input(&manifest, DatasetSplit::Training, "train");
+        exact_short_leak.producer_revision = "42".into();
+        exact_short_leak.forbidden_plaintext_fragments = vec!["42".into()];
+        assert!(matches!(
+            build_qualified_task_reward_witness(&exact_short_leak, &manifest, &redactor),
+            Err(TaskQualificationError::LeakDetected { surface })
+                if surface == "producer_revision"
+        ));
+
+        // Longer expected-answer/grader fragments (>= 6 bytes) remain refused on substring match.
+        let mut long_leak = qualification_input(&manifest, DatasetSplit::Training, "train");
+        long_leak.producer_revision = "rev-grader-secret-answer".into();
+        long_leak.forbidden_plaintext_fragments = vec!["SECRET-ANSWER".into()];
+        assert!(matches!(
+            build_qualified_task_reward_witness(&long_leak, &manifest, &redactor),
+            Err(TaskQualificationError::LeakDetected { surface })
+                if surface == "producer_revision"
+        ));
+    }
+
+    #[test]
+    fn mismatched_initial_state_digest_on_any_non_replay_control_arm_is_refused() {
+        let manifest = frozen_manifest_with_splits();
+        let redactor = Redactor::new();
+
+        for arm in [
+            ControlArmKind::AlternateValid,
+            ControlArmKind::NoOp,
+            ControlArmKind::KnownWrong,
+            ControlArmKind::ContaminationProbe,
+        ] {
+            let mut input = qualification_input(&manifest, DatasetSplit::Training, "train");
+            input
+                .control_verdicts
+                .iter_mut()
+                .find(|v| v.arm == arm)
+                .expect("control arm present")
+                .initial_state_digest = digest("mutated-non-clean-reset-state");
+
+            assert!(
+                matches!(
+                    build_qualified_task_reward_witness(&input, &manifest, &redactor),
+                    Err(TaskQualificationError::ControlArmFailed { arm: failed_arm, .. })
+                        if failed_arm == arm
+                ),
+                "expected ControlArmFailed for mismatched initial_state_digest on {arm:?}"
+            );
+        }
     }
 }
