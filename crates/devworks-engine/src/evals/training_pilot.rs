@@ -2028,6 +2028,12 @@ fn check_train_dev_disjoint(
     let mut train_cases = BTreeSet::new();
     let mut train_lineages = BTreeSet::new();
     for b in train_bundles {
+        if b.fixture_digest == dev_bundle.fixture_digest {
+            return Err(TrainingPilotError::SplitContamination(format!(
+                "training and development bundles share fixture_digest `{}`",
+                dev_bundle.fixture_digest
+            )));
+        }
         for ep in &b.episodes {
             train_cases.insert(ep.task.case_identity.as_str());
             train_lineages.insert(ep.task.lineage_id.as_str());

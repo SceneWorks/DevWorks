@@ -2574,3 +2574,318 @@ fn dw476_policy_version_drift_post_step_cap_breach_and_unvalidated_backend_outpu
         );
     });
 }
+
+#[test]
+fn dw476_single_frozen_dataset_shared_manifest_disjoint_train_dev_partitions_and_overlap_refusal() {
+    use devworks_core::{
+        protocol::{Revision, provider::Digest},
+        services::evals::training_dataset::{
+            CaseDataSurfaces, DataPermissions, DatasetCaseCandidate, DatasetDestination,
+            DatasetFreezeRequest, FrozenEvalIdentities, HarnessIdentity, RefusalPolicy,
+            RepositoryWorkState, TaskLineage, freeze_training_dataset,
+            verify_frozen_dataset_consistency,
+        },
+    };
+
+    fn ds_digest(seed: &str) -> Digest {
+        Digest::try_from(hex(seed)).unwrap()
+    }
+
+    fn freeze_candidate(
+        case_name: &str,
+        split: DatasetSplit,
+        project: &str,
+        lineage: &str,
+        genealogy: &str,
+        grader: &str,
+    ) -> DatasetCaseCandidate {
+        DatasetCaseCandidate {
+            split,
+            lineage: TaskLineage {
+                project_id: ProjectId(id(project)),
+                lineage_id: id(lineage),
+                task_id: id(&format!("task-{case_name}")),
+                root_task_id: id(&format!("root-{genealogy}")),
+                parent_task_id: None,
+                genealogy_group: id(genealogy),
+                project_lineage_group: Some(id(&format!("plg-{genealogy}"))),
+            },
+            identities: FrozenEvalIdentities {
+                suite_id: id("suite-dw476-shared"),
+                suite_revision: Revision::new(1).unwrap(),
+                suite_content_digest: ds_digest("suite-dw476-shared-v1"),
+                case_id: id(case_name),
+                case_identity: ds_digest(&format!("case-id-{case_name}")),
+                case_snapshot_digest: ds_digest(&format!("case-snap-{case_name}")),
+                grader_id: id(grader),
+                grader_digest: ds_digest(&format!("grader-{grader}")),
+                fixture_digest: ds_digest(&format!("fixture-{case_name}")),
+                fixture_provenance_digest: ds_digest(&format!("prov-{case_name}")),
+                run_id: Some(id(&format!("run-{case_name}"))),
+                run_digest: Some(ds_digest(&format!("run-digest-{case_name}"))),
+                measurement_binding: Some(ds_digest(&format!("binding-{grader}"))),
+            },
+            repository_work_state: RepositoryWorkState {
+                repository_id: id("repo-main"),
+                base_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                repository_state_digest: ds_digest(&format!("repo-state-{case_name}")),
+                work_state_digest: ds_digest(&format!("work-state-{case_name}")),
+                work_root_id: Some(id(&format!("work-{case_name}"))),
+            },
+            harness: HarnessIdentity {
+                harness_id: id("devworks-native-trial"),
+                harness_version: "2.0.0".to_owned(),
+                harness_digest: ds_digest("harness-2.0.0"),
+                role_id: id("coder-role"),
+                role_digest: ds_digest("role-coder-v1"),
+                tool_schema_digest: ds_digest("tools-schema-v1"),
+                model_identity: Some(id("qwen4-35b-a3b")),
+                environment_digest: Some(ds_digest("env-darwin-arm64")),
+            },
+            permissions: DataPermissions::approved_local_training(),
+            surfaces: CaseDataSurfaces {
+                source_payload: serde_json::json!({
+                    "task": format!("Implement fix for {case_name}"),
+                    "files": {"src/lib.rs": "pub fn ok() -> bool { true }"}
+                }),
+                fixture_provenance: serde_json::json!({
+                    "origin": "eval-suite-snapshot",
+                    "capturedCommit": "0123456789abcdef0123456789abcdef01234567"
+                }),
+                resolved_prompts: Some(serde_json::json!({
+                    "system": "Follow repository conventions.",
+                    "user": format!("Solve {case_name}")
+                })),
+                broker_output: Some(serde_json::json!({"tool": "git.inspect", "status": "ok"})),
+                sampled_tokens: Some(
+                    serde_json::json!({"tokenIds": [10, 20], "logprobs": [-0.2, -0.3]}),
+                ),
+                rewards: Some(serde_json::json!({"passed": true, "score": 1.0})),
+                derived_artifacts: Some(serde_json::json!({"patchSummary": "fixed"})),
+            },
+        }
+    }
+
+    runtime().block_on(async {
+        let h = Harness::new();
+        let store = h.open();
+        seed_pilot_projects(store.as_ref());
+        let evals = supervisor(&h, store.clone());
+        let human = principal(store.as_ref(), "pilot-operator", PrincipalKind::Human);
+        let owner = ProjectId(id("proj-owner"));
+        let train_proj = ProjectId(id("proj-train"));
+
+        // Freeze one single dataset covering Training, Development, and SealedFinal partitions.
+        let freeze_req = DatasetFreezeRequest {
+            dataset_id: id("dw476-single-frozen-dataset"),
+            destination: DatasetDestination::LocalTraining,
+            external_training_approval: None,
+            public_distribution_approval: None,
+            enforce_project_disjoint_splits: true,
+            allowed_projects: None,
+            refusal_policy: RefusalPolicy::FailClosed,
+            candidates: vec![
+                freeze_candidate(
+                    "case-train-shared-1",
+                    DatasetSplit::Training,
+                    "proj-train",
+                    "lin-train-shared-1",
+                    "gen-train-shared",
+                    "grader-train-shared",
+                ),
+                freeze_candidate(
+                    "case-dev-shared-1",
+                    DatasetSplit::Development,
+                    "proj-dev",
+                    "lin-dev-shared-1",
+                    "gen-dev-shared",
+                    "grader-dev-shared",
+                ),
+                freeze_candidate(
+                    "case-sealed-shared-1",
+                    DatasetSplit::SealedFinal,
+                    "proj-owner",
+                    "lin-sealed-shared-1",
+                    "gen-sealed-shared",
+                    "grader-sealed-shared",
+                ),
+            ],
+        };
+        let frozen = freeze_training_dataset(&freeze_req, &Redactor::new())
+            .expect("single frozen dataset with disjoint splits must succeed");
+        verify_frozen_dataset_consistency(&frozen)
+            .expect("frozen dataset consistency check must pass");
+        assert_eq!(
+            frozen.training_export.manifest_digest,
+            frozen.manifest.manifest_digest
+        );
+        assert_eq!(
+            frozen.development_export.manifest_digest,
+            frozen.manifest.manifest_digest
+        );
+        let shared_manifest_ref = format!("sha256:{}", frozen.manifest.manifest_digest.as_str());
+
+        let policy = qwen4_policy("qwen4-35b-a3b-pol-v1");
+        let train_case = &frozen.training_export.cases[0];
+        let dev_case = &frozen.development_export.cases[0];
+
+        let train_eps: Vec<RolloutEpisode> = [(0, 0.0), (1, 1.0), (2, 0.0), (3, 1.0)]
+            .into_iter()
+            .map(|(retry, score)| {
+                let mut ep = make_episode(
+                    "grp-frozen-train-1",
+                    retry,
+                    train_case.record.lineage.task_id.as_str(),
+                    &policy,
+                    score,
+                    EpisodeOutcomeKind::Completed,
+                    true,
+                );
+                ep.task.case_identity = train_case.record.identities.case_identity.as_str().into();
+                ep.task.lineage_id = train_case.record.lineage.lineage_id.as_str().into();
+                ep.task.grader_digest = format!(
+                    "sha256:{}",
+                    train_case.record.identities.grader_digest.as_str()
+                );
+                ep.reward.grader_digest = ep.task.grader_digest.clone();
+                ep.task.fixture_digest = format!(
+                    "sha256:{}",
+                    train_case.record.identities.fixture_digest.as_str()
+                );
+                ep
+            })
+            .collect();
+        let train_bundle = seal_bundle(
+            DatasetSplit::Training,
+            shared_manifest_ref.clone(),
+            train_eps,
+        );
+
+        let mut dev_ep = make_episode(
+            "grp-frozen-dev-1",
+            0,
+            dev_case.record.lineage.task_id.as_str(),
+            &policy,
+            0.5,
+            EpisodeOutcomeKind::Completed,
+            true,
+        );
+        dev_ep.task.case_identity = dev_case.record.identities.case_identity.as_str().into();
+        dev_ep.task.lineage_id = dev_case.record.lineage.lineage_id.as_str().into();
+        dev_ep.task.grader_digest = format!(
+            "sha256:{}",
+            dev_case.record.identities.grader_digest.as_str()
+        );
+        dev_ep.reward.grader_digest = dev_ep.task.grader_digest.clone();
+        dev_ep.task.fixture_digest = format!(
+            "sha256:{}",
+            dev_case.record.identities.fixture_digest.as_str()
+        );
+        let dev_bundle = seal_bundle(
+            DatasetSplit::Development,
+            shared_manifest_ref.clone(),
+            vec![dev_ep.clone()],
+        );
+
+        let mut cfg = qwen4_config("pilot-shared-frozen-manifest");
+        cfg.train_dataset_manifest_digest = shared_manifest_ref.clone();
+        cfg.dev_dataset_manifest_digest = shared_manifest_ref.clone();
+
+        // 1. Disjoint Training & Development exports from the SAME frozen manifest MUST succeed.
+        let exec = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-shared-frozen-ok"),
+                    source_projects: vec![train_proj.clone()],
+                    config: cfg.clone(),
+                    expected_policy: policy.clone(),
+                    train_bundles: vec![train_bundle.clone()],
+                    dev_bundle: dev_bundle.clone(),
+                    artifact_root: h.root.join("out-shared-frozen-ok"),
+                    resume_from: None,
+                },
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                Redactor::new(),
+            )
+            .await
+            .expect("disjoint partitions of a single frozen dataset MUST succeed");
+        assert_eq!(exec.receipt.status, PilotRunStatus::CompletedWithCheckpoint);
+        assert_eq!(exec.receipt.steps_completed, 1);
+        assert_eq!(
+            exec.provenance.data.train_dataset_manifest_digest,
+            shared_manifest_ref
+        );
+        assert_eq!(
+            exec.provenance.data.dev_dataset_manifest_digest,
+            shared_manifest_ref
+        );
+        assert!(exec.provenance.data.sealed_final_excluded);
+
+        // 2. Overlapping case_identity under the shared manifest MUST still fail with SplitContamination.
+        let mut overlap_case_ep = dev_ep.clone();
+        overlap_case_ep.task.case_identity =
+            train_case.record.identities.case_identity.as_str().into();
+        let overlap_case_dev = seal_bundle(
+            DatasetSplit::Development,
+            shared_manifest_ref.clone(),
+            vec![overlap_case_ep],
+        );
+        let err_case = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-shared-overlap-case"),
+                    source_projects: vec![train_proj.clone()],
+                    config: cfg.clone(),
+                    expected_policy: policy.clone(),
+                    train_bundles: vec![train_bundle.clone()],
+                    dev_bundle: overlap_case_dev,
+                    artifact_root: h.root.join("out-shared-overlap-case"),
+                    resume_from: None,
+                },
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                Redactor::new(),
+            )
+            .await
+            .expect_err("overlapping case_identity under shared manifest MUST fail closed");
+        assert!(matches!(
+            err_case,
+            EngineTrainingPilotError::Pilot(TrainingPilotError::SplitContamination(_))
+        ));
+
+        // 3. Overlapping lineage_id (even with distinct case_identity) MUST still fail with SplitContamination.
+        let mut overlap_lineage_ep = dev_ep;
+        overlap_lineage_ep.task.lineage_id = train_case.record.lineage.lineage_id.as_str().into();
+        let overlap_lineage_dev = seal_bundle(
+            DatasetSplit::Development,
+            shared_manifest_ref,
+            vec![overlap_lineage_ep],
+        );
+        let err_lineage = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner,
+                BoundedPilotRequest {
+                    run_id: id("run-shared-overlap-lineage"),
+                    source_projects: vec![train_proj],
+                    config: cfg,
+                    expected_policy: policy,
+                    train_bundles: vec![train_bundle],
+                    dev_bundle: overlap_lineage_dev,
+                    artifact_root: h.root.join("out-shared-overlap-lineage"),
+                    resume_from: None,
+                },
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                Redactor::new(),
+            )
+            .await
+            .expect_err("overlapping lineage_id under shared manifest MUST fail closed");
+        assert!(matches!(
+            err_lineage,
+            EngineTrainingPilotError::Pilot(TrainingPilotError::SplitContamination(_))
+        ));
+    });
+}

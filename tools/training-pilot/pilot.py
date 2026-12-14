@@ -497,8 +497,9 @@ def validate_config(cfg: dict[str, Any]) -> None:
     dev_ds = cfg.get("dev_dataset_manifest_digest")
     if not is_digest_ref(train_ds) or not is_digest_ref(dev_ds):
         raise PilotError("invalid_digest", "train/dev dataset manifest digests must be sha256:<64-hex>")
-    if train_ds == dev_ds:
-        raise PilotError("split_contamination", "train and dev dataset manifest digests must be distinct")
+    # Shared manifest digests are allowed when train and dev partitions come from a single
+    # frozen dataset manifest (`freeze_training_dataset`); split identity and case/lineage/fixture
+    # disjointness are enforced on the loaded bundles.
 
     base = cfg.get("base")
     if not isinstance(base, dict):
@@ -1534,19 +1535,7 @@ def verify_peft_dir(peft_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     if not tensor_keys:
         raise PilotError("peft_verification_failed", "adapter_model.safetensors has zero tensors")
     for k in tensor_keys:
-        if not k.endswith((".lora_A.weight", ".lora_B.weight")):
-            raise PilotError("unexpected_tensor_mutation", f"unexpected non-LoRA tensor `{k}`")
-        stem = k.rsplit(".lora_", 1)[0]
-        if not stem.startswith("base_model.model.model.language_model.layers."):
-            raise PilotError("unexpected_tensor_mutation", f"unexpected tensor prefix `{k}`")
-        rest = stem[len("base_model.model.model.language_model.layers.") :]
-        if "." not in rest:
-            raise PilotError("unexpected_tensor_mutation", f"malformed tensor key `{k}`")
-        digits, suffix = rest.split(".", 1)
-        if not digits.isdigit():
-            raise PilotError("unexpected_tensor_mutation", f"malformed layer index in `{k}`")
-        if forbidden_target_reason(suffix) is not None or suffix not in allowed:
-            raise PilotError("unsupported_or_frozen_target", f"tensor `{k}` targets forbidden/undeclared projection")
+        verify_single_adapter_tensor_key(k, allowed)
     cfg_sha = sha256_hex(cfg_bytes)
     w_sha = sha256_file_hex(weights_path)
     adapter_digest = "sha256:" + sha256_hex(f"config_sha256={cfg_sha}\nweights_sha256={w_sha}\n".encode("utf-8"))
@@ -1557,6 +1546,22 @@ def verify_peft_dir(peft_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
         "adapter_digest": adapter_digest,
         "tensor_count": len(tensor_keys),
     }
+
+
+def verify_single_adapter_tensor_key(key: str, allowed_targets: set[str]) -> None:
+    if not isinstance(key, str) or not key.endswith((".lora_A.weight", ".lora_B.weight")):
+        raise PilotError("unexpected_tensor_mutation", f"unexpected non-LoRA tensor `{key}`")
+    stem = key.rsplit(".lora_", 1)[0]
+    if not stem.startswith("base_model.model.model.language_model.layers."):
+        raise PilotError("unexpected_tensor_mutation", f"unexpected tensor prefix `{key}`")
+    rest = stem[len("base_model.model.model.language_model.layers.") :]
+    if "." not in rest:
+        raise PilotError("unexpected_tensor_mutation", f"malformed tensor key `{key}`")
+    digits, suffix = rest.split(".", 1)
+    if not digits.isdigit():
+        raise PilotError("unexpected_tensor_mutation", f"malformed layer index in `{key}`")
+    if forbidden_target_reason(suffix) is not None or suffix not in allowed_targets:
+        raise PilotError("unsupported_or_frozen_target", f"tensor `{key}` targets forbidden/undeclared projection")
 
 
 def verify_resume_dir(
@@ -1670,6 +1675,18 @@ def verify_resume_dir(
     if state.get("peft_weights_sha256") != peft_receipt["weights_sha256"]:
         raise PilotError("resume_identity_conflict", "PEFT weights_sha256 mismatch")
 
+    rng_state = state.get("rng_state")
+    rng_draw_counter = 0
+    if isinstance(rng_state, dict) and "draw_counter" in rng_state:
+        if not _is_int(rng_state["draw_counter"]) or rng_state["draw_counter"] < 0:
+            raise PilotError("corrupt_resume_state", "invalid rng_state.draw_counter in resume_state.json")
+        rng_draw_counter = rng_state["draw_counter"]
+    accepted_groups = 0
+    if "accepted_groups" in policy_state:
+        if not _is_int(policy_state["accepted_groups"]) or policy_state["accepted_groups"] < 0:
+            raise PilotError("corrupt_resume_state", "invalid accepted_groups in policy_state.json")
+        accepted_groups = policy_state["accepted_groups"]
+
     return {
         "resume_dir": str(resume_dir),
         "checkpoint_digest": recomputed,
@@ -1678,6 +1695,19 @@ def verify_resume_dir(
         "step": state["step"],
         "optimizer_step": state["optimizer_step"],
         "policy_version": state["policy_version"],
+        "rng_draw_counter": rng_draw_counter,
+        "accepted_groups": accepted_groups,
+    }
+
+
+def _committed_resume_receipt_from_verified(verified: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "resume_dir": verified["resume_dir"],
+        "checkpoint_digest": verified["checkpoint_digest"],
+        "job_identity_digest": verified["job_identity_digest"],
+        "adapter_digest": verified["adapter_digest"],
+        "step": verified["step"],
+        "optimizer_step": verified["optimizer_step"],
     }
 
 
@@ -1726,9 +1756,15 @@ def validate_dev_bundle(cfg: dict[str, Any], dev_bundle: dict[str, Any]) -> None
 
 
 def check_train_dev_disjoint(train_bundles: list[dict[str, Any]], dev_bundle: dict[str, Any]) -> None:
+    dev_fixture = dev_bundle.get("fixture_digest")
     train_cases: set[str] = set()
     train_lineages: set[str] = set()
     for b in train_bundles:
+        if isinstance(dev_fixture, str) and b.get("fixture_digest") == dev_fixture:
+            raise PilotError(
+                "split_contamination",
+                f"training and development bundles share fixture_digest `{dev_fixture}`",
+            )
         for ep in b.get("episodes", []):
             task = ep.get("task", {})
             if isinstance(task, dict):
@@ -1746,6 +1782,289 @@ def check_train_dev_disjoint(train_bundles: list[dict[str, Any]], dev_bundle: di
             raise PilotError("split_contamination", f"case_identity `{ci}` appears in both training and development splits")
         if li in train_lineages:
             raise PilotError("split_contamination", f"lineage_id `{li}` appears in both training and development splits")
+
+
+def _remove_stale_file(path: Path) -> None:
+    reject_parent_dir_components(path, "response_path")
+    if path.is_symlink() or path.exists():
+        if not path.is_symlink() and path.is_dir():
+            raise PilotError("integrity_violation", f"response path `{path}` is a directory")
+        try:
+            path.unlink()
+        except OSError as err:
+            raise PilotError("integrity_violation", f"failed to remove stale file `{path}`: {err}") from err
+
+
+def _read_json_response_file(path: Path, label: str) -> dict[str, Any]:
+    reject_parent_dir_components(path, label)
+    if path.is_symlink():
+        raise PilotError("symlink_not_allowed", f"symlink refused at `{path}`")
+    if not path.is_file():
+        raise PilotError("integrity_violation", f"missing {label} output file `{path}`")
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise PilotError("integrity_violation", f"invalid {label} JSON `{path}`: {err}") from err
+    if not isinstance(parsed, dict):
+        raise PilotError("integrity_violation", f"{label} JSON must be an object")
+    return parsed
+
+
+def check_pre_dispatch_caps(
+    caps: dict[str, Any],
+    completed_steps: int,
+    consumed_gpu_seconds: int,
+    consumed_spend_usd: float,
+) -> tuple[str, str] | None:
+    if not _is_finite_num(consumed_spend_usd) or float(consumed_spend_usd) < 0.0:
+        raise PilotError(
+            "invalid_resource_caps",
+            f"consumed_spend_usd must be finite and >= 0, got {consumed_spend_usd}",
+        )
+    max_steps = int(caps["max_steps"])
+    if completed_steps >= max_steps:
+        return ("max_steps", f"completed steps ({completed_steps}) reached max_steps ({max_steps})")
+    est_gpu = int(caps["estimated_gpu_seconds_per_step"])
+    max_gpu = int(caps["max_gpu_seconds"])
+    if consumed_gpu_seconds + est_gpu > max_gpu:
+        return (
+            "max_gpu_seconds",
+            f"projected GPU seconds ({consumed_gpu_seconds + est_gpu}s) would exceed max_gpu_seconds ({max_gpu}s)",
+        )
+    step_spend = (est_gpu / 3600.0) * float(caps["estimated_usd_per_gpu_hour"])
+    max_spend = float(caps["max_spend_usd"])
+    if float(consumed_spend_usd) + step_spend > max_spend:
+        return (
+            "max_spend_usd",
+            f"projected spend (${float(consumed_spend_usd) + step_spend:.4f}) would exceed max_spend_usd (${max_spend:.4f})",
+        )
+    return None
+
+
+def validate_native_step_response(
+    resp: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    expected_step: int,
+    expected_opt_step: int,
+    expected_post_step_pv: str,
+    peft_dir: Path,
+    resume_dir: Path,
+    rng_draw_counter: int,
+    expected_frozen_before: str | None,
+) -> dict[str, Any]:
+    policy_loss = resp.get("policy_loss")
+    kl_penalty = resp.get("kl_penalty")
+    total_loss = resp.get("total_loss")
+    grad_norm = resp.get("grad_norm")
+    trainable_tokens = resp.get("trainable_tokens")
+    step_gpu_seconds = resp.get("step_gpu_seconds")
+    step_spend_usd = resp.get("step_spend_usd")
+    rng_after = resp.get("rng_draw_counter_after")
+
+    if (
+        not _is_finite_num(policy_loss)
+        or not _is_finite_num(kl_penalty)
+        or float(kl_penalty) < 0.0
+        or not _is_finite_num(total_loss)
+        or not _is_finite_num(grad_norm)
+        or float(grad_norm) < 0.0
+        or not _is_int(trainable_tokens)
+        or trainable_tokens <= 0
+        or not _is_int(step_gpu_seconds)
+        or step_gpu_seconds < 0
+        or not _is_finite_num(step_spend_usd)
+        or float(step_spend_usd) < 0.0
+        or not _is_int(rng_after)
+        or rng_after < rng_draw_counter
+    ):
+        raise PilotError(
+            "integrity_violation",
+            f"step {expected_step} returned invalid native backend telemetry metrics",
+        )
+
+    frozen_before_rep = resp.get("frozen_base_digest_before")
+    frozen_after_rep = resp.get("frozen_base_digest_after")
+    if not is_digest_ref(frozen_before_rep) or not is_digest_ref(frozen_after_rep):
+        raise PilotError(
+            "integrity_violation",
+            f"step {expected_step} frozen_base_digest_before/after must be valid sha256 digest refs",
+        )
+    pinned_frozen = expected_frozen_before if expected_frozen_before is not None else frozen_before_rep
+    if frozen_before_rep != pinned_frozen or frozen_after_rep != pinned_frozen:
+        raise PilotError(
+            "frozen_base_mutated",
+            f"frozen base weights mutated: before={pinned_frozen}, after={frozen_after_rep}",
+        )
+
+    mutated_keys = resp.get("mutated_tensor_keys")
+    if not isinstance(mutated_keys, list) or not mutated_keys or any(not isinstance(k, str) for k in mutated_keys):
+        raise PilotError(
+            "integrity_violation",
+            f"usable GRPO step {expected_step} must report non-empty mutated_tensor_keys",
+        )
+    allowed_targets = {strip_layer_prefix(t.strip()) for t in cfg["lora"]["target_modules"]}
+    for key in mutated_keys:
+        verify_single_adapter_tensor_key(key, allowed_targets)
+
+    verified_peft = verify_peft_dir(peft_dir, cfg)
+    reported_peft = resp.get("peft_receipt")
+    if not isinstance(reported_peft, dict):
+        raise PilotError("peft_verification_failed", f"step {expected_step} response missing peft_receipt")
+    for field in ("adapter_digest", "config_sha256", "weights_sha256", "tensor_count"):
+        if reported_peft.get(field) != verified_peft[field]:
+            raise PilotError(
+                "peft_verification_failed",
+                f"step {expected_step} reported peft_receipt.{field} does not match verified on-disk PEFT",
+            )
+
+    reported_resume = resp.get("resume_receipt")
+    if not isinstance(reported_resume, dict) or not is_digest_ref(reported_resume.get("checkpoint_digest")):
+        raise PilotError(
+            "corrupt_resume_state",
+            f"step {expected_step} response missing valid resume_receipt.checkpoint_digest",
+        )
+    verified_resume = verify_resume_dir(
+        resume_dir,
+        peft_dir,
+        cfg,
+        expected_checkpoint_digest=reported_resume["checkpoint_digest"],
+        expected_policy_version=expected_post_step_pv,
+    )
+    if verified_resume["step"] != expected_step:
+        raise PilotError(
+            "resume_identity_conflict",
+            f"committed resume step ({verified_resume['step']}) != expected step ({expected_step})",
+        )
+    if verified_resume["optimizer_step"] != expected_opt_step:
+        raise PilotError(
+            "resume_identity_conflict",
+            f"committed resume optimizer_step ({verified_resume['optimizer_step']}) != expected ({expected_opt_step})",
+        )
+
+    return {
+        "policy_loss": float(policy_loss),
+        "kl_penalty": float(kl_penalty),
+        "total_loss": float(total_loss),
+        "grad_norm": float(grad_norm),
+        "trainable_tokens": int(trainable_tokens),
+        "mutated_tensor_keys": list(mutated_keys),
+        "frozen_base_digest_before": frozen_before_rep,
+        "frozen_base_digest_after": frozen_after_rep,
+        "step_gpu_seconds": int(step_gpu_seconds),
+        "step_spend_usd": float(step_spend_usd),
+        "rng_draw_counter_after": int(rng_after),
+        "peft_receipt": verified_peft,
+        "resume_receipt": _committed_resume_receipt_from_verified(verified_resume),
+    }
+
+
+def validate_dev_candidate_evaluation(
+    eval_obj: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    expected_step: int,
+    expected_adapter_digest: str,
+    dev_bundle: dict[str, Any],
+) -> dict[str, Any]:
+    if not isinstance(eval_obj, dict):
+        raise PilotError("integrity_violation", "dev_evaluation must be a JSON object")
+    split = eval_obj.get("split")
+    if split == "sealed_final":
+        raise PilotError("sealed_final_split_forbidden", "dev_evaluation.split must never be `sealed_final`")
+    if split != "development":
+        raise PilotError(
+            "invalid_split_assignment",
+            f"dev_evaluation.split must be `development`, got `{split}`",
+        )
+    step = eval_obj.get("step")
+    if not _is_int(step) or step != expected_step:
+        raise PilotError(
+            "integrity_violation",
+            f"dev_evaluation.step ({step}) != expected step ({expected_step})",
+        )
+    adapter_digest = eval_obj.get("adapter_digest")
+    if adapter_digest != expected_adapter_digest:
+        raise PilotError(
+            "integrity_violation",
+            f"dev_evaluation.adapter_digest `{adapter_digest}` != verified PEFT `{expected_adapter_digest}`",
+        )
+    dev_manifest = eval_obj.get("dev_dataset_manifest_digest")
+    if dev_manifest != cfg["dev_dataset_manifest_digest"]:
+        raise PilotError(
+            "integrity_violation",
+            f"dev_evaluation.dev_dataset_manifest_digest `{dev_manifest}` != config `{cfg['dev_dataset_manifest_digest']}`",
+        )
+    dev_fixture = eval_obj.get("dev_bundle_fixture_digest")
+    if dev_fixture != dev_bundle["fixture_digest"]:
+        raise PilotError(
+            "integrity_violation",
+            f"dev_evaluation.dev_bundle_fixture_digest `{dev_fixture}` != dev_bundle `{dev_bundle['fixture_digest']}`",
+        )
+    evaluated_episodes = eval_obj.get("evaluated_episodes")
+    if not _is_int(evaluated_episodes) or evaluated_episodes <= 0:
+        raise PilotError("integrity_violation", "dev_evaluation.evaluated_episodes must be an integer > 0")
+    mean_dev_score = eval_obj.get("mean_dev_score")
+    if not _is_finite_num(mean_dev_score):
+        raise PilotError("integrity_violation", f"dev_evaluation.mean_dev_score ({mean_dev_score}) must be finite")
+    pass_rate = eval_obj.get("pass_rate")
+    if not _is_finite_num(pass_rate) or not (0.0 <= float(pass_rate) <= 1.0):
+        raise PilotError(
+            "integrity_violation",
+            f"dev_evaluation.pass_rate ({pass_rate}) must be finite and in [0.0, 1.0]",
+        )
+    eval_digest = eval_obj.get("evaluation_digest")
+    if not is_digest_ref(eval_digest):
+        raise PilotError(
+            "integrity_violation",
+            f"dev_evaluation.evaluation_digest `{eval_digest}` is not a valid sha256 digest ref",
+        )
+    expected_payload = {
+        "step": int(step),
+        "split": "development",
+        "dev_dataset_manifest_digest": dev_manifest,
+        "dev_bundle_fixture_digest": dev_fixture,
+        "adapter_digest": adapter_digest,
+        "mean_dev_score": float(mean_dev_score),
+        "pass_rate": float(pass_rate),
+        "evaluated_episodes": int(evaluated_episodes),
+    }
+    expected_digest = "sha256:" + sha256_hex(jcs_canonicalize(expected_payload).encode("utf-8"))
+    if eval_digest != expected_digest:
+        raise PilotError(
+            "integrity_violation",
+            f"dev_evaluation.evaluation_digest `{eval_digest}` != computed `{expected_digest}`",
+        )
+    return {
+        **expected_payload,
+        "evaluation_digest": eval_digest,
+    }
+
+
+def select_best_dev_candidate(evals: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not evals:
+        return None
+    return max(
+        evals,
+        key=lambda e: (float(e["mean_dev_score"]), float(e["pass_rate"]), -int(e["step"])),
+    )
+
+
+def copy_verified_peft_dir(src_dir: Path, dst_dir: Path) -> None:
+    reject_parent_dir_components(src_dir, "src_peft_dir")
+    reject_parent_dir_components(dst_dir, "dst_peft_dir")
+    if src_dir.is_symlink():
+        raise PilotError("symlink_not_allowed", f"symlink refused at `{src_dir}`")
+    if not src_dir.is_dir():
+        raise PilotError("peft_verification_failed", f"source PEFT path `{src_dir}` is not a directory")
+    cfg_file = src_dir / "adapter_config.json"
+    weights_file = src_dir / "adapter_model.safetensors"
+    for fpath in (cfg_file, weights_file):
+        if fpath.is_symlink():
+            raise PilotError("symlink_not_allowed", f"symlink refused at `{fpath}`")
+        if not fpath.is_file():
+            raise PilotError("peft_verification_failed", f"source PEFT entry `{fpath}` is not a regular file")
+    atomic_write_peft_dir(dst_dir, cfg_file.read_bytes(), weights_file.read_bytes())
 
 
 def _collect_provenance_sections(
@@ -1896,6 +2215,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         resumed_info = verify_resume_dir(Path(args.resume_dir), Path(args.resume_peft_dir), cfg)
 
     expected_pv = resumed_info["policy_version"] if resumed_info is not None else cfg["initial_policy_version"]
+    starting_step = resumed_info["step"] if resumed_info is not None else 0
+    starting_opt_step = resumed_info["optimizer_step"] if resumed_info is not None else 0
+    rng_draw_counter = resumed_info["rng_draw_counter"] if resumed_info is not None else 0
+    accepted_groups_so_far = resumed_info["accepted_groups"] if resumed_info is not None else 0
+    resumed_cd = resumed_info["checkpoint_digest"] if resumed_info is not None else None
+
+    pre_cap = check_pre_dispatch_caps(cfg["caps"], starting_step, 0, 0.0)
+    if pre_cap is not None:
+        raise PilotError("pre_dispatch_cap_exceeded", pre_cap[1])
+
     probe, batch = probe_and_build_batch(cfg, train_bundles, expected_pv=expected_pv)
     out_dir = Path(args.output_dir)
     reject_parent_dir_components(out_dir, "output_dir")
@@ -1904,8 +2233,6 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     frozen_digest = "sha256:" + sha256_hex(f"frozen:{cfg['base']['repo_id']}@{cfg['base']['revision']}".encode("utf-8"))
     task_prov, data_prov, rights_prov = _collect_provenance_sections(cfg, train_bundles, dev_bundle, batch)
-    starting_step = resumed_info["step"] if resumed_info is not None else 0
-    resumed_cd = resumed_info["checkpoint_digest"] if resumed_info is not None else None
 
     if probe["counts"]["usable"] == 0:
         provenance: dict[str, Any] = {
@@ -1954,39 +2281,228 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     final_resume_receipt: dict[str, Any] | None = None
     step_ledger: list[dict[str, Any]] = []
+    dev_evaluations: list[dict[str, Any]] = []
+    consumed_gpu_seconds = 0
+    consumed_spend_usd = 0.0
+    frozen_before = frozen_digest
+    frozen_after = frozen_digest
+    selected_peft_receipt: dict[str, Any] | None = None
+    selected_candidate_step: int | None = None
+    status_obj: dict[str, Any] = {"kind": "completed_with_checkpoint"}
+
     if args.backend == "native-cmd":
         if not args.backend_cmd:
             raise PilotError("missing_required_field", "--backend-cmd is required for --backend native-cmd")
         job_path = out_dir / "native_job_spec.json"
-        batch_path = out_dir / "grpo_batch.json"
+        dev_bundle_path = out_dir / "dev_bundle.json"
         atomic_write_text(job_path, canonical_json(to_native_job_spec(cfg)) + "\n")
-        atomic_write_text(batch_path, canonical_json(batch) + "\n")
-        peft_dir = out_dir / "selected_peft"
-        resume_dir = out_dir / "resume_committed"
-        ensure_disjoint_artifact_dirs(peft_dir, resume_dir)
-        cmd = [
-            args.backend_cmd,
-            "--job-spec",
-            str(job_path),
-            "--batch",
-            str(batch_path),
-            "--peft-output-dir",
-            str(peft_dir),
-            "--resume-output-dir",
-            str(resume_dir),
-            "--max-gpu-seconds",
-            str(cfg["caps"]["max_gpu_seconds"]),
-            "--max-spend-usd",
-            str(cfg["caps"]["max_spend_usd"]),
-        ]
-        if args.resume_dir and args.resume_peft_dir:
-            cmd.extend(["--resume-dir", str(args.resume_dir), "--resume-peft-dir", str(args.resume_peft_dir)])
-        subprocess.run(cmd, check=True)
-        peft_receipt = verify_peft_dir(peft_dir, cfg)
-        final_resume_receipt = verify_resume_dir(resume_dir, peft_dir, cfg)
-        steps_completed = final_resume_receipt["step"]
+        atomic_write_text(dev_bundle_path, canonical_json(dev_bundle) + "\n")
+
+        current_step = starting_step
+        current_opt_step = starting_opt_step
+        current_resume: tuple[Path, Path] | None = (
+            (Path(args.resume_peft_dir), Path(args.resume_dir))
+            if (args.resume_dir and args.resume_peft_dir)
+            else None
+        )
+        rejected_groups_so_far = int(probe["counts"]["invalid"]) + int(probe["counts"]["unavailable"])
+        flat_reward_groups_so_far = int(probe["counts"]["flat"])
+        measured_frozen_before: str | None = None
+        cap_stop: tuple[str, str] | None = None
+
+        for group in batch["groups"]:
+            step_pre_cap = check_pre_dispatch_caps(
+                cfg["caps"], current_step, consumed_gpu_seconds, consumed_spend_usd
+            )
+            if step_pre_cap is not None:
+                cap_stop = step_pre_cap
+                break
+
+            next_step = current_step + 1
+            next_opt_step = current_opt_step + 1
+            post_step_policy_version = f"{cfg['initial_policy_version'].strip()}-step-{next_opt_step}"
+            peft_dir = out_dir / "candidates" / f"step-{next_step:04d}" / "peft"
+            resume_dir = out_dir / "resume" / f"step-{next_step:04d}"
+            ensure_disjoint_artifact_dirs(peft_dir, resume_dir)
+
+            resume_parent = resume_dir.parent
+            resume_parent.mkdir(parents=True, exist_ok=True)
+            group_path = resume_parent / f"step-{next_step}-group.json"
+            step_resp_path = resume_parent / f"step-{next_step}-response.json"
+            _remove_stale_file(step_resp_path)
+            atomic_write_text(group_path, canonical_json(group) + "\n")
+
+            remaining_gpu_seconds = max(0, int(cfg["caps"]["max_gpu_seconds"]) - consumed_gpu_seconds)
+            remaining_spend_usd = max(0.0, float(cfg["caps"]["max_spend_usd"]) - consumed_spend_usd)
+
+            step_cmd = [
+                args.backend_cmd,
+                "--job-spec",
+                str(job_path),
+                "--group-input",
+                str(group_path),
+                "--peft-output-dir",
+                str(peft_dir),
+                "--resume-output-dir",
+                str(resume_dir),
+                "--response-out",
+                str(step_resp_path),
+                "--step",
+                str(next_step),
+                "--optimizer-step",
+                str(next_opt_step),
+                "--behavior-policy-version",
+                str(group["policy"]["policy_version"]),
+                "--post-step-policy-version",
+                post_step_policy_version,
+                "--rng-draw-counter",
+                str(rng_draw_counter),
+                "--accepted-groups-so-far",
+                str(accepted_groups_so_far),
+                "--rejected-groups-so-far",
+                str(rejected_groups_so_far),
+                "--flat-reward-groups-so-far",
+                str(flat_reward_groups_so_far),
+                "--max-gpu-seconds",
+                str(remaining_gpu_seconds),
+                "--max-spend-usd",
+                f"{remaining_spend_usd:.6f}",
+            ]
+            if current_resume is not None:
+                step_cmd.extend(
+                    [
+                        "--resume-peft-dir",
+                        str(current_resume[0]),
+                        "--resume-state-dir",
+                        str(current_resume[1]),
+                    ]
+                )
+            step_proc = subprocess.run(step_cmd, capture_output=True, text=True, check=False)
+            if step_proc.returncode != 0:
+                raise PilotError(
+                    "integrity_violation",
+                    f"native backend step {next_step} exited with {step_proc.returncode}: {step_proc.stderr.strip()}",
+                )
+            raw_step_resp = _read_json_response_file(step_resp_path, "native step response")
+            step_out = validate_native_step_response(
+                raw_step_resp,
+                cfg,
+                expected_step=next_step,
+                expected_opt_step=next_opt_step,
+                expected_post_step_pv=post_step_policy_version,
+                peft_dir=peft_dir,
+                resume_dir=resume_dir,
+                rng_draw_counter=rng_draw_counter,
+                expected_frozen_before=measured_frozen_before,
+            )
+            if measured_frozen_before is None:
+                measured_frozen_before = step_out["frozen_base_digest_before"]
+            frozen_before = measured_frozen_before
+            frozen_after = step_out["frozen_base_digest_after"]
+
+            # Evaluate the newly produced checkpoint strictly on the development split via `dev-eval`.
+            dev_eval_out_path = peft_dir.parent / f"step-{next_step}-dev-eval-response.json"
+            _remove_stale_file(dev_eval_out_path)
+            dev_cmd = [
+                args.backend_cmd,
+                "dev-eval",
+                "--job-spec",
+                str(job_path),
+                "--peft-dir",
+                str(peft_dir),
+                "--dev-bundle",
+                str(dev_bundle_path),
+                "--step",
+                str(next_step),
+                "--output-json",
+                str(dev_eval_out_path),
+            ]
+            dev_proc = subprocess.run(dev_cmd, capture_output=True, text=True, check=False)
+            if dev_proc.returncode != 0:
+                raise PilotError(
+                    "integrity_violation",
+                    f"native backend dev-eval step {next_step} exited with {dev_proc.returncode}: {dev_proc.stderr.strip()}",
+                )
+            raw_dev_eval = _read_json_response_file(dev_eval_out_path, "native dev-eval response")
+            dev_eval = validate_dev_candidate_evaluation(
+                raw_dev_eval,
+                cfg,
+                expected_step=next_step,
+                expected_adapter_digest=step_out["peft_receipt"]["adapter_digest"],
+                dev_bundle=dev_bundle,
+            )
+
+            consumed_gpu_seconds += step_out["step_gpu_seconds"]
+            consumed_spend_usd += step_out["step_spend_usd"]
+            current_step = next_step
+            current_opt_step = next_opt_step
+            accepted_groups_so_far += 1
+            rng_draw_counter = step_out["rng_draw_counter_after"]
+            final_resume_receipt = step_out["resume_receipt"]
+            current_resume = (peft_dir, resume_dir)
+
+            step_ledger.append(
+                {
+                    "step": next_step,
+                    "optimizer_step": next_opt_step,
+                    "group_id": group["group_id"],
+                    "episode_ids": [e["episode_id"] for e in group["episodes"]],
+                    "behavior_policy_version": group["policy"]["policy_version"],
+                    "post_step_policy_version": post_step_policy_version,
+                    "mean_reward": group["mean_reward"],
+                    "std_reward": group["std_reward"],
+                    "policy_loss": step_out["policy_loss"],
+                    "kl_penalty": step_out["kl_penalty"],
+                    "total_loss": step_out["total_loss"],
+                    "grad_norm": step_out["grad_norm"],
+                    "trainable_tokens": step_out["trainable_tokens"],
+                    "mutated_tensor_keys": step_out["mutated_tensor_keys"],
+                    "frozen_base_digest_before": step_out["frozen_base_digest_before"],
+                    "frozen_base_digest_after": step_out["frozen_base_digest_after"],
+                    "step_gpu_seconds": step_out["step_gpu_seconds"],
+                    "step_spend_usd": step_out["step_spend_usd"],
+                    "peft_receipt": step_out["peft_receipt"],
+                    "resume_receipt": step_out["resume_receipt"],
+                }
+            )
+            dev_evaluations.append(dev_eval)
+
+            if consumed_gpu_seconds > int(cfg["caps"]["max_gpu_seconds"]):
+                cap_stop = (
+                    "max_gpu_seconds",
+                    f"consumed_gpu_seconds ({consumed_gpu_seconds}s) exceeded max_gpu_seconds ({cfg['caps']['max_gpu_seconds']}s)",
+                )
+                break
+            if consumed_spend_usd > float(cfg["caps"]["max_spend_usd"]):
+                cap_stop = (
+                    "max_spend_usd",
+                    f"consumed_spend_usd (${consumed_spend_usd:.4f}) exceeded max_spend_usd (${float(cfg['caps']['max_spend_usd']):.4f})",
+                )
+                break
+
+        steps_completed = current_step
+        best_eval = select_best_dev_candidate(dev_evaluations)
+        if best_eval is not None:
+            best_rec = next((s for s in step_ledger if s["step"] == best_eval["step"]), None)
+            if best_rec is None:
+                raise PilotError(
+                    "integrity_violation",
+                    f"selected dev candidate step {best_eval['step']} not found in step_ledger",
+                )
+            src_peft_dir = Path(best_rec["peft_receipt"]["peft_dir"])
+            dst_peft_dir = out_dir / "selected_peft"
+            copy_verified_peft_dir(src_peft_dir, dst_peft_dir)
+            selected_peft_receipt = verify_peft_dir(dst_peft_dir, cfg)
+            if selected_peft_receipt["adapter_digest"] != best_eval["adapter_digest"]:
+                raise PilotError(
+                    "peft_verification_failed",
+                    "copied selected_peft adapter_digest does not match selected dev evaluation",
+                )
+            selected_candidate_step = best_eval["step"]
+        if cap_stop is not None:
+            status_obj = {"kind": "stopped_cap_exhausted", "cap": cap_stop[0], "reason": cap_stop[1]}
     else:
-        # Deterministic dry-run contract execution: atomically writes clean PEFT 0.22 checkpoint.
+        # Deterministic zero-compute dry-run contract execution: atomically writes clean PEFT 0.22 checkpoint.
         peft_dir = out_dir / "selected_peft"
         acfg = {
             "peft_type": "LORA",
@@ -2010,58 +2526,60 @@ def cmd_run(args: argparse.Namespace) -> int:
             tensors[kb] = [0.002 * (idx + 1)] * 8
             mutated_keys.extend([ka, kb])
         atomic_write_peft_dir(peft_dir, canonical_json(acfg).encode("utf-8"), encode_f32_safetensors(tensors))
-        peft_receipt = verify_peft_dir(peft_dir, cfg)
+        selected_peft_receipt = verify_peft_dir(peft_dir, cfg)
         steps_completed = starting_step + 1
+        selected_candidate_step = steps_completed
         first_group = batch["groups"][0]
         step_ledger.append(
             {
                 "step": steps_completed,
-                "optimizer_step": steps_completed,
+                "optimizer_step": starting_opt_step + 1,
                 "group_id": first_group["group_id"],
                 "episode_ids": [e["episode_id"] for e in first_group["episodes"]],
                 "behavior_policy_version": first_group["policy"]["policy_version"],
-                "post_step_policy_version": f"{cfg['initial_policy_version'].strip()}-step-{steps_completed}",
+                "post_step_policy_version": f"{cfg['initial_policy_version'].strip()}-step-{starting_opt_step + 1}",
                 "mean_reward": first_group["mean_reward"],
                 "std_reward": first_group["std_reward"],
+                "step_gpu_seconds": 0,
+                "step_spend_usd": 0.0,
                 "mutated_tensor_keys": sorted(mutated_keys),
-                "peft_receipt": peft_receipt,
+                "peft_receipt": selected_peft_receipt,
             }
         )
-
-    dev_eps = dev_bundle["episodes"]
-    dev_scores = [float(ep["reward"]["score"]) for ep in dev_eps]
-    mean_dev_score = sum(dev_scores) / len(dev_scores)
-    pass_rate = sum(1 for ep in dev_eps if ep["reward"].get("passed") is True) / len(dev_eps)
-    eval_payload = {
-        "step": steps_completed,
-        "split": "development",
-        "dev_dataset_manifest_digest": cfg["dev_dataset_manifest_digest"],
-        "dev_bundle_fixture_digest": dev_bundle["fixture_digest"],
-        "adapter_digest": peft_receipt["adapter_digest"],
-        "mean_dev_score": mean_dev_score,
-        "pass_rate": pass_rate,
-        "evaluated_episodes": len(dev_eps),
-    }
-    dev_evaluations = [
-        {
-            **eval_payload,
-            "evaluation_digest": "sha256:" + sha256_hex(canonical_json(eval_payload).encode("utf-8")),
+        dev_eps = dev_bundle["episodes"]
+        dev_scores = [float(ep["reward"]["score"]) for ep in dev_eps]
+        mean_dev_score = sum(dev_scores) / len(dev_scores)
+        pass_rate = sum(1 for ep in dev_eps if ep["reward"].get("passed") is True) / len(dev_eps)
+        eval_payload = {
+            "step": steps_completed,
+            "split": "development",
+            "dev_dataset_manifest_digest": cfg["dev_dataset_manifest_digest"],
+            "dev_bundle_fixture_digest": dev_bundle["fixture_digest"],
+            "adapter_digest": selected_peft_receipt["adapter_digest"],
+            "mean_dev_score": mean_dev_score,
+            "pass_rate": pass_rate,
+            "evaluated_episodes": len(dev_eps),
         }
-    ]
+        dev_evaluations = [
+            {
+                **eval_payload,
+                "evaluation_digest": "sha256:" + sha256_hex(canonical_json(eval_payload).encode("utf-8")),
+            }
+        ]
 
     provenance = {
         "schema_version": PROVENANCE_SCHEMA,
         "pilot_id": cfg["pilot_id"],
-        "status": {"kind": "completed_with_checkpoint"},
+        "status": status_obj,
         "model": {
             "base": _canonical_base(cfg["base"]),
-            "frozen_base_digest_before": frozen_digest,
-            "frozen_base_digest_after": frozen_digest,
+            "frozen_base_digest_before": frozen_before,
+            "frozen_base_digest_after": frozen_after,
             "frozen_base_unchanged": True,
-            "adapter_mutated": True,
+            "adapter_mutated": len(step_ledger) > 0,
             "adapter_target_modules": [s.strip() for s in cfg["lora"]["target_modules"]],
             "frozen_module_families": cfg["frozen_module_families"],
-            "selected_peft_receipt": peft_receipt,
+            "selected_peft_receipt": selected_peft_receipt,
         },
         "tokenizer": cfg["template"],
         "task": task_prov,
@@ -2075,12 +2593,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             "grpo": cfg["grpo"],
             "seed": cfg["seed"],
             "caps": cfg["caps"],
-            "consumed_gpu_seconds": 0,
-            "consumed_spend_usd": 0.0,
+            "consumed_gpu_seconds": consumed_gpu_seconds,
+            "consumed_spend_usd": consumed_spend_usd,
             "steps_completed": steps_completed,
             "step_ledger": step_ledger,
             "dev_evaluations": dev_evaluations,
-            "selected_candidate_step": steps_completed,
+            "selected_candidate_step": selected_candidate_step,
             "resumed_from_checkpoint_digest": resumed_cd,
             "final_resume_receipt": final_resume_receipt,
         },

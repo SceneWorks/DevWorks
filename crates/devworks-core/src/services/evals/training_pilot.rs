@@ -1265,20 +1265,18 @@ impl PilotRunConfig {
             });
         }
 
-        let train_ds = require_digest_ref(
+        // Both manifest digests must be valid sha256 digest refs. They MAY be equal when
+        // training and development partitions come from a single `freeze_training_dataset`
+        // manifest; split identity (`Training` vs `Development`, never `SealedFinal`) and
+        // case/lineage/fixture disjointness are enforced on the loaded bundles.
+        require_digest_ref(
             "train_dataset_manifest_digest",
             &self.train_dataset_manifest_digest,
         )?;
-        let dev_ds = require_digest_ref(
+        require_digest_ref(
             "dev_dataset_manifest_digest",
             &self.dev_dataset_manifest_digest,
         )?;
-        if train_ds == dev_ds {
-            return Err(TrainingPilotError::SplitContamination(
-                "train_dataset_manifest_digest and dev_dataset_manifest_digest must be distinct"
-                    .into(),
-            ));
-        }
 
         self.base.validate()?;
         validate_template_identity(&self.template)?;
@@ -5082,6 +5080,20 @@ mod tests {
             bad_cap.validate(&redactor).unwrap_err().reason_code(),
             "pre_dispatch_cap_exceeded"
         );
+
+        // Shared dataset manifest digest across disjoint Training and Development partitions
+        // (as produced by `freeze_training_dataset`) MUST validate cleanly.
+        let shared_manifest = dref("frozen-dataset-manifest-shared");
+        let shared_cfg = PilotRunConfig::default_qwen4(
+            "pilot-shared-manifest",
+            "job-shared-manifest",
+            "rev-1",
+            qwen4_template(),
+            shared_manifest.clone(),
+            shared_manifest,
+            "qwen4-pol-v1",
+        );
+        shared_cfg.validate(&redactor).unwrap();
     }
 
     #[test]

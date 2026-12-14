@@ -452,6 +452,14 @@ class TrainingPilotCliTests(unittest.TestCase):
             root = Path(tmp)
             train_bundle = make_pinned_qwen38_train_bundle(cfg)
             dev_bundle = make_disjoint_dev_bundle(cfg, train_bundle)
+            # Input dev_bundle historical mean score is 0.5 (scores 0.0 and 1.0); the mock
+            # native dev-eval returns a regressing candidate score 0.17 to prove pilot.py
+            # records the checkpoint's measured score rather than input fixture rewards.
+            historical_dev_mean = sum(float(ep["reward"]["score"]) for ep in dev_bundle["episodes"]) / len(
+                dev_bundle["episodes"]
+            )
+            self.assertAlmostEqual(historical_dev_mean, 0.5)
+
             train_path = root / "train.json"
             dev_path = root / "dev.json"
             train_path.write_text(json.dumps(train_bundle), encoding="utf-8")
@@ -461,41 +469,25 @@ class TrainingPilotCliTests(unittest.TestCase):
             in_resume = root / "in_resume"
             write_valid_peft_and_resume(in_peft, in_resume, cfg, step=1, optimizer_step=1)
 
-            args_record = root / "native_cmd_args.json"
-            mock_cmd = root / "mock_native_cmd.py"
-            mock_cmd.write_text(
-                f"""#!/usr/bin/env python3
-import argparse, json, sys
-from pathlib import Path
-sys.path.insert(0, {str(TOOL_DIR)!r})
-import pilot
-import test_pilot
-
-p = argparse.ArgumentParser()
-p.add_argument("--job-spec", required=True)
-p.add_argument("--batch", required=True)
-p.add_argument("--peft-output-dir", required=True)
-p.add_argument("--resume-output-dir", required=True)
-p.add_argument("--max-gpu-seconds", required=True)
-p.add_argument("--max-spend-usd", required=True)
-p.add_argument("--resume-dir")
-p.add_argument("--resume-peft-dir")
-args = p.parse_args()
-Path({str(args_record)!r}).write_text(json.dumps(vars(args)), encoding="utf-8")
-cfg = json.loads(Path({str(QWEN38_CFG)!r}).read_text(encoding="utf-8"))
-test_pilot.write_valid_peft_and_resume(
-    Path(args.peft_output_dir),
-    Path(args.resume_output_dir),
-    cfg,
-    step=2,
-    optimizer_step=2,
-)
-""",
-                encoding="utf-8",
+            calls_record = root / "native_cmd_calls.jsonl"
+            mock_cmd = self._write_mock_native_cmd(
+                root / "mock_native_cmd.py",
+                calls_record=calls_record,
+                step_gpu_seconds=145,
+                step_spend_usd=0.325,
+                dev_mean_score=0.17,
+                dev_pass_rate=0.0,
             )
-            mock_cmd.chmod(mock_cmd.stat().st_mode | stat.S_IXUSR)
 
             out_dir = root / "out_native"
+            # Pre-seed stale step and dev-eval response files to verify pilot.py clears both before spawn.
+            (out_dir / "resume").mkdir(parents=True, exist_ok=True)
+            (out_dir / "resume" / "step-2-response.json").write_text("STALE_STEP", encoding="utf-8")
+            (out_dir / "candidates" / "step-0002").mkdir(parents=True, exist_ok=True)
+            (out_dir / "candidates" / "step-0002" / "step-2-dev-eval-response.json").write_text(
+                "STALE_DEV_EVAL", encoding="utf-8"
+            )
+
             res = run_cli(
                 "run",
                 "--config",
@@ -516,13 +508,360 @@ test_pilot.write_valid_peft_and_resume(
                 str(mock_cmd),
             )
             self.assertEqual(res.returncode, 0, res.stderr)
-            recorded = json.loads(args_record.read_text(encoding="utf-8"))
-            self.assertEqual(recorded["resume_dir"], str(in_resume))
-            self.assertEqual(recorded["resume_peft_dir"], str(in_peft))
+            calls = [json.loads(line) for line in calls_record.read_text(encoding="utf-8").splitlines() if line]
+            self.assertEqual([c["mode"] for c in calls], ["step", "dev-eval"])
+            self.assertEqual(calls[0]["resume_state_dir"], str(in_resume))
+            self.assertEqual(calls[0]["resume_peft_dir"], str(in_peft))
+            self.assertEqual(calls[0]["step"], 2)
+            self.assertEqual(calls[0]["optimizer_step"], 2)
+            self.assertEqual(calls[1]["step"], 2)
+
             prov = json.loads((out_dir / "provenance_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(prov["status"]["kind"], "completed_with_checkpoint")
             self.assertEqual(prov["training"]["steps_completed"], 2)
+            self.assertEqual(prov["training"]["consumed_gpu_seconds"], 145)
+            self.assertAlmostEqual(prov["training"]["consumed_spend_usd"], 0.325)
+            self.assertEqual(len(prov["training"]["step_ledger"]), 1)
+            step_rec = prov["training"]["step_ledger"][0]
+            self.assertEqual(step_rec["step"], 2)
+            self.assertEqual(step_rec["step_gpu_seconds"], 145)
+            self.assertAlmostEqual(step_rec["step_spend_usd"], 0.325)
+            self.assertAlmostEqual(step_rec["total_loss"], 0.235)
+            self.assertAlmostEqual(step_rec["grad_norm"], 0.48)
+            self.assertGreater(step_rec["trainable_tokens"], 0)
             self.assertIsNotNone(prov["training"]["final_resume_receipt"])
             self.assertEqual(prov["training"]["final_resume_receipt"]["step"], 2)
+
+            # Measured dev evaluation MUST reflect the native dev-eval result (0.17), NOT historical 0.5!
+            self.assertEqual(len(prov["training"]["dev_evaluations"]), 1)
+            dev_eval = prov["training"]["dev_evaluations"][0]
+            self.assertAlmostEqual(dev_eval["mean_dev_score"], 0.17)
+            self.assertAlmostEqual(dev_eval["pass_rate"], 0.0)
+            self.assertEqual(dev_eval["adapter_digest"], prov["model"]["selected_peft_receipt"]["adapter_digest"])
+            self.assertEqual(prov["training"]["selected_candidate_step"], 2)
+
+    def _write_mock_native_cmd(
+        self,
+        path: Path,
+        *,
+        calls_record: Path,
+        step_gpu_seconds: int = 120,
+        step_spend_usd: float = 0.25,
+        dev_mean_score: float = 0.83,
+        dev_pass_rate: float = 1.0,
+        tamper_dev_adapter_digest: str | None = None,
+        tamper_dev_split: str | None = None,
+        mutate_frozen_base: bool = False,
+    ) -> Path:
+        path.write_text(
+            f"""#!/usr/bin/env python3
+import argparse, hashlib, json, sys
+from pathlib import Path
+sys.path.insert(0, {str(TOOL_DIR)!r})
+import pilot
+import test_pilot
+
+CALLS = Path({str(calls_record)!r})
+CFG_PATH = Path({str(QWEN38_CFG)!r})
+FROZEN_BEFORE = "sha256:" + hashlib.sha256(b"mock-frozen-base-v1").hexdigest()
+FROZEN_AFTER = (
+    "sha256:" + hashlib.sha256(b"mock-frozen-base-TAMPERED").hexdigest()
+    if {mutate_frozen_base!r}
+    else FROZEN_BEFORE
+)
+
+def log_call(obj):
+    with CALLS.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\\n")
+
+def handle_dev_eval(argv):
+    p = argparse.ArgumentParser()
+    p.add_argument("--job-spec", required=True)
+    p.add_argument("--peft-dir", required=True)
+    p.add_argument("--dev-bundle", required=True)
+    p.add_argument("--step", type=int, required=True)
+    p.add_argument("--output-json", required=True)
+    args = p.parse_args(argv)
+    assert not Path(args.output_json).exists(), "stale dev-eval output file must be removed before spawn"
+    log_call({{"mode": "dev-eval", "step": args.step, "peft_dir": args.peft_dir}})
+
+    peft_dir = Path(args.peft_dir)
+    cfg_sha = pilot.sha256_hex((peft_dir / "adapter_config.json").read_bytes())
+    w_sha = pilot.sha256_hex((peft_dir / "adapter_model.safetensors").read_bytes())
+    adapter_digest = {tamper_dev_adapter_digest!r} or (
+        "sha256:" + pilot.sha256_hex(f"config_sha256={{cfg_sha}}\\nweights_sha256={{w_sha}}\\n".encode("utf-8"))
+    )
+    dev_bundle = json.loads(Path(args.dev_bundle).read_text(encoding="utf-8"))
+    split_val = {tamper_dev_split!r} or "development"
+    payload = {{
+        "step": args.step,
+        "split": split_val,
+        "dev_dataset_manifest_digest": dev_bundle["dataset_manifest_digest"],
+        "dev_bundle_fixture_digest": dev_bundle["fixture_digest"],
+        "adapter_digest": adapter_digest,
+        "mean_dev_score": {dev_mean_score!r},
+        "pass_rate": {dev_pass_rate!r},
+        "evaluated_episodes": len(dev_bundle["episodes"]),
+    }}
+    eval_digest = "sha256:" + pilot.sha256_hex(pilot.jcs_canonicalize(payload).encode("utf-8"))
+    Path(args.output_json).write_text(json.dumps(dict(payload, evaluation_digest=eval_digest)), encoding="utf-8")
+
+def handle_step(argv):
+    p = argparse.ArgumentParser()
+    p.add_argument("--job-spec", required=True)
+    p.add_argument("--group-input", required=True)
+    p.add_argument("--peft-output-dir", required=True)
+    p.add_argument("--resume-output-dir", required=True)
+    p.add_argument("--response-out", required=True)
+    p.add_argument("--step", type=int, required=True)
+    p.add_argument("--optimizer-step", type=int, required=True)
+    p.add_argument("--behavior-policy-version", required=True)
+    p.add_argument("--post-step-policy-version", required=True)
+    p.add_argument("--rng-draw-counter", type=int, required=True)
+    p.add_argument("--accepted-groups-so-far", type=int, required=True)
+    p.add_argument("--rejected-groups-so-far", type=int, required=True)
+    p.add_argument("--flat-reward-groups-so-far", type=int, required=True)
+    p.add_argument("--max-gpu-seconds", type=int, required=True)
+    p.add_argument("--max-spend-usd", type=float, required=True)
+    p.add_argument("--resume-peft-dir")
+    p.add_argument("--resume-state-dir")
+    args = p.parse_args(argv)
+    assert not Path(args.response_out).exists(), "stale step response file must be removed before spawn"
+    log_call(dict(mode="step", **vars(args)))
+
+    cfg = json.loads(CFG_PATH.read_text(encoding="utf-8"))
+    group = json.loads(Path(args.group_input).read_text(encoding="utf-8"))
+    peft_receipt, resume_receipt = test_pilot.write_valid_peft_and_resume(
+        Path(args.peft_output_dir),
+        Path(args.resume_output_dir),
+        cfg,
+        step=args.step,
+        optimizer_step=args.optimizer_step,
+        policy_version=args.post_step_policy_version,
+    )
+    mutated = []
+    for mod in cfg["lora"]["target_modules"]:
+        stem = f"base_model.model.model.language_model.layers.0.{{mod}}"
+        mutated.extend([f"{{stem}}.lora_A.weight", f"{{stem}}.lora_B.weight"])
+    trainable_tokens = sum(t["trainable_token_count"] for ep in group["episodes"] for t in ep["turns"])
+    resp = {{
+        "policy_loss": 0.22,
+        "kl_penalty": 0.015,
+        "total_loss": 0.235,
+        "grad_norm": 0.48,
+        "trainable_tokens": trainable_tokens,
+        "mutated_tensor_keys": mutated,
+        "frozen_base_digest_before": FROZEN_BEFORE,
+        "frozen_base_digest_after": FROZEN_AFTER,
+        "step_gpu_seconds": {step_gpu_seconds!r},
+        "step_spend_usd": {step_spend_usd!r},
+        "peft_receipt": peft_receipt,
+        "resume_receipt": {{
+            "resume_dir": resume_receipt["resume_dir"],
+            "checkpoint_digest": resume_receipt["checkpoint_digest"],
+            "job_identity_digest": resume_receipt["job_identity_digest"],
+            "adapter_digest": resume_receipt["adapter_digest"],
+            "step": resume_receipt["step"],
+            "optimizer_step": resume_receipt["optimizer_step"],
+        }},
+        "rng_draw_counter_after": args.rng_draw_counter + trainable_tokens,
+    }}
+    Path(args.response_out).write_text(json.dumps(resp), encoding="utf-8")
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "dev-eval":
+        handle_dev_eval(sys.argv[2:])
+    else:
+        handle_step(sys.argv[1:])
+""",
+            encoding="utf-8",
+        )
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path
+
+    def test_native_cmd_refuses_tampered_dev_eval_adapter_digest_sealed_final_and_frozen_base_drift(self) -> None:
+        cfg = json.loads(QWEN38_CFG.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            train_bundle = make_pinned_qwen38_train_bundle(cfg)
+            dev_bundle = make_disjoint_dev_bundle(cfg, train_bundle)
+            train_path = root / "train.json"
+            dev_path = root / "dev.json"
+            train_path.write_text(json.dumps(train_bundle), encoding="utf-8")
+            dev_path.write_text(json.dumps(dev_bundle), encoding="utf-8")
+
+            # 1. Tampered adapter_digest from dev-eval MUST fail closed with integrity_violation.
+            bad_digest_cmd = self._write_mock_native_cmd(
+                root / "mock_bad_digest.py",
+                calls_record=root / "calls_bad_digest.jsonl",
+                tamper_dev_adapter_digest="sha256:" + "0" * 64,
+            )
+            res_digest = run_cli(
+                "run",
+                "--config",
+                str(QWEN38_CFG),
+                "--train-bundle",
+                str(train_path),
+                "--dev-bundle",
+                str(dev_path),
+                "--output-dir",
+                str(root / "out_bad_digest"),
+                "--backend",
+                "native-cmd",
+                "--backend-cmd",
+                str(bad_digest_cmd),
+            )
+            self.assertNotEqual(res_digest.returncode, 0)
+            self.assertEqual(json.loads(res_digest.stderr)["error_code"], "integrity_violation")
+
+            # 2. SealedFinal split reported by dev-eval MUST fail closed with sealed_final_split_forbidden.
+            sealed_cmd = self._write_mock_native_cmd(
+                root / "mock_sealed_eval.py",
+                calls_record=root / "calls_sealed.jsonl",
+                tamper_dev_split="sealed_final",
+            )
+            res_sealed = run_cli(
+                "run",
+                "--config",
+                str(QWEN38_CFG),
+                "--train-bundle",
+                str(train_path),
+                "--dev-bundle",
+                str(dev_path),
+                "--output-dir",
+                str(root / "out_sealed_eval"),
+                "--backend",
+                "native-cmd",
+                "--backend-cmd",
+                str(sealed_cmd),
+            )
+            self.assertNotEqual(res_sealed.returncode, 0)
+            self.assertEqual(json.loads(res_sealed.stderr)["error_code"], "sealed_final_split_forbidden")
+
+            # 3. Frozen base mutation reported by step telemetry MUST fail closed with frozen_base_mutated.
+            frozen_cmd = self._write_mock_native_cmd(
+                root / "mock_frozen_mut.py",
+                calls_record=root / "calls_frozen.jsonl",
+                mutate_frozen_base=True,
+            )
+            res_frozen = run_cli(
+                "run",
+                "--config",
+                str(QWEN38_CFG),
+                "--train-bundle",
+                str(train_path),
+                "--dev-bundle",
+                str(dev_path),
+                "--output-dir",
+                str(root / "out_frozen_mut"),
+                "--backend",
+                "native-cmd",
+                "--backend-cmd",
+                str(frozen_cmd),
+            )
+            self.assertNotEqual(res_frozen.returncode, 0)
+            self.assertEqual(json.loads(res_frozen.stderr)["error_code"], "frozen_base_mutated")
+
+            # 4. Post-step GPU cap breach reports stopped_cap_exhausted with exact measured GPU seconds.
+            cap_cfg = copy.deepcopy(cfg)
+            cap_cfg["caps"]["estimated_gpu_seconds_per_step"] = 100
+            cap_cfg["caps"]["max_gpu_seconds"] = 150
+            cap_cfg_path = root / "cap_cfg.json"
+            cap_cfg_path.write_text(json.dumps(cap_cfg), encoding="utf-8")
+            cap_cmd = self._write_mock_native_cmd(
+                root / "mock_cap_breach.py",
+                calls_record=root / "calls_cap.jsonl",
+                step_gpu_seconds=200,
+                step_spend_usd=0.25,
+                dev_mean_score=0.61,
+                dev_pass_rate=0.5,
+            )
+            # Re-point CFG_PATH in mock_cap_breach.py to cap_cfg_path so resume job_identity_digest matches!
+            cap_cmd.write_text(
+                cap_cmd.read_text(encoding="utf-8").replace(str(QWEN38_CFG), str(cap_cfg_path)),
+                encoding="utf-8",
+            )
+            out_cap = root / "out_cap"
+            res_cap = run_cli(
+                "run",
+                "--config",
+                str(cap_cfg_path),
+                "--train-bundle",
+                str(train_path),
+                "--dev-bundle",
+                str(dev_path),
+                "--output-dir",
+                str(out_cap),
+                "--backend",
+                "native-cmd",
+                "--backend-cmd",
+                str(cap_cmd),
+            )
+            self.assertEqual(res_cap.returncode, 0, res_cap.stderr)
+            prov_cap = json.loads((out_cap / "provenance_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(prov_cap["status"]["kind"], "stopped_cap_exhausted")
+            self.assertEqual(prov_cap["status"]["cap"], "max_gpu_seconds")
+            self.assertEqual(prov_cap["training"]["consumed_gpu_seconds"], 200)
+            self.assertAlmostEqual(prov_cap["training"]["consumed_spend_usd"], 0.25)
+
+    def test_shared_dataset_manifest_allows_disjoint_partitions_and_refuses_overlap(self) -> None:
+        cfg = json.loads(QWEN38_CFG.read_text(encoding="utf-8"))
+        shared_manifest = cfg["train_dataset_manifest_digest"]
+        cfg["dev_dataset_manifest_digest"] = shared_manifest
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "shared_cfg.json"
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+            # 1. validate-config succeeds with shared train/dev dataset_manifest_digest.
+            res_val = run_cli("validate-config", "--config", str(cfg_path))
+            self.assertEqual(res_val.returncode, 0, res_val.stderr)
+
+            # 2. Disjoint Training and Development bundles bound to the SAME manifest succeed.
+            train_bundle = make_pinned_qwen38_train_bundle(cfg)
+            dev_bundle = make_disjoint_dev_bundle(cfg, train_bundle)
+            self.assertEqual(train_bundle["dataset_manifest_digest"], dev_bundle["dataset_manifest_digest"])
+            train_path = root / "train.json"
+            dev_path = root / "dev.json"
+            train_path.write_text(json.dumps(train_bundle), encoding="utf-8")
+            dev_path.write_text(json.dumps(dev_bundle), encoding="utf-8")
+
+            out_ok = root / "out_shared_ok"
+            res_ok = run_cli(
+                "run",
+                "--config",
+                str(cfg_path),
+                "--train-bundle",
+                str(train_path),
+                "--dev-bundle",
+                str(dev_path),
+                "--output-dir",
+                str(out_ok),
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            prov = json.loads((out_ok / "provenance_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(prov["data"]["train_dataset_manifest_digest"], shared_manifest)
+            self.assertEqual(prov["data"]["dev_dataset_manifest_digest"], shared_manifest)
+
+            # 3. Overlapping lineage_id under the shared manifest STILL fails with split_contamination.
+            overlap_dev = copy.deepcopy(dev_bundle)
+            overlap_dev["episodes"][0]["task"]["lineage_id"] = train_bundle["episodes"][0]["task"]["lineage_id"]
+            overlap_dev["fixture_digest"] = pilot.compute_bundle_fixture_digest(overlap_dev)
+            overlap_path = root / "overlap_dev.json"
+            overlap_path.write_text(json.dumps(overlap_dev), encoding="utf-8")
+            res_ov = run_cli(
+                "run",
+                "--config",
+                str(cfg_path),
+                "--train-bundle",
+                str(train_path),
+                "--dev-bundle",
+                str(overlap_path),
+                "--output-dir",
+                str(root / "out_shared_overlap"),
+            )
+            self.assertNotEqual(res_ov.returncode, 0)
+            self.assertEqual(json.loads(res_ov.stderr)["error_code"], "split_contamination")
 
 
 if __name__ == "__main__":

@@ -2844,3 +2844,127 @@ fn settings_save_revision_tier_bypass_and_tier_auto_routing_opt_in_only_and_owne
         );
     }
 }
+
+#[test]
+fn prepare_adapted_dispatch_rejects_second_adapter_when_capacity_full_with_active_lease() {
+    let f = Fx::new("CompatibleChat", Script::aggregate("{}"), false);
+    setup_base_qwen_model(f.store.as_ref(), "qwen4-base", QWEN4_OFFICIAL_BASE_REPO);
+    let human = principal(f.store.as_ref(), "owner-human", PrincipalKind::Human);
+
+    let disk_a = create_disk_adapter_fixture(&f.h.root, "cap-a");
+    let disk_b = create_disk_adapter_fixture(&f.h.root, "cap-b");
+    admit_qwen4_q4(
+        f.store.as_ref(),
+        &human,
+        &disk_a,
+        "qwen4-adapter-a",
+        "qwen4-base",
+    );
+    admit_qwen4_q4(
+        f.store.as_ref(),
+        &human,
+        &disk_b,
+        "qwen4-adapter-b",
+        "qwen4-base",
+    );
+
+    let verifier = FsAdapterArtifactVerifier::new();
+    verifier.register(
+        &id("qwen4-adapter-a"),
+        InstalledAdapterPaths {
+            base_config_path: disk_a.base_config_path.clone(),
+            peft_dir: disk_a.peft_dir.clone(),
+        },
+    );
+    verifier.register(
+        &id("qwen4-adapter-b"),
+        InstalledAdapterPaths {
+            base_config_path: disk_b.base_config_path.clone(),
+            peft_dir: disk_b.peft_dir.clone(),
+        },
+    );
+
+    let runtime = AdapterRuntimeManager::new(1, build_live_build(), verifier);
+
+    // 1. Acquire active lease on adapter A, filling the single resident slot.
+    let lease_a = runtime
+        .prepare_adapted_dispatch(
+            f.store.as_ref(),
+            &AttemptId(id("att-cap-a-1")),
+            &id("qwen4-adapter-a"),
+            "sess-cap-a",
+            0,
+        )
+        .expect("adapter A should mount cleanly when slot is free");
+    let snap_a = runtime.snapshot();
+    assert_eq!(snap_a.resident_adapter_routes, vec![id("qwen4-adapter-a")]);
+    assert_eq!(snap_a.in_flight_adapted, 1);
+    assert_eq!(snap_a.load_count, 1);
+    assert_eq!(snap_a.eviction_count, 0);
+    assert_eq!(
+        runtime.resident_slot_info(&id("qwen4-adapter-a")),
+        Some((1, 1))
+    );
+
+    // 2. While adapter A remains leased, dispatching distinct adapter B MUST be refused
+    //    without inserting adapter B or disturbing adapter A.
+    let err_b = runtime
+        .prepare_adapted_dispatch(
+            f.store.as_ref(),
+            &AttemptId(id("att-cap-b-1")),
+            &id("qwen4-adapter-b"),
+            "sess-cap-b",
+            0,
+        )
+        .expect_err("dispatching adapter B while capacity=1 is full with active lease MUST fail");
+    match err_b {
+        StorageError::InvalidRecord(msg) => {
+            assert!(
+                msg.contains("resident adapter capacity (1) is full with active leases"),
+                "unexpected capacity refusal message: {msg}"
+            );
+        }
+        other => panic!("expected InvalidRecord capacity refusal, got {other:?}"),
+    }
+    let snap_after_refusal = runtime.snapshot();
+    assert_eq!(
+        snap_after_refusal.resident_adapter_routes,
+        vec![id("qwen4-adapter-a")]
+    );
+    assert_eq!(snap_after_refusal.in_flight_adapted, 1);
+    assert_eq!(snap_after_refusal.load_count, 1);
+    assert_eq!(snap_after_refusal.eviction_count, 0);
+    assert_eq!(
+        runtime.resident_slot_info(&id("qwen4-adapter-a")),
+        Some((1, 1))
+    );
+    assert_eq!(runtime.resident_slot_info(&id("qwen4-adapter-b")), None);
+
+    // 3. Releasing adapter A frees the slot for LRU eviction; adapter B now dispatches cleanly.
+    drop(lease_a);
+    assert_eq!(
+        runtime.resident_slot_info(&id("qwen4-adapter-a")),
+        Some((1, 0))
+    );
+
+    let lease_b = runtime
+        .prepare_adapted_dispatch(
+            f.store.as_ref(),
+            &AttemptId(id("att-cap-b-2")),
+            &id("qwen4-adapter-b"),
+            "sess-cap-b",
+            0,
+        )
+        .expect("adapter B should dispatch cleanly once adapter A's lease is released");
+    let snap_b = runtime.snapshot();
+    assert_eq!(snap_b.resident_adapter_routes, vec![id("qwen4-adapter-b")]);
+    assert_eq!(snap_b.in_flight_adapted, 1);
+    assert_eq!(snap_b.load_count, 2);
+    assert_eq!(snap_b.eviction_count, 1);
+    assert_eq!(runtime.resident_slot_info(&id("qwen4-adapter-a")), None);
+    assert_eq!(
+        runtime.resident_slot_info(&id("qwen4-adapter-b")),
+        Some((2, 1))
+    );
+    drop(lease_b);
+}

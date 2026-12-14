@@ -817,7 +817,16 @@ impl AdapterRuntimeManager {
             // If an older generation or different digest occupies this key, demote it cleanly
             // without clobbering any active in-flight leases.
             demote_existing_resident_slot(&mut st, route_model_id.as_str());
-            evict_lru_idle_if_at_capacity(&mut st, route_model_id.as_str());
+            if !evict_lru_idle_if_at_capacity(&mut st, route_model_id.as_str()) {
+                return Err(StorageError::InvalidRecord(
+                    QualifiedAdapterError::IntegrityViolation(format!(
+                        "cannot dispatch route `{}`: resident adapter capacity ({}) is full with active leases",
+                        route_model_id.as_str(),
+                        st.max_resident_adapters
+                    ))
+                    .to_string(),
+                ));
+            }
 
             let generation = st.next_generation;
             st.next_generation += 1;
