@@ -124,6 +124,42 @@ def inventory(profile, marks):
     return {"attempts": attempts, "approvals": approvals, "markersMs": marks}
 
 
+def settled_local_reply(profile, started, snapshot, pid):
+    path = profile / "workspace.sqlite"
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as database:
+            observed = database.execute("""
+                WITH owner_replies AS (
+                    SELECT json_extract(o.payload_json, '$.sessionId') AS session_id,
+                           CASE
+                               WHEN json_extract(entry.value, '$.replySettlement.kind') = 'WorkspaceReplyCompleted'
+                                   THEN json_extract(entry.value, '$.replySettlement.attemptId')
+                               WHEN json_extract(entry.value, '$.reconciliation.evidence.kind') = 'WorkspaceReplyCompleted'
+                                   THEN json_extract(entry.value, '$.reconciliation.evidence.attemptId')
+                           END AS attempt_id
+                    FROM operations o
+                    JOIN operation_attempts a ON a.operation_id = o.id
+                    JOIN json_each(a.observations_json) AS entry
+                    WHERE o.capability = 'workspace.reply' AND o.state = 'ObservedComplete'
+                      AND a.state = 'ObservedComplete' AND o.created_at >= ? AND entry.type = 'object'
+                )
+                SELECT DISTINCT u.attempt_id
+                FROM owner_replies r
+                JOIN usage_attempts u ON u.session_id = r.session_id AND u.attempt_id = r.attempt_id
+                JOIN usage_attempt_balances b ON b.attempt_id = u.attempt_id
+                WHERE u.created_at >= ? AND u.catalog_model_id = ? AND u.endpoint_profile = 'EmbeddedLocal'
+                  AND u.state = 'Settled' AND b.local_quiescent = 1
+                  AND json_extract(b.summary_json, '$.outcome') = 'Completed'
+                  AND json_extract(u.pricing_snapshot_json, '$.host_process.pid') = ?
+            """, (started, started, snapshot, pid)).fetchall()
+    except sqlite3.OperationalError as fault:
+        if "locked" in str(fault):
+            return None
+        raise
+    require(len(observed) <= 1, "multiple owner replies matched the marked local turn")
+    return observed[0][0] if observed else None
+
+
 def discovery_config(source):
     host = Path(os.environ["DEV_HOST_ROOT"])
     volume = host / "weights"
@@ -203,6 +239,7 @@ def inside(args):
     responder = None
     endpoint = None
     marks = {}
+    owner_replies = {}
     process_ids = []
     observers = {}
     picker_invocations = {}
@@ -574,6 +611,18 @@ def inside(args):
         elif op == "inventory":
             require(desktop_pid is None and not app_window(), "inventory requires the stopped profile")
             write(output(instruction["file"]), inventory(profile, marks))
+        elif op == "awaitOwnerReply":
+            require(mode == "campaign" and desktop_pid and app_window() == desktop_pid,
+                    "wait for an owner reply in the verified installed desktop")
+            name = instruction["name"]
+            started = marks[instruction["startedMark"]]
+            require(isinstance(name, str) and name and name not in owner_replies and started >= process_ids[-1]["startedMs"],
+                    "record one owner reply after a mark in the current installed boot")
+            [case] = [entry for entry in read(plan)["cases"] if entry["id"] == instruction["case"] and "snapshot" in entry]
+            attempt = poll(lambda: settled_local_reply(profile, started, case["snapshot"]["identity"], desktop_pid),
+                           instruction.get("seconds", 1800), "the marked local owner reply did not settle")
+            require(app_window() == desktop_pid, "the verified desktop exited while waiting for its owner reply")
+            owner_replies[name] = attempt
         elif op == "capture":
             require(desktop_pid is None and not app_window(), "capture requires the stopped profile")
             attempts = instruction["attempts"]
@@ -581,6 +630,13 @@ def inside(args):
             if isinstance(attempts, dict):
                 observed = inventory(profile, marks)
                 for role, bounds in attempts.items():
+                    if isinstance(bounds, dict):
+                        require(set(bounds) == {"ownerReply"}, "expected an observed owner reply capture key")
+                        attempt = owner_replies[bounds["ownerReply"]]
+                        require(any(row["attempt_id"] == attempt for row in observed["attempts"]),
+                                "the owner reply attempt is missing from the stopped profile")
+                        roles[role] = attempt
+                        continue
                     start, end = (marks[key] for key in bounds)
                     found = [a["attempt_id"] for a in observed["attempts"] if start <= a["created_at"] < end]
                     require(len(found) == 1, f"phase {role} did not observe exactly one attempt")

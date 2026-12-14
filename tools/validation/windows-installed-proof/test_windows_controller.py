@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import sqlite3
 import tempfile
 import threading
 import time
@@ -89,6 +90,42 @@ class WindowsCampaignSafety(unittest.TestCase):
             shard.symlink_to(shared)
             with self.assertRaises(ValueError):
                 self.safety["selected_shard"](profile, identity, member)
+
+
+class WindowsOwnerReply(unittest.TestCase):
+    def test_final_owner_attempt_ignores_an_intermediate_window(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary)
+            path = profile / "workspace.sqlite"
+            settlement = {"kind": "WorkspaceReplyCompleted", "attemptId": "final"}
+            with sqlite3.connect(path) as database:
+                database.executescript("""
+                    CREATE TABLE operations (id, capability, state, created_at, payload_json);
+                    CREATE TABLE operation_attempts (operation_id, state, observations_json);
+                    CREATE TABLE usage_attempts
+                        (attempt_id, session_id, catalog_model_id, endpoint_profile, state, created_at, pricing_snapshot_json);
+                    CREATE TABLE usage_attempt_balances (attempt_id, local_quiescent, summary_json);
+                    INSERT INTO operations VALUES ('reply','workspace.reply','ObservedComplete',50,'{"sessionId":"home"}');
+                    INSERT INTO usage_attempts VALUES
+                        ('intermediate','home','snap','EmbeddedLocal','Settled',51,'{"host_process":{"pid":44}}'),
+                        ('final','home','snap','EmbeddedLocal','Settled',55,'{"host_process":{"pid":44}}');
+                    INSERT INTO usage_attempt_balances VALUES
+                        ('intermediate',1,'{"outcome":"Completed"}'),('final',1,'{"outcome":"Completed"}');
+                """)
+                database.execute("INSERT INTO operation_attempts VALUES ('reply','ObservedComplete',?)",
+                                 (json.dumps([{"requestId":"intermediate"}, {"replySettlement":settlement}]),))
+            find = controller["settled_local_reply"]
+            self.assertEqual(find(profile, 50, "snap", 44), "final")
+            self.assertIsNone(find(profile, 51, "snap", 44))
+            self.assertIsNone(find(profile, 50, "other-snap", 44))
+            self.assertIsNone(find(profile, 50, "snap", 45))
+            with sqlite3.connect(path) as database:
+                database.execute("UPDATE operation_attempts SET observations_json=? WHERE operation_id='reply'",
+                                 (json.dumps([{"reconciliation":{"evidence":settlement}}]),))
+            self.assertEqual(find(profile, 50, "snap", 44), "final")
+            with sqlite3.connect(path) as database:
+                database.execute("UPDATE usage_attempt_balances SET local_quiescent=0 WHERE attempt_id='final'")
+            self.assertIsNone(find(profile, 50, "snap", 44))
 
 
 class WindowsAuditWitness(unittest.TestCase):

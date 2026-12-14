@@ -39,6 +39,14 @@ the installed app before submitting the configured path. A completed picker
 confirms selection. Use the snapshot verifier to confirm the import. Use the
 ordinary modal selectors for attachment pickers.
 
+Mark the start of an ordinary local Home turn before sending. Use
+`{"op":"awaitOwnerReply","name":"q4-stream","startedMark":"q4-stream-start","case":"qwen4-q4"}`
+to wait for the exact local attempt that settles the owner reply. A normal
+reply can complete intermediate provider windows before its final settlement.
+After a clean close, a capture role can use `{"ownerReply":"q4-stream"}` in
+its `attempts` map. Use explicit attempt IDs or time bounds for roles such
+as the initial tool call or a rooted Work attempt.
+
 For a separately approved learned dispatch, select `local-cuda-campaign`
 and include an approved `cuda_free_mib` at or above the exact catalogue load
 floor. Request workspace headroom in addition to that floor. The runner owner
