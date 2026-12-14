@@ -3,6 +3,8 @@
 mod common;
 #[path = "evals/comparison.rs"]
 mod comparison;
+#[path = "evals/training_dataset.rs"]
+mod training_dataset;
 use common::*;
 use devworks_adapters::fs::NativeFilesystem;
 use devworks_adapters::fs::artifacts::NativeArtifactFiles;

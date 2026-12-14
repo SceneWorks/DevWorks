@@ -1,6 +1,6 @@
 use devworks_core::authority::policy::resolve_policy;
 use devworks_core::context::{InvocationContext, PrincipalKind};
-use devworks_core::ports::storage::{ACTIVE, ReadSnapshot, StorageError};
+use devworks_core::ports::storage::{ACTIVE, ReadSnapshot, StorageError, WriteTransaction};
 use devworks_core::protocol::{Id, ProjectId};
 use devworks_core::services::evals::comparison::{
     ComparisonCohorts, RecordedGrade, RubricSelection, WorkSource,
@@ -73,6 +73,68 @@ pub(super) fn project(
         return Err(StorageError::ScopeDenied);
     }
     visible_project(read, ctx, Some(project))
+}
+
+/// Re-verify caller identity, store/restore epoch, active project lifecycle, and policy revision
+/// inside a write transaction to close TOCTOU gaps between read-snapshot checks and commits.
+pub(super) fn authorize_tx(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+) -> Result<(), StorageError> {
+    if ctx.principal_kind() != PrincipalKind::Human
+        || tx.store().store_id != *ctx.store_id()
+        || tx.store().restore_epoch != ctx.restore_epoch().get()
+        || tx.actors().actor_kind(ctx.principal())? != Some(PrincipalKind::Human)
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    if let Some(project) = ctx.project_id()
+        && !tx
+            .projects()
+            .project(project)?
+            .is_some_and(|project| project.lifecycle == ACTIVE)
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    let policy = resolve_policy(tx.configuration(), ctx.project_id())?;
+    if policy.profile.is_none()
+        || policy
+            .profile_source
+            .is_some_and(|source| source.revision > ctx.policy_revision().get())
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(())
+}
+
+/// Re-verify project visibility, active lifecycle, and policy revision inside a write transaction.
+pub(super) fn project_tx(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    project: &ProjectId,
+) -> Result<(), StorageError> {
+    if ctx.root_id().is_some() {
+        return Err(StorageError::ScopeDenied);
+    }
+    if ctx.project_id().is_some_and(|scope| project != scope) {
+        return Err(StorageError::ScopeDenied);
+    }
+    if !tx
+        .projects()
+        .project(project)?
+        .is_some_and(|project| project.lifecycle == ACTIVE)
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    let policy = resolve_policy(tx.configuration(), Some(project))?;
+    if policy.profile.is_none()
+        || policy
+            .profile_source
+            .is_some_and(|source| source.revision > ctx.policy_revision().get())
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(())
 }
 
 pub(super) fn session(
