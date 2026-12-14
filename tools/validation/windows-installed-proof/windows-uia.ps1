@@ -180,6 +180,53 @@ public static class DevWorksFolderPicker {
     }
 }
 
+function WaitDisclosure($pattern, $state, [int]$milliseconds) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($pattern.Current.ExpandCollapseState -eq $state) { return $true }
+        Start-Sleep -Milliseconds 50
+    } while ($clock.ElapsedMilliseconds -lt $milliseconds)
+    return $false
+}
+
+function SendDisclosureSpace($element) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class DevWorksDisclosureInput {
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKeyW(uint code, uint mapType);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool PostMessage(IntPtr window, uint message, UIntPtr key, IntPtr state);
+
+    private static bool PostKey(IntPtr window, uint processId, uint message, uint key, uint state) {
+        uint owner;
+        return GetWindowThreadProcessId(window, out owner) != 0 && owner == processId &&
+            PostMessage(window, message, new UIntPtr(key), new IntPtr(unchecked((int)state)));
+    }
+
+    public static bool PostSpace(IntPtr window, uint processId) {
+        const uint space = 0x20;
+        uint scan = MapVirtualKeyW(space, 0);
+        uint state = 1 | (scan << 16);
+        return scan != 0 && PostKey(window, processId, 0x0100, space, state) &&
+            PostKey(window, processId, 0x0101, space, state | 0xc0000000);
+    }
+}
+'@
+    $app = Get-Process -Id $ProcessId
+    $window = $app.MainWindowHandle
+    $focused = $A::FocusedElement
+    if ($app.Path -ine $Desktop -or $app.SessionId -ne (Get-Process -Id $PID).SessionId -or
+        $window -eq [IntPtr]::Zero -or !$focused -or !$focused.Equals($element) -or
+        ![DevWorksDisclosureInput]::PostSpace($window, [uint32]$ProcessId)) {
+        throw 'The verified desktop window did not accept the disclosure key.'
+    }
+}
+
 $mode = [string]$data.action
 if ($mode -cin @('checkFolderClosed', 'selectFolder')) {
     if ($mode -ceq 'checkFolderClosed') {
@@ -259,6 +306,51 @@ switch ($mode) {
         } elseif ($element.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
             $pattern.Expand()
         } else { throw 'The control has no Invoke, SelectionItem, Toggle or ExpandCollapse pattern.' }
+        break
+    }
+    'disclosure' {
+        $names = @('Details of DW-472 loopback control', 'Details of DW-472 blocked control')
+        if ($data.selector.name -cnotin $names -or $data.selector.type -cne 'Button' -or
+            $data.value -isnot [bool] -or $element.Current.ProcessId -ne $ProcessId -or
+            $element.Current.IsOffscreen -or !$element.Current.IsEnabled -or
+            !$element.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
+            throw 'Expected an exact visible, enabled connection disclosure and a Boolean state.'
+        }
+        $open = [Windows.Automation.ExpandCollapseState]::Expanded
+        $closed = [Windows.Automation.ExpandCollapseState]::Collapsed
+        $desired = if ($data.value) { $open } else { $closed }
+        $state = $pattern.Current.ExpandCollapseState
+        if ($state -notin $open, $closed) { throw 'The exact connection disclosure has no stable state.' }
+        $receipt.activation = 'already'
+        if ($state -ne $desired) {
+            if ($data.value) { $pattern.Expand() } else { $pattern.Collapse() }
+            $receipt.activation = 'native'
+            if (!(WaitDisclosure $pattern $desired 800)) {
+                # A pinned older app can report native expansion without consuming it.
+                # Space is the ordinary keyboard activation for the exact focused button.
+                $element.SetFocus()
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                do {
+                    $focused = $A::FocusedElement
+                    if ($focused -and $focused.Equals($element)) { break }
+                    Start-Sleep -Milliseconds 50
+                } while ($clock.ElapsedMilliseconds -lt 1000)
+                if (!$focused -or !$focused.Equals($element) -or $element.Current.IsOffscreen -or
+                    !$element.Current.IsEnabled -or $element.Current.ProcessId -ne $ProcessId) {
+                    throw 'The exact connection disclosure did not acquire keyboard focus.'
+                }
+                $state = $pattern.Current.ExpandCollapseState
+                if ($state -notin $open, $closed) { throw 'The exact connection disclosure lost its stable state.' }
+                if ($state -ne $desired) {
+                    SendDisclosureSpace $element
+                    $receipt.activation = 'keyboard'
+                }
+                if (!(WaitDisclosure $pattern $desired 2000)) {
+                    throw 'The requested connection disclosure state was not observed.'
+                }
+            }
+        }
+        $receipt.expanded = $data.value
         break
     }
     'set' {
