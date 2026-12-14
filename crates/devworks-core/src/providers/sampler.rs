@@ -65,6 +65,15 @@ impl SamplingSupport {
                 "greedy sampling support requires temperature == 0.0".into(),
             ));
         }
+        if matches!(
+            self.support_kind,
+            SamplingSupportKind::FullSoftmax | SamplingSupportKind::TopKTopPFiltered
+        ) && self.temperature <= 0.0
+        {
+            return Err(SamplerDecodeError::InvalidSamplingSupport(
+                "stochastic sampling support requires temperature > 0.0".into(),
+            ));
+        }
         if !self.top_p.is_finite() || self.top_p <= 0.0 || self.top_p > 1.0 {
             return Err(SamplerDecodeError::InvalidSamplingSupport(
                 "top_p must be finite and in (0.0, 1.0]".into(),
@@ -315,17 +324,20 @@ impl SamplerBridgeDecoder {
             .and_then(|lp| lp.get("content"))
             .is_some_and(|v| !v.is_null());
 
-        if !(has_prompt_ids
+        let has_sampler_fields = has_prompt_ids
             || has_support
             || has_policy
             || has_choice_tokens
             || has_choice_proc_lp
             || has_choice_logprobs
-            || sampler_obj.is_some())
-        {
+            || sampler_obj.is_some();
+
+        if !self.observed_any && !has_sampler_fields {
             return;
         }
-        self.observed_any = true;
+        if has_sampler_fields {
+            self.observed_any = true;
+        }
 
         // 1. prompt_token_ids (top-level vLLM return_token_ids=true, or inside vllm_sampler)
         if let Some(raw_prompt_ids) = value
@@ -415,7 +427,6 @@ impl SamplerBridgeDecoder {
 
         // 4. Choice[0] sampled token_ids, processed_logprobs (or logprobs.content), finish_reason
         if let Some(choice) = choice0 {
-            let chunk_start_index = self.sampled_token_ids.len();
             let mut chunk_token_ids: Option<Vec<u32>> = None;
 
             if let Some(raw_tokens) = choice.get("token_ids").filter(|v| !v.is_null()) {
@@ -435,6 +446,15 @@ impl SamplerBridgeDecoder {
             if let Some(raw_proc_lp) = choice.get("processed_logprobs").filter(|v| !v.is_null()) {
                 match parse_logprob_array(raw_proc_lp, self.processed_logprobs.len()) {
                     Ok(lps) => {
+                        if let Some(ids) = &chunk_token_ids
+                            && lps.len() != ids.len()
+                        {
+                            self.error = Some(SamplerDecodeError::LogprobLengthMismatch {
+                                sampled_len: ids.len(),
+                                logprobs_len: lps.len(),
+                            });
+                            return;
+                        }
                         self.saw_logprobs = true;
                         self.processed_logprobs.extend_from_slice(&lps);
                     }
@@ -454,17 +474,26 @@ impl SamplerBridgeDecoder {
                     ));
                     return;
                 };
+                if let Some(ids) = &chunk_token_ids
+                    && items.len() != ids.len()
+                {
+                    self.error = Some(SamplerDecodeError::LogprobLengthMismatch {
+                        sampled_len: ids.len(),
+                        logprobs_len: items.len(),
+                    });
+                    return;
+                }
                 self.saw_logprobs = true;
-                for (offset, item) in items.iter().enumerate() {
-                    let global_index = chunk_start_index + offset;
+                for item in items {
+                    let lp_index = self.processed_logprobs.len();
                     let Some(raw_lp) = item.get("logprob") else {
                         self.error = Some(SamplerDecodeError::InvalidLogprob {
-                            index: global_index,
+                            index: lp_index,
                             reason: "missing logprob field".into(),
                         });
                         return;
                     };
-                    let lp = match parse_single_logprob(raw_lp, global_index) {
+                    let lp = match parse_single_logprob(raw_lp, lp_index) {
                         Ok(lp) => lp,
                         Err(err) => {
                             self.error = Some(err);
@@ -484,20 +513,28 @@ impl SamplerBridgeDecoder {
                             ));
                             return;
                         };
-                        if let Some(ids) = &chunk_token_ids {
-                            if let Some(&sampled_id) = ids.get(offset)
-                                && sampled_id != tid
-                            {
-                                self.error = Some(SamplerDecodeError::TokenIdMismatch {
-                                    index: global_index,
-                                    sampled_id,
-                                    logprob_token_id: tid,
+                        match self.sampled_token_ids.get(lp_index) {
+                            Some(&sampled_id) => {
+                                if sampled_id != tid {
+                                    self.error = Some(SamplerDecodeError::TokenIdMismatch {
+                                        index: lp_index,
+                                        sampled_id,
+                                        logprob_token_id: tid,
+                                    });
+                                    return;
+                                }
+                            }
+                            None if chunk_token_ids.is_some() => {
+                                self.error = Some(SamplerDecodeError::LogprobLengthMismatch {
+                                    sampled_len: self.sampled_token_ids.len(),
+                                    logprobs_len: lp_index + 1,
                                 });
                                 return;
                             }
-                        } else {
-                            self.saw_sampled_tokens = true;
-                            self.sampled_token_ids.push(tid);
+                            None => {
+                                self.saw_sampled_tokens = true;
+                                self.sampled_token_ids.push(tid);
+                            }
                         }
                     }
                     self.processed_logprobs.push(lp);
@@ -847,6 +884,147 @@ mod tests {
         }));
         assert!(matches!(
             missing_lp.finish(SamplerAttemptOutcome::Completed),
+            Some(SamplerTurnCapture::Rejected { .. })
+        ));
+    }
+
+    #[test]
+    fn streaming_separate_terminal_finish_reason_chunk_and_conflicting_finish_reason() {
+        let mut decoder = SamplerBridgeDecoder::new();
+        decoder.observe_chat_completion(&json!({
+            "id": "chatcmpl-sep-term",
+            "vllm_sampler": {
+                "policy_version": "qwen38-policy-v1",
+                "sampling_support": sample_support()
+            },
+            "prompt_token_ids": [10, 11],
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": "ok"},
+                "token_ids": [20, 21],
+                "logprobs": {"content": [
+                    {"token": "o", "token_id": 20, "logprob": -0.25},
+                    {"token": "k", "token_id": 21, "logprob": -0.5}
+                ]},
+                "finish_reason": null
+            }]
+        }));
+        // Separate terminal SSE chunk carrying ONLY finish_reason (no token/logprob arrays).
+        decoder.observe_chat_completion(&json!({
+            "id": "chatcmpl-sep-term",
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop"
+            }]
+        }));
+        let SamplerTurnCapture::Complete(obs) = decoder
+            .finish(SamplerAttemptOutcome::Completed)
+            .expect("capture")
+        else {
+            panic!("expected complete capture after separate finish_reason-only chunk");
+        };
+        assert_eq!(obs.sampled_token_ids, vec![20, 21]);
+        assert_eq!(obs.processed_logprobs, vec![-0.25, -0.5]);
+        assert_eq!(obs.finish_reason, RolloutFinishReason::Stop);
+
+        // Conflicting trailing finish_reason-only chunk MUST fail closed.
+        let mut conflicting = SamplerBridgeDecoder::new();
+        conflicting.observe_chat_completion(&json!({
+            "policy_version": "qwen38-policy-v1",
+            "prompt_token_ids": [10, 11],
+            "sampling_support": sample_support(),
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "ok"},
+                "token_ids": [20],
+                "processed_logprobs": [-0.25],
+                "finish_reason": "stop"
+            }]
+        }));
+        conflicting.observe_chat_completion(&json!({
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "length"
+            }]
+        }));
+        assert!(matches!(
+            conflicting.finish(SamplerAttemptOutcome::Completed),
+            Some(SamplerTurnCapture::Rejected { .. })
+        ));
+    }
+
+    #[test]
+    fn stochastic_sampling_support_rejects_zero_temperature() {
+        for kind in [
+            SamplingSupportKind::FullSoftmax,
+            SamplingSupportKind::TopKTopPFiltered,
+        ] {
+            let mut support = sample_support();
+            support.support_kind = kind;
+            support.temperature = 0.0;
+            assert!(
+                matches!(
+                    support.validate(),
+                    Err(SamplerDecodeError::InvalidSamplingSupport(_))
+                ),
+                "expected InvalidSamplingSupport for {kind:?} at temperature=0.0"
+            );
+        }
+
+        // Greedy at temperature == 0.0 remains valid.
+        let mut greedy = sample_support();
+        greedy.support_kind = SamplingSupportKind::Greedy;
+        greedy.temperature = 0.0;
+        assert!(greedy.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_mismatched_chunk_lengths_and_shifted_corrupted_token_ids() {
+        // 1. Single chunk with mismatched token_ids vs logprobs.content lengths.
+        let mut mismatched = SamplerBridgeDecoder::new();
+        mismatched.observe_chat_completion(&json!({
+            "policy_version": "qwen4-policy-v1",
+            "prompt_token_ids": [1, 2],
+            "sampling_support": sample_support(),
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "ab"},
+                "token_ids": [10, 11],
+                "logprobs": {"content": [{"token": "a", "token_id": 10, "logprob": -0.25}]},
+                "finish_reason": "stop"
+            }]
+        }));
+        assert!(matches!(
+            mismatched.finish(SamplerAttemptOutcome::Completed),
+            Some(SamplerTurnCapture::Rejected { .. })
+        ));
+
+        // 2. Shifted / corrupted token_id alignment across chunks: chunk 1 sends token_ids
+        // without logprobs, chunk 2 sends token_ids + logprobs.content aligned only to chunk 2.
+        let mut shifted = SamplerBridgeDecoder::new();
+        shifted.observe_chat_completion(&json!({
+            "policy_version": "qwen4-policy-v1",
+            "prompt_token_ids": [1, 2],
+            "sampling_support": sample_support(),
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "a"},
+                "token_ids": [10]
+            }]
+        }));
+        shifted.observe_chat_completion(&json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "b"},
+                "token_ids": [11],
+                "logprobs": {"content": [{"token": "b", "token_id": 11, "logprob": -0.25}]},
+                "finish_reason": "stop"
+            }]
+        }));
+        assert!(matches!(
+            shifted.finish(SamplerAttemptOutcome::Completed),
             Some(SamplerTurnCapture::Rejected { .. })
         ));
     }

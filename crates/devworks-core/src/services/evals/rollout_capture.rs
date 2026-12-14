@@ -441,6 +441,11 @@ pub enum RolloutCaptureError {
         expected_task_id: String,
         actual_task_id: String,
     },
+    InconsistentGroupPolicy {
+        group_id: String,
+        expected_policy_version: String,
+        actual_policy_version: String,
+    },
     NonMonotonicTurnIndex {
         episode_id: String,
         previous: u32,
@@ -535,6 +540,7 @@ impl RolloutCaptureError {
             Self::DuplicateAttemptId(_) => "duplicate_attempt_id",
             Self::DuplicateGroupRetry { .. } => "duplicate_group_retry",
             Self::InconsistentGroupTask { .. } => "inconsistent_group_task",
+            Self::InconsistentGroupPolicy { .. } => "inconsistent_group_policy",
             Self::NonMonotonicTurnIndex { .. } => "non_monotonic_turn_index",
             Self::RegressedContextEpoch { .. } => "regressed_context_epoch",
             Self::MixedPolicyVersion { .. } => "mixed_policy_version",
@@ -593,6 +599,14 @@ impl fmt::Display for RolloutCaptureError {
             } => write!(
                 f,
                 "group {group_id} mixes task identities ({expected_task_id} vs {actual_task_id})"
+            ),
+            Self::InconsistentGroupPolicy {
+                group_id,
+                expected_policy_version,
+                actual_policy_version,
+            } => write!(
+                f,
+                "group {group_id} mixes policy identities ({expected_policy_version} vs {actual_policy_version})"
             ),
             Self::NonMonotonicTurnIndex {
                 episode_id,
@@ -894,7 +908,7 @@ fn validate_rollout_bundle_contents(
     let mut seen_episode_ids = BTreeSet::new();
     let mut seen_attempt_ids = BTreeSet::new();
     let mut seen_group_retries = BTreeSet::new();
-    let mut group_tasks: BTreeMap<&str, (&str, &str, &str)> = BTreeMap::new();
+    let mut group_identities: BTreeMap<&str, (&TaskIdentity, &PolicyIdentity)> = BTreeMap::new();
 
     for episode in &bundle.episodes {
         validate_episode(
@@ -902,7 +916,7 @@ fn validate_rollout_bundle_contents(
             &mut seen_episode_ids,
             &mut seen_attempt_ids,
             &mut seen_group_retries,
-            &mut group_tasks,
+            &mut group_identities,
         )?;
     }
 
@@ -944,7 +958,7 @@ fn validate_episode<'a>(
     seen_episode_ids: &mut BTreeSet<&'a str>,
     seen_attempt_ids: &mut BTreeSet<&'a str>,
     seen_group_retries: &mut BTreeSet<(&'a str, u32)>,
-    group_tasks: &mut BTreeMap<&'a str, (&'a str, &'a str, &'a str)>,
+    group_identities: &mut BTreeMap<&'a str, (&'a TaskIdentity, &'a PolicyIdentity)>,
 ) -> Result<(), RolloutCaptureError> {
     require_non_empty(&episode.episode_id, "episode.episode_id")?;
     require_non_empty(&episode.attempt_id, "episode.attempt_id")?;
@@ -971,21 +985,24 @@ fn validate_episode<'a>(
     validate_policy_identity(&episode.policy)?;
     validate_reward(&episode.episode_id, &episode.task, &episode.reward)?;
 
-    let task_sig = (
-        episode.task.task_id.as_str(),
-        episode.task.case_identity.as_str(),
-        episode.task.lineage_id.as_str(),
-    );
-    if let Some(&expected_sig) = group_tasks.get(episode.group_id.as_str()) {
-        if expected_sig != task_sig {
+    if let Some(&(expected_task, expected_policy)) = group_identities.get(episode.group_id.as_str())
+    {
+        if expected_task != &episode.task {
             return Err(RolloutCaptureError::InconsistentGroupTask {
                 group_id: episode.group_id.clone(),
-                expected_task_id: expected_sig.0.to_owned(),
+                expected_task_id: expected_task.task_id.clone(),
                 actual_task_id: episode.task.task_id.clone(),
             });
         }
+        if expected_policy != &episode.policy {
+            return Err(RolloutCaptureError::InconsistentGroupPolicy {
+                group_id: episode.group_id.clone(),
+                expected_policy_version: expected_policy.policy_version.clone(),
+                actual_policy_version: episode.policy.policy_version.clone(),
+            });
+        }
     } else {
-        group_tasks.insert(episode.group_id.as_str(), task_sig);
+        group_identities.insert(episode.group_id.as_str(), (&episode.task, &episode.policy));
     }
 
     if episode.turns.is_empty() {
@@ -1531,6 +1548,58 @@ mod tests {
         assert!(matches!(
             seal_rollout_bundle(b, &seeded_redactor),
             Err(RolloutCaptureError::SecretDetected)
+        ));
+    }
+
+    #[test]
+    fn refuses_diverging_task_or_policy_identity_within_retry_group() {
+        let redactor = Redactor::new();
+
+        let make_retry_bundle = || {
+            let mut b = valid_bundle();
+            let mut ep2 = b.episodes[0].clone();
+            ep2.episode_id = "ep-2".into();
+            ep2.attempt_id = "att-ep2".into();
+            ep2.retry_index = 1;
+            ep2.turns[0].attempt_id = "att-ep2-t0".into();
+            ep2.turns[1].attempt_id = "att-ep2-t1".into();
+            ep2.reward.score = 0.0;
+            ep2.reward.passed = false;
+            ep2.reward.evidence_digest = dref("ev-2");
+            b.episodes.push(ep2);
+            b
+        };
+
+        // Baseline retry group seals cleanly.
+        assert!(seal_rollout_bundle(make_retry_bundle(), &redactor).is_ok());
+
+        // Diverging grader_digest (with matching reward.grader_digest) inside same group MUST fail!
+        let mut bad_grader = make_retry_bundle();
+        let other_grader = dref("grader-diverged");
+        bad_grader.episodes[1].task.grader_digest = other_grader.clone();
+        bad_grader.episodes[1].reward.grader_digest = other_grader;
+        assert!(matches!(
+            seal_rollout_bundle(bad_grader, &redactor),
+            Err(RolloutCaptureError::InconsistentGroupTask { .. })
+        ));
+
+        // Diverging policy_version (with matching turn policy_versions) inside same group MUST fail!
+        let mut bad_policy_ver = make_retry_bundle();
+        bad_policy_ver.episodes[1].policy.policy_version = "qwen4-pol-v2".into();
+        for turn in &mut bad_policy_ver.episodes[1].turns {
+            turn.policy_version = "qwen4-pol-v2".into();
+        }
+        assert!(matches!(
+            seal_rollout_bundle(bad_policy_ver, &redactor),
+            Err(RolloutCaptureError::InconsistentGroupPolicy { .. })
+        ));
+
+        // Diverging template/config digest inside same group MUST also fail!
+        let mut bad_policy_cfg = make_retry_bundle();
+        bad_policy_cfg.episodes[1].policy.base_config_sha256 = hex("different-config");
+        assert!(matches!(
+            seal_rollout_bundle(bad_policy_cfg, &redactor),
+            Err(RolloutCaptureError::InconsistentGroupPolicy { .. })
         ));
     }
 }
