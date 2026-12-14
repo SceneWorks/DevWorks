@@ -20,8 +20,11 @@ use devworks_core::protocol::provider::ArtifactRef;
 use devworks_core::protocol::records::{LifeState, ProjectRecord};
 use eframe::egui::{self, Align, Frame, Layout, Panel, RichText, Ui, ViewportCommand, accesskit};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -46,9 +49,14 @@ mod watchers;
 pub mod work;
 pub(crate) mod work_imports;
 
+pub type AttachmentDialog = Pin<Box<dyn Future<Output = Vec<PathBuf>>>>;
+
 /// Native file and folder choosers (rfd); replaced by scripted choices in tests.
 pub trait Dialogs {
     fn pick_files(&mut self) -> Vec<PathBuf>;
+    fn pick_chat_attachments(&mut self) -> AttachmentDialog {
+        Box::pin(std::future::ready(self.pick_files()))
+    }
     fn pick_folder(&mut self, start: Option<&str>) -> Option<PathBuf>;
     fn save_file(&mut self, _name: &str) -> Option<PathBuf> {
         None
@@ -76,7 +84,19 @@ pub trait Dialogs {
 }
 
 /// The platform dialogs.
-pub struct NativeDialogs;
+#[derive(Default)]
+pub struct NativeDialogs {
+    attachment_picker: rfd::AsyncFileDialog,
+}
+
+impl NativeDialogs {
+    pub fn new(parent: &eframe::CreationContext<'_>) -> Self {
+        Self {
+            attachment_picker: rfd::AsyncFileDialog::new().set_parent(parent),
+        }
+    }
+}
+
 impl Dialogs for NativeDialogs {
     fn save_file(&mut self, name: &str) -> Option<PathBuf> {
         rfd::FileDialog::new()
@@ -95,6 +115,23 @@ impl Dialogs for NativeDialogs {
             .set_title("Attach images or files")
             .pick_files()
             .unwrap_or_default()
+    }
+    fn pick_chat_attachments(&mut self) -> AttachmentDialog {
+        // AppKit's synchronous picker can reenter winit while it handles the click. The
+        // parented asynchronous picker opens a sheet and lets the current frame return.
+        let selection = self
+            .attachment_picker
+            .clone()
+            .set_title(crate::chat::ATTACH_LABEL)
+            .pick_files();
+        Box::pin(async move {
+            selection
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|file| file.path().to_owned())
+                .collect()
+        })
     }
     fn pick_document(&mut self) -> Option<PathBuf> {
         rfd::FileDialog::new()
@@ -199,10 +236,24 @@ pub struct ShellInit {
     pub version: String,
 }
 
+struct PendingAttachmentDialog {
+    origin: Option<(Route, String)>,
+    selection: AttachmentDialog,
+}
+
+struct AttachmentDialogWake(egui::Context);
+
+impl Wake for AttachmentDialogWake {
+    fn wake(self: Arc<Self>) {
+        self.0.request_repaint();
+    }
+}
+
 pub struct Shell {
     client: Option<Client>,
     offline: Option<String>,
     dialogs: Box<dyn Dialogs>,
+    attachment_dialog: Option<PendingAttachmentDialog>,
     memory_path: Option<PathBuf>,
     version: String,
     route: Route,
@@ -472,6 +523,7 @@ impl Shell {
             client,
             offline,
             dialogs: init.dialogs,
+            attachment_dialog: None,
             memory_path: init.memory_path,
             version: init.version,
             route: memory.route,
@@ -686,6 +738,17 @@ impl Shell {
                     self.with_typed(|s: &mut SettingsScreen, _| s.show_instructions());
                     self.navigate(Route::Settings);
                 }
+                Effect::PickChatAttachments(draft) => {
+                    if self.attachment_dialog.is_none() && self.chat.draft_key() == draft {
+                        self.attachment_dialog = Some(PendingAttachmentDialog {
+                            origin: Some((self.route, draft)),
+                            selection: self.dialogs.pick_chat_attachments(),
+                        });
+                        if let Some(ctx) = self.egui.clone() {
+                            self.poll_attachment_dialog(&ctx);
+                        }
+                    }
+                }
                 Effect::ArtifactsChanged => self
                     .with_typed(|a: &mut crate::artifacts_screen::ArtifactsScreen, _| a.changed()),
                 Effect::OpenConnections => {
@@ -762,6 +825,11 @@ impl Shell {
     /// Navigates to `route`. Returning Home closes the coordinator sidebar and shows the same
     /// conversation in the centre pane; navigating elsewhere never opens it (UI-13).
     pub fn navigate(&mut self, route: Route) {
+        if route != self.route
+            && let Some(picker) = &mut self.attachment_dialog
+        {
+            picker.origin = None;
+        }
         if route != Route::Databases {
             self.with_typed(|d: &mut crate::databases_screen::DatabasesScreen, _| d.left());
         }
@@ -801,6 +869,30 @@ impl Shell {
     /// paths). The shell never removes these files.
     pub fn attach(&mut self, paths: Vec<PathBuf>) {
         self.with_typed(|c: &mut Chat, cx| c.attach(cx, paths));
+    }
+    fn poll_attachment_dialog(&mut self, ctx: &egui::Context) {
+        let Some(picker) = &mut self.attachment_dialog else {
+            return;
+        };
+        if picker
+            .origin
+            .as_ref()
+            .is_some_and(|(route, draft)| *route != self.route || *draft != self.chat.draft_key())
+        {
+            picker.origin = None;
+        }
+        let waker = Waker::from(Arc::new(AttachmentDialogWake(ctx.clone())));
+        if let Poll::Ready(paths) = picker
+            .selection
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+        {
+            let same_draft = picker.origin.is_some();
+            self.attachment_dialog = None;
+            if same_draft {
+                self.attach(paths);
+            }
+        }
     }
     /// Attaches a pasted image: it is written as a PNG beside the store, attached, and the
     /// temporary file removed once the artifact service holds its copy.
@@ -1645,6 +1737,7 @@ impl Shell {
         if self.lifecycle == Lifecycle::Open && !self.purge.frozen {
             self.poll_hints(&ctx);
             self.input(&ctx);
+            self.poll_attachment_dialog(&ctx);
             self.with_typed(|c: &mut Chat, cx| c.frame(cx));
         }
         if self.lifecycle == Lifecycle::Open {

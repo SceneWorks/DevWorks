@@ -1870,8 +1870,9 @@ impl ChatCtl<'_, '_> {
                 }
                 ChatAction::Send => self.send(),
                 ChatAction::AttachDialog => {
-                    let picked = self.dialogs.pick_files();
-                    self.attach(picked);
+                    self.cx
+                        .effects
+                        .push(Effect::PickChatAttachments(self.chat.draft_key()));
                 }
                 ChatAction::Attach(paths) => self.attach(paths),
                 ChatAction::Remove(local) => self.remove_attachment(local),
@@ -3176,7 +3177,7 @@ mod tests {
     fn preview_shell() -> Shell {
         let mut shell = Shell::new(ShellInit {
             backend: Err("offline".into()),
-            dialogs: Box::new(NativeDialogs),
+            dialogs: Box::new(NativeDialogs::default()),
             memory_path: None,
             control: None,
             version: "test".into(),

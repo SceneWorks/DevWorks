@@ -249,19 +249,18 @@ fn main() -> eframe::Result {
             .with_min_inner_size(devworks_desktop::theme::MIN_WINDOW),
         ..Default::default()
     };
-    let shell = Shell::new(ShellInit {
-        backend,
-        dialogs: Box::new(NativeDialogs),
-        memory_path,
-        control,
-        version: VERSION.to_owned(),
-    });
     let result = eframe::run_native(
         "DevWorks",
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
             Ok(Box::new(App {
-                shell,
+                shell: Shell::new(ShellInit {
+                    backend,
+                    dialogs: Box::new(NativeDialogs::new(cc)),
+                    memory_path,
+                    control,
+                    version: VERSION.to_owned(),
+                }),
                 launched: Instant::now(),
                 close_at,
                 screenshot,

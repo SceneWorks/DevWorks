@@ -1169,6 +1169,70 @@ fn send_waits_for_an_image_pasted_into_a_new_draft() {
 // UI-08 / UI-09: attachments
 
 #[test]
+fn a_pending_file_picker_cannot_attach_to_a_different_chat_draft() {
+    use devworks_desktop::shell::{AttachmentDialog, Dialogs, Shell, ShellInit};
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use tokio::sync::oneshot;
+
+    struct DeferredPicker(VecDeque<oneshot::Receiver<Vec<PathBuf>>>);
+    impl Dialogs for DeferredPicker {
+        fn pick_files(&mut self) -> Vec<PathBuf> {
+            panic!("the composer must use the asynchronous picker");
+        }
+        fn pick_folder(&mut self, _: Option<&str>) -> Option<PathBuf> {
+            None
+        }
+        fn pick_chat_attachments(&mut self) -> AttachmentDialog {
+            let reply = self.0.pop_front().expect("one picker per click");
+            Box::pin(async move { reply.await.unwrap_or_default() })
+        }
+    }
+
+    let root = Root::new("deferred-file-picker");
+    let engine = start(&root);
+    let (old_selection, held_old) = oneshot::channel();
+    let (new_selection, held_new) = oneshot::channel();
+    let shell = Shell::new(ShellInit {
+        backend: Ok(engine.backend()),
+        dialogs: Box::new(DeferredPicker([held_old, held_new].into())),
+        memory_path: None,
+        control: None,
+        version: "test".into(),
+    });
+    let mut h = harness(shell, 1440.0, 900.0);
+    settle(&mut h);
+    click(&mut h, Role::Button, "New Chat");
+    let first = h.state().chat.draft_key();
+    click(&mut h, Role::Button, ATTACH_LABEL);
+    click(&mut h, Role::Button, "New Chat");
+    assert_ne!(h.state().chat.draft_key(), first);
+
+    let file = root.0.join("authorized-picker-test.txt");
+    std::fs::write(&file, "synthetic attachment").unwrap();
+    old_selection.send(vec![file.clone()]).unwrap();
+    settle(&mut h);
+    assert!(
+        h.state()
+            .chat
+            .drafts
+            .values()
+            .all(|d| d.attachments.is_empty())
+    );
+
+    click(&mut h, Role::Button, ATTACH_LABEL);
+    new_selection.send(vec![file]).unwrap();
+    settle(&mut h);
+    let [accepted] = h.state().chat.draft().unwrap().attachments.as_slice() else {
+        panic!("the current draft must have its selected file");
+    };
+    assert!(matches!(
+        accepted.state,
+        devworks_desktop::chat::AttachState::Stored(_)
+    ));
+}
+
+#[test]
 fn a_pasted_image_refused_by_the_artifact_quota_keeps_its_file() {
     let root = Root::new("paste-refused");
     let engine = start(&root);
