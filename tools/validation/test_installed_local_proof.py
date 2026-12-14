@@ -144,7 +144,7 @@ class InstalledLocalProofTest(unittest.TestCase):
         call = {"attemptId": "attempt", "nativeCallId": "attempt-1", "ordinal": "1"}
         for table, values in {
             "usage_attempts": ("attempt", "request", "session", "local", "EmbeddedLocal", "snapshot", "upstream",
-                               "Planning", "Settled", "root", 100, json.dumps({
+                               "Conversation", "Settled", "root", 100, json.dumps({
                                    "host_process": {"pid": 23, "birth": "unused"},
                                    "admitted_boot_id": "boot", "context_epoch": 1,
                                    "selection": {"NativeGeneration": {"requested_effort": "high", "effective_effort": "high"}},
@@ -177,6 +177,8 @@ class InstalledLocalProofTest(unittest.TestCase):
         self.assertEqual(attempt["renderedPromptTokens"] + attempt["effectiveOutputReservationTokens"], 16384)
         self.assertEqual((attempt["processId"], attempt["providerResultId"]), (23, "event"))
         self.assertEqual(attempt["ownerReply"]["thinking_off_model"], "snapshot")
+        self.assertEqual(attempt["purpose"], "Conversation")
+        self.assertNotIn("coordinatorPurpose", attempt)
         self.assertNotIn("must not be exported", json.dumps(attempt))
         self.assertNotIn("args", json.dumps(attempt))
         connection.execute("UPDATE transcript_chunks SET session_id = 'unrelated' WHERE seq = 3")
@@ -185,6 +187,48 @@ class InstalledLocalProofTest(unittest.TestCase):
         connection.execute("UPDATE events SET payload_json = ?", (json.dumps({"attemptId": "foreign"}),))
         with self.assertRaisesRegex(ValueError, "different attempt ID"):
             proof.read_attempt(connection, "attempt")
+
+    def test_coordinator_purpose_requires_matching_admitted_work_lineage(self):
+        database = sqlite3.connect(":memory:")
+        self.addCleanup(database.close)
+        database.executescript("""
+            CREATE TABLE usage_attempts(attempt_id, request_id, operation_id, session_id, execution_root_id,
+                execution_id, assignment_id, purpose, role);
+            CREATE TABLE executions(id, root_id, boot_id, purpose);
+            CREATE TABLE router_requests(request_id, operation_id, session_id, purpose);
+            CREATE TABLE operations(id, root_id, capability);
+            INSERT INTO usage_attempts VALUES ('attempt', 'request', 'operation', 'session', 'root',
+                'execution', 'assignment', 'Conversation', 'IssueCoordinator');
+            INSERT INTO executions VALUES ('execution', 'root', 'boot', 'Implementation');
+            INSERT INTO router_requests VALUES ('request', 'operation', 'session', 'Conversation');
+            INSERT INTO operations VALUES ('operation', 'root', 'router.request');
+            INSERT INTO router_requests VALUES ('other-request', 'other-operation', 'other-session', 'Conversation');
+            INSERT INTO operations VALUES ('other-operation', 'root', 'router.request');
+        """)
+        dispatch = {"implementation": True, "root_id": "root", "execution_id": "execution",
+                    "assignment_id": "assignment", "turn_id": "turn"}
+        self.assertEqual(proof.coordinator_purpose(database, "attempt", dispatch, "boot"), "Implementation")
+        for unrelated in (None, {**dispatch, "root_id": "other"}, {**dispatch, "assignment_id": "other"},
+                          {**dispatch, "execution_id": "other"}, {**dispatch, "implementation": 1}):
+            with self.subTest(dispatch=unrelated):
+                self.assertIsNone(proof.coordinator_purpose(database, "attempt", unrelated, "boot"))
+        self.assertIsNone(proof.coordinator_purpose(database, "attempt", dispatch, "different-boot"))
+        # A planning attempt remains planning after the same Work execution advances.
+        planning = {**dispatch, "implementation": False}
+        self.assertEqual(proof.coordinator_purpose(database, "attempt", planning, "boot"), "Planning")
+        database.execute("UPDATE usage_attempts SET session_id = 'other-session'")
+        self.assertIsNone(proof.coordinator_purpose(database, "attempt", planning, "boot"))
+        database.execute("UPDATE usage_attempts SET session_id = 'session'")
+        database.execute("UPDATE router_requests SET operation_id = 'other-operation' WHERE request_id = 'request'")
+        self.assertIsNone(proof.coordinator_purpose(database, "attempt", planning, "boot"))
+        database.execute("UPDATE router_requests SET operation_id = 'operation' WHERE request_id = 'request'")
+        database.execute("UPDATE usage_attempts SET purpose = 'Compaction'")
+        database.execute("UPDATE router_requests SET purpose = 'Compaction' WHERE request_id = 'request'")
+        self.assertIsNone(proof.coordinator_purpose(database, "attempt", planning, "boot"))
+        database.execute("UPDATE usage_attempts SET purpose = 'Conversation'")
+        database.execute("UPDATE router_requests SET purpose = 'Conversation' WHERE request_id = 'request'")
+        database.execute("UPDATE usage_attempts SET role = 'Worker'")
+        self.assertIsNone(proof.coordinator_purpose(database, "attempt", planning, "boot"))
 
     def test_full_case_refuses_missing_cap_and_requires_launch_bound_egress_evidence(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -222,7 +266,8 @@ class InstalledLocalProofTest(unittest.TestCase):
             attempts["thinkingOff"].update(effectiveEffort="none", ownerReply={
                 "id": "reply", "thinking_off_model": case["snapshot"]["identity"],
             })
-            attempts["capacity"].update(execution_root_id="root", purpose="Planning", effectiveOutputReservationTokens=8192)
+            attempts["capacity"].update(execution_root_id="root", purpose="Conversation", coordinatorPurpose="Planning",
+                                        effectiveOutputReservationTokens=8192)
             witnesses = {}
             for name, (attempt, fields) in {
                 "stream": ("stream", {"previewUpdates": 2, "firstPreviewMs": 11, "finalMs": 30}),
@@ -253,6 +298,20 @@ class InstalledLocalProofTest(unittest.TestCase):
                       "attempts": {role: role for role in roles}, "effortAttempts": ["default", "low", "high", "xhigh"]}
             check = proof.check_case(case, spec, result, PLAN_SHA, DESKTOP_SHA, root)
             self.assertEqual(check["capacity"]["renderedPlusReservedTokens"], 16384)
+            del attempts["capacity"]["coordinatorPurpose"]
+            result["profile"] = written(root, "conversation-capacity.json", capture)
+            with self.assertRaisesRegex(ValueError, "coordinator turn lacks actual rendered prompt"):
+                proof.check_case(case, spec, result, PLAN_SHA, DESKTOP_SHA, root)
+            attempts["capacity"].update(purpose="Compaction", coordinatorPurpose="Planning")
+            result["profile"] = written(root, "compaction-capacity.json", capture)
+            with self.assertRaisesRegex(ValueError, "coordinator turn lacks actual rendered prompt"):
+                proof.check_case(case, spec, result, PLAN_SHA, DESKTOP_SHA, root)
+            attempts["capacity"]["purpose"] = "Conversation"
+            attempts["capacity"].update(coordinatorPurpose="Implementation", effectiveOutputReservationTokens=8191)
+            result["profile"] = written(root, "below-threshold.json", capture)
+            with self.assertRaisesRegex(ValueError, "coordinator turn lacks actual rendered prompt"):
+                proof.check_case(case, spec, result, PLAN_SHA, DESKTOP_SHA, root)
+            attempts["capacity"]["effectiveOutputReservationTokens"] = 8192
             attempts["tool"]["toolCalls"][0]["outcome"] = "OperationAccepted"
             result["profile"] = written(root, "accepted-only.json", capture)
             with self.assertRaisesRegex(ValueError, "missing serial durable tool effect"):

@@ -426,6 +426,30 @@ def verify_snapshot(args):
                        "verifiedBytes": artifact["total_bytes"], "verifiedAtMs": time.time_ns() // 1_000_000})
 
 
+def coordinator_purpose(database, attempt_id, dispatch, boot):
+    if not isinstance(dispatch, dict) or type(dispatch.get("implementation")) is not bool:
+        return None
+    ids = tuple(dispatch.get(key) for key in ("root_id", "execution_id", "assignment_id"))
+    if not all(text_id(value) for value in (*ids, dispatch.get("turn_id"), boot)):
+        return None
+    # The ledger calls both native Work and ordinary chat Conversation. The admitted
+    # dispatch records the original purpose even if the execution later moves to implementation.
+    execution = database.execute("""
+        SELECT 1 FROM usage_attempts u
+        JOIN executions e ON e.id = u.execution_id AND e.root_id = u.execution_root_id
+        JOIN router_requests r ON r.request_id = u.request_id AND r.operation_id = u.operation_id
+            AND r.session_id = u.session_id AND r.purpose = u.purpose
+        JOIN operations o ON o.id = r.operation_id AND o.root_id = e.root_id
+            AND o.capability = 'router.request'
+        WHERE u.attempt_id = ? AND e.root_id = ? AND e.id = ? AND u.assignment_id = ?
+            AND e.boot_id = ? AND u.purpose = 'Conversation'
+            AND u.role IN ('FeatureCoordinator', 'IssueCoordinator')
+    """, (attempt_id, *ids, boot)).fetchone()
+    if execution is None:
+        return None
+    return "Implementation" if dispatch["implementation"] else "Planning"
+
+
 def read_attempt(database, attempt_id):
     require(text_id(attempt_id), "invalid attempt ID")
     attempt = database.execute("""
@@ -445,6 +469,9 @@ def read_attempt(database, attempt_id):
         effectiveEffort=native.get("effective_effort"), outcome=summary.get("outcome"),
         finishedAtMs=summary.get("finished_at_ms"), cancellationRequested=summary.get("cancellation_requested"),
     )
+    purpose = coordinator_purpose(database, attempt_id, admitted.get("dispatch"), row["boot"])
+    if purpose:
+        row["coordinatorPurpose"] = purpose
     observation = database.execute("""
         SELECT observation_key, payload_json FROM usage_observations WHERE attempt_id = ?
         ORDER BY sequence DESC LIMIT 1
@@ -859,7 +886,8 @@ def check_case(case, spec, result, plan_sha, desktop_sha, root):
     if scope == "full":
         capacity, recovery = attempts["capacity"], attempts["recovery"]
         reserve = capacity["effectiveOutputReservationTokens"]
-        require(capacity["execution_root_id"] and capacity["purpose"] in ("Planning", "Implementation")
+        require(capacity["execution_root_id"] and capacity.get("purpose") == "Conversation"
+                and capacity.get("coordinatorPurpose") in ("Planning", "Implementation")
                 and integer(reserve, 1)
                 and capacity["renderedPromptTokens"] + reserve >= spec["minimumRenderedPlusReservedTokens"],
                 "coordinator turn lacks actual rendered prompt plus effective reserve of at least 16,384")
