@@ -388,15 +388,38 @@ def forbidden_target_reason(name: str) -> str | None:
     return None
 
 
-def strip_layer_prefix(name: str) -> str:
+def parse_optional_layer_target(name: str) -> tuple[str, str] | None:
     for prefix in ("model.language_model.layers.", "model.layers.", "layers."):
         if name.startswith(prefix):
             rest = name[len(prefix) :]
             if "." in rest:
                 digits, suffix = rest.split(".", 1)
-                if digits.isdigit():
-                    return suffix
-    return name
+                if digits and digits.isascii() and digits.isdigit():
+                    return (digits, suffix)
+    return None
+
+
+def strip_layer_prefix(name: str) -> str:
+    parsed = parse_optional_layer_target(name)
+    return parsed[1] if parsed is not None else name
+
+
+def _target_admits_tensor(target: str, tensor_layer: str, tensor_suffix: str) -> bool:
+    trimmed = target.strip()
+    parsed = parse_optional_layer_target(trimmed)
+    if parsed is not None:
+        target_layer, target_suffix = parsed
+        return target_layer == tensor_layer and target_suffix == tensor_suffix
+    return trimmed == tensor_suffix
+
+
+def _canonical_target_tensor_stem(target: str) -> str:
+    trimmed = target.strip()
+    parsed = parse_optional_layer_target(trimmed)
+    if parsed is not None:
+        layer, suffix = parsed
+        return f"base_model.model.model.language_model.layers.{layer}.{suffix}"
+    return f"base_model.model.model.language_model.layers.0.{trimmed}"
 
 
 def validate_sampling_support(support: Any, field: str = "sampling_support") -> None:
@@ -1530,7 +1553,7 @@ def verify_peft_dir(peft_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
                 "peft_verification_failed",
                 f"adapter_model.safetensors __metadata__ contains forbidden optimizer/resume key `{mk}`",
             )
-    allowed = {strip_layer_prefix(t.strip()) for t in cfg["lora"]["target_modules"]}
+    allowed = [t.strip() for t in cfg["lora"]["target_modules"]]
     tensor_keys = list(st_header["tensors"].keys())
     if not tensor_keys:
         raise PilotError("peft_verification_failed", "adapter_model.safetensors has zero tensors")
@@ -1548,7 +1571,7 @@ def verify_peft_dir(peft_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def verify_single_adapter_tensor_key(key: str, allowed_targets: set[str]) -> None:
+def verify_single_adapter_tensor_key(key: str, allowed_targets: set[str] | list[str]) -> None:
     if not isinstance(key, str) or not key.endswith((".lora_A.weight", ".lora_B.weight")):
         raise PilotError("unexpected_tensor_mutation", f"unexpected non-LoRA tensor `{key}`")
     stem = key.rsplit(".lora_", 1)[0]
@@ -1558,10 +1581,15 @@ def verify_single_adapter_tensor_key(key: str, allowed_targets: set[str]) -> Non
     if "." not in rest:
         raise PilotError("unexpected_tensor_mutation", f"malformed tensor key `{key}`")
     digits, suffix = rest.split(".", 1)
-    if not digits.isdigit():
+    if not digits or not digits.isascii() or not digits.isdigit():
         raise PilotError("unexpected_tensor_mutation", f"malformed layer index in `{key}`")
-    if forbidden_target_reason(suffix) is not None or suffix not in allowed_targets:
-        raise PilotError("unsupported_or_frozen_target", f"tensor `{key}` targets forbidden/undeclared projection")
+    if forbidden_target_reason(suffix) is not None:
+        raise PilotError("unsupported_or_frozen_target", f"tensor `{key}` targets forbidden frozen projection")
+    if not any(_target_admits_tensor(t, digits, suffix) for t in allowed_targets):
+        raise PilotError(
+            "unexpected_tensor_mutation",
+            f"tensor `{key}` is outside declared target_modules",
+        )
 
 
 def verify_resume_dir(
@@ -1651,6 +1679,16 @@ def verify_resume_dir(
         raise PilotError("resume_identity_conflict", "dataset_digest mismatch")
     if not _is_int(state.get("step")) or state["step"] < 0 or not _is_int(state.get("optimizer_step")) or state["optimizer_step"] < 0:
         raise PilotError("corrupt_resume_state", "invalid step / optimizer_step in resume_state.json")
+    if not _is_int(state.get("consumed_gpu_seconds")) or state["consumed_gpu_seconds"] < 0:
+        raise PilotError(
+            "corrupt_resume_state",
+            "missing or invalid consumed_gpu_seconds in resume_state.json",
+        )
+    if not _is_finite_num(state.get("consumed_spend_usd")) or float(state["consumed_spend_usd"]) < 0.0:
+        raise PilotError(
+            "corrupt_resume_state",
+            "missing or invalid consumed_spend_usd in resume_state.json",
+        )
     if not isinstance(state.get("policy_version"), str) or not state["policy_version"].strip():
         raise PilotError("corrupt_resume_state", "missing policy_version in resume_state.json")
 
@@ -1694,6 +1732,8 @@ def verify_resume_dir(
         "adapter_digest": peft_receipt["adapter_digest"],
         "step": state["step"],
         "optimizer_step": state["optimizer_step"],
+        "consumed_gpu_seconds": int(state["consumed_gpu_seconds"]),
+        "consumed_spend_usd": float(state["consumed_spend_usd"]),
         "policy_version": state["policy_version"],
         "rng_draw_counter": rng_draw_counter,
         "accepted_groups": accepted_groups,
@@ -1728,6 +1768,106 @@ def _canonical_base_matches(state_base: dict[str, Any], cfg_base: dict[str, Any]
     return True
 
 
+def _validate_rollout_policy_identity(policy: Any, episode_id: str) -> None:
+    if not isinstance(policy, dict):
+        raise PilotError("invalid_field", f"dev_bundle episode `{episode_id}` missing policy object")
+    for field in ("policy_version", "base_model_repo", "base_model_revision"):
+        if not isinstance(policy.get(field), str) or not policy[field].strip():
+            raise PilotError(
+                "missing_required_field",
+                f"dev_bundle episode `{episode_id}` missing required policy field `{field}`",
+            )
+    if policy.get("base_family") not in ("qwen4_moe", "qwen38_dense"):
+        raise PilotError(
+            "invalid_field",
+            f"dev_bundle episode `{episode_id}` has invalid policy.base_family `{policy.get('base_family')}`",
+        )
+    if not is_sha256_hex(policy.get("base_config_sha256")):
+        raise PilotError(
+            "invalid_digest",
+            f"dev_bundle episode `{episode_id}` policy.base_config_sha256 must be 64 lowercase hex chars",
+        )
+    adapter = policy.get("adapter_digest")
+    if adapter is not None and not is_digest_ref(adapter):
+        raise PilotError(
+            "invalid_digest",
+            f"dev_bundle episode `{episode_id}` policy.adapter_digest must be sha256:<64-hex>",
+        )
+    validate_template_identity(policy.get("template"), f"dev_bundle.episodes[{episode_id}].policy.template")
+
+
+def _validate_rollout_turn_strict(turn: Any, episode_id: str, expected_pv: str) -> None:
+    if not isinstance(turn, dict):
+        raise PilotError("invalid_field", f"dev_bundle episode `{episode_id}` turn is not an object")
+    attempt_id = turn.get("attempt_id")
+    if not isinstance(attempt_id, str) or not attempt_id.strip():
+        raise PilotError("missing_required_field", f"dev_bundle episode `{episode_id}` turn missing attempt_id")
+    turn_pv = turn.get("policy_version")
+    if not isinstance(turn_pv, str) or not turn_pv.strip():
+        raise PilotError("missing_required_field", f"dev_bundle episode `{episode_id}` turn missing policy_version")
+    if turn_pv != expected_pv:
+        raise PilotError(
+            "invalid_field",
+            f"dev_bundle episode `{episode_id}` turn policy_version `{turn_pv}` != `{expected_pv}`",
+        )
+    if turn.get("finish_reason") != "stop":
+        raise PilotError(
+            "invalid_field",
+            f"dev_bundle episode `{episode_id}` turn has non-trainable finish_reason `{turn.get('finish_reason')}`",
+        )
+    p_ids = turn.get("prompt_token_ids")
+    s_ids = turn.get("sampled_token_ids")
+    lps = turn.get("processed_logprobs")
+    mask = turn.get("action_mask")
+    if (
+        not isinstance(p_ids, list)
+        or not isinstance(s_ids, list)
+        or not p_ids
+        or not s_ids
+        or any(not _is_int(x) or x < 0 for x in p_ids)
+        or any(not _is_int(x) or x < 0 for x in s_ids)
+    ):
+        raise PilotError(
+            "invalid_field",
+            f"dev_bundle episode `{episode_id}` turn prompt_token_ids/sampled_token_ids must be non-empty uint lists",
+        )
+    if not isinstance(lps, list) or len(lps) != len(s_ids):
+        raise PilotError("invalid_field", f"dev_bundle episode `{episode_id}` turn processed_logprobs length mismatch")
+    for lp in lps:
+        if not _is_finite_num(lp) or float(lp) > 0.0:
+            raise PilotError("invalid_field", f"dev_bundle episode `{episode_id}` turn invalid logprob {lp}")
+    validate_sampling_support(turn.get("sampling_support"), f"dev_bundle.episodes[{episode_id}].turn.sampling_support")
+    total_len = len(p_ids) + len(s_ids)
+    if not isinstance(mask, list) or len(mask) != total_len:
+        raise PilotError("invalid_field", f"dev_bundle episode `{episode_id}` turn action_mask length mismatch")
+    for m in mask:
+        if not _is_int(m) or m not in (0, 1):
+            raise PilotError("invalid_field", f"dev_bundle episode `{episode_id}` turn invalid action_mask value {m!r}")
+    if any(m != 0 for m in mask[: len(p_ids)]):
+        raise PilotError(
+            "invalid_field",
+            f"dev_bundle episode `{episode_id}` turn marks prompt/tool-output token as trainable",
+        )
+    if not any(m == 1 for m in mask[len(p_ids) :]):
+        raise PilotError("invalid_field", f"dev_bundle episode `{episode_id}` turn has zero trainable tokens")
+    tool_receipts = turn.get("tool_receipts", [])
+    if not isinstance(tool_receipts, list):
+        raise PilotError("invalid_field", f"dev_bundle episode `{episode_id}` turn tool_receipts must be a list")
+    seen_call_ids: set[str] = set()
+    for receipt in tool_receipts:
+        if not isinstance(receipt, dict):
+            raise PilotError("invalid_field", f"dev_bundle episode `{episode_id}` tool_receipt must be an object")
+        for field in ("call_id", "tool_name", "outcome"):
+            if not isinstance(receipt.get(field), str) or not receipt[field].strip():
+                raise PilotError("missing_required_field", f"dev_bundle tool_receipt missing `{field}`")
+        if not is_digest_ref(receipt.get("receipt_digest")):
+            raise PilotError("invalid_digest", "dev_bundle tool_receipt.receipt_digest must be sha256:<64-hex>")
+        cid = receipt["call_id"]
+        if cid in seen_call_ids:
+            raise PilotError("invalid_field", f"dev_bundle episode `{episode_id}` duplicate tool call_id `{cid}`")
+        seen_call_ids.add(cid)
+
+
 def validate_dev_bundle(cfg: dict[str, Any], dev_bundle: dict[str, Any]) -> None:
     if not isinstance(dev_bundle, dict):
         raise PilotError("invalid_field", "dev_bundle must be a JSON object")
@@ -1737,15 +1877,102 @@ def validate_dev_bundle(cfg: dict[str, Any], dev_bundle: dict[str, Any]) -> None
         raise PilotError("sealed_final_split_forbidden", "refusing `sealed_final` dev bundle")
     if dev_bundle.get("split") != "development":
         raise PilotError("invalid_split_assignment", f"dev_bundle.split must be `development`, got `{dev_bundle.get('split')}`")
+    for field in ("producer_repo", "producer_revision"):
+        if not isinstance(dev_bundle.get(field), str) or not dev_bundle[field].strip():
+            raise PilotError("missing_required_field", f"dev_bundle missing required field `{field}`")
+    if not is_digest_ref(dev_bundle.get("dataset_manifest_digest")):
+        raise PilotError("invalid_digest", "dev_bundle.dataset_manifest_digest must be sha256:<64-hex>")
+    validate_permissions(dev_bundle.get("permissions"))
+
     episodes = dev_bundle.get("episodes")
     if not isinstance(episodes, list) or not episodes:
         raise PilotError("invalid_field", "development split bundle must contain at least one episode")
+
+    seen_episode_ids: set[str] = set()
+    seen_attempt_ids: set[str] = set()
+    seen_group_retries: set[tuple[str, int]] = set()
+    group_identities: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+
     for ep in episodes:
-        if not isinstance(ep, dict) or not isinstance(ep.get("reward"), dict):
-            raise PilotError("invalid_field", "dev_bundle episode missing reward object")
-        if not _is_finite_num(ep["reward"].get("score")):
-            raise PilotError("invalid_field", f"dev_bundle episode `{ep.get('episode_id')}` has non-finite reward")
-    validate_permissions(dev_bundle.get("permissions"))
+        if not isinstance(ep, dict):
+            raise PilotError("invalid_field", "dev_bundle episode must be an object")
+        eid = ep.get("episode_id")
+        aid = ep.get("attempt_id")
+        gid = ep.get("group_id")
+        retry = ep.get("retry_index")
+        if not isinstance(eid, str) or not eid.strip():
+            raise PilotError("missing_required_field", "dev_bundle episode missing episode_id")
+        if not isinstance(aid, str) or not aid.strip():
+            raise PilotError("missing_required_field", f"dev_bundle episode `{eid}` missing attempt_id")
+        if not isinstance(gid, str) or not gid.strip():
+            raise PilotError("missing_required_field", f"dev_bundle episode `{eid}` missing group_id")
+        if not _is_int(retry) or retry < 0:
+            raise PilotError("invalid_field", f"dev_bundle episode `{eid}` has invalid retry_index `{retry}`")
+        if eid in seen_episode_ids:
+            raise PilotError("invalid_field", f"dev_bundle contains duplicate episode_id `{eid}`")
+        seen_episode_ids.add(eid)
+        if aid in seen_attempt_ids:
+            raise PilotError("invalid_field", f"dev_bundle contains duplicate attempt_id `{aid}`")
+        seen_attempt_ids.add(aid)
+        if (gid, retry) in seen_group_retries:
+            raise PilotError("invalid_field", f"dev_bundle contains duplicate group/retry ({gid}, {retry})")
+        seen_group_retries.add((gid, retry))
+
+        task_err = _validate_episode_task_and_grader(ep)
+        if task_err is not None:
+            raise PilotError("invalid_field", f"dev_bundle {task_err}")
+        _validate_rollout_policy_identity(ep.get("policy"), eid)
+
+        reward = ep.get("reward")
+        if not isinstance(reward, dict):
+            raise PilotError("invalid_field", f"dev_bundle episode `{eid}` missing reward object")
+        if not _is_finite_num(reward.get("score")):
+            raise PilotError("invalid_field", f"dev_bundle episode `{eid}` has non-finite reward")
+        if not isinstance(reward.get("passed"), bool):
+            raise PilotError("invalid_field", f"dev_bundle episode `{eid}` reward.passed must be boolean")
+        if reward.get("reproducible") is not True:
+            raise PilotError("invalid_field", f"dev_bundle episode `{eid}` reward.reproducible must be true")
+        if reward.get("outcome_kind") != "completed":
+            raise PilotError(
+                "invalid_field",
+                f"dev_bundle episode `{eid}` reward.outcome_kind `{reward.get('outcome_kind')}` must be `completed`",
+            )
+
+        if gid in group_identities:
+            exp_task, exp_policy = group_identities[gid]
+            if ep["task"] != exp_task:
+                raise PilotError("invalid_field", f"dev_bundle group `{gid}` mixes task identities")
+            if ep["policy"] != exp_policy:
+                raise PilotError("invalid_field", f"dev_bundle group `{gid}` mixes policy identities")
+        else:
+            group_identities[gid] = (ep["task"], ep["policy"])
+
+        turns = ep.get("turns")
+        if not isinstance(turns, list) or not turns:
+            raise PilotError("invalid_field", f"dev_bundle episode `{eid}` must contain at least one turn")
+        prev_turn_index: int | None = None
+        prev_epoch: int | None = None
+        for turn in turns:
+            if not isinstance(turn, dict):
+                raise PilotError("invalid_field", f"dev_bundle episode `{eid}` turn must be an object")
+            ti = turn.get("turn_index")
+            ce = turn.get("context_epoch")
+            if not _is_int(ti) or ti < 0:
+                raise PilotError("invalid_field", f"dev_bundle episode `{eid}` has invalid turn_index `{ti}`")
+            if not _is_int(ce) or ce < 0:
+                raise PilotError("invalid_field", f"dev_bundle episode `{eid}` has invalid context_epoch `{ce}`")
+            if prev_turn_index is not None and ti <= prev_turn_index:
+                raise PilotError("invalid_field", f"dev_bundle episode `{eid}` has non-monotonic turn_index")
+            if prev_epoch is not None and ce < prev_epoch:
+                raise PilotError("invalid_field", f"dev_bundle episode `{eid}` has regressed context_epoch")
+            prev_turn_index = ti
+            prev_epoch = ce
+            _validate_rollout_turn_strict(turn, eid, ep["policy"]["policy_version"])
+            t_aid = turn["attempt_id"]
+            if t_aid in seen_attempt_ids:
+                raise PilotError("invalid_field", f"dev_bundle contains duplicate turn attempt_id `{t_aid}`")
+            seen_attempt_ids.add(t_aid)
+
     if dev_bundle.get("dataset_manifest_digest") != cfg["dev_dataset_manifest_digest"]:
         raise PilotError(
             "integrity_violation",
@@ -1851,6 +2078,8 @@ def validate_native_step_response(
     peft_dir: Path,
     resume_dir: Path,
     rng_draw_counter: int,
+    consumed_gpu_seconds_so_far: int,
+    consumed_spend_usd_so_far: float,
     expected_frozen_before: str | None,
 ) -> dict[str, Any]:
     policy_loss = resp.get("policy_loss")
@@ -1903,7 +2132,7 @@ def validate_native_step_response(
             "integrity_violation",
             f"usable GRPO step {expected_step} must report non-empty mutated_tensor_keys",
         )
-    allowed_targets = {strip_layer_prefix(t.strip()) for t in cfg["lora"]["target_modules"]}
+    allowed_targets = [t.strip() for t in cfg["lora"]["target_modules"]]
     for key in mutated_keys:
         verify_single_adapter_tensor_key(key, allowed_targets)
 
@@ -1940,6 +2169,19 @@ def validate_native_step_response(
         raise PilotError(
             "resume_identity_conflict",
             f"committed resume optimizer_step ({verified_resume['optimizer_step']}) != expected ({expected_opt_step})",
+        )
+    expected_cum_gpu = consumed_gpu_seconds_so_far + int(step_gpu_seconds)
+    if verified_resume["consumed_gpu_seconds"] != expected_cum_gpu:
+        raise PilotError(
+            "resume_identity_conflict",
+            f"committed resume consumed_gpu_seconds ({verified_resume['consumed_gpu_seconds']}) != expected ({expected_cum_gpu})",
+        )
+    expected_cum_spend = float(consumed_spend_usd_so_far) + float(step_spend_usd)
+    spend_tol = 1e-6 * (1.0 + abs(expected_cum_spend))
+    if abs(verified_resume["consumed_spend_usd"] - expected_cum_spend) > spend_tol:
+        raise PilotError(
+            "resume_identity_conflict",
+            f"committed resume consumed_spend_usd ({verified_resume['consumed_spend_usd']:.6f}) != expected ({expected_cum_spend:.6f})",
         )
 
     return {
@@ -2217,11 +2459,18 @@ def cmd_run(args: argparse.Namespace) -> int:
     expected_pv = resumed_info["policy_version"] if resumed_info is not None else cfg["initial_policy_version"]
     starting_step = resumed_info["step"] if resumed_info is not None else 0
     starting_opt_step = resumed_info["optimizer_step"] if resumed_info is not None else 0
+    starting_consumed_gpu_seconds = resumed_info["consumed_gpu_seconds"] if resumed_info is not None else 0
+    starting_consumed_spend_usd = resumed_info["consumed_spend_usd"] if resumed_info is not None else 0.0
     rng_draw_counter = resumed_info["rng_draw_counter"] if resumed_info is not None else 0
     accepted_groups_so_far = resumed_info["accepted_groups"] if resumed_info is not None else 0
     resumed_cd = resumed_info["checkpoint_digest"] if resumed_info is not None else None
 
-    pre_cap = check_pre_dispatch_caps(cfg["caps"], starting_step, 0, 0.0)
+    pre_cap = check_pre_dispatch_caps(
+        cfg["caps"],
+        starting_step,
+        starting_consumed_gpu_seconds,
+        starting_consumed_spend_usd,
+    )
     if pre_cap is not None:
         raise PilotError("pre_dispatch_cap_exceeded", pre_cap[1])
 
@@ -2261,8 +2510,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "grpo": cfg["grpo"],
                 "seed": cfg["seed"],
                 "caps": cfg["caps"],
-                "consumed_gpu_seconds": 0,
-                "consumed_spend_usd": 0.0,
+                "consumed_gpu_seconds": starting_consumed_gpu_seconds,
+                "consumed_spend_usd": starting_consumed_spend_usd,
                 "steps_completed": starting_step,
                 "step_ledger": [],
                 "dev_evaluations": [],
@@ -2282,8 +2531,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     final_resume_receipt: dict[str, Any] | None = None
     step_ledger: list[dict[str, Any]] = []
     dev_evaluations: list[dict[str, Any]] = []
-    consumed_gpu_seconds = 0
-    consumed_spend_usd = 0.0
+    consumed_gpu_seconds = starting_consumed_gpu_seconds
+    consumed_spend_usd = starting_consumed_spend_usd
     frozen_before = frozen_digest
     frozen_after = frozen_digest
     selected_peft_receipt: dict[str, Any] | None = None
@@ -2363,6 +2612,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                 str(rejected_groups_so_far),
                 "--flat-reward-groups-so-far",
                 str(flat_reward_groups_so_far),
+                "--consumed-gpu-seconds-so-far",
+                str(consumed_gpu_seconds),
+                "--consumed-spend-usd-so-far",
+                f"{consumed_spend_usd:.6f}",
                 "--max-gpu-seconds",
                 str(remaining_gpu_seconds),
                 "--max-spend-usd",
@@ -2393,6 +2646,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 peft_dir=peft_dir,
                 resume_dir=resume_dir,
                 rng_draw_counter=rng_draw_counter,
+                consumed_gpu_seconds_so_far=consumed_gpu_seconds,
+                consumed_spend_usd_so_far=consumed_spend_usd,
                 expected_frozen_before=measured_frozen_before,
             )
             if measured_frozen_before is None:
@@ -2519,7 +2774,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         tensors: dict[str, list[float]] = {}
         mutated_keys: list[str] = []
         for idx, mod in enumerate(cfg["lora"]["target_modules"]):
-            prefix = f"base_model.model.model.language_model.layers.0.{mod.strip()}"
+            prefix = _canonical_target_tensor_stem(mod)
             ka = f"{prefix}.lora_A.weight"
             kb = f"{prefix}.lora_B.weight"
             tensors[ka] = [0.01 * (idx + 1)] * 8

@@ -689,7 +689,7 @@ pub fn forbidden_frozen_target_reason(name: &str) -> Option<&'static str> {
     None
 }
 
-fn strip_optional_layer_prefix(name: &str) -> Option<&str> {
+pub fn parse_optional_layer_target(name: &str) -> Option<(&str, &str)> {
     let rest = name
         .strip_prefix("model.language_model.layers.")
         .or_else(|| name.strip_prefix("model.layers."))
@@ -698,7 +698,11 @@ fn strip_optional_layer_prefix(name: &str) -> Option<&str> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some(suffix)
+    Some((digits, suffix))
+}
+
+fn strip_optional_layer_prefix(name: &str) -> Option<&str> {
+    parse_optional_layer_target(name).map(|(_, suffix)| suffix)
 }
 
 /// Pinned training/export toolchain identity recorded in pilot configs and provenance.
@@ -3280,8 +3284,13 @@ pub fn verify_single_adapter_tensor_key(
         });
     }
     let admitted = allowed_targets.iter().any(|t| {
-        let stripped = strip_optional_layer_prefix(t).unwrap_or(t.as_str());
-        stripped == suffix
+        let trimmed = t.trim();
+        match parse_optional_layer_target(trimmed) {
+            Some((target_layer, target_suffix)) => {
+                target_layer == digits && target_suffix == suffix
+            }
+            None => trimmed == suffix,
+        }
     });
     if !admitted {
         return Err(TrainingPilotError::UnexpectedTensorMutation(format!(
@@ -3341,6 +3350,8 @@ pub struct ResumeState {
     pub adapter_digest: String,
     pub peft_weights_sha256: String,
     pub peft_config_sha256: String,
+    pub consumed_gpu_seconds: u64,
+    pub consumed_spend_usd: f64,
     pub rng_state: RngResumeState,
     pub metrics: TrainingMetricsSnapshot,
 }
@@ -3464,6 +3475,8 @@ pub fn write_committed_resume_bundle(
     peft_receipt: &PeftCheckpointReceipt,
     step: u32,
     optimizer_step: u32,
+    consumed_gpu_seconds: u64,
+    consumed_spend_usd: f64,
     policy_state: &PolicyResumeState,
     rng_state: &RngResumeState,
     metrics: &TrainingMetricsSnapshot,
@@ -3493,6 +3506,12 @@ pub fn write_committed_resume_bundle(
     }
     require_non_empty("policy_state.policy_version", &policy_state.policy_version)?;
     require_non_empty("rng_state.stream_version", &rng_state.stream_version)?;
+    if !consumed_spend_usd.is_finite() || consumed_spend_usd < 0.0 {
+        return Err(TrainingPilotError::InvalidField {
+            field: "consumed_spend_usd".into(),
+            reason: format!("consumed_spend_usd ({consumed_spend_usd}) must be finite and >= 0.0"),
+        });
+    }
 
     let job_identity_digest = config.job_identity_digest()?;
     let state = ResumeState {
@@ -3511,6 +3530,8 @@ pub fn write_committed_resume_bundle(
         adapter_digest: peft_receipt.adapter_digest.clone(),
         peft_weights_sha256: peft_receipt.weights_sha256.clone(),
         peft_config_sha256: peft_receipt.config_sha256.clone(),
+        consumed_gpu_seconds,
+        consumed_spend_usd,
         rng_state: rng_state.clone(),
         metrics: metrics.clone(),
     };
@@ -3815,6 +3836,15 @@ pub fn read_and_validate_committed_resume(
         return Err(TrainingPilotError::NonCommittedResumeStatus {
             path: path_str,
             status: state.status,
+        });
+    }
+    if !state.consumed_spend_usd.is_finite() || state.consumed_spend_usd < 0.0 {
+        return Err(TrainingPilotError::CorruptResumeState {
+            path: path_str,
+            reason: format!(
+                "invalid consumed_spend_usd ({}) in resume_state.json",
+                state.consumed_spend_usd
+            ),
         });
     }
 
@@ -5360,5 +5390,242 @@ mod tests {
                 Err(TrainingPilotError::OverlappingArtifactDirectories { .. })
             ));
         }
+    }
+
+    #[test]
+    fn layer_qualified_lora_targets_reject_other_layer_mutations_and_checkpoints() {
+        let tmp = TempTestDir::new("layer-qualified-lora");
+        let base = TrainingBaseSpec::official_qwen4();
+        let mut lora = LoraTrainingSpec::default_for_family(BaseModelFamily::Qwen4Moe, 8, 16.0, 42);
+        lora.target_modules = vec![
+            "model.language_model.layers.0.self_attn.q_proj".into(),
+            "model.layers.2.self_attn.k_proj".into(),
+            "layers.3.self_attn.v_proj".into(),
+            "self_attn.o_proj".into(),
+        ];
+        lora.validate_for_pilot(BaseModelFamily::Qwen4Moe).unwrap();
+
+        let allowed = lora.normalized().target_modules;
+
+        // Exact matching layers and unqualified target across any layer succeed.
+        for ok_key in [
+            "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight",
+            "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_B.weight",
+            "base_model.model.model.language_model.layers.2.self_attn.k_proj.lora_A.weight",
+            "base_model.model.model.language_model.layers.3.self_attn.v_proj.lora_B.weight",
+            "base_model.model.model.language_model.layers.0.self_attn.o_proj.lora_A.weight",
+            "base_model.model.model.language_model.layers.7.self_attn.o_proj.lora_B.weight",
+        ] {
+            verify_single_adapter_tensor_key(BaseModelFamily::Qwen4Moe, &allowed, ok_key)
+                .unwrap_or_else(|e| panic!("expected `{ok_key}` to be accepted, got {e}"));
+        }
+
+        // Wrong layer index on layer-qualified targets MUST fail closed.
+        for bad_key in [
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight",
+            "base_model.model.model.language_model.layers.10.self_attn.q_proj.lora_B.weight",
+            "base_model.model.model.language_model.layers.0.self_attn.k_proj.lora_A.weight",
+            "base_model.model.model.language_model.layers.2.self_attn.v_proj.lora_A.weight",
+        ] {
+            let err =
+                verify_single_adapter_tensor_key(BaseModelFamily::Qwen4Moe, &allowed, bad_key)
+                    .expect_err(&format!("expected `{bad_key}` to be rejected"));
+            assert!(
+                matches!(err, TrainingPilotError::UnexpectedTensorMutation(_)),
+                "unexpected error for `{bad_key}`: {err:?}"
+            );
+        }
+
+        // End-to-end PEFT directory verification: layer-0-only config accepts layer-0 checkpoint
+        // and strictly rejects a layer-1 checkpoint even with valid adapter_config.json.
+        let mut layer0_only_lora = lora.clone();
+        layer0_only_lora.target_modules =
+            vec!["model.language_model.layers.0.self_attn.q_proj".into()];
+        let layer0_entry = SafetensorsWriteEntry {
+            name: "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight"
+                .into(),
+            dtype: SafetensorsDType::F32,
+            shape: vec![2, 2],
+            bytes: vec![0u8; 16],
+        };
+        let layer0_dir = tmp.0.join("layer0_peft");
+        let receipt = write_peft_checkpoint(
+            &layer0_dir,
+            &base,
+            &layer0_only_lora,
+            std::slice::from_ref(&layer0_entry),
+        )
+        .unwrap();
+        verify_peft_checkpoint_dir(&layer0_dir, &base, &layer0_only_lora, Some(&receipt)).unwrap();
+
+        let layer1_entry = SafetensorsWriteEntry {
+            name: "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight"
+                .into(),
+            dtype: SafetensorsDType::F32,
+            shape: vec![2, 2],
+            bytes: vec![0u8; 16],
+        };
+        let layer1_dir = tmp.0.join("layer1_peft");
+        fs::create_dir_all(&layer1_dir).unwrap();
+        fs::copy(
+            layer0_dir.join(PEFT_ADAPTER_CONFIG_FILENAME),
+            layer1_dir.join(PEFT_ADAPTER_CONFIG_FILENAME),
+        )
+        .unwrap();
+        let mut meta = BTreeMap::new();
+        meta.insert("format".to_owned(), "pt".to_owned());
+        let layer1_weights = encode_safetensors(&[layer1_entry], &meta).unwrap();
+        fs::write(
+            layer1_dir.join(PEFT_ADAPTER_WEIGHTS_FILENAME),
+            layer1_weights,
+        )
+        .unwrap();
+        let err = verify_peft_checkpoint_dir(&layer1_dir, &base, &layer0_only_lora, None)
+            .expect_err("layer-1 checkpoint under layer-0-only config MUST fail closed");
+        assert!(matches!(
+            err,
+            TrainingPilotError::UnexpectedTensorMutation(_)
+        ));
+    }
+
+    #[test]
+    fn committed_resume_validates_and_restores_cumulative_resource_accounting() {
+        let tmp = TempTestDir::new("resume-resource-accounting");
+        let cfg = PilotRunConfig::default_qwen4(
+            "pilot-resume-acct",
+            "job-resume-acct",
+            "rev-1",
+            qwen4_template(),
+            dref("train-ds"),
+            dref("dev-ds"),
+            "qwen4-35b-a3b-pol-v1",
+        );
+        let entry = SafetensorsWriteEntry {
+            name: "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight"
+                .into(),
+            dtype: SafetensorsDType::F32,
+            shape: vec![2, 2],
+            bytes: vec![0u8; 16],
+        };
+        let peft_dir = tmp.0.join("peft");
+        let peft_receipt =
+            write_peft_checkpoint(&peft_dir, &cfg.base, &cfg.lora, &[entry]).unwrap();
+        let opt_bytes = encode_safetensors(
+            &[SafetensorsWriteEntry {
+                name: "m.w".into(),
+                dtype: SafetensorsDType::F32,
+                shape: vec![2, 2],
+                bytes: vec![0u8; 16],
+            }],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let policy_state = PolicyResumeState {
+            policy_version: "qwen4-35b-a3b-pol-v1-step-1".into(),
+            accepted_groups: 1,
+            rejected_groups: 0,
+            flat_reward_groups: 0,
+            last_committed_group_ids: vec!["grp-1".into()],
+            last_committed_episode_ids: vec!["ep-1".into()],
+        };
+        let rng_state = RngResumeState {
+            seed: cfg.seed,
+            step_cursor: 1,
+            draw_counter: 16,
+            stream_version: TRAINING_RNG_STREAM_VERSION.into(),
+        };
+        let metrics = TrainingMetricsSnapshot {
+            loss: 0.2,
+            mean_reward: Some(0.5),
+            kl_divergence: Some(0.01),
+            grad_norm: 0.5,
+            tokens_processed: 16,
+        };
+
+        let resume_dir = tmp.0.join("resume_ok");
+        write_committed_resume_bundle(
+            &resume_dir,
+            &peft_dir,
+            &cfg,
+            &peft_receipt,
+            1,
+            1,
+            120,
+            0.35,
+            &policy_state,
+            &rng_state,
+            &metrics,
+            &opt_bytes,
+        )
+        .unwrap();
+        let validated = read_and_validate_committed_resume(
+            &resume_dir,
+            &peft_dir,
+            &cfg,
+            None,
+            Some("qwen4-35b-a3b-pol-v1-step-1"),
+        )
+        .unwrap();
+        assert_eq!(validated.state.consumed_gpu_seconds, 120);
+        assert!((validated.state.consumed_spend_usd - 0.35).abs() < 1e-12);
+
+        // Missing consumed_gpu_seconds / consumed_spend_usd (even with re-signed complete.json)
+        // MUST fail closed with CorruptResumeState (never default to 0).
+        let copy_and_mutate_state = |tag: &str, mutator: &dyn Fn(&mut Value)| -> PathBuf {
+            let dst = tmp.0.join(tag);
+            fs::create_dir_all(&dst).unwrap();
+            for fname in [
+                RESUME_STATE_FILENAME,
+                RESUME_OPTIMIZER_FILENAME,
+                RESUME_POLICY_FILENAME,
+                RESUME_COMPLETE_FILENAME,
+            ] {
+                fs::copy(resume_dir.join(fname), dst.join(fname)).unwrap();
+            }
+            let mut val: Value =
+                serde_json::from_slice(&fs::read(dst.join(RESUME_STATE_FILENAME)).unwrap())
+                    .unwrap();
+            mutator(&mut val);
+            let new_bytes = serde_json::to_vec(&val).unwrap();
+            fs::write(dst.join(RESUME_STATE_FILENAME), &new_bytes).unwrap();
+            let mut mf: ResumeManifest =
+                serde_json::from_slice(&fs::read(dst.join(RESUME_COMPLETE_FILENAME)).unwrap())
+                    .unwrap();
+            let entry = mf.files.get_mut(RESUME_STATE_FILENAME).unwrap();
+            entry.size_bytes = new_bytes.len() as u64;
+            entry.sha256 = sha256_hex(&new_bytes);
+            mf.checkpoint_digest =
+                compute_checkpoint_digest(&mf.schema_version, &mf.files).unwrap();
+            fs::write(
+                dst.join(RESUME_COMPLETE_FILENAME),
+                serde_json::to_vec(&mf).unwrap(),
+            )
+            .unwrap();
+            dst
+        };
+
+        let missing_gpu = copy_and_mutate_state("resume_missing_gpu", &|v| {
+            v.as_object_mut().unwrap().remove("consumed_gpu_seconds");
+        });
+        assert!(matches!(
+            read_and_validate_committed_resume(&missing_gpu, &peft_dir, &cfg, None, None),
+            Err(TrainingPilotError::CorruptResumeState { .. })
+        ));
+
+        let missing_spend = copy_and_mutate_state("resume_missing_spend", &|v| {
+            v.as_object_mut().unwrap().remove("consumed_spend_usd");
+        });
+        assert!(matches!(
+            read_and_validate_committed_resume(&missing_spend, &peft_dir, &cfg, None, None),
+            Err(TrainingPilotError::CorruptResumeState { .. })
+        ));
+
+        let neg_spend = copy_and_mutate_state("resume_neg_spend", &|v| {
+            v["consumed_spend_usd"] = json!(-0.5);
+        });
+        assert!(matches!(
+            read_and_validate_committed_resume(&neg_spend, &peft_dir, &cfg, None, None),
+            Err(TrainingPilotError::CorruptResumeState { .. })
+        ));
     }
 }

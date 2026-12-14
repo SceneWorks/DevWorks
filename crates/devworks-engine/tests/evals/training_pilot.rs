@@ -1934,6 +1934,8 @@ def handle_step(argv):
     p.add_argument("--accepted-groups-so-far", type=int, required=True)
     p.add_argument("--rejected-groups-so-far", type=int, required=True)
     p.add_argument("--flat-reward-groups-so-far", type=int, required=True)
+    p.add_argument("--consumed-gpu-seconds-so-far", type=int, required=True)
+    p.add_argument("--consumed-spend-usd-so-far", type=float, required=True)
     p.add_argument("--max-gpu-seconds", type=int, required=True)
     p.add_argument("--max-spend-usd", type=float, required=True)
     p.add_argument("--resume-peft-dir")
@@ -1949,6 +1951,8 @@ def handle_step(argv):
         "accepted_groups_so_far": args.accepted_groups_so_far,
         "rejected_groups_so_far": args.rejected_groups_so_far,
         "flat_reward_groups_so_far": args.flat_reward_groups_so_far,
+        "consumed_gpu_seconds_so_far": args.consumed_gpu_seconds_so_far,
+        "consumed_spend_usd_so_far": args.consumed_spend_usd_so_far,
         "max_gpu_seconds": args.max_gpu_seconds,
         "max_spend_usd": args.max_spend_usd,
         "has_resume": bool(args.resume_peft_dir and args.resume_state_dir),
@@ -2069,6 +2073,8 @@ def handle_step(argv):
         "adapter_digest": adapter_digest,
         "peft_weights_sha256": w_sha,
         "peft_config_sha256": cfg_sha,
+        "consumed_gpu_seconds": args.consumed_gpu_seconds_so_far + 120,
+        "consumed_spend_usd": args.consumed_spend_usd_so_far + 0.15,
         "rng_state": {{"seed": job["seed"], "step_cursor": args.step, "draw_counter": rng_after, "stream_version": "sw-rng-v1"}},
         "metrics": {{"loss": 0.25, "mean_reward": group["mean_reward"], "kl_divergence": 0.01, "grad_norm": 0.5, "tokens_processed": trainable_tokens}},
     }}
@@ -2886,6 +2892,443 @@ fn dw476_single_frozen_dataset_shared_manifest_disjoint_train_dev_partitions_and
         assert!(matches!(
             err_lineage,
             EngineTrainingPilotError::Pilot(TrainingPilotError::SplitContamination(_))
+        ));
+    });
+}
+
+#[test]
+fn dw476_resume_restores_cumulative_resource_usage_and_refuses_insufficient_budget() {
+    runtime().block_on(async {
+        let h = Harness::new();
+        let store = h.open();
+        seed_pilot_projects(store.as_ref());
+        let evals = supervisor(&h, store.clone());
+        let human = principal(store.as_ref(), "pilot-operator", PrincipalKind::Human);
+        let owner = ProjectId(id("proj-owner"));
+        let train_proj = ProjectId(id("proj-train"));
+
+        let policy_v1 = qwen4_policy("qwen4-35b-a3b-pol-v1");
+        let dev_bundle = dev_bundle_for(&policy_v1);
+
+        // Case 1: 180s GPU cap with 120s step estimate -> step 1 consumes 120s, leaving 60s < 120s.
+        // Resuming MUST fail closed BEFORE dispatch with PreDispatchCapExceeded.
+        let mut cfg_180 = qwen4_config("pilot-resume-cap-180");
+        cfg_180.caps.max_gpu_seconds = 180;
+        cfg_180.caps.estimated_gpu_seconds_per_step = 120;
+        cfg_180.caps.max_steps = 4;
+
+        let g1_eps: Vec<RolloutEpisode> = [(0, 0.0), (1, 1.0), (2, 0.0), (3, 1.0)]
+            .into_iter()
+            .map(|(r, s)| {
+                make_episode(
+                    "grp-rcap-1",
+                    r,
+                    "task-rcap-1",
+                    &policy_v1,
+                    s,
+                    EpisodeOutcomeKind::Completed,
+                    true,
+                )
+            })
+            .collect();
+        let g1_bundle = seal_bundle(DatasetSplit::Training, dref("dw476-train-ds"), g1_eps);
+
+        let exec1 = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-rcap-step1"),
+                    source_projects: vec![train_proj.clone()],
+                    config: cfg_180.clone(),
+                    expected_policy: policy_v1.clone(),
+                    train_bundles: vec![g1_bundle.clone()],
+                    dev_bundle: dev_bundle.clone(),
+                    artifact_root: h.root.join("rcap-180-step1"),
+                    resume_from: None,
+                },
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                Redactor::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec1.receipt.steps_completed, 1);
+        assert_eq!(exec1.receipt.consumed_gpu_seconds, 120);
+        let step1_rec = &exec1.provenance.training.step_ledger[0];
+        let step1_peft = PathBuf::from(&step1_rec.peft_receipt.peft_dir);
+        let step1_resume = PathBuf::from(&step1_rec.resume_receipt.resume_dir);
+        let post_step1_pv = step1_rec.post_step_policy_version.clone();
+        let policy_v2 = qwen4_policy(&post_step1_pv);
+
+        let g2_eps: Vec<RolloutEpisode> = [(0, 0.0), (1, 1.0), (2, 0.0), (3, 1.0)]
+            .into_iter()
+            .map(|(r, s)| {
+                make_episode(
+                    "grp-rcap-2",
+                    r,
+                    "task-rcap-2",
+                    &policy_v2,
+                    s,
+                    EpisodeOutcomeKind::Completed,
+                    true,
+                )
+            })
+            .collect();
+        let g2_bundle = seal_bundle(DatasetSplit::Training, dref("dw476-train-ds"), g2_eps);
+
+        let err_cap = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-rcap-step2-refused"),
+                    source_projects: vec![train_proj.clone()],
+                    config: cfg_180,
+                    expected_policy: policy_v2.clone(),
+                    train_bundles: vec![g2_bundle.clone()],
+                    dev_bundle: dev_bundle.clone(),
+                    artifact_root: h.root.join("rcap-180-step2"),
+                    resume_from: Some(ResumeArtifactPaths {
+                        peft_dir: step1_peft,
+                        resume_dir: step1_resume,
+                        expected_checkpoint_digest: Some(
+                            step1_rec.resume_receipt.checkpoint_digest.clone(),
+                        ),
+                        expected_policy_version: Some(post_step1_pv.clone()),
+                    }),
+                },
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                Redactor::new(),
+            )
+            .await
+            .expect_err("resuming with 120s already consumed out of 180s cap MUST fail closed");
+        assert!(matches!(
+            err_cap,
+            EngineTrainingPilotError::Pilot(TrainingPilotError::PreDispatchCapExceeded { ref cap, .. })
+                if cap == "max_gpu_seconds"
+        ));
+
+        // Case 2: 300s GPU cap with 120s step estimate -> step 1 consumes 120s, resumed run with
+        // 2 usable groups dispatches step 2 (cumulative 240s) and stops before group 2 with
+        // StoppedCapExhausted, preserving cumulative GPU seconds and spend in provenance + receipt.
+        let mut cfg_300 = qwen4_config("pilot-resume-cap-300");
+        cfg_300.caps.max_gpu_seconds = 300;
+        cfg_300.caps.estimated_gpu_seconds_per_step = 120;
+        cfg_300.caps.max_steps = 4;
+
+        let exec300_1 = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-rcap300-step1"),
+                    source_projects: vec![train_proj.clone()],
+                    config: cfg_300.clone(),
+                    expected_policy: policy_v1,
+                    train_bundles: vec![g1_bundle],
+                    dev_bundle: dev_bundle.clone(),
+                    artifact_root: h.root.join("rcap-300-step1"),
+                    resume_from: None,
+                },
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                Redactor::new(),
+            )
+            .await
+            .unwrap();
+        let rec300_1 = &exec300_1.provenance.training.step_ledger[0];
+        let mut two_group_eps = Vec::new();
+        for (gid, task_id) in [("grp-rcap300-2", "task-rcap300-2"), ("grp-rcap300-3", "task-rcap300-3")] {
+            for (r, s) in [(0, 0.0), (1, 1.0), (2, 0.0), (3, 1.0)] {
+                two_group_eps.push(make_episode(
+                    gid,
+                    r,
+                    task_id,
+                    &policy_v2,
+                    s,
+                    EpisodeOutcomeKind::Completed,
+                    true,
+                ));
+            }
+        }
+        let two_group_bundle =
+            seal_bundle(DatasetSplit::Training, dref("dw476-train-ds"), two_group_eps);
+
+        let exec300_2 = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner,
+                BoundedPilotRequest {
+                    run_id: id("run-rcap300-step2"),
+                    source_projects: vec![train_proj],
+                    config: cfg_300.clone(),
+                    expected_policy: policy_v2,
+                    train_bundles: vec![two_group_bundle],
+                    dev_bundle,
+                    artifact_root: h.root.join("rcap-300-step2"),
+                    resume_from: Some(ResumeArtifactPaths {
+                        peft_dir: PathBuf::from(&rec300_1.peft_receipt.peft_dir),
+                        resume_dir: PathBuf::from(&rec300_1.resume_receipt.resume_dir),
+                        expected_checkpoint_digest: Some(
+                            rec300_1.resume_receipt.checkpoint_digest.clone(),
+                        ),
+                        expected_policy_version: Some(post_step1_pv),
+                    }),
+                },
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                Redactor::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            exec300_2.receipt.status,
+            PilotRunStatus::StoppedCapExhausted { ref cap, .. } if cap == "max_gpu_seconds"
+        ));
+        assert_eq!(exec300_2.receipt.steps_completed, 2);
+        assert_eq!(exec300_2.receipt.consumed_gpu_seconds, 240);
+        assert_eq!(exec300_2.provenance.training.consumed_gpu_seconds, 240);
+        let expected_spend = cfg_300.caps.estimated_spend_for_gpu_seconds(240);
+        assert!((exec300_2.receipt.consumed_spend_usd - expected_spend).abs() < 1e-9);
+        assert!((exec300_2.provenance.training.consumed_spend_usd - expected_spend).abs() < 1e-9);
+    });
+}
+
+#[test]
+fn dw476_dev_bundle_rejects_duplicate_episode_and_attempt_ids_via_shared_validator() {
+    runtime().block_on(async {
+        let h = Harness::new();
+        let store = h.open();
+        seed_pilot_projects(store.as_ref());
+        let evals = supervisor(&h, store.clone());
+        let human = principal(store.as_ref(), "pilot-operator", PrincipalKind::Human);
+        let owner = ProjectId(id("proj-owner"));
+        let train_proj = ProjectId(id("proj-train"));
+
+        let policy = qwen4_policy("qwen4-35b-a3b-pol-v1");
+        let cfg = qwen4_config("pilot-dup-dev-bundle");
+        let train_eps: Vec<RolloutEpisode> = [(0, 0.0), (1, 1.0), (2, 0.0), (3, 1.0)]
+            .into_iter()
+            .map(|(r, s)| {
+                make_episode(
+                    "grp-dupdev-train",
+                    r,
+                    "task-dupdev-train",
+                    &policy,
+                    s,
+                    EpisodeOutcomeKind::Completed,
+                    true,
+                )
+            })
+            .collect();
+        let train_bundle = seal_bundle(DatasetSplit::Training, dref("dw476-train-ds"), train_eps);
+        let valid_dev = dev_bundle_for(&policy);
+
+        // 1. Duplicate episode_id (with recomputed fixture_digest) MUST fail closed.
+        let mut dup_ep_eps = valid_dev.episodes.clone();
+        dup_ep_eps[1].episode_id = dup_ep_eps[0].episode_id.clone();
+        let dup_ep_dev = seal_bundle(DatasetSplit::Development, dref("dw476-dev-ds"), dup_ep_eps);
+        let err_ep = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-dup-dev-ep"),
+                    source_projects: vec![train_proj.clone()],
+                    config: cfg.clone(),
+                    expected_policy: policy.clone(),
+                    train_bundles: vec![train_bundle.clone()],
+                    dev_bundle: dup_ep_dev,
+                    artifact_root: h.root.join("out-dup-dev-ep"),
+                    resume_from: None,
+                },
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                Redactor::new(),
+            )
+            .await
+            .expect_err("duplicate episode_id in dev bundle MUST be rejected");
+        assert!(matches!(
+            err_ep,
+            EngineTrainingPilotError::Pilot(TrainingPilotError::InvalidField { .. })
+        ));
+
+        // 2. Duplicate attempt_id (unique episode_id, recomputed fixture_digest) MUST fail closed.
+        let mut dup_att_eps = valid_dev.episodes.clone();
+        dup_att_eps[1].attempt_id = dup_att_eps[0].attempt_id.clone();
+        let dup_att_dev = seal_bundle(DatasetSplit::Development, dref("dw476-dev-ds"), dup_att_eps);
+        let err_att = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-dup-dev-att"),
+                    source_projects: vec![train_proj.clone()],
+                    config: cfg.clone(),
+                    expected_policy: policy.clone(),
+                    train_bundles: vec![train_bundle.clone()],
+                    dev_bundle: dup_att_dev,
+                    artifact_root: h.root.join("out-dup-dev-att"),
+                    resume_from: None,
+                },
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                Redactor::new(),
+            )
+            .await
+            .expect_err("duplicate attempt_id in dev bundle MUST be rejected");
+        assert!(matches!(
+            err_att,
+            EngineTrainingPilotError::Pilot(TrainingPilotError::InvalidField { .. })
+        ));
+
+        // 3. Duplicate turn attempt_id across dev episodes MUST fail closed.
+        let mut dup_turn_eps = valid_dev.episodes;
+        dup_turn_eps[1].turns[0].attempt_id = dup_turn_eps[0].turns[0].attempt_id.clone();
+        let dup_turn_dev = seal_bundle(
+            DatasetSplit::Development,
+            dref("dw476-dev-ds"),
+            dup_turn_eps,
+        );
+        let err_turn = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner,
+                BoundedPilotRequest {
+                    run_id: id("run-dup-dev-turn"),
+                    source_projects: vec![train_proj],
+                    config: cfg,
+                    expected_policy: policy,
+                    train_bundles: vec![train_bundle],
+                    dev_bundle: dup_turn_dev,
+                    artifact_root: h.root.join("out-dup-dev-turn"),
+                    resume_from: None,
+                },
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                Redactor::new(),
+            )
+            .await
+            .expect_err("duplicate turn attempt_id in dev bundle MUST be rejected");
+        assert!(matches!(
+            err_turn,
+            EngineTrainingPilotError::Pilot(TrainingPilotError::InvalidField { .. })
+        ));
+    });
+}
+
+#[test]
+fn dw476_layer_qualified_lora_target_rejects_other_layer_backend_mutation() {
+    struct WrongLayerMutatingBackend(DeterministicPilotBackend);
+
+    impl TrainingPilotBackend for WrongLayerMutatingBackend {
+        fn backend_id(&self) -> &str {
+            "wrong-layer-mutating-backend"
+        }
+
+        fn frozen_base_digest(&self) -> Result<String, TrainingPilotError> {
+            self.0.frozen_base_digest()
+        }
+
+        fn execute_grouped_step(
+            &self,
+            request: &GroupedStepRequest,
+        ) -> Result<GroupedStepOutput, TrainingPilotError> {
+            let mut out = self.0.execute_grouped_step(request)?;
+            out.mutated_tensor_keys.push(
+                "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight"
+                    .to_owned(),
+            );
+            Ok(out)
+        }
+
+        fn evaluate_dev_candidate(
+            &self,
+            request: &DevEvaluationRequest,
+        ) -> Result<DevCandidateEvaluation, TrainingPilotError> {
+            self.0.evaluate_dev_candidate(request)
+        }
+    }
+
+    runtime().block_on(async {
+        let h = Harness::new();
+        let store = h.open();
+        seed_pilot_projects(store.as_ref());
+        let evals = supervisor(&h, store.clone());
+        let human = principal(store.as_ref(), "pilot-operator", PrincipalKind::Human);
+        let owner = ProjectId(id("proj-owner"));
+        let train_proj = ProjectId(id("proj-train"));
+
+        let policy = qwen4_policy("qwen4-35b-a3b-pol-v1");
+        let mut cfg = qwen4_config("pilot-layer0-only");
+        cfg.lora.target_modules = vec!["model.language_model.layers.0.self_attn.q_proj".into()];
+
+        let train_eps: Vec<RolloutEpisode> = [(0, 0.0), (1, 1.0), (2, 0.0), (3, 1.0)]
+            .into_iter()
+            .map(|(r, s)| {
+                make_episode(
+                    "grp-layer0-1",
+                    r,
+                    "task-layer0-1",
+                    &policy,
+                    s,
+                    EpisodeOutcomeKind::Completed,
+                    true,
+                )
+            })
+            .collect();
+        let train_bundle = seal_bundle(DatasetSplit::Training, dref("dw476-train-ds"), train_eps);
+        let dev_bundle = dev_bundle_for(&policy);
+
+        // Positive: deterministic backend targeting only layer 0 succeeds cleanly.
+        let ok = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-layer0-ok"),
+                    source_projects: vec![train_proj.clone()],
+                    config: cfg.clone(),
+                    expected_policy: policy.clone(),
+                    train_bundles: vec![train_bundle.clone()],
+                    dev_bundle: dev_bundle.clone(),
+                    artifact_root: h.root.join("out-layer0-ok"),
+                    resume_from: None,
+                },
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                Redactor::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.receipt.status, PilotRunStatus::CompletedWithCheckpoint);
+        assert_eq!(
+            ok.provenance.training.step_ledger[0].mutated_tensor_keys,
+            vec![
+                "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight",
+                "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_B.weight",
+            ]
+        );
+
+        // Negative: backend reporting a mutation in layer 1 under layer-0-only config MUST fail closed.
+        let err = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner,
+                BoundedPilotRequest {
+                    run_id: id("run-layer0-bad-layer1"),
+                    source_projects: vec![train_proj],
+                    config: cfg,
+                    expected_policy: policy,
+                    train_bundles: vec![train_bundle],
+                    dev_bundle,
+                    artifact_root: h.root.join("out-layer0-bad"),
+                    resume_from: None,
+                },
+                Arc::new(WrongLayerMutatingBackend(DeterministicPilotBackend::new(
+                    BaseModelFamily::Qwen4Moe,
+                ))),
+                Redactor::new(),
+            )
+            .await
+            .expect_err("layer-1 mutation under layer-0-only config MUST fail closed");
+        assert!(matches!(
+            err,
+            EngineTrainingPilotError::Pilot(TrainingPilotError::UnexpectedTensorMutation(_))
         ));
     });
 }

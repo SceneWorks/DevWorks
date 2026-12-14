@@ -80,6 +80,8 @@ def write_valid_peft_and_resume(
     step: int = 1,
     optimizer_step: int = 1,
     policy_version: str | None = None,
+    consumed_gpu_seconds: int = 0,
+    consumed_spend_usd: float = 0.0,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     acfg = {
         "peft_type": "LORA",
@@ -95,7 +97,7 @@ def write_valid_peft_and_resume(
     }
     tensors: dict[str, list[float]] = {}
     for idx, mod in enumerate(cfg["lora"]["target_modules"]):
-        stem = f"base_model.model.model.language_model.layers.0.{mod}"
+        stem = pilot._canonical_target_tensor_stem(mod)
         tensors[f"{stem}.lora_A.weight"] = [0.01 * (idx + 1)] * 8
         tensors[f"{stem}.lora_B.weight"] = [0.002 * (idx + 1)] * 8
     pilot.atomic_write_peft_dir(
@@ -120,6 +122,8 @@ def write_valid_peft_and_resume(
         "adapter_digest": peft_receipt["adapter_digest"],
         "peft_weights_sha256": peft_receipt["weights_sha256"],
         "peft_config_sha256": peft_receipt["config_sha256"],
+        "consumed_gpu_seconds": consumed_gpu_seconds,
+        "consumed_spend_usd": float(consumed_spend_usd),
         "rng_state": {"seed": cfg["seed"], "step_cursor": step, "draw_counter": 16, "stream_version": "sw-rng-v1"},
         "metrics": {"loss": 0.25, "mean_reward": 0.5, "kl_divergence": 0.01, "grad_norm": 0.5, "tokens_processed": 16},
     }
@@ -467,7 +471,15 @@ class TrainingPilotCliTests(unittest.TestCase):
 
             in_peft = root / "in_peft"
             in_resume = root / "in_resume"
-            write_valid_peft_and_resume(in_peft, in_resume, cfg, step=1, optimizer_step=1)
+            write_valid_peft_and_resume(
+                in_peft,
+                in_resume,
+                cfg,
+                step=1,
+                optimizer_step=1,
+                consumed_gpu_seconds=60,
+                consumed_spend_usd=0.10,
+            )
 
             calls_record = root / "native_cmd_calls.jsonl"
             mock_cmd = self._write_mock_native_cmd(
@@ -514,13 +526,17 @@ class TrainingPilotCliTests(unittest.TestCase):
             self.assertEqual(calls[0]["resume_peft_dir"], str(in_peft))
             self.assertEqual(calls[0]["step"], 2)
             self.assertEqual(calls[0]["optimizer_step"], 2)
+            self.assertEqual(calls[0]["consumed_gpu_seconds_so_far"], 60)
+            self.assertAlmostEqual(calls[0]["consumed_spend_usd_so_far"], 0.10)
+            self.assertEqual(calls[0]["max_gpu_seconds"], cfg["caps"]["max_gpu_seconds"] - 60)
+            self.assertAlmostEqual(calls[0]["max_spend_usd"], cfg["caps"]["max_spend_usd"] - 0.10, places=5)
             self.assertEqual(calls[1]["step"], 2)
 
             prov = json.loads((out_dir / "provenance_manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(prov["status"]["kind"], "completed_with_checkpoint")
             self.assertEqual(prov["training"]["steps_completed"], 2)
-            self.assertEqual(prov["training"]["consumed_gpu_seconds"], 145)
-            self.assertAlmostEqual(prov["training"]["consumed_spend_usd"], 0.325)
+            self.assertEqual(prov["training"]["consumed_gpu_seconds"], 205)
+            self.assertAlmostEqual(prov["training"]["consumed_spend_usd"], 0.425)
             self.assertEqual(len(prov["training"]["step_ledger"]), 1)
             step_rec = prov["training"]["step_ledger"][0]
             self.assertEqual(step_rec["step"], 2)
@@ -621,6 +637,8 @@ def handle_step(argv):
     p.add_argument("--accepted-groups-so-far", type=int, required=True)
     p.add_argument("--rejected-groups-so-far", type=int, required=True)
     p.add_argument("--flat-reward-groups-so-far", type=int, required=True)
+    p.add_argument("--consumed-gpu-seconds-so-far", type=int, required=True)
+    p.add_argument("--consumed-spend-usd-so-far", type=float, required=True)
     p.add_argument("--max-gpu-seconds", type=int, required=True)
     p.add_argument("--max-spend-usd", type=float, required=True)
     p.add_argument("--resume-peft-dir")
@@ -638,6 +656,8 @@ def handle_step(argv):
         step=args.step,
         optimizer_step=args.optimizer_step,
         policy_version=args.post_step_policy_version,
+        consumed_gpu_seconds=args.consumed_gpu_seconds_so_far + {step_gpu_seconds!r},
+        consumed_spend_usd=args.consumed_spend_usd_so_far + {step_spend_usd!r},
     )
     mutated = []
     for mod in cfg["lora"]["target_modules"]:
@@ -845,7 +865,8 @@ if __name__ == "__main__":
 
             # 3. Overlapping lineage_id under the shared manifest STILL fails with split_contamination.
             overlap_dev = copy.deepcopy(dev_bundle)
-            overlap_dev["episodes"][0]["task"]["lineage_id"] = train_bundle["episodes"][0]["task"]["lineage_id"]
+            for ep in overlap_dev["episodes"]:
+                ep["task"]["lineage_id"] = train_bundle["episodes"][0]["task"]["lineage_id"]
             overlap_dev["fixture_digest"] = pilot.compute_bundle_fixture_digest(overlap_dev)
             overlap_path = root / "overlap_dev.json"
             overlap_path.write_text(json.dumps(overlap_dev), encoding="utf-8")
@@ -862,6 +883,282 @@ if __name__ == "__main__":
             )
             self.assertNotEqual(res_ov.returncode, 0)
             self.assertEqual(json.loads(res_ov.stderr)["error_code"], "split_contamination")
+
+    def test_resume_restores_cumulative_resource_usage_and_refuses_insufficient_or_missing_budget(self) -> None:
+        cfg = json.loads(QWEN38_CFG.read_text(encoding="utf-8"))
+        cfg["caps"]["max_gpu_seconds"] = 180
+        cfg["caps"]["estimated_gpu_seconds_per_step"] = 120
+        cfg["caps"]["max_steps"] = 4
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "resume_cap_cfg.json"
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+            train_bundle = make_pinned_qwen38_train_bundle(cfg)
+            dev_bundle = make_disjoint_dev_bundle(cfg, train_bundle)
+            train_path = root / "train.json"
+            dev_path = root / "dev.json"
+            train_path.write_text(json.dumps(train_bundle), encoding="utf-8")
+            dev_path.write_text(json.dumps(dev_bundle), encoding="utf-8")
+
+            in_peft = root / "in_peft"
+            in_resume = root / "in_resume"
+            write_valid_peft_and_resume(
+                in_peft,
+                in_resume,
+                cfg,
+                step=1,
+                optimizer_step=1,
+                consumed_gpu_seconds=120,
+                consumed_spend_usd=0.25,
+            )
+
+            # 1. Prior 120s + 120s estimate = 240s > 180s cap -> MUST fail closed BEFORE dispatch.
+            calls_record = root / "calls_refused.jsonl"
+            mock_cmd = self._write_mock_native_cmd(
+                root / "mock_refused.py",
+                calls_record=calls_record,
+                step_gpu_seconds=120,
+                step_spend_usd=0.25,
+            )
+            mock_cmd.write_text(
+                mock_cmd.read_text(encoding="utf-8").replace(str(QWEN38_CFG), str(cfg_path)),
+                encoding="utf-8",
+            )
+            res = run_cli(
+                "run",
+                "--config",
+                str(cfg_path),
+                "--train-bundle",
+                str(train_path),
+                "--dev-bundle",
+                str(dev_path),
+                "--output-dir",
+                str(root / "out_refused"),
+                "--resume-dir",
+                str(in_resume),
+                "--resume-peft-dir",
+                str(in_peft),
+                "--backend",
+                "native-cmd",
+                "--backend-cmd",
+                str(mock_cmd),
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(json.loads(res.stderr)["error_code"], "pre_dispatch_cap_exceeded")
+            self.assertFalse(calls_record.exists(), "backend must not be invoked when resumed cap is insufficient")
+
+            # 2. Multi-group resumed run where prior 120s leaves budget for 1 more step (cap=300s, est=120s):
+            # dispatches step 2 (cum=240s), then stops before group 2 with stopped_cap_exhausted.
+            cfg_two = copy.deepcopy(cfg)
+            cfg_two["caps"]["max_gpu_seconds"] = 300
+            cfg_two_path = root / "resume_cap_300_cfg.json"
+            cfg_two_path.write_text(json.dumps(cfg_two), encoding="utf-8")
+
+            in_peft_two = root / "in_peft_two"
+            in_resume_two = root / "in_resume_two"
+            write_valid_peft_and_resume(
+                in_peft_two,
+                in_resume_two,
+                cfg_two,
+                step=1,
+                optimizer_step=1,
+                consumed_gpu_seconds=120,
+                consumed_spend_usd=0.25,
+            )
+
+            # Build 2 distinct usable training groups.
+            two_group_bundle = copy.deepcopy(train_bundle)
+            second_eps = copy.deepcopy(train_bundle["episodes"])
+            for idx, ep in enumerate(second_eps):
+                ep["episode_id"] = f"ep-qwen38-g2-{idx}"
+                ep["attempt_id"] = f"att-qwen38-g2-{idx}"
+                ep["group_id"] = "grp-qwen38-parser-02"
+                ep["task"]["task_id"] = "task-qwen38-parser-02"
+                ep["task"]["case_identity"] = "case-qwen38-parser-02"
+                ep["task"]["lineage_id"] = "lineage-qwen38-parser-02"
+                for t_idx, t in enumerate(ep["turns"]):
+                    t["attempt_id"] = f"att-qwen38-g2-{idx}-t{t_idx}"
+            two_group_bundle["episodes"].extend(second_eps)
+            two_group_bundle["fixture_digest"] = pilot.compute_bundle_fixture_digest(two_group_bundle)
+            two_group_path = root / "train_two_groups.json"
+            two_group_path.write_text(json.dumps(two_group_bundle), encoding="utf-8")
+
+            calls_two = root / "calls_two.jsonl"
+            mock_two = self._write_mock_native_cmd(
+                root / "mock_two.py",
+                calls_record=calls_two,
+                step_gpu_seconds=120,
+                step_spend_usd=0.25,
+            )
+            mock_two.write_text(
+                mock_two.read_text(encoding="utf-8").replace(str(QWEN38_CFG), str(cfg_two_path)),
+                encoding="utf-8",
+            )
+            out_two = root / "out_two"
+            res_two = run_cli(
+                "run",
+                "--config",
+                str(cfg_two_path),
+                "--train-bundle",
+                str(two_group_path),
+                "--dev-bundle",
+                str(dev_path),
+                "--output-dir",
+                str(out_two),
+                "--resume-dir",
+                str(in_resume_two),
+                "--resume-peft-dir",
+                str(in_peft_two),
+                "--backend",
+                "native-cmd",
+                "--backend-cmd",
+                str(mock_two),
+            )
+            self.assertEqual(res_two.returncode, 0, res_two.stderr)
+            prov_two = json.loads((out_two / "provenance_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(prov_two["status"]["kind"], "stopped_cap_exhausted")
+            self.assertEqual(prov_two["status"]["cap"], "max_gpu_seconds")
+            self.assertEqual(prov_two["training"]["steps_completed"], 2)
+            self.assertEqual(prov_two["training"]["consumed_gpu_seconds"], 240)
+            self.assertAlmostEqual(prov_two["training"]["consumed_spend_usd"], 0.50)
+
+            # 3. Missing consumed_gpu_seconds in resume_state.json (re-signed) MUST fail closed.
+            missing_dir = root / "resume_missing_accounting"
+            missing_dir.mkdir()
+            for fname in ("resume_state.json", "optimizer_state.safetensors", "policy_state.json", "complete.json"):
+                (missing_dir / fname).write_bytes((in_resume / fname).read_bytes())
+            rs = json.loads((missing_dir / "resume_state.json").read_text(encoding="utf-8"))
+            del rs["consumed_gpu_seconds"]
+            rs_bytes = pilot.canonical_json(rs).encode("utf-8")
+            (missing_dir / "resume_state.json").write_bytes(rs_bytes)
+            mf = json.loads((missing_dir / "complete.json").read_text(encoding="utf-8"))
+            mf["files"]["resume_state.json"] = {
+                "size_bytes": len(rs_bytes),
+                "sha256": pilot.sha256_hex(rs_bytes),
+            }
+            h = hashlib.sha256()
+            h.update(f"schema_version={mf['schema_version']}\n".encode("utf-8"))
+            for fname in sorted(mf["files"]):
+                h.update(f"{fname} {mf['files'][fname]['size_bytes']} {mf['files'][fname]['sha256']}\n".encode("utf-8"))
+            mf["checkpoint_digest"] = "sha256:" + h.hexdigest()
+            (missing_dir / "complete.json").write_bytes(pilot.canonical_json(mf).encode("utf-8"))
+            with self.assertRaises(pilot.PilotError) as ctx:
+                pilot.verify_resume_dir(missing_dir, in_peft, cfg)
+            self.assertEqual(ctx.exception.code, "corrupt_resume_state")
+
+    def test_validate_dev_bundle_rejects_duplicate_episode_and_attempt_ids(self) -> None:
+        cfg = json.loads(QWEN38_CFG.read_text(encoding="utf-8"))
+        train_bundle = make_pinned_qwen38_train_bundle(cfg)
+        dev_bundle = make_disjoint_dev_bundle(cfg, train_bundle)
+        pilot.validate_dev_bundle(cfg, dev_bundle)
+
+        # 1. Duplicate episode_id with recomputed fixture_digest MUST fail closed.
+        dup_ep_dev = copy.deepcopy(dev_bundle)
+        dup_ep_dev["episodes"][1]["episode_id"] = dup_ep_dev["episodes"][0]["episode_id"]
+        dup_ep_dev["fixture_digest"] = pilot.compute_bundle_fixture_digest(dup_ep_dev)
+        with self.assertRaises(pilot.PilotError) as ctx:
+            pilot.validate_dev_bundle(cfg, dup_ep_dev)
+        self.assertEqual(ctx.exception.code, "invalid_field")
+
+        # 2. Duplicate episode attempt_id (with unique episode_id) and recomputed fixture_digest MUST fail closed.
+        dup_att_dev = copy.deepcopy(dev_bundle)
+        dup_att_dev["episodes"][1]["attempt_id"] = dup_att_dev["episodes"][0]["attempt_id"]
+        dup_att_dev["fixture_digest"] = pilot.compute_bundle_fixture_digest(dup_att_dev)
+        with self.assertRaises(pilot.PilotError) as ctx:
+            pilot.validate_dev_bundle(cfg, dup_att_dev)
+        self.assertEqual(ctx.exception.code, "invalid_field")
+
+        # 3. Duplicate turn attempt_id across dev episodes MUST fail closed via CLI `run` before dispatch.
+        dup_turn_dev = copy.deepcopy(dev_bundle)
+        dup_turn_dev["episodes"][1]["turns"][0]["attempt_id"] = dup_turn_dev["episodes"][0]["turns"][0]["attempt_id"]
+        dup_turn_dev["fixture_digest"] = pilot.compute_bundle_fixture_digest(dup_turn_dev)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            train_path = root / "train.json"
+            dev_path = root / "dup_dev.json"
+            train_path.write_text(json.dumps(train_bundle), encoding="utf-8")
+            dev_path.write_text(json.dumps(dup_turn_dev), encoding="utf-8")
+            res = run_cli(
+                "run",
+                "--config",
+                str(QWEN38_CFG),
+                "--train-bundle",
+                str(train_path),
+                "--dev-bundle",
+                str(dev_path),
+                "--output-dir",
+                str(root / "out_dup_dev"),
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(json.loads(res.stderr)["error_code"], "invalid_field")
+
+    def test_layer_qualified_lora_targets_reject_other_layer_checkpoints(self) -> None:
+        cfg = json.loads(QWEN38_CFG.read_text(encoding="utf-8"))
+        cfg["lora"]["target_modules"] = ["model.language_model.layers.0.self_attn.q_proj"]
+        pilot.validate_config(cfg)
+
+        # Unqualified target still admits any layer; layer-qualified target admits ONLY layer 0.
+        pilot.verify_single_adapter_tensor_key(
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight",
+            ["self_attn.q_proj"],
+        )
+        pilot.verify_single_adapter_tensor_key(
+            "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight",
+            cfg["lora"]["target_modules"],
+        )
+        with self.assertRaises(pilot.PilotError) as ctx:
+            pilot.verify_single_adapter_tensor_key(
+                "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight",
+                cfg["lora"]["target_modules"],
+            )
+        self.assertEqual(ctx.exception.code, "unexpected_tensor_mutation")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            acfg = {
+                "peft_type": "LORA",
+                "task_type": "CAUSAL_LM",
+                "base_model_name_or_path": cfg["base"]["repo_id"],
+                "revision": cfg["base"]["revision"],
+                "r": cfg["lora"]["rank"],
+                "lora_alpha": float(cfg["lora"]["alpha"]),
+                "use_rslora": bool(cfg["lora"]["use_rslora"]),
+                "bias": "none",
+                "target_modules": list(cfg["lora"]["target_modules"]),
+                "target_parameters": [],
+            }
+            acfg_bytes = pilot.canonical_json(acfg).encode("utf-8")
+
+            # Layer-0-only checkpoint succeeds.
+            layer0_dir = root / "layer0_peft"
+            pilot.atomic_write_peft_dir(
+                layer0_dir,
+                acfg_bytes,
+                pilot.encode_f32_safetensors(
+                    {
+                        "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight": [0.01] * 8,
+                        "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_B.weight": [0.002] * 8,
+                    }
+                ),
+            )
+            pilot.verify_peft_dir(layer0_dir, cfg)
+
+            # Layer-1-only checkpoint under layer-0-only config MUST be rejected.
+            layer1_dir = root / "layer1_peft"
+            pilot.atomic_write_peft_dir(
+                layer1_dir,
+                acfg_bytes,
+                pilot.encode_f32_safetensors(
+                    {
+                        "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight": [0.01] * 8,
+                        "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_B.weight": [0.002] * 8,
+                    }
+                ),
+            )
+            with self.assertRaises(pilot.PilotError) as ctx:
+                pilot.verify_peft_dir(layer1_dir, cfg)
+            self.assertEqual(ctx.exception.code, "unexpected_tensor_mutation")
 
 
 if __name__ == "__main__":

@@ -30,20 +30,25 @@ use devworks_core::{
     jcs,
     ports::storage::{StorageError, WriteOptions},
     protocol::{Id, ProjectId, provider::Digest},
-    services::evals::training_pilot::{
-        self, BaseModelFamily, BaselineProbeAndBatch, BaselineProbeReport, CommittedResumeReceipt,
-        DataProvenance, DatasetSplit, DevCandidateEvaluation, GrpoBatchGroup, GrpoTrainingBatch,
-        ModelProvenance, PEFT_ADAPTER_CONFIG_FILENAME, PEFT_ADAPTER_WEIGHTS_FILENAME,
-        PilotProvenanceManifest, PilotRefusalAudit, PilotRunConfig, PilotRunReceipt,
-        PilotRunStatus, PilotStepRecord, PolicyIdentity, PolicyResumeState, RightsProvenance,
-        RngResumeState, RolloutInterchangeBundle, SafetensorsDType, SafetensorsWriteEntry,
-        TRAINING_PILOT_PROVENANCE_SCHEMA_VERSION, TRAINING_PILOT_RECEIPT_SCHEMA_VERSION,
-        TRAINING_RNG_STREAM_VERSION, TaskProvenance, TrainingMetricsSnapshot, TrainingPilotError,
-        TrainingProvenance, assert_redaction_clean, clipped_surrogate_token_objective,
-        encode_safetensors, ensure_disjoint_artifact_dirs, inspect_safetensors_header,
-        is_valid_digest_ref, probe_and_build_grpo_batch, read_and_validate_committed_resume,
-        reject_parent_dir_components, validate_bundle_permissions, verify_peft_checkpoint_dir,
-        verify_single_adapter_tensor_key, write_committed_resume_bundle, write_peft_checkpoint,
+    services::evals::{
+        rollout_capture::{RolloutCaptureError, validate_rollout_bundle},
+        training_pilot::{
+            self, BaseModelFamily, BaselineProbeAndBatch, BaselineProbeReport,
+            CommittedResumeReceipt, DataProvenance, DatasetSplit, DevCandidateEvaluation,
+            GrpoBatchGroup, GrpoTrainingBatch, ModelProvenance, PEFT_ADAPTER_CONFIG_FILENAME,
+            PEFT_ADAPTER_WEIGHTS_FILENAME, PilotProvenanceManifest, PilotRefusalAudit,
+            PilotRunConfig, PilotRunReceipt, PilotRunStatus, PilotStepRecord, PolicyIdentity,
+            PolicyResumeState, RightsProvenance, RngResumeState, RolloutInterchangeBundle,
+            SafetensorsDType, SafetensorsWriteEntry, TRAINING_PILOT_PROVENANCE_SCHEMA_VERSION,
+            TRAINING_PILOT_RECEIPT_SCHEMA_VERSION, TRAINING_RNG_STREAM_VERSION, TaskProvenance,
+            TrainingMetricsSnapshot, TrainingPilotError, TrainingProvenance,
+            assert_redaction_clean, clipped_surrogate_token_objective, encode_safetensors,
+            ensure_disjoint_artifact_dirs, inspect_safetensors_header, is_valid_digest_ref,
+            parse_optional_layer_target, probe_and_build_grpo_batch,
+            read_and_validate_committed_resume, reject_parent_dir_components,
+            verify_peft_checkpoint_dir, verify_single_adapter_tensor_key,
+            write_committed_resume_bundle, write_peft_checkpoint,
+        },
     },
 };
 use serde::{Deserialize, Serialize};
@@ -122,6 +127,8 @@ pub struct GroupedStepRequest {
     pub rejected_groups_so_far: u64,
     pub flat_reward_groups_so_far: u64,
     pub rng_draw_counter: u64,
+    pub consumed_gpu_seconds_so_far: u64,
+    pub consumed_spend_usd_so_far: f64,
     pub remaining_gpu_seconds: u64,
     pub remaining_spend_usd: f64,
 }
@@ -224,7 +231,12 @@ impl DeterministicAdapterState {
         let dim = 4usize;
         let elem_count = rank * dim;
         for (idx, target) in targets.iter().enumerate() {
-            let prefix = format!("base_model.model.model.language_model.layers.0.{target}");
+            let prefix = match parse_optional_layer_target(target) {
+                Some((layer, suffix)) => {
+                    format!("base_model.model.model.language_model.layers.{layer}.{suffix}")
+                }
+                None => format!("base_model.model.model.language_model.layers.0.{target}"),
+            };
             let a_key = format!("{prefix}.lora_A.weight");
             let b_key = format!("{prefix}.lora_B.weight");
             // Deterministic Kaiming-like initialization for A and zero init for B (standard LoRA).
@@ -568,20 +580,6 @@ impl TrainingPilotBackend for DeterministicPilotBackend {
             grad_norm,
             tokens_processed: trainable_tokens,
         };
-        let resume_receipt = write_committed_resume_bundle(
-            &request.resume_output_dir,
-            &request.peft_output_dir,
-            &request.config,
-            &peft_receipt,
-            request.step,
-            request.optimizer_step,
-            &policy_state,
-            &rng_state,
-            &metrics,
-            &opt_bytes,
-        )?;
-
-        let frozen_after = self.compute_frozen_base_digest();
         let step_gpu_seconds = self
             .step_gpu_seconds_override
             .unwrap_or(request.config.caps.estimated_gpu_seconds_per_step);
@@ -589,6 +587,26 @@ impl TrainingPilotBackend for DeterministicPilotBackend {
             .config
             .caps
             .estimated_spend_for_gpu_seconds(step_gpu_seconds);
+        let cumulative_gpu_seconds = request
+            .consumed_gpu_seconds_so_far
+            .saturating_add(step_gpu_seconds);
+        let cumulative_spend_usd = request.consumed_spend_usd_so_far + step_spend_usd;
+        let resume_receipt = write_committed_resume_bundle(
+            &request.resume_output_dir,
+            &request.peft_output_dir,
+            &request.config,
+            &peft_receipt,
+            request.step,
+            request.optimizer_step,
+            cumulative_gpu_seconds,
+            cumulative_spend_usd,
+            &policy_state,
+            &rng_state,
+            &metrics,
+            &opt_bytes,
+        )?;
+
+        let frozen_after = self.compute_frozen_base_digest();
 
         Ok(GroupedStepOutput {
             policy_loss,
@@ -815,6 +833,10 @@ impl TrainingPilotBackend for NativeInferenceProcessBackend {
             .arg(request.rejected_groups_so_far.to_string())
             .arg("--flat-reward-groups-so-far")
             .arg(request.flat_reward_groups_so_far.to_string())
+            .arg("--consumed-gpu-seconds-so-far")
+            .arg(request.consumed_gpu_seconds_so_far.to_string())
+            .arg("--consumed-spend-usd-so-far")
+            .arg(format!("{:.6}", request.consumed_spend_usd_so_far.max(0.0)))
             .arg("--max-gpu-seconds")
             .arg(request.remaining_gpu_seconds.to_string())
             .arg("--max-spend-usd")
@@ -1232,6 +1254,12 @@ impl EvalSupervisor {
         let starting_opt_step = validated_resume
             .as_ref()
             .map_or(0, |r| r.state.optimizer_step);
+        let starting_consumed_gpu_seconds = validated_resume
+            .as_ref()
+            .map_or(0, |r| r.state.consumed_gpu_seconds);
+        let starting_consumed_spend_usd = validated_resume
+            .as_ref()
+            .map_or(0.0, |r| r.state.consumed_spend_usd);
         let active_policy_version = validated_resume.as_ref().map_or_else(
             || request.expected_policy.policy_version.clone(),
             |r| r.state.policy_version.clone(),
@@ -1246,8 +1274,12 @@ impl EvalSupervisor {
             .as_ref()
             .map(|r| r.manifest.checkpoint_digest.clone());
 
-        // Check pre-dispatch caps BEFORE any step dispatch.
-        config.caps.check_pre_dispatch(starting_step, 0, 0.0)?;
+        // Check pre-dispatch caps BEFORE any step dispatch using restored cumulative usage.
+        config.caps.check_pre_dispatch(
+            starting_step,
+            starting_consumed_gpu_seconds,
+            starting_consumed_spend_usd,
+        )?;
 
         // Run baseline probe & build deterministic GRPO batch from usable groups.
         let mut expected_policy = request.expected_policy.clone();
@@ -1308,8 +1340,8 @@ impl EvalSupervisor {
                     grpo: config.grpo.clone(),
                     seed: config.seed,
                     caps: config.caps.clone(),
-                    consumed_gpu_seconds: 0,
-                    consumed_spend_usd: 0.0,
+                    consumed_gpu_seconds: starting_consumed_gpu_seconds,
+                    consumed_spend_usd: starting_consumed_spend_usd,
                     steps_completed: starting_step,
                     step_ledger: Vec::new(),
                     dev_evaluations: Vec::new(),
@@ -1338,8 +1370,8 @@ impl EvalSupervisor {
                 rejection_breakdown: probe.rejection_breakdown.clone(),
                 missing_acceptance_evidence: probe.missing_acceptance_evidence.clone(),
                 steps_completed: starting_step,
-                consumed_gpu_seconds: 0,
-                consumed_spend_usd: 0.0,
+                consumed_gpu_seconds: starting_consumed_gpu_seconds,
+                consumed_spend_usd: starting_consumed_spend_usd,
                 adapter_mutated: false,
                 frozen_base_unchanged: true,
                 selected_peft_receipt: None,
@@ -1362,8 +1394,8 @@ impl EvalSupervisor {
         let allowed_targets = config.lora.normalized().target_modules;
         let mut step_ledger = Vec::new();
         let mut dev_evaluations = Vec::new();
-        let mut consumed_gpu_seconds = 0u64;
-        let mut consumed_spend_usd = 0.0f64;
+        let mut consumed_gpu_seconds = starting_consumed_gpu_seconds;
+        let mut consumed_spend_usd = starting_consumed_spend_usd;
         let mut current_step = starting_step;
         let mut current_opt_step = starting_opt_step;
         let mut current_resume = request.resume_from.clone();
@@ -1418,6 +1450,8 @@ impl EvalSupervisor {
                     .saturating_add(probe.counts.unavailable),
                 flat_reward_groups_so_far: probe.counts.flat,
                 rng_draw_counter,
+                consumed_gpu_seconds_so_far: consumed_gpu_seconds,
+                consumed_spend_usd_so_far: consumed_spend_usd,
                 remaining_gpu_seconds,
                 remaining_spend_usd,
             })?;
@@ -1492,6 +1526,26 @@ impl EvalSupervisor {
                     field: "optimizer_step".into(),
                     expected: next_opt_step.to_string(),
                     found: verified_resume.state.optimizer_step.to_string(),
+                });
+            }
+            let expected_cumulative_gpu_seconds =
+                consumed_gpu_seconds.saturating_add(step_output.step_gpu_seconds);
+            if verified_resume.state.consumed_gpu_seconds != expected_cumulative_gpu_seconds {
+                return Err(TrainingPilotError::ResumeIdentityConflict {
+                    field: "consumed_gpu_seconds".into(),
+                    expected: expected_cumulative_gpu_seconds.to_string(),
+                    found: verified_resume.state.consumed_gpu_seconds.to_string(),
+                });
+            }
+            let expected_cumulative_spend_usd = consumed_spend_usd + step_output.step_spend_usd;
+            let spend_tol = 1e-6 * (1.0 + expected_cumulative_spend_usd.abs());
+            if (verified_resume.state.consumed_spend_usd - expected_cumulative_spend_usd).abs()
+                > spend_tol
+            {
+                return Err(TrainingPilotError::ResumeIdentityConflict {
+                    field: "consumed_spend_usd".into(),
+                    expected: format!("{expected_cumulative_spend_usd:.6}"),
+                    found: format!("{:.6}", verified_resume.state.consumed_spend_usd),
                 });
             }
             // Derive persisted CommittedResumeReceipt strictly from verified on-disk state.
@@ -1905,28 +1959,37 @@ fn validate_dev_bundle(
             found: dev_bundle.split,
         });
     }
-    if dev_bundle.episodes.is_empty() {
-        return Err(TrainingPilotError::InvalidField {
-            field: "dev_bundle.episodes".into(),
-            reason: "development split bundle must contain at least one episode".into(),
-        });
-    }
-    for ep in &dev_bundle.episodes {
-        if !ep.reward.score.is_finite() {
-            return Err(TrainingPilotError::InvalidField {
-                field: "dev_bundle.episodes.reward.score".into(),
-                reason: format!("episode `{}` has non-finite reward score", ep.episode_id),
-            });
+    validate_rollout_bundle(dev_bundle, redactor).map_err(|err| match err {
+        RolloutCaptureError::UnsupportedSchemaVersion(found) => {
+            TrainingPilotError::UnsupportedSchemaVersion {
+                expected: training_pilot::ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_owned(),
+                found,
+            }
         }
-    }
-    validate_bundle_permissions(&dev_bundle.permissions)?;
-    let canonical = dev_bundle
-        .canonical_json()
-        .map_err(|e| TrainingPilotError::CanonicalizationFailed(e.to_string()))?;
-    assert_redaction_clean(&canonical, redactor)?;
-    dev_bundle
-        .verify_fixture_digest()
-        .map_err(|e| TrainingPilotError::IntegrityViolation(e.to_string()))?;
+        RolloutCaptureError::SealedSplitForbidden => TrainingPilotError::SealedFinalSplitForbidden,
+        RolloutCaptureError::UnauthorizedPermissions(reason) => {
+            TrainingPilotError::UnauthorizedPermissions(reason)
+        }
+        RolloutCaptureError::SecretDetected => TrainingPilotError::SecretDetected,
+        RolloutCaptureError::CanonicalizationFailed(msg) => {
+            TrainingPilotError::CanonicalizationFailed(msg)
+        }
+        RolloutCaptureError::MissingRequiredField(field) => {
+            TrainingPilotError::MissingRequiredField(field)
+        }
+        RolloutCaptureError::InvalidDigest(val) => TrainingPilotError::InvalidDigest {
+            field: "dev_bundle".into(),
+            value: val,
+        },
+        RolloutCaptureError::FixtureDigestMismatch { .. }
+        | RolloutCaptureError::IntegrityViolation(_) => {
+            TrainingPilotError::IntegrityViolation(err.to_string())
+        }
+        other => TrainingPilotError::InvalidField {
+            field: "dev_bundle".into(),
+            reason: other.to_string(),
+        },
+    })?;
     if dev_bundle.dataset_manifest_digest != config.dev_dataset_manifest_digest {
         return Err(TrainingPilotError::IntegrityViolation(format!(
             "dev_bundle dataset_manifest_digest `{}` != config dev_dataset_manifest_digest `{}`",

@@ -1954,11 +1954,13 @@ pub fn evaluate_sealed_comparison(
 
     let max_infra_retries = preregistration.base_arm.execution.max_infra_retries;
     let max_turns = preregistration.base_arm.execution.max_turns;
+    let wall_time_budget_ms = preregistration.base_arm.execution.wall_time_budget_ms;
     let base_map = index_and_validate_arm_observations(
         ComparisonArmKind::Base,
         base_observations,
         max_infra_retries,
         max_turns,
+        wall_time_budget_ms,
         redactor,
     )?;
     let adapter_map = index_and_validate_arm_observations(
@@ -1966,6 +1968,7 @@ pub fn evaluate_sealed_comparison(
         adapter_observations,
         max_infra_retries,
         max_turns,
+        wall_time_budget_ms,
         redactor,
     )?;
 
@@ -2687,6 +2690,7 @@ fn index_and_validate_arm_observations<'a>(
     observations: &'a [ArmCaseObservation],
     max_infra_retries: u8,
     max_turns: u16,
+    wall_time_budget_ms: u64,
     redactor: &Redactor,
 ) -> Result<BTreeMap<String, &'a ArmCaseObservation>, SealedComparisonError> {
     let mut map = BTreeMap::new();
@@ -2753,6 +2757,18 @@ fn index_and_validate_arm_observations<'a>(
                             reason:
                                 "passed outcome turns_used/budget_limit inconsistent with attempt"
                                     .into(),
+                        });
+                    }
+                    if att.wall_time_ms > wall_time_budget_ms {
+                        return Err(SealedComparisonError::ArmAsymmetry {
+                            mismatches: vec![format!(
+                                "{}_observations[{}][{}].wall_time_ms (observed={}, preregistered_wall_time_budget_ms={})",
+                                expected_arm.as_str(),
+                                obs.case_id.as_str(),
+                                att.seed,
+                                att.wall_time_ms,
+                                wall_time_budget_ms
+                            )],
                         });
                     }
                 }
@@ -5225,5 +5241,95 @@ mod tests {
             assert_eq!(ci.upper, 1.0);
             assert!(ci.confidence_level.is_finite());
         }
+    }
+
+    #[test]
+    fn over_budget_wall_time_passed_observation_is_rejected_while_model_budget_exhausted_is_allowed()
+     {
+        let cases = sample_planned_cases(32);
+        let prereg =
+            sample_preregistration(cases.clone(), native_bf16_build(), native_bf16_build());
+        let budget_ms = prereg.base_arm.execution.wall_time_budget_ms;
+        assert_eq!(budget_ms, prereg.adapter_arm.execution.wall_time_budget_ms);
+
+        let mut base_obs = Vec::new();
+        let mut adapter_obs = Vec::new();
+        for (i, c) in cases.iter().enumerate() {
+            base_obs.push(ArmCaseObservation {
+                arm: ComparisonArmKind::Base,
+                case_id: c.case_id.clone(),
+                case_identity: c.case_identity.clone(),
+                lineage_id: c.lineage_id.clone(),
+                project_id: c.project_id.clone(),
+                workflow: c.workflow,
+                split: DatasetSplit::SealedFinal,
+                attempts: c
+                    .required_seeds
+                    .iter()
+                    .map(|&s| make_attempt(s, i % 2 == 0, 10_000, 1000, 5))
+                    .collect(),
+            });
+            adapter_obs.push(ArmCaseObservation {
+                arm: ComparisonArmKind::Adapter,
+                case_id: c.case_id.clone(),
+                case_identity: c.case_identity.clone(),
+                lineage_id: c.lineage_id.clone(),
+                project_id: c.project_id.clone(),
+                workflow: c.workflow,
+                split: DatasetSplit::SealedFinal,
+                attempts: c
+                    .required_seeds
+                    .iter()
+                    .map(|&s| {
+                        let wall_ms = if i == 0 { budget_ms + 1 } else { 10_000 };
+                        make_attempt(s, true, wall_ms, 1000, 1)
+                    })
+                    .collect(),
+            });
+        }
+
+        // Adapter `Passed` observation exceeding `wall_time_budget_ms` MUST fail closed.
+        let err = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &base_obs,
+            &adapter_obs,
+            None,
+            None,
+            &Redactor::default(),
+        )
+        .expect_err("adapter Passed attempt exceeding wall_time_budget_ms MUST be rejected");
+        match err {
+            SealedComparisonError::ArmAsymmetry { mismatches } => {
+                assert!(
+                    mismatches.iter().any(|m| m.contains("wall_time_ms")
+                        && m.contains("preregistered_wall_time_budget_ms")),
+                    "expected wall_time_ms mismatch, got {mismatches:?}"
+                );
+            }
+            other => panic!("expected ArmAsymmetry for wall-time breach, got {other:?}"),
+        }
+
+        // Recording the over-budget attempt honestly as `ModelBudgetExhausted` succeeds and
+        // counts it as a model failure in the evaluable denominator.
+        for att in &mut adapter_obs[0].attempts {
+            att.outcome = SealedAttemptOutcome::ModelBudgetExhausted {
+                turns_used: att.turns_used,
+                budget_limit: prereg.adapter_arm.execution.max_turns,
+                tokens_used: att.total_tokens,
+                wall_time_ms: att.wall_time_ms,
+            };
+        }
+        let report = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &base_obs,
+            &adapter_obs,
+            None,
+            None,
+            &Redactor::default(),
+        )
+        .expect("ModelBudgetExhausted at/over wall_time_budget_ms must be accepted");
+        assert!(report.adapter_denominators.model_budget_exhausted_attempts > 0);
     }
 }
