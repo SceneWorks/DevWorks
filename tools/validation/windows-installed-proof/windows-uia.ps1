@@ -189,6 +189,44 @@ function WaitDisclosure($pattern, $state, [int]$milliseconds) {
     return $false
 }
 
+function SendDisclosureSpace($element) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class DevWorksDisclosureInput {
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKeyW(uint code, uint mapType);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool PostMessage(IntPtr window, uint message, UIntPtr key, IntPtr state);
+
+    private static bool PostKey(IntPtr window, uint processId, uint message, uint key, uint state) {
+        uint owner;
+        return GetWindowThreadProcessId(window, out owner) != 0 && owner == processId &&
+            PostMessage(window, message, new UIntPtr(key), new IntPtr(unchecked((int)state)));
+    }
+
+    public static bool PostSpace(IntPtr window, uint processId) {
+        const uint space = 0x20;
+        uint scan = MapVirtualKeyW(space, 0);
+        uint state = 1 | (scan << 16);
+        return scan != 0 && PostKey(window, processId, 0x0100, space, state) &&
+            PostKey(window, processId, 0x0101, space, state | 0xc0000000);
+    }
+}
+'@
+    $app = Get-Process -Id $ProcessId
+    $window = $app.MainWindowHandle
+    $focused = $A::FocusedElement
+    if ($app.Path -ine $Desktop -or $app.SessionId -ne (Get-Process -Id $PID).SessionId -or
+        $window -eq [IntPtr]::Zero -or !$focused -or !$focused.Equals($element) -or
+        ![DevWorksDisclosureInput]::PostSpace($window, [uint32]$ProcessId)) {
+        throw 'The verified desktop window did not accept the disclosure key.'
+    }
+}
+
 $mode = [string]$data.action
 if ($mode -cin @('checkFolderClosed', 'selectFolder')) {
     if ($mode -ceq 'checkFolderClosed') {
@@ -304,11 +342,7 @@ switch ($mode) {
                 $state = $pattern.Current.ExpandCollapseState
                 if ($state -notin $open, $closed) { throw 'The exact connection disclosure lost its stable state.' }
                 if ($state -ne $desired) {
-                    $focused = $A::FocusedElement
-                    if (!$focused -or !$focused.Equals($element)) {
-                        throw 'The exact connection disclosure lost keyboard focus.'
-                    }
-                    [System.Windows.Forms.SendKeys]::SendWait(' ')
+                    SendDisclosureSpace $element
                     $receipt.activation = 'keyboard'
                 }
                 if (!(WaitDisclosure $pattern $desired 2000)) {
