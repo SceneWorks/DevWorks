@@ -28,4 +28,17 @@ An embedding space is the saved identity of one embedding model on one connectio
 
 Renaming a model, changing its tariff or refreshing a credential does not change the space. A different account, endpoint, upstream model or encoder setting does, and old vectors are not reused for it. If the connection becomes unavailable, the selection stops applying and the saved facts remain. No paid route is picked automatically, and the first conversation never starts one. `router.embedding_spaces` reports the status of the spaces for a scope.
 
+## Qualified local adapters
+
+A qualified local Qwen harness adapter is offered only as an **opt-in named route** behind the shared router on an admitted native DevWorks installation. DevWorks never automatically switches a session off its base route and never adds an adapter route to a default tier. You can select the base model route again at any time.
+
+Each offered installed configuration is verified against four required gates before it can be selected:
+
+1. **Published serving qualification matrix**: the exact runtime tag, backend, platform, base model snapshot (`config.json` SHA-256), and build tier must match a qualified matrix entry. Qwen 4 supports `q4`, `q8`, and `bf16` builds; Qwen 3.8 supports `bf16` builds only (`q4` and `q8` are refused).
+2. **Paired sealed comparison qualification**: an accepted sealed-comparison report with a `Qualified` verdict must bind the exact base model snapshot, adapter digest, and offered native build, including passing build-parity evidence whenever evaluation ran on a different build.
+3. **Installed-build qualification**: an accepted installed-build receipt must bind the exact local build digest, platform, runtime tag, and backend.
+4. **Capability witnesses**: the exact installed configuration must carry passing witnesses for tools, reasoning, structured output, images, and clean cancellation.
+
+If any requirement is missing, mismatched, revoked, or fails verification, the adapter combination stays unavailable with a concrete reason in routing status and Settings, and dispatch is refused fail-closed. Qualified adapter routes run on an enabled local-free (`LocalFree`) connection, keep strict weight and KV-cache isolation between overlapping base and adapted requests, and re-verify durable qualification, base configuration SHA-256, and adapter artifact digests when reloading after eviction or after restart.
+
 See [Connections](help:settings-connections), [Usage](help:usage), and [Provider adapter SDK](help:sdk-provider).

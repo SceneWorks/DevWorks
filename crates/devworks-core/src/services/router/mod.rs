@@ -59,6 +59,7 @@ mod decision_models;
 pub mod decisions;
 pub mod embedding_spaces;
 pub mod latest;
+pub mod qualified_adapter;
 pub mod select;
 pub mod trial_profile;
 
@@ -67,9 +68,9 @@ use crate::gateway::{AdmittedCommand, AdmittedQuery};
 use crate::operations::{OperationInput, router as ops};
 use crate::ports::router::ConnectionDirectory;
 use crate::ports::storage::{
-    ConfigScope, ConfigurationRead, NewEvent, NewOperation, PIN_REASONS, ReadSnapshot, RouterRead,
-    StorageError, StoredCooldown, StoredPin, StoredRouteModel, StoredRouteRequest, StoredSession,
-    WriteTransaction,
+    ConfigScope, ConfigurationRead, HistoryRead, NewEvent, NewOperation, PIN_REASONS, ReadSnapshot,
+    RouterRead, StorageError, StoredConnection, StoredCooldown, StoredPin, StoredRouteModel,
+    StoredRouteRequest, StoredSession, WriteTransaction,
 };
 use crate::ports::{
     Clock, CommandHandler, Decided, HandlerFailure, IdKind, IdSource, QueryAnswer, QueryHandler,
@@ -342,6 +343,8 @@ struct Facts {
     /// Display order.
     ordered: Vec<Id>,
     cooling: BTreeMap<String, i64>,
+    /// Qualified adapter routes that failed durable admission, integrity, revocation, or LocalFree checks.
+    adapter_blocks: BTreeMap<String, &'static str>,
 }
 
 /// The configured members of every tier (Settings, workspace scope), in order.
@@ -421,19 +424,61 @@ pub(crate) fn trial_environment(read: &dyn RouterRead, now: i64) -> Result<Strin
     ))
 }
 
-fn facts(
-    config: &dyn ConfigurationRead,
+fn collect_adapter_connections(
+    rows: &[StoredRouteModel],
     router: &dyn RouterRead,
-    now: i64,
-) -> Result<Facts, StorageError> {
-    facts_with(tier_members(config)?, router, now)
+) -> Result<BTreeMap<String, Option<StoredConnection>>, StorageError> {
+    let mut conns = BTreeMap::new();
+    for row in rows {
+        if qualified_adapter::is_qualified_adapter_upstream(&row.upstream_model_id) {
+            let conn = row
+                .connection_id
+                .as_ref()
+                .map(|id| router.connection(id))
+                .transpose()?
+                .flatten();
+            conns.insert(row.id.as_str().to_owned(), conn);
+        }
+    }
+    Ok(conns)
+}
+
+fn collect_adapter_blocks(
+    rows: &[StoredRouteModel],
+    conns: &BTreeMap<String, Option<StoredConnection>>,
+    history: &dyn HistoryRead,
+) -> BTreeMap<String, &'static str> {
+    let mut blocks = BTreeMap::new();
+    for row in rows {
+        if qualified_adapter::is_qualified_adapter_upstream(&row.upstream_model_id) {
+            let conn = conns.get(row.id.as_str()).and_then(|c| c.as_ref());
+            if let Err(code) =
+                qualified_adapter::verify_catalog_adapter_eligibility(row, conn, history)
+            {
+                blocks.insert(row.id.as_str().to_owned(), code);
+            }
+        }
+    }
+    blocks
+}
+
+fn facts(snapshot: &dyn ReadSnapshot, now: i64) -> Result<Facts, StorageError> {
+    facts_with(
+        tier_members(snapshot.configuration())?,
+        snapshot.router(),
+        snapshot.history(),
+        now,
+    )
 }
 fn facts_with(
     members: BTreeMap<&'static str, Vec<Id>>,
     router: &dyn RouterRead,
+    history: &dyn HistoryRead,
     now: i64,
 ) -> Result<Facts, StorageError> {
     let rows = all_models(router)?;
+    let conns = collect_adapter_connections(&rows, router)?;
+    let adapter_blocks = collect_adapter_blocks(&rows, &conns, history);
     let ordered = rows.iter().map(|m| m.id.clone()).collect();
     let models = rows
         .into_iter()
@@ -445,6 +490,33 @@ fn facts_with(
         models,
         ordered,
         cooling: select::active_cooldowns(&cooldowns, now),
+        adapter_blocks,
+    })
+}
+fn facts_from_tx(
+    members: BTreeMap<&'static str, Vec<Id>>,
+    tx: &mut dyn WriteTransaction,
+    now: i64,
+) -> Result<Facts, StorageError> {
+    let (rows, conns, cooldowns) = {
+        let router = tx.router();
+        let rows = all_models(router)?;
+        let conns = collect_adapter_connections(&rows, router)?;
+        let cooldowns = router.cooldowns()?;
+        (rows, conns, cooldowns)
+    };
+    let adapter_blocks = collect_adapter_blocks(&rows, &conns, tx.history());
+    let ordered = rows.iter().map(|m| m.id.clone()).collect();
+    let models = rows
+        .into_iter()
+        .map(|m| (m.id.as_str().to_owned(), m))
+        .collect();
+    Ok(Facts {
+        members,
+        models,
+        ordered,
+        cooling: select::active_cooldowns(&cooldowns, now),
+        adapter_blocks,
     })
 }
 
@@ -522,14 +594,16 @@ impl Facts {
                 .filter(|c| c.id == pin.connection_id)
                 .cloned()
                 .collect();
-            select::assess(
+            let mut assessed = select::assess(
                 &pin.model_id,
                 self.models.get(pin.model_id.as_str()),
                 &scope,
                 &self.cooling,
                 need,
                 Some(&pin.connection_id),
-            )
+            );
+            assessed.apply_adapter_block(self.adapter_blocks.get(pin.model_id.as_str()).copied());
+            assessed
         })
     }
 
@@ -609,6 +683,7 @@ impl Facts {
                     need,
                     conn,
                 );
+                candidate.apply_adapter_block(self.adapter_blocks.get(id.as_str()).copied());
                 if undiscovered && candidate.eligible() {
                     candidate.connection = None;
                     candidate.blocks.push(select::Block::NotDiscovered);
@@ -941,7 +1016,7 @@ impl InferenceRouter {
         let now = tx.now_ms();
         let key = intent_key(intent);
         let members = tier_members(tx.configuration())?;
-        let f = facts_with(members, tx.router(), now)?;
+        let f = facts_from_tx(members, tx, now)?;
         let connections = self.connections.connections(tx.router())?;
         let Some(effective) =
             auto_routing::effective_intent(tx.router(), Some(&session.id), intent)?
@@ -1278,11 +1353,7 @@ impl InferenceRouter {
         i: &ops::CatalogInput,
         revision: u32,
     ) -> Result<OperationResult, Failure> {
-        let f = facts(
-            snapshot.configuration(),
-            snapshot.router(),
-            self.clock.now_ms().get(),
-        )?;
+        let f = facts(snapshot, self.clock.now_ms().get())?;
         let connections = self.connections.connections(snapshot.router())?;
         let need = Need::parse("Default", []).expect("default request");
         let projected_members = catalog_tier_members(&f.members, &f.models, &connections, revision);
@@ -1303,15 +1374,32 @@ impl InferenceRouter {
             if retired {
                 row.enabled = false;
             }
-            let inventory = select::inventory(m, &connections);
-            row.available = inventory.available;
-            row.availability_reason = inventory.reason.map(wire_label);
-            // A model that is turned off or known unavailable is not selectable, so it offers none.
-            row.offered_efforts = Some(if m.enabled && inventory.available != Some(false) {
-                offered_efforts([m])?
+            if let Some(&adapter_block) = f.adapter_blocks.get(m.id.as_str()) {
+                row.available = Some(false);
+                row.availability_reason = Some(wire_label(adapter_block));
+                row.offered_efforts = Some(BoundedList(Vec::new()));
             } else {
-                BoundedList(Vec::new())
-            });
+                let mut inventory = select::inventory(m, &connections);
+                if qualified_adapter::is_qualified_adapter_upstream(&m.upstream_model_id)
+                    && inventory.available.is_none()
+                    && connections.iter().any(|c| {
+                        m.connection_id.as_ref().is_none_or(|id| id == &c.id)
+                            && c.profile == m.endpoint_profile
+                            && c.state == crate::ports::router::ConnectionState::Connected
+                    })
+                {
+                    inventory.available = Some(true);
+                    inventory.reason = None;
+                }
+                row.available = inventory.available;
+                row.availability_reason = inventory.reason.map(wire_label);
+                // A model that is turned off or known unavailable is not selectable, so it offers none.
+                row.offered_efforts = Some(if m.enabled && inventory.available != Some(false) {
+                    offered_efforts([m])?
+                } else {
+                    BoundedList(Vec::new())
+                });
+            }
             rows.push((m.position, m.id.as_str().to_owned(), row));
         }
         if revision >= 3 {
@@ -1494,7 +1582,7 @@ impl InferenceRouter {
         let now = self.clock.now_ms().get();
         let need = Need::parse(&wire(effort), capabilities.iter().copied())
             .map_err(|_| invalid(CAPABILITY))?;
-        let f = facts(snapshot.configuration(), snapshot.router(), now)?;
+        let f = facts(snapshot, now)?;
         let connections = self.connections.connections(snapshot.router())?;
         let Some(effective) =
             auto_routing::effective_intent(snapshot.router(), session_id, intent)?
@@ -1646,7 +1734,12 @@ impl InferenceRouter {
         };
         let mut tiers = tier_members(snapshot.configuration())?;
         tiers.insert(tier, members);
-        let facts = facts_with(tiers, snapshot.router(), self.clock.now_ms().get())?;
+        let facts = facts_with(
+            tiers,
+            snapshot.router(),
+            snapshot.history(),
+            self.clock.now_ms().get(),
+        )?;
         let connections = self.connections.connections(snapshot.router())?;
         let need = Need::parse(select::DEFAULT_EFFORT, std::iter::empty())
             .map_err(StorageError::InvalidRecord)?;
@@ -1696,7 +1789,7 @@ impl InferenceRouter {
             request.required_capabilities.iter().map(String::as_str),
         )
         .map_err(StorageError::InvalidRecord)?;
-        let f = facts(snapshot.configuration(), snapshot.router(), now)?;
+        let f = facts(snapshot, now)?;
         let mut connections = self.connections.connections(snapshot.router())?;
         let vision = request.purpose == Purpose::Vision;
         if vision {
@@ -1709,7 +1802,7 @@ impl InferenceRouter {
                 .filter(|c| c.id == pin.connection_id)
                 .cloned()
                 .collect();
-            let a = select::assess(
+            let mut a = select::assess(
                 &pin.model_id,
                 f.models.get(pin.model_id.as_str()),
                 &scope,
@@ -1717,6 +1810,7 @@ impl InferenceRouter {
                 &need,
                 Some(&pin.connection_id),
             );
+            a.apply_adapter_block(f.adapter_blocks.get(pin.model_id.as_str()).copied());
             if a.eligible()
                 && a.model.as_ref().is_some_and(|m| pin_matches_model(&pin, m))
                 && (!vision || f.contains_pin(&intent_of(&pin.intent)?, &pin))
@@ -1797,21 +1891,34 @@ impl InferenceRouter {
         actor: Option<&crate::protocol::ActorId>,
         report_category: accounting::ReportCategory,
     ) -> Result<OperationId, StorageError> {
-        let endpoint_profile = tx
-            .router()
-            .connection(&a.connection_id)?
-            .map(|row| row.profile);
+        let (connection_row, model_row) = {
+            let router = tx.router();
+            (
+                router.connection(&a.connection_id)?,
+                router.route_model(&a.model_id)?,
+            )
+        };
+        let endpoint_profile = connection_row.as_ref().map(|row| row.profile.clone());
         if endpoint_profile
             .as_deref()
             .is_some_and(is_retired_claude_subscription)
-            || tx
-                .router()
-                .route_model(&a.model_id)?
+            || model_row
+                .as_ref()
                 .is_some_and(|model| is_retired_claude_subscription(&model.endpoint_profile))
         {
             return Err(StorageError::InvalidRecord(
                 CLAUDE_SUBSCRIPTION_RETIRED_TARGET.into(),
             ));
+        }
+        if let Some(model) = model_row.as_ref()
+            && qualified_adapter::is_qualified_adapter_upstream(&model.upstream_model_id)
+            && let Err(code) = qualified_adapter::verify_catalog_adapter_eligibility(
+                model,
+                connection_row.as_ref(),
+                tx.history(),
+            )
+        {
+            return Err(StorageError::InvalidRecord(code.into()));
         }
         if let Some(block) = historical_session_block(tx.router(), a.session_id.as_ref())? {
             return Err(StorageError::InvalidRecord(block.target().into()));

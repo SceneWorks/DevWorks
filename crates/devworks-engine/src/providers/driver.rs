@@ -44,12 +44,15 @@ pub struct ProviderComposition {
     pub usage_semantics:
         std::collections::BTreeMap<String, devworks_core::services::usage::meter::InputSemantics>,
     pub(crate) instruction_guard: Option<Arc<crate::instruction_guard::InstructionGuard>>,
+    /// Local runtime adapter isolation manager (required when dispatching qualified adapter routes).
+    pub adapter_runtime: Option<Arc<super::qualified_adapter::AdapterRuntimeManager>>,
 }
 impl std::fmt::Debug for ProviderComposition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderComposition")
             .field("models", &self.capabilities.len())
             .field("embedding_spaces", &self.embedding_spaces.len())
+            .field("has_adapter_runtime", &self.adapter_runtime.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -62,7 +65,15 @@ impl ProviderComposition {
             embedding_spaces: Vec::new(),
             usage_semantics: Default::default(),
             instruction_guard: None,
+            adapter_runtime: None,
         }
+    }
+    pub fn with_adapter_runtime(
+        mut self,
+        runtime: Arc<super::qualified_adapter::AdapterRuntimeManager>,
+    ) -> Self {
+        self.adapter_runtime = Some(runtime);
+        self
     }
     pub fn with_systemone_validator(
         self,
@@ -902,6 +913,56 @@ impl NativeProviders {
                 );
             }
         }
+        if attempt.query.provider_model_id.as_deref().is_some_and(
+            devworks_core::services::router::qualified_adapter::is_qualified_adapter_upstream,
+        ) {
+            let record = read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+                let model = read
+                    .router()
+                    .route_model(&attempt.query.catalog_model_id)?
+                    .ok_or(StorageError::ScopeDenied)?;
+                let conn = read.router().connection(&attempt.query.connection_id)?;
+                match devworks_core::services::router::qualified_adapter::verify_catalog_adapter_eligibility(
+                    &model,
+                    conn.as_ref(),
+                    read.history(),
+                ) {
+                    Ok(Some(rec)) => Ok(rec),
+                    Ok(None) => Err(StorageError::ScopeDenied),
+                    Err(code) => Err(StorageError::InvalidRecord(code.into())),
+                }
+            })?;
+            for (kind, value) in [
+                ("QualifiedAdapterRouteDigest", record.route_digest.as_str()),
+                ("QualifiedAdapterDigest", record.adapter_digest.as_str()),
+                ("QualifiedAdapterBuildTier", record.build_tier.as_str()),
+                (
+                    "QualifiedAdapterServingMatrixEntry",
+                    record.serving_matrix_entry_id.as_str(),
+                ),
+                (
+                    "QualifiedAdapterD5ReportDigest",
+                    record.d5_report_digest.as_str(),
+                ),
+                (
+                    "QualifiedAdapterInstalledBuildDigest",
+                    record.installed_build_qualification_digest.as_str(),
+                ),
+            ] {
+                if attempt.cache_diagnostics.len() < 128 {
+                    attempt.cache_diagnostics.push(
+                        devworks_core::protocol::records::UsageCacheDiagnostic {
+                            kind: devworks_core::protocol::support::BoundedText(kind.into()),
+                            inferred: false,
+                            detail: Some(devworks_core::protocol::support::BoundedText(
+                                value.into(),
+                            )),
+                            source_revision: None,
+                        },
+                    );
+                }
+            }
+        }
         use devworks_core::services::usage::meter::InputSemantics;
         attempt.pricing.input_semantics = self
             .composition
@@ -927,6 +988,7 @@ impl NativeProviders {
             request: request.clone(),
             shared: shared.clone(),
             inner: None,
+            adapter_lease: None,
             source_fences: source_fences.clone(),
             context_head_fence,
             instruction_targets: instruction_targets.clone(),
@@ -1384,7 +1446,14 @@ impl NativeProviders {
         request: &InferenceRequest,
         attempt: &StoredInferenceAttempt,
         targets: Option<&[(Id, Vec<String>)]>,
-    ) -> Result<(PreparedRequest, StoredConnection), StorageError> {
+    ) -> Result<
+        (
+            PreparedRequest,
+            StoredConnection,
+            Option<super::qualified_adapter::ActiveDispatchLease>,
+        ),
+        StorageError,
+    > {
         let bound = devworks_core::services::usage::accounting::snapshot(attempt)?;
         let (connection, model) =
             read_snapshot(self.store.as_ref(), &ReadOptions::default(), |s| {
@@ -1609,7 +1678,46 @@ impl NativeProviders {
             });
         }
         prepared.skill_eligibility = skill_eligibility;
-        Ok((prepared, connection))
+        let session_key = attempt
+            .session_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned())
+            .unwrap_or_else(|| attempt.request_id.as_str().to_owned());
+        let epoch_val = prepared.identity.binding.context_epoch.get();
+        let adapter_lease =
+            if devworks_core::services::router::qualified_adapter::is_qualified_adapter_upstream(
+                &prepared.identity.upstream_model,
+            ) {
+                let Some(runtime) = self.composition.adapter_runtime.as_ref() else {
+                    return Err(StorageError::unavailable(
+                        Unavailable::UnsupportedRuntime,
+                        "qualified adapter runtime is not installed",
+                    ));
+                };
+                let lease = runtime.prepare_adapted_dispatch(
+                    self.store.as_ref(),
+                    &prepared.identity.attempt_id,
+                    &attempt.catalog_model_id,
+                    &session_key,
+                    epoch_val,
+                )?;
+                prepared.headers.extend(lease.wire_headers.clone());
+                Some(lease)
+            } else if let Some(runtime) = self.composition.adapter_runtime.as_ref() {
+                let lease = runtime.prepare_base_dispatch(
+                    &prepared.identity.attempt_id,
+                    &attempt.catalog_model_id,
+                    &session_key,
+                    epoch_val,
+                )?;
+                if let Some(ref active) = lease {
+                    prepared.headers.extend(active.wire_headers.clone());
+                }
+                lease
+            } else {
+                None
+            };
+        Ok((prepared, connection, adapter_lease))
     }
 }
 struct DreamMaterialSchemas;
@@ -1640,6 +1748,7 @@ struct LazySource {
     request: InferenceRequest,
     shared: SharedPrepared,
     inner: Option<NativeProviderSource>,
+    adapter_lease: Option<super::qualified_adapter::ActiveDispatchLease>,
     source_fences: Vec<devworks_core::ports::AuthorityFence>,
     context_head_fence: Option<crate::tool_turn::ContextHeadFence>,
     instruction_targets: Option<InstructionTargets>,
@@ -1655,12 +1764,13 @@ impl OwnedInferenceSource for LazySource {
         attempt: &StoredInferenceAttempt,
         cancellation: &Cancellation,
     ) -> Result<(), StorageError> {
-        let (mut prepared, connection) = self.owner.prepare(
+        let (mut prepared, connection, adapter_lease) = self.owner.prepare(
             &self.context,
             &self.request,
             attempt,
             self.instruction_targets.as_deref(),
         )?;
+        self.adapter_lease = adapter_lease;
         if self.dream_reserve_input.is_some_and(|reserved| {
             u64::try_from(reserved).is_err() || prepared.body.len() as u64 > reserved as u64
         }) {
@@ -1799,6 +1909,24 @@ impl OwnedInferenceSource for LazySource {
                     {
                         return Err(StorageError::ScopeDenied);
                     }
+                    if devworks_core::services::router::qualified_adapter::is_qualified_adapter_upstream(
+                        &publication.identity.upstream_model,
+                    ) {
+                        let model = tx
+                            .router()
+                            .route_model(&captured.catalog_model_id)?
+                            .ok_or(StorageError::ScopeDenied)?;
+                        if !model.enabled
+                            || devworks_core::services::router::qualified_adapter::verify_catalog_adapter_eligibility(
+                                &model,
+                                Some(&connection),
+                                tx.history(),
+                            )
+                            .is_err()
+                        {
+                            return Err(StorageError::ScopeDenied);
+                        }
+                    }
                     for reference in &publication.artifact_refs {
                         if !devworks_core::services::sessions::transcript::reference_resolves(
                             tx,
@@ -1863,10 +1991,13 @@ impl OwnedInferenceSource for LazySource {
             .next(c)
     }
     fn close(&mut self) -> Result<(), StorageError> {
-        match self.inner.as_mut() {
+        let res = match self.inner.as_mut() {
             Some(s) => s.close(),
             None => Ok(()),
-        }
+        };
+        // Release the isolated weight/KV-cache lease cleanly on finish or cancellation.
+        self.adapter_lease.take();
+        res
     }
 }
 struct LazySink {

@@ -1,6 +1,6 @@
 //! First-session automatic routing keeps the input and tier independent of the generation pin.
 use super::{
-    HistoricalRouteBlock, InferenceRouter, facts_with, historical_session_block,
+    HistoricalRouteBlock, InferenceRouter, facts_from_tx, historical_session_block,
     is_retired_claude_subscription, select, tier_members,
 };
 use crate::ports::storage::{RouterRead, StorageError, WriteTransaction};
@@ -161,7 +161,7 @@ impl InferenceRouter {
         .map_err(StorageError::InvalidRecord)?;
         let members = tier_members(tx.configuration())?;
         let now = tx.now_ms();
-        let f = facts_with(members, tx.router(), now)?;
+        let f = facts_from_tx(members, tx, now)?;
         let connections = self.connections.connections(tx.router())?;
         let pool = f.assess_pool(
             &RouteIntent::Tier {
