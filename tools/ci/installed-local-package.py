@@ -1,5 +1,6 @@
 """Bind a verified native qualification package to its build, runtime, and runner."""
 import argparse
+from contextlib import ExitStack, contextmanager
 import csv
 import hashlib
 import json
@@ -7,12 +8,13 @@ import os
 from pathlib import Path
 import platform
 import re
-import runpy
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import tomllib
+from types import SimpleNamespace
 
 
 TARGETS = {"cuda": "x86_64-pc-windows-msvc", "mlx": "aarch64-apple-darwin"}
@@ -267,6 +269,96 @@ def seal(args):
     })
 
 
+@contextmanager
+def cuda_runtime_tools(inference, revision, evidence):
+    # Load only the modules used by an unconfigured CUDA claim from the authenticated
+    # Git tree. Neither a stale working file nor an untracked Python module can shadow it.
+    paths = (
+        "scripts/ci/__init__.py",
+        "scripts/ci/model_proof_resources.py",
+        "scripts/release/__init__.py",
+        "scripts/release/veda_cuda_guard.py",
+    )
+    if "scripts" in sys.modules:
+        raise ValueError("installed CUDA admission requires an isolated runtime module import")
+    with tempfile.TemporaryDirectory(prefix="runtime-", dir=evidence) as temporary:
+        root = Path(temporary)
+        for name in paths:
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            contents = subprocess.check_output([
+                "git", "--no-replace-objects", "-C", inference, "show", f"{revision}:{name}",
+            ], timeout=30)
+            path.write_bytes(contents)
+        # Make this directory the only root of the package, including for lazy imports.
+        (root / "scripts/__init__.py").touch()
+        sys.path.insert(0, str(root))
+        try:
+            from scripts.ci import model_proof_resources
+            from scripts.release import veda_cuda_guard
+
+            yield model_proof_resources, veda_cuda_guard
+        finally:
+            sys.path.remove(str(root))
+            for name in tuple(sys.modules):
+                if name == "scripts" or name.startswith("scripts."):
+                    del sys.modules[name]
+
+
+@contextmanager
+def claim_cuda_device(resources, guard, evidence, required_free_mib):
+    rows = command("nvidia-smi.exe", "--query-gpu=index,uuid", "--format=csv,noheader,nounits")
+    candidates = [(int(index), uuid.strip()) for index, uuid in csv.reader(rows.splitlines(), skipinitialspace=True)]
+    if (not candidates or len({index for index, _ in candidates}) != len(candidates)
+            or len({uuid for _, uuid in candidates}) != len(candidates)
+            or any(index < 0 or not re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", uuid)
+                   for index, uuid in candidates)):
+        raise ValueError("could not enumerate distinct physical NVIDIA GPUs")
+    # The CLI supplies one total floor. The shared claim takes two positive components.
+    # Reserve one byte and put the remainder in the estimate to preserve that exact floor.
+    estimate = (required_free_mib << 20) - 1
+    refusals = []
+    for index, uuid in sorted(candidates, reverse=True):
+        card_evidence = evidence / f"gpu-{index}"
+        card_evidence.mkdir()
+        policy = SimpleNamespace(
+            cuda_device_uuid=uuid, deadline_seconds=2 * guard.MAX_SAMPLING_SECONDS,
+            poll_millis=int(guard.BASELINE_INTERVAL_SECONDS * 1000),
+            gpu_free_reserve_bytes=1, child_gpu_cap_bytes=estimate,
+            claim_gpu_estimate=("installed-proof-required-free-mib", estimate),
+        )
+        with ExitStack() as lease:
+            try:
+                claim = lease.enter_context(resources.execution_claim(
+                    "candle-cuda", policy, card_evidence, dict(os.environ),
+                    constraints={"required_cuda_device_uuid": uuid, "required_cuda_physical_index": index},
+                    abandon_wait=lambda _reason: True,
+                ))
+            except resources.CudaClaimRejected as error:
+                reason = error.diagnostic.get("admission_error", error.diagnostic.get("abandoned_wait", str(error)))
+                refusals.append(f"GPU {index}: {reason}")
+                continue
+            samples = read_json(card_evidence / "model-proof-admission-samples.json")
+            if len(samples) != guard.BASELINE_SAMPLES:
+                raise ValueError("CUDA claim lacks its complete selected-card sample window")
+            [device] = samples[-1]["devices"]
+            if ((claim["device_uuid"], claim["physical_index"]) != (uuid, index)
+                    or (device["uuid"], device["index"]) != (uuid, index)
+                    or not guard.has_headroom(device, required_free_mib)):
+                raise ValueError("CUDA claim and its selected-card evidence disagree")
+            try:
+                yield device
+            except BaseException as error:
+                try:
+                    lease.close()
+                except Exception as release_error:
+                    error.add_note(f"CUDA lease release also failed: {release_error}")
+                raise
+        write_json(card_evidence / "completed-physical-execution-claim.json", claim)
+        return
+    raise ValueError("no CUDA device passed installer admission: " + "; ".join(refusals))
+
+
 def use_cuda(args):
     if platform.system() != "Windows" or args.required_free_mib <= 0:
         raise ValueError("installed CUDA proof needs native Windows and a positive CUDA memory requirement")
@@ -287,9 +379,10 @@ def use_cuda(args):
     evidence.mkdir()
     claim_dir = evidence / "cuda-admission"
     claim_dir.mkdir()
-    claim = runpy.run_path(str(inference / guard))["claim_device"]
-    device, lease, _ = claim(claim_dir, args.required_free_mib)
-    with lease:
+    with (
+        cuda_runtime_tools(inference, pin["commit"], claim_dir) as (resources, cuda_guard),
+        claim_cuda_device(resources, cuda_guard, claim_dir, args.required_free_mib) as device,
+    ):
         build = read_json(proof.parent / receipt["packageQualification"]["file"])["cudaBuild"]
         uuid = device["uuid"]
         host, cuda_bin, version = cuda_execution_host(
