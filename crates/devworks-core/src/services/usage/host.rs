@@ -518,6 +518,9 @@ impl AttemptHost {
             });
             error
         })?;
+        let closed_local_with_cancellation = attempt.endpoint_profile == "EmbeddedLocal"
+            && report.is_some()
+            && cancelled_after_close;
         let mut closed_failure = None;
         if let Some(report) = report {
             closed_failure = report.failure;
@@ -546,7 +549,15 @@ impl AttemptHost {
             match sink.finish_accepted(&attempt, outcome, &self.fence, &cancellation) {
                 Ok(accepted) => outcome = accepted,
                 Err(error) if closed_failure.is_none() => {
-                    outcome = AttemptEnd::UnknownTail;
+                    // A stopped Work turn loses publication authority. Keep that refusal
+                    // while recording the cancellation the local transport already closed.
+                    if !(closed_local_with_cancellation
+                        && failure.is_none()
+                        && outcome == AttemptEnd::Cancelled
+                        && matches!(error, StorageError::ScopeDenied))
+                    {
+                        outcome = AttemptEnd::UnknownTail;
+                    }
                     failure = Some(error);
                 }
                 // Authority can also refuse result publication after refusing final dispatch.
