@@ -6,7 +6,7 @@ use crate::attachments;
 use crate::backend::{Reply, TaskOutput, Unresolved, is_unknown};
 use crate::chat::{
     self, AttachState, Attachment, Chat, ChatAction, ChatSlot, DeferredSend, NativeSend,
-    StartReason, Surface,
+    PreviewRetry, StartReason, Surface,
 };
 use crate::memory::{ChatPendingMemory, Memory, RemovedMemory, RouteMemory, SubmittedMemory};
 use crate::ops::{self, Failure};
@@ -2200,14 +2200,21 @@ impl ChatCtl<'_, '_> {
         }
     }
 
+    fn live_text_target(&self) -> Option<&str> {
+        if self.route == Route::Chat || self.chat.coordinator_open {
+            self.chat.selected.as_deref()
+        } else {
+            None
+        }
+    }
+
     fn refresh_live_text(&mut self) {
-        let target = (self.route == Route::Chat || self.chat.coordinator_open)
-            .then(|| self.chat.selected.clone())
-            .flatten();
+        let target = self.live_text_target().map(str::to_owned);
         if target != self.chat.preview_target {
             self.chat.preview_target = target.clone();
             self.chat.preview_generation = self.chat.preview_generation.wrapping_add(1);
             self.chat.preview_revisions = [0; 2];
+            self.chat.preview_retry = PreviewRetry::None;
             self.chat.text_preview = None;
         }
         self.chat.reconcile_text_preview();
@@ -2220,27 +2227,43 @@ impl ChatCtl<'_, '_> {
             return;
         };
         let revisions = backend.text_preview_revisions(&id);
-        // The runtime wakes the frame loop on changes. One read gets all text received so far.
-        if revisions != self.chat.preview_revisions
+        let changed = revisions != self.chat.preview_revisions;
+        // Read the newest revision first. A failed older read cannot spend its retry.
+        if (changed || self.chat.preview_retry == PreviewRetry::Pending)
             && self.cx.task(slot, "Reading the live response", move |b| {
                 b.text_preview(&devworks_core::protocol::Id::try_from(id).map_err(str::to_owned)?)
                     .map(TaskOutput::TextPreview)
             })
         {
             self.chat.preview_revisions = revisions;
+            self.chat.preview_retry = if changed {
+                PreviewRetry::Available
+            } else {
+                PreviewRetry::None
+            };
         }
     }
 
     fn apply_live_text(&mut self, id: &str, generation: u64, result: Result<TaskOutput, String>) {
         if generation != self.chat.preview_generation
             || self.chat.preview_target.as_deref() != Some(id)
-            || self.chat.selected.as_deref() != Some(id)
+            || self.live_text_target() != Some(id)
         {
             return;
         }
         match result {
-            Ok(TaskOutput::TextPreview(turn)) => self.chat.apply_text_preview(turn),
-            _ => self.chat.text_preview = None,
+            Ok(TaskOutput::TextPreview(turn)) => {
+                self.chat.preview_retry = PreviewRetry::None;
+                self.chat.apply_text_preview(turn);
+            }
+            _ => {
+                // A failed authorization read cannot leave old text visible. The task's wake
+                // lets the frame retry once even if the provider sends no further text.
+                self.chat.text_preview = None;
+                if self.chat.preview_retry == PreviewRetry::Available {
+                    self.chat.preview_retry = PreviewRetry::Pending;
+                }
+            }
         }
         if self
             .chat
@@ -3124,6 +3147,7 @@ mod tests {
             control: None,
             version: "test".into(),
         });
+        shell.navigate(Route::Chat);
         shell.chat.preview_target = Some("current".into());
         shell.chat.selected = Some("current".into());
         shell.chat.preview_generation = 3;
@@ -3140,12 +3164,6 @@ mod tests {
             Ok(TaskOutput::TextPreview(Some(turn(3, None)))),
         );
         live(&mut shell, "other", 3, Ok(TaskOutput::TextPreview(None)));
-        live(
-            &mut shell,
-            "current",
-            2,
-            Err("old authorization refusal".into()),
-        );
         let preview = shell.chat.text_preview.as_ref().unwrap();
         assert_eq!(preview.revision, 2);
         assert_eq!(preview.reasoning, "reasoning 2");
@@ -3156,6 +3174,23 @@ mod tests {
             Ok(TaskOutput::TextPreview(Some(turn(1, None)))),
         );
         assert_eq!(shell.chat.text_preview.as_ref().unwrap().revision, 2);
+        shell.chat.preview_retry = PreviewRetry::Available;
+        live(&mut shell, "current", 2, Err("superseded read".into()));
+        assert_eq!(shell.chat.text_preview.as_ref().unwrap().revision, 2);
+        assert_eq!(shell.chat.preview_retry, PreviewRetry::Available);
+        shell.navigate(Route::Portfolio);
+        live(&mut shell, "current", 3, Err("hidden view's read".into()));
+        assert_eq!(shell.chat.text_preview.as_ref().unwrap().revision, 2);
+        assert_eq!(shell.chat.preview_retry, PreviewRetry::Available);
+        shell.navigate(Route::Chat);
+        live(
+            &mut shell,
+            "current",
+            3,
+            Err("authorization refused".into()),
+        );
+        assert!(shell.chat.text_preview.is_none());
+        assert_eq!(shell.chat.preview_retry, PreviewRetry::Pending);
         shell.chat.selected = Some("other".into());
         live(
             &mut shell,

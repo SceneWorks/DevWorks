@@ -454,6 +454,24 @@ struct Gated {
     gate: Gate,
 }
 impl Backend for Gated {
+    fn text_preview(
+        &self,
+        session: &devworks_core::protocol::Id,
+    ) -> Result<Option<devworks_engine::providers::live::LiveTurn>, String> {
+        let operation = "text_preview";
+        if self.gate.host_call(operation, b"{}")
+            || (operation == self.gate.operation
+                && self.gate.fail_query.swap(false, Ordering::SeqCst))
+        {
+            return Err("Controlled Chat preview read failure.".into());
+        }
+        self.inner.text_preview(session)
+    }
+
+    fn text_preview_revisions(&self, session: &str) -> [u64; 2] {
+        self.inner.text_preview_revisions(session)
+    }
+
     fn hosted_chat_history(
         &self,
         project: &devworks_core::protocol::ProjectId,

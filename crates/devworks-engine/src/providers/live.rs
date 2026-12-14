@@ -212,11 +212,21 @@ impl LiveTurns {
         }
     }
     pub fn discard(&self, session: &Id, attempt: &AttemptId) {
+        self.discard_matching(session, |turn| {
+            turn.attempt_id == *attempt && turn.finalized_through.is_none()
+        });
+    }
+
+    /// Evict only the snapshot the host found unauthorized. It may have changed during the read.
+    pub fn discard_snapshot(&self, snapshot: &LiveTurn) {
+        self.discard_matching(&snapshot.session_id, |turn| {
+            turn.revision == snapshot.revision
+        });
+    }
+
+    fn discard_matching(&self, session: &Id, matches: impl FnOnce(&LiveTurn) -> bool) {
         let mut turns = self.turns.locked();
-        if turns
-            .get(session.as_str())
-            .is_some_and(|turn| turn.attempt_id == *attempt && turn.finalized_through.is_none())
-        {
+        if turns.get(session.as_str()).is_some_and(matches) {
             turns.remove(session.as_str());
             self.changes.send_modify(|revision| *revision += 1);
         }
@@ -335,6 +345,27 @@ mod tests {
             live.text(&id(&format!("s{n}")), &first, 0, "x").unwrap();
         }
         assert!(live.text(&session, &next, 8, "x").is_err());
+        assert!(live.snapshot(&session).is_none());
+    }
+
+    #[test]
+    fn authorization_denial_discards_only_the_examined_snapshot() {
+        let live = LiveTurns::default();
+        let session = id("session");
+        let first = AttemptId(id("first"));
+        let next = AttemptId(id("next"));
+        live.text(&session, &first, 7, "partial").unwrap();
+        let partial = live.snapshot(&session).unwrap();
+        live.finalize(&session, &first, 11);
+        live.discard_snapshot(&partial);
+        let finalized = live.snapshot(&session).unwrap();
+        assert_eq!(finalized.finalized_through, Some(11));
+
+        live.text(&session, &next, 8, "successor").unwrap();
+        live.discard_snapshot(&finalized);
+        let successor = live.snapshot(&session).unwrap();
+        assert_eq!(successor.attempt_id, next);
+        live.discard_snapshot(&successor);
         assert!(live.snapshot(&session).is_none());
     }
 

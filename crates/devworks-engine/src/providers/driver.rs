@@ -525,48 +525,51 @@ impl NativeProviders {
         self.live.subscribe()
     }
 
+    /// A fail-closed preview read for hosts that do not surface read errors.
+    pub fn text_preview(&self, session: &Id) -> Option<super::live::LiveTurn> {
+        self.try_text_preview(session).ok().flatten()
+    }
+
     /// Trusted native UI read only. The host must authorize the session under its current
     /// user context before serving this preview; generic gateway/tools cannot publish it.
-    pub fn text_preview(&self, session: &Id) -> Option<super::live::LiveTurn> {
+    /// A failed storage read leaves the candidate in memory so a later read can verify it.
+    pub fn try_text_preview(
+        &self,
+        session: &Id,
+    ) -> Result<Option<super::live::LiveTurn>, StorageError> {
         if self.usage.accounting_fence().is_closed() {
             self.live.clear();
-            return None;
+            return Ok(None);
         }
-        self.usage
-            .accounting_fence()
-            .publication(|| {
-                let Some(preview) = self.live.snapshot(session) else {
-                    return Ok(None);
+        self.usage.accounting_fence().publication(|| {
+            let Some(preview) = self.live.snapshot(session) else {
+                return Ok(None);
+            };
+            let current = read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+                let Some(current) = read.sessions().session(session)? else {
+                    return Ok(false);
                 };
-                let current = read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
-                    let Some(current) = read.sessions().session(session)? else {
-                        return Ok(false);
-                    };
-                    let Some(attempt) = read.usage().inference_attempt(&preview.attempt_id.0)?
-                    else {
-                        return Ok(false);
-                    };
-                    Ok(!current.closed()
-                        && current.context_epoch == preview.context_epoch
-                        && attempt.session_id.as_ref() == Some(session)
-                        && if preview.finalized_through.is_some() {
-                            matches!(
-                                attempt.state,
-                                AttemptState::Dispatched | AttemptState::Settled
-                            )
-                        } else {
-                            attempt.state == AttemptState::Dispatched
-                        })
-                })
-                .unwrap_or(false);
-                if !current {
-                    self.live.discard(session, &preview.attempt_id);
-                    return Ok(None);
-                }
-                Ok(Some(preview))
-            })
-            .ok()
-            .flatten()
+                let Some(attempt) = read.usage().inference_attempt(&preview.attempt_id.0)? else {
+                    return Ok(false);
+                };
+                Ok(!current.closed()
+                    && current.context_epoch == preview.context_epoch
+                    && attempt.session_id.as_ref() == Some(session)
+                    && if preview.finalized_through.is_some() {
+                        matches!(
+                            attempt.state,
+                            AttemptState::Dispatched | AttemptState::Settled
+                        )
+                    } else {
+                        attempt.state == AttemptState::Dispatched
+                    })
+            })?;
+            if !current {
+                self.live.discard_snapshot(&preview);
+                return Ok(None);
+            }
+            Ok(Some(preview))
+        })
     }
     pub fn schemas(&self) -> &Arc<RegisteredSchemas> {
         &self.schemas

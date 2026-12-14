@@ -3,6 +3,7 @@ use devworks_core::{
     providers::decode::DecodedFrame,
     services::usage::host::{InferenceFrame, OwnedInferenceSource},
 };
+use devworks_test_support::LoseAcks;
 use std::{sync::mpsc, time::Duration};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -120,8 +121,9 @@ fn typed_reasoning_preview_uses_the_owned_sink_and_never_enters_the_answer() {
                 closing: closing.clone(),
                 release_close,
             }));
+            let read_faults = LoseAcks::over(f.store.clone());
             let validation = Arc::new(HoldPreviewValidation {
-                store: f.store.clone(),
+                store: read_faults.clone(),
                 next: Mutex::new(None),
             });
             f.driver = NativeProviders::new(
@@ -157,6 +159,17 @@ fn typed_reasoning_preview_uses_the_owned_sink_and_never_enters_the_answer() {
             assert!(both.revision > first.revision);
             assert_eq!(both.text, "visible answer");
             assert_eq!(both.reasoning, "reasoning one and two");
+            if matches!(ending, PreviewEnd::Completed) {
+                read_faults.fail_next_read(StorageError::Busy);
+                assert!(matches!(
+                    f.driver.try_text_preview(&session),
+                    Err(StorageError::Busy)
+                ));
+                let retried = f.driver.try_text_preview(&session).unwrap().unwrap();
+                assert_eq!(retried.revision, both.revision);
+                assert_eq!(retried.text, both.text);
+                assert_eq!(retried.reasoning, both.reasoning);
+            }
             assert!(f.transcript().is_empty());
             assert!(f.http.lock().unwrap().requests.lock().unwrap().is_empty());
 
@@ -202,7 +215,11 @@ fn typed_reasoning_preview_uses_the_owned_sink_and_never_enters_the_answer() {
                         tx.sessions().update_session(&record)
                     })
                     .unwrap();
-                    assert!(f.driver.text_preview(&session).is_none());
+                    assert!(f.driver.try_text_preview(&session).unwrap().is_none());
+                    assert!(
+                        changes.has_changed().unwrap(),
+                        "an obsolete preview was evicted"
+                    );
                     frames.send(reasoning(" stale epoch")).unwrap();
                 }
             }

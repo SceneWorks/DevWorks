@@ -2681,10 +2681,14 @@ impl Backend for DesktopBackend {
         {
             return Ok(preview);
         }
-        Ok(self.host.runtime.providers().and_then(|providers| {
-            providers.text_preview(session).filter(|turn| {
-                turn.session_id == record.id && turn.context_epoch == record.context_epoch.get()
-            })
+        let Some(providers) = self.host.runtime.providers() else {
+            return Ok(None);
+        };
+        let preview = providers
+            .try_text_preview(session)
+            .map_err(|error| error.to_string())?;
+        Ok(preview.filter(|turn| {
+            turn.session_id == record.id && turn.context_epoch == record.context_epoch.get()
         }))
     }
     fn text_preview_revisions(&self, session: &str) -> [u64; 2] {

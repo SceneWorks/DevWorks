@@ -368,6 +368,13 @@ pub(crate) struct HostedChatMenu {
     pub next: Option<SessionPosition>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewRetry {
+    None,
+    Available,
+    Pending,
+}
+
 pub struct Chat {
     /// Verified visible text of host notices, keyed by exact artifact version.
     pub notice_texts: HashMap<String, String>,
@@ -427,6 +434,7 @@ pub struct Chat {
     /// Last screen context attempted for one selected conversation while the sidebar is open.
     pub(crate) last_coordinator_notice: Option<(String, String)>,
     pub(crate) preview_revisions: [u64; 2],
+    pub(crate) preview_retry: PreviewRetry,
     pub(crate) preview_target: Option<String>,
     pub(crate) preview_generation: u64,
     /// The conversation selected at the last close, chosen once the list arrives.
@@ -480,6 +488,7 @@ impl Chat {
             coordinator_open: false,
             last_coordinator_notice: None,
             preview_revisions: [0; 2],
+            preview_retry: PreviewRetry::None,
             preview_target: None,
             preview_generation: 0,
             restored_selection: None,
