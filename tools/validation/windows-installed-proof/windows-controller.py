@@ -94,7 +94,12 @@ def fixture(args):
     script = args.checkout / "tools/validation/stream_provider.py"
     sys.argv = [str(script), str(args.inputs), "--manifest-sha256", args.manifest_sha256, "--trace",
                 str(args.trace), "--protected-routing-trace", "--port", str(args.port)]
-    runpy.run_path(str(script), run_name="__main__")
+    # Isolated Python omits the script directory, including the reviewed sibling helper.
+    sys.path.insert(0, str(script.parent))
+    try:
+        runpy.run_path(str(script), run_name="__main__")
+    finally:
+        sys.path.remove(str(script.parent))
 
 
 def inventory(profile, marks):
@@ -595,7 +600,7 @@ def inside(args):
             require(type(port) is int and 1024 <= port <= 65535, "choose one unprivileged loopback port")
             endpoint = f"http://127.0.0.1:{port}/v1"
             responder = subprocess.Popen([
-                sys.executable, "-B", str(Path(__file__).resolve()), "fixture", "--checkout", str(args.checkout),
+                sys.executable, "-I", "-B", str(Path(__file__).resolve()), "fixture", "--checkout", str(args.checkout),
                 "--inputs", settings["inputs"], "--manifest-sha256", settings["manifestSha256"], "--port", str(port),
                 "--stop", str(output("fixture.stop")), "--trace", str(output("mixed-responder.jsonl")),
             ], cwd=args.checkout)

@@ -247,8 +247,18 @@ class LoopbackFixture:
         self.port = step["port"]
         c.need(type(self.port) is int and 1024 <= self.port <= 65535, "use one fixed unprivileged fixture port")
         command = self.args.repo / "tools/validation/stream_provider.py"
+        # Isolated Python omits the script directory, including the reviewed sibling helper.
+        entry = """\
+import runpy
+import sys
+from pathlib import Path
+
+script = Path(sys.argv.pop(1))
+sys.path.insert(0, str(script.parent))
+runpy.run_path(str(script), run_name="__main__")
+"""
         with (self.args.work / "private/responder.log").open("x", encoding="utf-8") as log:
-            self.process = subprocess.Popen([sys.executable, "-I", command, workloads, "--manifest-sha256",
+            self.process = subprocess.Popen([sys.executable, "-I", "-B", "-c", entry, command, workloads, "--manifest-sha256",
                                              step["manifestSha256"], "--protected-routing-trace", "--port", str(self.port),
                                              "--trace", self.trace], stdout=log, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 90
