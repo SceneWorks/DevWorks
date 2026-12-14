@@ -191,6 +191,198 @@ class InstalledLocalProofTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different attempt ID"):
             proof.read_attempt(connection, "attempt")
 
+    def test_capture_verifies_coordinator_tool_result_against_both_host_artifacts(self):
+        with tempfile.TemporaryDirectory() as scratch, sqlite3.connect(":memory:") as connection:
+            root = Path(scratch)
+            connection.row_factory = sqlite3.Row
+            connection.executescript("""
+                CREATE TABLE actors(id, kind);
+                CREATE TABLE artifacts(id, state, provenance_json);
+                CREATE TABLE artifact_versions(id, artifact_id, blob_digest, deleted_at, media_type, source_json);
+                CREATE TABLE blobs(digest, generation, byte_count, relative_path, state);
+                INSERT INTO actors VALUES ('host', 'host');
+            """)
+
+            def artifact(name, data, media_type, derived, source):
+                encoded = (data if isinstance(data, str) else json.dumps(data, separators=(",", ":"))).encode()
+                digest = hashlib.sha256(encoded).hexdigest()
+                path = root / "artifacts" / "sha256" / digest[:2] / f"{digest}.generation"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(encoded)
+                host = {"principalKind": "Host", "producedBy": "host"}
+                connection.execute("INSERT INTO blobs VALUES (?, 'generation', ?, ?, 'Present')",
+                                   (digest, len(encoded), path.relative_to(root).as_posix()))
+                connection.execute("INSERT INTO artifacts VALUES (?, 'Live', ?)",
+                                   (name, json.dumps({**host, "derived": derived})))
+                connection.execute("INSERT INTO artifact_versions VALUES (?, ?, ?, NULL, ?, ?)",
+                                   (name, name, digest, media_type, json.dumps({**host, "source": source})))
+                return {"artifactId": name, "versionId": name, "sha256": digest, "mediaType": media_type,
+                        "byteLength": str(len(encoded))}, path
+
+            call_key = {"attemptId": "producer", "nativeCallId": "native-call", "ordinal": "1"}
+            capability = "devworks-query/ui.current_screen"
+            args = {"artifactId": "args", "versionId": "args", "sha256": "a" * 64,
+                    "byteLength": "2", "mediaType": "application/json"}
+            route = {"connectionId": "local", "modelId": "model"}
+
+            def native_item(name, data, attempt, request):
+                source = {"kind": "ProviderOutput", "attemptId": attempt, "requestId": request}
+                derived = {**source, "kind": "ProviderEvidence", "sessionId": "session", "nativeBinding": route}
+                return artifact(name, data, "application/json", derived, source)[0]
+
+            recorded = {"arguments": args, "call": call_key, "capabilityId": capability,
+                        "nativeItem": native_item("native", {"name": "screen"}, "producer", "request")}
+            binding = proof.digest_json(["native-tool-call-arguments", "native-call", args])
+            observation = {"operation": "ui.current_screen", "outcomeKind": "ObservedResult", "observedAtMs": "1"}
+            raw = {"kind": "Result", "result": {"kind": "ui.current_screen",
+                                              "value": {"private-screen-content": 0}}}
+            raw_base = {"kind": "ToolResult", "sessionId": "session"}
+            raw_provenance = {**raw_base, "call": call_key, "coordinatorObservation": observation}
+            raw_ref, raw_path = artifact("raw", raw, "application/json", raw_provenance,
+                                         {**raw_base, "attemptId": "producer", "nativeCallId": "native-call"})
+            evidence = {"resultArtifact": raw_ref, "sessionId": "session", "transcriptSequence": "6",
+                        "observation": observation}
+            context_source = {"kind": "ProviderTurnContinuation", "sessionId": "session", "attemptId": "producer",
+                              "binding": route, "observedSequence": 6}
+            producer = {"attempt_id": "producer", "request_id": "request", "session_id": "session", "outcome": "ToolCallsReady",
+                        "finishedAtMs": 12, "ownerReply": {"id": "reply", "completed": 0},
+                        "toolCalls": [{"call_seq": 4, "response_seq": 6, "ordinal": 1, "capability_id": capability,
+                                       "native_call_id": "native-call", "bindingSha256": binding, "outcome": "Completed",
+                                       "textResultSha256s": [raw_ref["sha256"]]}]}
+            continuation = {"attempt_id": "continuation", "session_id": "session", "outcome": "Completed",
+                            "created_at": 13, "ownerReply": {"id": "reply", "completed": 1}, "toolCalls": []}
+            attempts = {"producer": producer, "continuation": continuation}
+            receipt = {"sessionId": "session", "attemptId": "continuation", "turnStartSequence": 6, "binding": route}
+            materials = {"producer": ({"binding": route}, {4: (recorded, [raw_ref])}), "continuation": (receipt, {})}
+
+            def exchange(contents, call_id="native-call", arguments=args, wire_name="screen"):
+                result = contents if isinstance(contents, str) else json.dumps(contents, sort_keys=True, separators=(",", ":"))
+                call = {"kind": "ToolCall", "callId": call_id, "arguments": arguments}
+                if wire_name is not None:
+                    call["wireName"] = wire_name
+                return [
+                    {"role": "Assistant", "content": [call]},
+                    {"role": "User", "content": [{"kind": "ToolResult", "callId": call_id, "isError": False,
+                                                  "content": [{"kind": "Text", "text": result}]}]},
+                ], hashlib.sha256(result.encode()).hexdigest()
+
+            def materialize(name, contents, arguments=args, wire_name="screen"):
+                messages, digest = exchange(contents, arguments=arguments, wire_name=wire_name)
+                context = {"version": 1, "messages": messages}
+                reference, path = artifact(name, context, proof.PROVIDER_CONTEXT_MEDIA,
+                                           {**context_source, "workspaceReply": "reply"}, context_source)
+                receipt["sourceContext"] = reference
+                continuation["toolResultDigests"] = [[binding, digest]]
+                return path
+
+            contents = {**raw, "coordinatorEvidence": evidence}
+            context_path = materialize("context", contents)
+            first_context_ref = receipt["sourceContext"]
+            proof.observe_coordinator_tool_results(connection, root, attempts, materials)
+            [witness] = continuation["coordinatorToolResults"]
+            self.assertEqual(witness, {
+                "sessionId": "session", "producerAttemptId": "producer", "continuationAttemptId": "continuation",
+                "bindingSha256": binding, "responseSequence": 6, "rawResultSha256": raw_ref["sha256"],
+                "sourceContextSha256": proof.digest_json(receipt["sourceContext"]),
+                "textSha256": continuation["toolResultDigests"][0][1],
+            })
+            self.assertNotEqual(witness["textSha256"], raw_ref["sha256"])
+            self.assertNotIn("private-screen-content", json.dumps(attempts))
+            for path in (raw_path, context_path):
+                with self.subTest(blob=path.name):
+                    data = path.read_bytes()
+                    path.write_bytes(b"!" + data[1:])
+                    with self.assertRaisesRegex(ValueError, "bytes did not match"):
+                        proof.observe_coordinator_tool_results(connection, root, attempts, materials)
+                    path.write_bytes(data)
+            foreign_call = {**call_key, "nativeCallId": "foreign"}
+            connection.execute("UPDATE artifacts SET provenance_json = json_set(provenance_json,'$.derived.call',json(?)) "
+                               "WHERE id = 'raw'", (json.dumps(foreign_call),))
+            with self.assertRaisesRegex(ValueError, "exact host observation"):
+                proof.observe_coordinator_tool_results(connection, root, attempts, materials)
+            connection.execute("UPDATE artifacts SET provenance_json = json_set(provenance_json,'$.derived.call',json(?)) "
+                               "WHERE id = 'raw'", (json.dumps(call_key),))
+            for field, value in (("sessionId", "foreign"), ("transcriptSequence", "7"),
+                                 ("resultArtifact", {**raw_ref, "versionId": "foreign"}),
+                                 ("observation", {**observation, "observedAtMs": "2"})):
+                with self.subTest(field=field):
+                    materialize(field, {**raw, "coordinatorEvidence": {**evidence, field: value}})
+                    with self.assertRaisesRegex(ValueError, "differs beyond its exact coordinator evidence"):
+                        proof.observe_coordinator_tool_results(connection, root, attempts, materials)
+            changed_result = {**raw["result"], "value": {"private-screen-content": False}}
+            materialize("changed-payload", {**contents, "result": changed_result})
+            with self.assertRaisesRegex(ValueError, "differs beyond its exact coordinator evidence"):
+                proof.observe_coordinator_tool_results(connection, root, attempts, materials)
+            materialize("changed-arguments", contents, {**args, "versionId": "foreign"})
+            with self.assertRaisesRegex(ValueError, "exact successful tool exchange"):
+                proof.observe_coordinator_tool_results(connection, root, attempts, materials)
+            for label, alias in (("changed-alias", "other"), ("missing-alias", None)):
+                with self.subTest(alias=alias):
+                    materialize(label, contents, wire_name=alias)
+                    with self.assertRaisesRegex(ValueError, "exact successful tool exchange"):
+                        proof.observe_coordinator_tool_results(connection, root, attempts, materials)
+            receipt["sourceContext"] = first_context_ref
+            continuation["toolResultDigests"] = [[binding, witness["textSha256"]]]
+            connection.execute("UPDATE artifacts SET provenance_json = json_set(provenance_json,'$.derived.attemptId',?) "
+                               "WHERE id = 'native'", ("foreign",))
+            with self.assertRaisesRegex(ValueError, "native tool alias does not bind the exact producer"):
+                proof.observe_coordinator_tool_results(connection, root, attempts, materials)
+            connection.execute("UPDATE artifacts SET provenance_json = json_set(provenance_json,'$.derived.attemptId',?) "
+                               "WHERE id = 'native'", ("producer",))
+
+            decimal_raw = {**raw, "result": {**raw["result"], "value": {"private-screen-content": "decimal-marker"}}}
+
+            def decimal_text(body, number):
+                return json.dumps(body, separators=(",", ":")).replace('"decimal-marker"', number)
+
+            number_ref, _ = artifact("decimal-raw", decimal_text(decimal_raw, "9007199254740992.0"),
+                                     "application/json", raw_provenance,
+                                     {**raw_base, "attemptId": "producer", "nativeCallId": "native-call"})
+            materials["producer"][1][4] = (recorded, [number_ref])
+            decimal_contents = {**decimal_raw, "coordinatorEvidence": {**evidence, "resultArtifact": number_ref}}
+            materialize("exact-number", decimal_text(decimal_contents, "9007199254740992.0"))
+            proof.observe_coordinator_tool_results(connection, root, attempts, materials)
+            for label, number in (("different-decimal", "9007199254740993.0"), ("different-type", "9007199254740992")):
+                with self.subTest(number=number):
+                    materialize(label, decimal_text(decimal_contents, number))
+                    with self.assertRaisesRegex(ValueError, "differs beyond its exact coordinator evidence"):
+                        proof.observe_coordinator_tool_results(connection, root, attempts, materials)
+            materials["producer"][1][4] = (recorded, [raw_ref])
+
+            second_key = {**call_key, "attemptId": "second-producer", "nativeCallId": "second-call"}
+            second_raw = {**raw, "result": {**raw["result"], "value": {"private-screen-content": 1}}}
+            second_raw_ref, _ = artifact("second-raw", second_raw, "application/json",
+                                         {**raw_provenance, "call": second_key},
+                                         {**raw_base, "attemptId": "second-producer", "nativeCallId": "second-call"})
+            second_recorded = {**recorded, "call": second_key,
+                               "nativeItem": native_item("second-native", {"function": {"name": "second-screen"}},
+                                                         "second-producer", "second-request")}
+            second_binding = proof.digest_json(["native-tool-call-arguments", "second-call", args])
+            second_producer = {**producer, "attempt_id": "second-producer", "request_id": "second-request",
+                               "finishedAtMs": 22, "toolCalls": [
+                                   {**producer["toolCalls"][0], "call_seq": 8, "response_seq": 10,
+                                    "native_call_id": "second-call", "bindingSha256": second_binding,
+                                    "textResultSha256s": [second_raw_ref["sha256"]]},
+                               ]}
+            second_source = {**context_source, "attemptId": "second-producer", "observedSequence": 10}
+            second_contents = {**second_raw, "coordinatorEvidence": {**evidence, "resultArtifact": second_raw_ref,
+                                                                    "transcriptSequence": "10"}}
+            first_messages, first_digest = exchange(contents)
+            second_messages, second_digest = exchange(second_contents, "second-call", wire_name="second-screen")
+            final_context, _ = artifact("two-tool-rounds", {"version": 1, "messages": first_messages + second_messages},
+                                        proof.PROVIDER_CONTEXT_MEDIA, {**second_source, "workspaceReply": "reply"},
+                                        second_source)
+            attempts["second-producer"] = second_producer
+            first_receipt = {**receipt, "attemptId": "second-producer", "sourceContext": first_context_ref}
+            materials["second-producer"] = (first_receipt, {8: (second_recorded, [second_raw_ref])})
+            receipt.update(sourceContext=final_context, turnStartSequence=10)
+            continuation.update(created_at=23, toolResultDigests=[[binding, first_digest], [second_binding, second_digest]],
+                                coordinatorToolResults=[])
+            proof.observe_coordinator_tool_results(connection, root, attempts, materials)
+            [second_witness] = continuation["coordinatorToolResults"]
+            self.assertEqual((second_witness["producerAttemptId"], second_witness["bindingSha256"], second_witness["textSha256"]),
+                             ("second-producer", second_binding, second_digest))
+
     def test_coordinator_purpose_requires_matching_admitted_work_lineage(self):
         database = sqlite3.connect(":memory:")
         self.addCleanup(database.close)
@@ -329,7 +521,30 @@ class InstalledLocalProofTest(unittest.TestCase):
             result["profile"] = written(root, "changed-result.json", capture)
             with self.assertRaisesRegex(ValueError, "no recovery of the same recorded tool result"):
                 proof.check_case(case, spec, result, PLAN_SHA, DESKTOP_SHA, root)
+            attempts["tool"]["ownerReply"] = {"id": "reply", "completed": 0}
+            attempts["continuation"].update(ownerReply={"id": "reply", "completed": 1}, sourceContextSha256="1" * 64,
+                                            toolResultDigests=[["d" * 64, "f" * 64]])
+            witness = {"sessionId": "session", "producerAttemptId": "tool", "continuationAttemptId": "continuation",
+                       "bindingSha256": "d" * 64, "responseSequence": 3, "rawResultSha256": "e" * 64,
+                       "sourceContextSha256": "1" * 64, "textSha256": "f" * 64}
+            attempts["continuation"]["coordinatorToolResults"] = [witness]
+            result["profile"] = written(root, "coordinator-tool-result.json", capture)
+            proof.check_case(case, spec, result, PLAN_SHA, DESKTOP_SHA, root)
+            for field, value in (("sessionId", "foreign"), ("producerAttemptId", "foreign"),
+                                 ("continuationAttemptId", "foreign"), ("bindingSha256", "2" * 64),
+                                 ("responseSequence", 4), ("rawResultSha256", "2" * 64),
+                                 ("sourceContextSha256", "2" * 64), ("textSha256", "2" * 64)):
+                with self.subTest(field=field):
+                    attempts["continuation"]["coordinatorToolResults"] = [{**witness, field: value}]
+                    result["profile"] = written(root, f"wrong-{field}.json", capture)
+                    with self.assertRaisesRegex(ValueError, "did not carry the recorded tool result"):
+                        proof.check_case(case, spec, result, PLAN_SHA, DESKTOP_SHA, root)
+            attempts["continuation"]["coordinatorToolResults"] = [witness]
             attempts["recovery"]["toolResultDigests"] = [["d" * 64, "e" * 64]]
+            result["profile"] = written(root, "recovered-raw-instead-of-materialized.json", capture)
+            with self.assertRaisesRegex(ValueError, "no recovery of the same recorded tool result"):
+                proof.check_case(case, spec, result, PLAN_SHA, DESKTOP_SHA, root)
+            attempts["recovery"]["toolResultDigests"] = [["d" * 64, "f" * 64]]
             attempts["capacity"]["effectiveOutputReservationTokens"] = None
             result["profile"] = written(root, "missing-cap.json", capture)
             with self.assertRaisesRegex(ValueError, "actual rendered prompt plus effective reserve"):

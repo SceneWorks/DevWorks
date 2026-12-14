@@ -4,6 +4,7 @@
 import argparse
 from contextlib import closing
 import csv
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import os
@@ -31,6 +32,9 @@ ARTIFACT_KEYS = ("package", "lock", "sbom", "releaseEvidence", "packageQualifica
 PACKAGE_NAMES = {"cuda": "DevWorks-Test-windows-x64.msi", "mlx": "DevWorks-apple-silicon.zip"}
 RUNTIME_NAMES = {"cuda": "runtime-cuda", "mlx": "runtime-macos"}
 PACKAGE_RESERVE = 1024**3
+PROVIDER_CONTEXT_MEDIA = "application/vnd.devworks.provider-context+json"
+MAX_TOOL_ARTIFACT_BYTES = 8 * 1024 * 1024
+MAX_NATIVE_TOOL_ITEM_BYTES = 1024 * 1024
 
 
 def require(condition, message):
@@ -450,7 +454,7 @@ def coordinator_purpose(database, attempt_id, dispatch, boot):
     return "Implementation" if dispatch["implementation"] else "Planning"
 
 
-def read_attempt(database, attempt_id):
+def read_attempt(database, attempt_id, materials=None):
     require(text_id(attempt_id), "invalid attempt ID")
     attempt = database.execute("""
         SELECT a.attempt_id, a.request_id, a.session_id, a.connection_id, a.endpoint_profile, a.catalog_model_id,
@@ -489,6 +493,9 @@ def read_attempt(database, attempt_id):
     require(len(result) <= 1, f"duplicate provider result for attempt: {attempt_id}")
     body = json.loads(result[0]["payload_json"]) if result else {}
     require(not body or body["attemptId"] == attempt_id, "provider result has a different attempt ID")
+    if materials is not None:
+        completed_calls = {}
+        materials[attempt_id] = (body, completed_calls)
     row["providerResultId"] = result[0]["id"] if result else None
     row["effectiveOutputReservationTokens"] = body.get("effectiveOutputReservationTokens")
     row["sourceContextSha256"] = digest_json(body["sourceContext"]) if body.get("sourceContext") else None
@@ -547,11 +554,203 @@ def read_attempt(database, attempt_id):
             require(response and response["call"] == recorded["call"] and response["outcome"]["kind"] == tool["outcome"],
                     "projected tool outcome differs from the transcript")
             if tool["outcome"] == "Completed":
-                tool["textResultSha256s"] = [artifact["sha256"] for artifact in response["outcome"]["artifacts"]
+                artifacts = response["outcome"]["artifacts"]
+                tool["textResultSha256s"] = [artifact["sha256"] for artifact in artifacts
                                              if (artifact["mediaType"] == "application/json" or
                                                  artifact["mediaType"].startswith("text/")) and hex_id(artifact["sha256"])]
+                if materials is not None:
+                    completed_calls[tool["call_seq"]] = (recorded, artifacts)
         row["toolCalls"].append(tool)
     return row
+
+
+def proof_json(data):
+    def object_from_pairs(pairs):
+        result = dict(pairs)
+        require(len(pairs) == len(result), "tool proof contains duplicate JSON fields")
+        return result
+
+    try:
+        return json.loads(data, object_pairs_hook=object_from_pairs, parse_float=Decimal,
+                          parse_constant=lambda _: require(False, "tool proof contains a non-JSON number"))
+    except InvalidOperation as error:
+        raise ValueError("tool proof contains a decimal outside the supported range") from error
+
+
+def same_proof_json(left, right):
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(same_proof_json(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(same_proof_json(a, b) for a, b in zip(left, right))
+    if isinstance(left, Decimal):
+        return left == right and left.is_signed() == right.is_signed()
+    return left == right
+
+
+def read_host_tool_artifact(database, profile, reference, media_type, max_bytes=MAX_TOOL_ARTIFACT_BYTES):
+    require(isinstance(reference, dict)
+            and set(reference) == {"artifactId", "versionId", "sha256", "byteLength", "mediaType"}
+            and text_id(reference["artifactId"]) and text_id(reference["versionId"])
+            and hex_id(reference["sha256"]) and reference["mediaType"] == media_type,
+            "invalid tool proof artifact reference")
+    row = database.execute("""
+        SELECT a.provenance_json, v.source_json, b.digest, b.generation, b.byte_count, b.relative_path
+        FROM artifacts a JOIN artifact_versions v ON v.artifact_id = a.id
+        JOIN blobs b ON b.digest = v.blob_digest
+        JOIN actors h ON h.id = json_extract(a.provenance_json,'$.producedBy') AND h.kind = 'host'
+        WHERE a.id = ? AND v.id = ? AND v.media_type = ? AND a.state = 'Live'
+          AND v.deleted_at IS NULL AND b.state = 'Present'
+    """, (reference["artifactId"], reference["versionId"], media_type)).fetchone()
+    require(row is not None and row["digest"] == reference["sha256"]
+            and integer(row["byte_count"], 1) and row["byte_count"] <= max_bytes
+            and str(row["byte_count"]) == reference["byteLength"] and text_id(row["generation"]),
+            "tool proof artifact did not match its stored version")
+    digest = row["digest"]
+    relative = PurePosixPath("artifacts", "sha256", digest[:2], f'{digest}.{row["generation"]}')
+    path = profile.joinpath(*relative.parts)
+    require(row["relative_path"] == relative.as_posix()
+            and path.is_file() and path.resolve() == profile.resolve().joinpath(*relative.parts),
+            "tool proof artifact is missing or linked")
+    with path.open("rb") as handle:
+        data = handle.read(row["byte_count"] + 1)
+    require(len(data) == row["byte_count"] and hashlib.sha256(data).hexdigest() == digest,
+            "tool proof artifact bytes did not match their stored digest")
+    provenance, source = proof_json(row["provenance_json"]), proof_json(row["source_json"])
+    require(provenance["principalKind"] == source["principalKind"] == "Host"
+            and provenance["producedBy"] == source["producedBy"], "tool proof artifact lacks host provenance")
+    return proof_json(data.decode("utf-8")), provenance["derived"], source["source"]
+
+
+def recorded_tool_wire_name(database, profile, reference, producer, binding):
+    native, provenance, source = read_host_tool_artifact(
+        database, profile, reference, "application/json", MAX_NATIVE_TOOL_ITEM_BYTES)
+    require(provenance["kind"] == "ProviderEvidence" and provenance["sessionId"] == producer["session_id"]
+            and provenance["attemptId"] == producer["attempt_id"] and provenance["requestId"] == producer["request_id"]
+            and bool(binding) and same_proof_json(provenance["nativeBinding"], binding)
+            and source == {"kind": "ProviderOutput", "attemptId": producer["attempt_id"], "requestId": producer["request_id"]},
+            "native tool alias does not bind the exact producer request")
+    require(isinstance(native, dict), "recorded native tool alias missing")
+    function = native.get("function")
+    name = native.get("name", function.get("name") if isinstance(function, dict) else None)
+    require(isinstance(name, str) and 1 <= len(name.encode("utf-8")) <= 128, "recorded native tool alias missing")
+    return name
+
+
+def materialized_tool_text(context, call_id, arguments, wire_name):
+    require(type(context["version"]) is int and context["version"] == 1, "unsupported tool proof provider context")
+    blocks = [(message["role"], block) for message in context["messages"] for block in message["content"]
+              if block.get("callId") == call_id and block["kind"] in ("ToolCall", "ToolResult")]
+    require(len(blocks) == 2, "provider context does not carry one exact tool call and response")
+    (call_role, call), (result_role, result) = blocks
+    require((call_role, call["kind"], result_role, result["kind"]) == ("Assistant", "ToolCall", "User", "ToolResult")
+            and call["arguments"] == arguments and call.get("wireName") == wire_name
+            and result["isError"] is False and not result.get("operationId")
+            and len(result["content"]) == 1, "provider context does not carry the exact successful tool exchange")
+    [content] = result["content"]
+    require(set(content) == {"kind", "text"} and content["kind"] == "Text" and isinstance(content["text"], str),
+            "provider context does not carry an exact tool result text block")
+    return content["text"]
+
+
+def coordinator_tool_witness(database, profile, producer, continuation, recorded, raw_ref, producer_binding, receipt):
+    [call] = producer["toolCalls"]
+    session, attempt_id = producer["session_id"], producer["attempt_id"]
+    binding = receipt["binding"]
+    workspace_reply = continuation["ownerReply"]["id"]
+    require(receipt["sessionId"] == session and receipt["attemptId"] == continuation["attempt_id"]
+            and bool(binding) and integer(receipt["turnStartSequence"]), "provider receipt does not bind the tool response")
+    context, context_provenance, context_source = read_host_tool_artifact(
+        database, profile, receipt["sourceContext"], PROVIDER_CONTEXT_MEDIA)
+    context_kind, observed_seq = context_provenance["kind"], context_provenance["observedSequence"]
+    expected_source = {"kind": context_kind, "sessionId": session, "binding": binding, "observedSequence": observed_seq}
+    if context_kind == "ProviderTurnContinuation":
+        require(text_id(context_provenance.get("attemptId")), "provider context lacks its producing attempt")
+        expected_source["attemptId"] = context_provenance["attemptId"]
+    require(context_kind in ("ProviderTurnContinuation", "ProviderOperationUpdateContext")
+            and context_provenance["workspaceReply"] == workspace_reply
+            and integer(observed_seq) and observed_seq <= receipt["turnStartSequence"]
+            and same_proof_json(context_source, expected_source)
+            and all(same_proof_json(context_provenance.get(key), value) for key, value in expected_source.items()),
+            "materialized provider context does not bind the exact tool session and response")
+    # A direct continuation can contain tool results from several earlier turns of this reply.
+    if context_kind == "ProviderTurnContinuation" and context_provenance["attemptId"] != attempt_id:
+        return None
+    require(integer(call["response_seq"], call["call_seq"] + 1) and call["response_seq"] <= observed_seq,
+            "materialized provider context does not include the tool response sequence")
+    require(recorded["capabilityId"] == call["capability_id"]
+            and recorded["call"] == {"attemptId": attempt_id, "nativeCallId": call["native_call_id"],
+                                     "ordinal": str(call["ordinal"])},
+            "tool call or capability differs from the transcript")
+    mode, operation = call["capability_id"].split("/", 1)
+    raw, raw_provenance, raw_source = read_host_tool_artifact(database, profile, raw_ref, "application/json")
+    observation = raw_provenance["coordinatorObservation"]
+    require(raw_provenance["kind"] == "ToolResult" and raw_provenance["sessionId"] == session
+            and raw_provenance["call"] == recorded["call"]
+            and raw_source == {"kind": "ToolResult", "sessionId": session, "attemptId": attempt_id,
+                               "nativeCallId": call["native_call_id"]}
+            and set(observation) == {"operation", "outcomeKind", "observedAtMs"}
+            and observation["operation"] == operation
+            and isinstance(observation["observedAtMs"], str)
+            and re.fullmatch(r"0|[1-9][0-9]{0,18}", observation["observedAtMs"])
+            and int(observation["observedAtMs"]) <= 2**63 - 1,
+            "raw coordinator tool result does not bind the exact host observation")
+    require(isinstance(raw, dict) and "coordinatorEvidence" not in raw,
+            "raw tool result contains a coordinator evidence field")
+    if observation["outcomeKind"] == "ObservedResult":
+        confirmed = mode != "devworks-command" and raw["kind"] == "Result" and raw["result"]["kind"] == operation
+    else:
+        confirmed = (observation["outcomeKind"] == "ToolAttempt" and mode != "devworks-query"
+                     and raw["kind"] == "Recorded" and raw["receipt"]["decision"]["kind"] in ("Applied", "NoChange", "Accepted"))
+    require(confirmed, "raw coordinator tool result does not confirm the selected operation")
+    wire_name = recorded_tool_wire_name(database, profile, recorded["nativeItem"], producer, producer_binding)
+    text = materialized_tool_text(context, call["native_call_id"], recorded["arguments"], wire_name)
+    materialized = proof_json(text)
+    expected_evidence = {"sessionId": session, "observation": observation, "resultArtifact": raw_ref,
+                         "transcriptSequence": str(call["response_seq"])}
+    require(isinstance(materialized, dict) and same_proof_json(materialized.pop("coordinatorEvidence", None), expected_evidence)
+            and same_proof_json(materialized, raw),
+            "materialized tool result differs beyond its exact coordinator evidence")
+    # Record hashes of the verified artifacts and provider text without exporting their contents.
+    return {"sessionId": session, "producerAttemptId": attempt_id, "continuationAttemptId": continuation["attempt_id"],
+            "bindingSha256": call["bindingSha256"],
+            "responseSequence": call["response_seq"], "rawResultSha256": raw_ref["sha256"],
+            "sourceContextSha256": digest_json(receipt["sourceContext"]),
+            "textSha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+
+
+def observe_coordinator_tool_results(database, profile, attempts, materials):
+    for producer in attempts.values():
+        calls = producer["toolCalls"]
+        owner = producer["ownerReply"]
+        if producer["outcome"] != "ToolCallsReady" or not owner or len(calls) != 1 or calls[0]["outcome"] != "Completed":
+            continue
+        [call] = calls
+        if not call["capability_id"].startswith(("devworks/", "devworks-query/", "devworks-command/")):
+            continue
+        producer_receipt, completed_calls = materials[producer["attempt_id"]]
+        recorded, artifacts = completed_calls[call["call_seq"]]
+        if len(artifacts) != 1 or artifacts[0]["mediaType"] != "application/json":
+            continue
+        [raw_ref] = artifacts
+        for continuation in attempts.values():
+            reply = continuation["ownerReply"] or {}
+            if (continuation["outcome"] != "Completed" or not reply.get("completed") or reply["id"] != owner["id"]
+                    or continuation["session_id"] != producer["session_id"]
+                    or continuation["created_at"] < producer["finishedAtMs"]):
+                continue
+            digests = {digest for binding, digest in continuation["toolResultDigests"] if binding == call["bindingSha256"]}
+            if not digests or raw_ref["sha256"] in digests:
+                continue
+            # Work replies may add host evidence to the raw gateway result before rendering.
+            receipt = materials[continuation["attempt_id"]][0]
+            witness = coordinator_tool_witness(database, profile, producer, continuation, recorded, raw_ref,
+                                               producer_receipt["binding"], receipt)
+            if witness is None:
+                continue
+            require(digests == {witness["textSha256"]}, "provider receipt did not record the exact materialized tool result digest")
+            continuation.setdefault("coordinatorToolResults", []).append(witness)
 
 
 def observe_owner_content(database, row):
@@ -719,7 +918,9 @@ def capture(args):
             "SELECT id, stopped_at, shutdown_state FROM app_boots ORDER BY started_at DESC, rowid DESC LIMIT 32")]
         require(boots and boots[0]["stopped_at"] is not None and boots[0]["shutdown_state"] == "Clean",
                 "latest installed desktop boot did not close cleanly")
-        attempts = {attempt_id: read_attempt(connection, attempt_id) for attempt_id in args.attempt}
+        materials = {}
+        attempts = {attempt_id: read_attempt(connection, attempt_id, materials) for attempt_id in args.attempt}
+        observe_coordinator_tool_results(connection, args.profile, attempts, materials)
         if args.approval_id:
             mixed_reply_attempts(connection, attempts)
         require({attempt["boot"] for attempt in attempts.values()} <= {row["id"] for row in boots},
@@ -949,8 +1150,22 @@ def check_case(case, spec, result, plan_sha, desktop_sha, root):
             and calls[0]["outcome"] == "Completed"
             and tool["session_id"] == continuation["session_id"] and tool["attempt_id"] != continuation["attempt_id"]
             and tool["finishedAtMs"] <= continuation["created_at"], "missing serial durable tool effect and continuation")
-    continued_result_digests = {digest for binding, digest in continuation["toolResultDigests"]
-                                if binding == calls[0]["bindingSha256"] and digest in calls[0]["textResultSha256s"]}
+    [call] = calls
+    result_digests = set(call["textResultSha256s"])
+    continuation_digests = {digest for binding, digest in continuation["toolResultDigests"] if binding == call["bindingSha256"]}
+    for witness in continuation.get("coordinatorToolResults", []):
+        owner, reply = tool["ownerReply"], continuation["ownerReply"]
+        if (owner and reply and reply["completed"] and owner["id"] == reply["id"]
+                and witness["sessionId"] == tool["session_id"] and witness["producerAttemptId"] == tool["attempt_id"]
+                and witness["continuationAttemptId"] == continuation["attempt_id"]
+                and witness["bindingSha256"] == call["bindingSha256"]
+                and witness["responseSequence"] == call["response_seq"]
+                and witness["rawResultSha256"] in call["textResultSha256s"]
+                and hex_id(witness["sourceContextSha256"])
+                and witness["sourceContextSha256"] == continuation["sourceContextSha256"]
+                and hex_id(witness["textSha256"]) and continuation_digests == {witness["textSha256"]}):
+            result_digests.add(witness["textSha256"])
+    continued_result_digests = continuation_digests & result_digests
     require(bool(continued_result_digests), "continuation did not carry the recorded tool result")
     offline = witnesses["offline"]
     require(offline["kind"] == "DW-472Offline" and offline["desktopSha256"] == desktop_sha
@@ -978,7 +1193,7 @@ def check_case(case, spec, result, plan_sha, desktop_sha, root):
                 "coordinator turn lacks actual rendered prompt plus effective reserve of at least 16,384")
         require(recovery["session_id"] == tool["session_id"] and recovery["boot"] != tool["boot"]
                 and recovery["boot"] and tool["boot"] and not recovery["toolCalls"]
-                and any(binding == calls[0]["bindingSha256"] and digest in continued_result_digests
+                and any(binding == call["bindingSha256"] and digest in continued_result_digests
                         for binding, digest in recovery["toolResultDigests"]),
                 "no recovery of the same recorded tool result in a different boot")
         recorded["capacity"] = {"attemptId": capacity["attempt_id"], "renderedPromptTokens": capacity["renderedPromptTokens"],
