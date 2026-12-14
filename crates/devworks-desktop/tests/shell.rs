@@ -13,12 +13,17 @@ use devworks_desktop::host::{Engine, StartError};
 use devworks_desktop::notifications::CompletionCard;
 use devworks_desktop::ops;
 use devworks_desktop::route::{NAV_ORDER, Route};
-use devworks_desktop::shell::Lifecycle;
+use devworks_desktop::shell::{AttachmentDialog, Dialogs, Lifecycle, Shell, ShellInit};
 use eframe::egui::{self, Key, Modifiers, accesskit::Role};
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 
 fn type_into(
     h: &mut egui_kittest::Harness<'_, devworks_desktop::shell::Shell>,
@@ -1167,6 +1172,130 @@ fn send_waits_for_an_image_pasted_into_a_new_draft() {
 
 // ---------------------------------------------------------------------------------------------
 // UI-08 / UI-09: attachments
+
+struct DeferredPicker {
+    pending: VecDeque<oneshot::Receiver<Vec<PathBuf>>>,
+    opened: Rc<Cell<bool>>,
+}
+impl Dialogs for DeferredPicker {
+    fn pick_files(&mut self) -> Vec<PathBuf> {
+        panic!("the composer must use the asynchronous picker");
+    }
+    fn pick_folder(&mut self, _: Option<&str>) -> Option<PathBuf> {
+        None
+    }
+    fn pick_chat_attachments(&mut self) -> AttachmentDialog {
+        let reply = self.pending.pop_front().expect("one picker per click");
+        self.opened.set(true);
+        Box::pin(async move { reply.await.unwrap_or_default() })
+    }
+}
+
+#[test]
+fn a_pending_file_picker_cannot_attach_to_a_different_chat_draft() {
+    let root = Root::new("deferred-file-picker");
+    let engine = start(&root);
+    let (old_selection, held_old) = oneshot::channel();
+    let (new_selection, held_new) = oneshot::channel();
+    let shell = Shell::new(ShellInit {
+        backend: Ok(engine.backend()),
+        dialogs: Box::new(DeferredPicker {
+            pending: [held_old, held_new].into(),
+            opened: Rc::default(),
+        }),
+        memory_path: None,
+        control: None,
+        version: "test".into(),
+    });
+    let mut h = harness(shell, 1440.0, 900.0);
+    settle(&mut h);
+    click(&mut h, Role::Button, "New Chat");
+    let first = h.state().chat.draft_key();
+    click(&mut h, Role::Button, ATTACH_LABEL);
+    click(&mut h, Role::Button, "New Chat");
+    assert_ne!(h.state().chat.draft_key(), first);
+
+    let file = root.0.join("authorized-picker-test.txt");
+    std::fs::write(&file, "synthetic attachment").unwrap();
+    old_selection.send(vec![file.clone()]).unwrap();
+    settle(&mut h);
+    assert!(
+        h.state()
+            .chat
+            .drafts
+            .values()
+            .all(|d| d.attachments.is_empty())
+    );
+
+    click(&mut h, Role::Button, ATTACH_LABEL);
+    new_selection.send(vec![file]).unwrap();
+    settle(&mut h);
+    let [accepted] = h.state().chat.draft().unwrap().attachments.as_slice() else {
+        panic!("the current draft must have its selected file");
+    };
+    assert!(matches!(
+        accepted.state,
+        devworks_desktop::chat::AttachState::Stored(_)
+    ));
+}
+
+#[test]
+fn a_pending_file_picker_follows_its_draft_into_the_started_chat() {
+    let root = Root::new("picker-starts-chat");
+    let engine = start(&root);
+    let gate = Gate::new("sessions.start");
+    let (selection, pending) = oneshot::channel();
+    let opened = Rc::new(Cell::new(false));
+    let shell = Shell::new(ShellInit {
+        backend: Ok(gate.over(engine.backend())),
+        dialogs: Box::new(DeferredPicker {
+            pending: [pending].into(),
+            opened: opened.clone(),
+        }),
+        memory_path: None,
+        control: None,
+        version: "test".into(),
+    });
+    let mut h = harness(shell, 1440.0, 900.0);
+    settle(&mut h);
+    let first = root.0.join("dropped.txt");
+    let second = root.0.join("picked.txt");
+    std::fs::write(&first, "synthetic dropped attachment").unwrap();
+    std::fs::write(&second, "synthetic picked attachment").unwrap();
+
+    gate.close();
+    h.state_mut().attach(vec![first]);
+    step_until(&mut h, "the draft is starting its session", |_| {
+        gate.has_waiter()
+    });
+    // Render the pending attachment before the composer controls are addressed.
+    for _ in 0..3 {
+        h.step();
+    }
+    let attach = h.get_by_role_and_label(Role::Button, ATTACH_LABEL);
+    assert!(!attach.accesskit_node().is_disabled());
+    attach.click_accesskit();
+    step_until(&mut h, "the attachment picker opens", |_| opened.get());
+    assert!(
+        opened.get(),
+        "the picker opened while session start was pending"
+    );
+    assert!(h.state().chat.selected.is_none());
+    gate.open();
+    settle(&mut h);
+    assert!(h.state().chat.selected.is_some());
+
+    selection.send(vec![second]).unwrap();
+    settle(&mut h);
+    let attached = &h.state().chat.draft().unwrap().attachments;
+    let names = attached.iter().map(|a| a.name.as_str()).collect::<Vec<_>>();
+    assert_eq!(names, ["dropped.txt", "picked.txt"]);
+    assert!(
+        attached
+            .iter()
+            .all(|a| matches!(a.state, devworks_desktop::chat::AttachState::Stored(_)))
+    );
+}
 
 #[test]
 fn a_pasted_image_refused_by_the_artifact_quota_keeps_its_file() {

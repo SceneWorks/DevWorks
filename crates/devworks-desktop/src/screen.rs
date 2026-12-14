@@ -145,6 +145,10 @@ pub enum Effect {
     OpenEmbeddingSetup,
     /// Opens Settings on Roles & skills.
     OpenInstructions,
+    /// Opens the native attachment picker for the draft that requested it.
+    PickChatAttachments(String),
+    /// The current unsaved composer draft acquired its own conversation.
+    AdoptChatAttachmentDraft(String),
     /// Opens Settings on Provider connections.
     OpenConnections,
     /// Opens Help on the topics of a screen or settings category (its ID).
