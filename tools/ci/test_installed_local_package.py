@@ -64,6 +64,7 @@ class InstalledCudaAdmissionTests(unittest.TestCase):
         finally:
             self.held.remove(uuid)
             record["lease_released"] = True
+            record["release_metadata_verification"] = {"status": "verified"}
             if self.release_fault:
                 raise RuntimeError("release failed")
 
@@ -76,8 +77,10 @@ class InstalledCudaAdmissionTests(unittest.TestCase):
             for _, policy in self.calls:
                 self.assertEqual(policy.gpu_free_reserve_bytes + policy.claim_gpu_estimate[1], 1 << 20)
         self.assertFalse(self.held)
-        complete = self.evidence / "gpu-0/completed-physical-execution-claim.json"
-        self.assertTrue(json.loads(complete.read_text())["lease_released"])
+        complete = self.evidence / "gpu-0/selected-cuda-lease-release.json"
+        self.assertEqual(json.loads(complete.read_text()), {
+            "deviceUuid": CARDS[0], "physicalIndex": 0, "leaseReleased": True, "releaseMetadataStatus": "verified",
+        })
 
     def test_no_device_if_driver_identity_is_ambiguous(self):
         self.driver_rows = f"0, {CARDS[0]}\n1, {CARDS[0]}"
@@ -88,9 +91,11 @@ class InstalledCudaAdmissionTests(unittest.TestCase):
 
     def test_lease_evidence_cannot_lower_the_requested_floor(self):
         self.override_sample["free_mib"] = 36_863
-        with self.assertRaisesRegex(ValueError, "selected-card evidence disagree"):
+        self.release_fault = True
+        with self.assertRaisesRegex(ValueError, "selected-card evidence disagree") as captured:
             with claim_cuda_device(self.resources, self.guard, self.evidence, 36_864):
                 self.fail("a short device reached the installer")
+        self.assertIn("release failed", " ".join(captured.exception.__notes__))
         self.assertFalse(self.held)
 
     def test_installer_failure_preserves_primary_error_and_never_restarts_elsewhere(self):

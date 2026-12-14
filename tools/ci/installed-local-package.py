@@ -338,15 +338,15 @@ def claim_cuda_device(resources, guard, evidence, required_free_mib):
                 reason = error.diagnostic.get("admission_error", error.diagnostic.get("abandoned_wait", str(error)))
                 refusals.append(f"GPU {index}: {reason}")
                 continue
-            samples = read_json(card_evidence / "model-proof-admission-samples.json")
-            if len(samples) != guard.BASELINE_SAMPLES:
-                raise ValueError("CUDA claim lacks its complete selected-card sample window")
-            [device] = samples[-1]["devices"]
-            if ((claim["device_uuid"], claim["physical_index"]) != (uuid, index)
-                    or (device["uuid"], device["index"]) != (uuid, index)
-                    or not guard.has_headroom(device, required_free_mib)):
-                raise ValueError("CUDA claim and its selected-card evidence disagree")
             try:
+                samples = read_json(card_evidence / "model-proof-admission-samples.json")
+                if len(samples) != guard.BASELINE_SAMPLES:
+                    raise ValueError("CUDA claim lacks its complete selected-card sample window")
+                [device] = samples[-1]["devices"]
+                if ((claim["device_uuid"], claim["physical_index"]) != (uuid, index)
+                        or (device["uuid"], device["index"]) != (uuid, index)
+                        or not guard.has_headroom(device, required_free_mib)):
+                    raise ValueError("CUDA claim and its selected-card evidence disagree")
                 yield device
             except BaseException as error:
                 try:
@@ -354,7 +354,14 @@ def claim_cuda_device(resources, guard, evidence, required_free_mib):
                 except Exception as release_error:
                     error.add_note(f"CUDA lease release also failed: {release_error}")
                 raise
-        write_json(card_evidence / "completed-physical-execution-claim.json", claim)
+        if claim.get("lease_released") is not True:
+            raise ValueError("CUDA claim did not confirm lease release")
+        write_json(card_evidence / "selected-cuda-lease-release.json", {
+            "deviceUuid": uuid,
+            "physicalIndex": index,
+            "leaseReleased": True,
+            "releaseMetadataStatus": claim["release_metadata_verification"]["status"],
+        })
         return
     raise ValueError("no CUDA device passed installer admission: " + "; ".join(refusals))
 
@@ -449,4 +456,5 @@ if __name__ == "__main__":
     try:
         main()
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
-        sys.exit(str(error))
+        message = "\n".join((str(error), *getattr(error, "__notes__", ())))
+        sys.exit(message)
