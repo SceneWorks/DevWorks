@@ -24,6 +24,7 @@ HERE = Path(__file__).resolve().parent
 AX = HERE / "ax"
 AX_BUNDLE = None
 AX_LAUNCH_LOCK = threading.Lock()
+AX_LAUNCH_UNCERTAIN = False
 NET_OBSERVER = HERE / "net_observer"
 SANDBOX = "/usr/bin/sandbox-exec"
 LEASE_ENV = "SCENEWORKS_METAL_EXECUTION_LOCK_FD"
@@ -288,7 +289,12 @@ def app_paths(work):
     return prepared, desktop
 
 
+class AXOutcomeUnknown(ValueError):
+    pass
+
+
 def ax_output(*arguments, timeout=12):
+    global AX_LAUNCH_UNCERTAIN
     if AX_BUNDLE is None:
         return output(AX, *arguments, timeout=timeout)
     with tempfile.TemporaryDirectory(prefix="ax-launch-", dir=owned(HERE)) as temporary:
@@ -297,18 +303,21 @@ def ax_output(*arguments, timeout=12):
         diagnostic = directory / "stderr"
         reply.touch()
         diagnostic.touch()
-        try:
-            with AX_LAUNCH_LOCK:
+        with AX_LAUNCH_LOCK:
+            if AX_LAUNCH_UNCERTAIN:
+                raise AXOutcomeUnknown("a prior AX app action has an unknown outcome")
+            try:
                 run("/usr/bin/open", "-n", "-g", "-W", "-a", AX_BUNDLE, "--stdout", reply,
                     "--stderr", diagnostic, "--args", *arguments, capture_output=True, timeout=timeout)
-        except subprocess.TimeoutExpired as error:
-            raise ValueError("AX app did not exit before the timeout; action outcome is unknown") from error
-        except subprocess.CalledProcessError as error:
-            message = error.stderr.strip()
-            # A short-lived helper can exit before open attaches its wait event.
-            # In that case the helper's private response still determines the result.
-            if message != "Unable to block on applications (initial call to kevent() failed: No such process)":
-                raise ValueError(message or "could not launch the provisioned AX app") from error
+            except subprocess.TimeoutExpired as error:
+                AX_LAUNCH_UNCERTAIN = True
+                raise AXOutcomeUnknown("AX app did not exit before the timeout; action outcome is unknown") from error
+            except subprocess.CalledProcessError as error:
+                message = error.stderr.strip()
+                # A short-lived helper can exit before open attaches its wait event.
+                # In that case the helper's private response still determines the result.
+                if message != "Unable to block on applications (initial call to kevent() failed: No such process)":
+                    raise ValueError(message or "could not launch the provisioned AX app") from error
         failure = diagnostic.read_text(encoding="utf-8").strip()
         result = reply.read_text(encoding="utf-8").strip()
         need(not failure, failure)
@@ -413,6 +422,8 @@ def watch_preview(pid, process, profile, row, cutoff):
     while process.poll() is None and time.monotonic() < deadline:
         try:
             result = ax(pid, "tree", timeout=15)
+        except AXOutcomeUnknown:
+            raise
         except (ValueError, subprocess.TimeoutExpired):
             result = []
         for name, anchor in anchors.items():

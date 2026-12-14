@@ -113,14 +113,17 @@ class Protocol(unittest.TestCase):
 
     def test_ax_app_failure_does_not_retry_or_fall_back(self):
         with (patch.object(c, "AX_BUNDLE", c.HERE / "fixture.app"),
+              patch.object(c, "AX_LAUNCH_UNCERTAIN", False),
               patch.object(c, "owned", return_value=c.HERE), patch.object(c, "run") as launch):
             with self.assertRaisesRegex(ValueError, "without a response"):
                 c.ax_output("trust")
             launch.assert_called_once()
             launch.reset_mock()
             launch.side_effect = subprocess.TimeoutExpired("/usr/bin/open", 12)
-            with self.assertRaisesRegex(ValueError, "outcome is unknown"):
+            with self.assertRaisesRegex(c.AXOutcomeUnknown, "outcome is unknown"):
                 c.ax_output("trust")
+            with self.assertRaisesRegex(c.AXOutcomeUnknown, "prior AX app action"):
+                c.ax_output("close", "999")
             launch.assert_called_once()
 
             def exited_before_wait(*args, **_kwargs):
@@ -130,8 +133,16 @@ class Protocol(unittest.TestCase):
 
             launch.reset_mock()
             launch.side_effect = exited_before_wait
-            self.assertEqual(json.loads(c.ax_output("trust")), {"trusted": True})
+            with patch.object(c, "AX_LAUNCH_UNCERTAIN", False):
+                self.assertEqual(json.loads(c.ax_output("trust")), {"trusted": True})
             launch.assert_called_once()
+
+    def test_preview_stops_on_an_unknown_ax_action(self):
+        process = SimpleNamespace(poll=lambda: None)
+        with patch.object(c, "ax", side_effect=c.AXOutcomeUnknown("unknown outcome")) as invoke:
+            with self.assertRaises(c.AXOutcomeUnknown):
+                c.watch_preview(999, process, None, {"seconds": 2}, 0)
+            invoke.assert_called_once()
 
     def test_ax_admission_requires_trusted_helper_on_current_console(self):
         with tempfile.TemporaryDirectory(dir=c.HERE) as temporary, patch.object(native, "bind_ax_helper"):
