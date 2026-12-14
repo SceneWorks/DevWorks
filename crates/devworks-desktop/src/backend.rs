@@ -17,6 +17,7 @@ use devworks_core::protocol::helpers::ControlEpoch;
 use devworks_core::protocol::{Id, ProjectId, records::EvalSuiteRunEstimate};
 use devworks_core::settings::view::Health;
 use devworks_engine::evals::rubric::{DirectEvaluation, DirectJudgeApproval};
+use devworks_engine::providers::live::{LiveTurn, PreviewOutcome};
 use devworks_engine::trials::native::DreamingComparison;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,13 @@ use tokio::sync::watch;
 
 /// Wakes the frame loop from another thread (egui `request_repaint`).
 pub type Waker = Box<dyn Fn() + Send + Sync>;
+
+/// A preview lookup tied to the exact captured source revision and freshly authorized epoch.
+pub struct TextPreviewRead {
+    pub revisions: [u64; 2],
+    pub epoch: Option<i64>,
+    pub outcome: PreviewOutcome,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct BuildEvaluationInput {
@@ -508,11 +516,19 @@ pub trait Backend: Send + Sync {
     }
     /// Volatile host-owned response text, authorized against the current session on each read.
     /// This is not a transcript entry or a generic tool operation.
-    fn text_preview(
-        &self,
-        _session: &Id,
-    ) -> Result<Option<devworks_engine::providers::live::LiveTurn>, String> {
+    fn text_preview(&self, _session: &Id) -> Result<Option<LiveTurn>, String> {
         Ok(None)
+    }
+    fn read_text_preview(
+        &self,
+        session: &Id,
+        revisions: [u64; 2],
+    ) -> Result<TextPreviewRead, String> {
+        self.text_preview(session).map(|preview| TextPreviewRead {
+            revisions,
+            epoch: preview.as_ref().map(|turn| turn.context_epoch),
+            outcome: PreviewOutcome::Current(preview),
+        })
     }
     /// In-memory revisions used to coalesce preview reads on the frame loop.
     fn text_preview_revisions(&self, _session: &str) -> [u64; 2] {
@@ -853,8 +869,8 @@ pub enum TaskOutput {
     HostedChatStopRequested,
     HostedChatSteered(String),
     CurrentSummary(Box<crate::chat::current::Summary>),
-    /// An authorized, volatile provider response snapshot.
-    TextPreview(Option<devworks_engine::providers::live::LiveTurn>),
+    /// The result of an authorized volatile provider response lookup.
+    TextPreview(TextPreviewRead),
     /// Exact original document text or a completed local export.
     DocumentSource(Option<String>),
     /// Exact native document versions still visible in the panel scope.

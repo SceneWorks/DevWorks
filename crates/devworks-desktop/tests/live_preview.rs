@@ -509,7 +509,7 @@ fn native_stream_is_visible_before_close_and_replaced_once_by_canonical_history(
 }
 
 #[test]
-fn failed_preview_read_leaves_one_retry_for_a_newer_paused_revision() {
+fn retry_that_captures_a_newer_paused_revision_counts_as_its_first_read() {
     let root = Root::new("live-preview-revision");
     let gate = Arc::new(Gate::default());
     let mut cfg = config(&root.0);
@@ -530,18 +530,29 @@ fn failed_preview_read_leaves_one_retry_for_a_newer_paused_revision() {
     let mut h = harness(shell, 1200.0, 900.0);
     settle(&mut h);
     let _open_reads = OpenPreviewReads(preview_reads.clone());
-    preview_reads.close();
     let producer = start_producer(&engine, session.clone());
     gate.wait_until(StreamPoint::AfterFirstChunk);
     let first = backend.text_preview_revisions(session.as_str());
     assert_ne!(first, [0; 2]);
+    h.step();
+    assert!(
+        h.state().wait_idle(),
+        "the read of the first revision fails"
+    );
+    assert_eq!(preview_reads.calls(), 1);
+
+    // Keep the failed reply queued so the next frame starts its retry behind the gate.
+    preview_reads.close();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !preview_reads.has_waiter() {
         h.step();
-        assert!(Instant::now() < deadline, "first preview read is in flight");
+        assert!(
+            Instant::now() < deadline,
+            "retry waits before capturing a revision"
+        );
         std::thread::yield_now();
     }
-    assert_eq!(preview_reads.calls(), 1);
+    assert_eq!(preview_reads.calls(), 2);
 
     gate.release(StreamPoint::AfterFirstChunk);
     gate.wait_until(StreamPoint::Close);
@@ -551,7 +562,7 @@ fn failed_preview_read_leaves_one_retry_for_a_newer_paused_revision() {
     assert_eq!(
         preview_reads.calls(),
         3,
-        "the older read fails, then the paused revision is read and retried exactly once"
+        "one failed read of the first revision and two reads of the paused newer revision"
     );
     assert!(h.state().chat.text_preview.is_none());
     assert!(!has_text(&h, "Streaming response"));

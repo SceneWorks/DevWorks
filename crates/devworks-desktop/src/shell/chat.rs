@@ -22,6 +22,7 @@ use devworks_core::protocol::provider::ArtifactRef;
 use devworks_core::protocol::records::SessionRecord;
 use devworks_core::protocol::{DomainErrorCode, Id, ProjectId};
 use devworks_engine::hosted_agent::ChatStop;
+use devworks_engine::providers::live::{PreviewHandover, PreviewOutcome};
 use eframe::egui::{self, Align, Event, Frame, Layout, Panel, RichText, Ui};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -2231,7 +2232,7 @@ impl ChatCtl<'_, '_> {
         // Read the newest revision first. A failed older read cannot spend its retry.
         if (changed || self.chat.preview_retry == PreviewRetry::Pending)
             && self.cx.task(slot, "Reading the live response", move |b| {
-                b.text_preview(&devworks_core::protocol::Id::try_from(id).map_err(str::to_owned)?)
+                b.read_text_preview(&Id::try_from(id).map_err(str::to_owned)?, revisions)
                     .map(TaskOutput::TextPreview)
             })
         {
@@ -2252,18 +2253,36 @@ impl ChatCtl<'_, '_> {
             return;
         }
         match result {
-            Ok(TaskOutput::TextPreview(turn)) => {
-                self.chat.preview_retry = PreviewRetry::None;
-                self.chat.apply_text_preview(turn);
-            }
-            _ => {
-                // A failed authorization read cannot leave old text visible. The task's wake
-                // lets the frame retry once even if the provider sends no further text.
-                self.chat.text_preview = None;
-                if self.chat.preview_retry == PreviewRetry::Available {
-                    self.chat.preview_retry = PreviewRetry::Pending;
+            Ok(TaskOutput::TextPreview(read)) => {
+                if read.revisions != self.chat.preview_revisions {
+                    // A queued read can capture a newer revision. That read spends the
+                    // newer revision's initial attempt, even if its authority lookup fails.
+                    self.chat.preview_revisions = read.revisions;
+                    self.chat.preview_retry = PreviewRetry::Available;
+                }
+                if self
+                    .chat
+                    .text_preview
+                    .as_ref()
+                    .is_some_and(|turn| read.epoch != Some(turn.context_epoch))
+                {
+                    self.chat.text_preview = None;
+                }
+                match read.outcome {
+                    PreviewOutcome::Current(turn) => {
+                        self.chat.preview_retry = PreviewRetry::None;
+                        self.chat.apply_text_preview(turn);
+                    }
+                    PreviewOutcome::Denied => {
+                        self.chat.preview_retry = PreviewRetry::None;
+                        self.chat.text_preview = None;
+                    }
+                    PreviewOutcome::Failed { handover, .. } => {
+                        self.fail_live_text(handover.as_ref());
+                    }
                 }
             }
+            _ => self.fail_live_text(None),
         }
         if self
             .chat
@@ -2273,6 +2292,20 @@ impl ChatCtl<'_, '_> {
             && !self.pending(&ChatSlot::Transcript(id.to_owned()))
         {
             self.load_transcript(id);
+        }
+    }
+
+    fn fail_live_text(&mut self, handover: Option<&PreviewHandover>) {
+        // Never display active text after a failed check. A matching finalized preview can
+        // finish its existing handover after the host has verified current session authority.
+        if !handover
+            .zip(self.chat.text_preview.as_ref())
+            .is_some_and(|(handover, turn)| handover.matches(turn))
+        {
+            self.chat.text_preview = None;
+        }
+        if self.chat.preview_retry == PreviewRetry::Available {
+            self.chat.preview_retry = PreviewRetry::Pending;
         }
     }
 
@@ -3091,7 +3124,9 @@ impl ChatCtl<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::TextPreviewRead;
     use crate::shell::{NativeDialogs, Shell, ShellInit};
+    use devworks_core::ports::storage::StorageError;
     use devworks_core::protocol::{
         AttemptId, Id, Revision,
         provider::{TranscriptBody, TranscriptEntry},
@@ -3138,8 +3173,7 @@ mod tests {
             ChatCtl { chat: c, cx }.apply_live_text(id, generation, result)
         });
     }
-    #[test]
-    fn live_text_reply_cannot_replace_a_newer_selection_or_clear_it_from_an_old_generation() {
+    fn preview_shell() -> Shell {
         let mut shell = Shell::new(ShellInit {
             backend: Err("offline".into()),
             dialogs: Box::new(NativeDialogs),
@@ -3151,28 +3185,25 @@ mod tests {
         shell.chat.preview_target = Some("current".into());
         shell.chat.selected = Some("current".into());
         shell.chat.preview_generation = 3;
-        live(
-            &mut shell,
-            "current",
-            3,
-            Ok(TaskOutput::TextPreview(Some(turn(2, None)))),
-        );
-        live(
-            &mut shell,
-            "current",
-            2,
-            Ok(TaskOutput::TextPreview(Some(turn(3, None)))),
-        );
-        live(&mut shell, "other", 3, Ok(TaskOutput::TextPreview(None)));
-        let preview = shell.chat.text_preview.as_ref().unwrap();
-        assert_eq!(preview.revision, 2);
-        assert_eq!(preview.reasoning, "reasoning 2");
-        live(
-            &mut shell,
-            "current",
-            3,
-            Ok(TaskOutput::TextPreview(Some(turn(1, None)))),
-        );
+        shell
+    }
+    fn preview(turn: Option<LiveTurn>) -> TaskOutput {
+        TaskOutput::TextPreview(TextPreviewRead {
+            revisions: [0, turn.as_ref().map_or(0, |turn| turn.revision)],
+            epoch: Some(0),
+            outcome: PreviewOutcome::Current(turn),
+        })
+    }
+    #[test]
+    fn live_text_reply_cannot_replace_a_newer_selection_or_clear_it_from_an_old_generation() {
+        let mut shell = preview_shell();
+        live(&mut shell, "current", 3, Ok(preview(Some(turn(2, None)))));
+        live(&mut shell, "current", 2, Ok(preview(Some(turn(3, None)))));
+        live(&mut shell, "other", 3, Ok(preview(None)));
+        let shown = shell.chat.text_preview.as_ref().unwrap();
+        assert_eq!(shown.revision, 2);
+        assert_eq!(shown.reasoning, "reasoning 2");
+        live(&mut shell, "current", 3, Ok(preview(Some(turn(1, None)))));
         assert_eq!(shell.chat.text_preview.as_ref().unwrap().revision, 2);
         shell.chat.preview_retry = PreviewRetry::Available;
         live(&mut shell, "current", 2, Err("superseded read".into()));
@@ -3192,46 +3223,99 @@ mod tests {
         assert!(shell.chat.text_preview.is_none());
         assert_eq!(shell.chat.preview_retry, PreviewRetry::Pending);
         shell.chat.selected = Some("other".into());
-        live(
-            &mut shell,
-            "current",
-            3,
-            Ok(TaskOutput::TextPreview(Some(turn(4, None)))),
-        );
+        live(&mut shell, "current", 3, Ok(preview(Some(turn(4, None)))));
         shell.chat.reconcile_text_preview();
         assert!(shell.chat.text_preview.is_none());
     }
     #[test]
-    fn final_preview_survives_registry_eviction_until_the_canonical_sequence_arrives() {
-        let mut chat = Chat::new();
-        chat.selected = Some("current".into());
-        chat.apply_text_preview(Some(turn(1, None)));
-        chat.apply_text_preview(None);
+    fn final_preview_handover_survives_an_inconclusive_read_until_canonical_arrives() {
+        let mut shell = preview_shell();
+        live(&mut shell, "current", 3, Ok(preview(Some(turn(1, None)))));
+        live(&mut shell, "current", 3, Ok(preview(None)));
         assert!(
-            chat.text_preview.is_none(),
+            shell.chat.text_preview.is_none(),
             "dropped unfinished output is cleared"
         );
-        chat.apply_text_preview(Some(turn(2, Some(5))));
-        chat.apply_text_preview(None);
+        let finalized = turn(2, Some(5));
+        live(
+            &mut shell,
+            "current",
+            3,
+            Ok(preview(Some(finalized.clone()))),
+        );
+        live(&mut shell, "current", 3, Ok(preview(None)));
         assert!(
-            chat.text_preview.is_some(),
+            shell.chat.text_preview.is_some(),
             "final canonical handover cannot blank the response"
         );
-        chat.transcripts
+        let failed = |epoch| {
+            TaskOutput::TextPreview(TextPreviewRead {
+                revisions: [0, 2],
+                epoch: Some(epoch),
+                outcome: PreviewOutcome::Failed {
+                    error: StorageError::Busy,
+                    handover: PreviewHandover::from_turn(&finalized),
+                },
+            })
+        };
+        live(&mut shell, "current", 3, Ok(failed(0)));
+        assert_eq!(shell.chat.text_preview.as_ref().unwrap().text, "response 2");
+        let canonical = &mut shell
+            .chat
+            .transcripts
             .entry("current".into())
             .or_default()
-            .entries
-            .push(TranscriptEntry {
-                entry_id: id("entry"),
-                sequence: Revision::new(5).unwrap(),
-                body: TranscriptBody::AssistantAttempt {
-                    request_id: id("request"),
-                    attempt_id: AttemptId(id("attempt")),
-                    visible_text: "response 2".into(),
-                    interrupted: false,
-                },
-            });
-        chat.reconcile_text_preview();
-        assert!(chat.text_preview.is_none());
+            .entries;
+        assert!(
+            canonical.is_empty(),
+            "the canonical reply has not arrived yet"
+        );
+        canonical.push(TranscriptEntry {
+            entry_id: id("entry"),
+            sequence: Revision::new(5).unwrap(),
+            body: TranscriptBody::AssistantAttempt {
+                request_id: id("request"),
+                attempt_id: AttemptId(id("attempt")),
+                visible_text: "response 2".into(),
+                interrupted: false,
+            },
+        });
+        shell.chat.reconcile_text_preview();
+        assert!(shell.chat.text_preview.is_none());
+        live(&mut shell, "current", 3, Ok(failed(0)));
+        assert!(
+            shell.chat.text_preview.is_none(),
+            "the failure cannot resurrect the preview"
+        );
+        assert_eq!(shell.chat.transcripts["current"].entries.len(), 1);
+
+        let mut shell = preview_shell();
+        live(
+            &mut shell,
+            "current",
+            3,
+            Ok(preview(Some(finalized.clone()))),
+        );
+        live(&mut shell, "current", 3, Ok(failed(1)));
+        assert!(
+            shell.chat.text_preview.is_none(),
+            "a newer epoch ends the handover"
+        );
+        live(
+            &mut shell,
+            "current",
+            3,
+            Ok(preview(Some(finalized.clone()))),
+        );
+        live(
+            &mut shell,
+            "current",
+            3,
+            Err("host authorization failed".into()),
+        );
+        assert!(
+            shell.chat.text_preview.is_none(),
+            "host denial ends the handover"
+        );
     }
 }

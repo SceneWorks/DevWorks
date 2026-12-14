@@ -537,13 +537,29 @@ impl NativeProviders {
         &self,
         session: &Id,
     ) -> Result<Option<super::live::LiveTurn>, StorageError> {
+        self.read_text_preview(session)?.outcome.into_result()
+    }
+
+    /// Captures the revision together with the candidate, including when checking it fails.
+    pub fn read_text_preview(
+        &self,
+        session: &Id,
+    ) -> Result<super::live::PreviewRead, StorageError> {
+        use super::live::{PreviewHandover, PreviewOutcome, PreviewRead};
         if self.usage.accounting_fence().is_closed() {
             self.live.clear();
-            return Ok(None);
+            return Ok(PreviewRead {
+                revision: 0,
+                outcome: PreviewOutcome::Denied,
+            });
         }
         self.usage.accounting_fence().publication(|| {
-            let Some(preview) = self.live.snapshot(session) else {
-                return Ok(None);
+            let (revision, candidate) = self.live.capture(session);
+            let Some(preview) = candidate else {
+                return Ok(PreviewRead {
+                    revision,
+                    outcome: PreviewOutcome::Current(None),
+                });
             };
             let current = read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
                 let Some(current) = read.sessions().session(session)? else {
@@ -563,12 +579,24 @@ impl NativeProviders {
                     } else {
                         attempt.state == AttemptState::Dispatched
                     })
-            })?;
-            if !current {
-                self.live.discard_snapshot(&preview);
-                return Ok(None);
-            }
-            Ok(Some(preview))
+            });
+            let outcome = match current {
+                Ok(true) => PreviewOutcome::Current(Some(preview)),
+                Ok(false) => {
+                    self.live.discard_snapshot(&preview);
+                    PreviewOutcome::Denied
+                }
+                Err(error) => {
+                    let handover = match error {
+                        StorageError::Busy | StorageError::ViewUnavailable => {
+                            PreviewHandover::from_turn(&preview)
+                        }
+                        _ => None,
+                    };
+                    PreviewOutcome::Failed { error, handover }
+                }
+            };
+            Ok(PreviewRead { revision, outcome })
         })
     }
     pub fn schemas(&self) -> &Arc<RegisteredSchemas> {

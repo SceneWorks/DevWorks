@@ -5,7 +5,7 @@
 use devworks_adapters::storage::sqlite::{DATABASE_FILE, seed_migrated_store};
 use devworks_core::locks::LockExt;
 use devworks_core::ports::{IdKind, IdSource};
-use devworks_desktop::backend::Backend;
+use devworks_desktop::backend::{Backend, TextPreviewRead};
 use devworks_desktop::host::{DesktopConfig, Engine};
 use devworks_desktop::memory;
 use devworks_desktop::platform::HostIds;
@@ -458,14 +458,28 @@ impl Backend for Gated {
         &self,
         session: &devworks_core::protocol::Id,
     ) -> Result<Option<devworks_engine::providers::live::LiveTurn>, String> {
-        let operation = "text_preview";
-        if self.gate.host_call(operation, b"{}")
-            || (operation == self.gate.operation
-                && self.gate.fail_query.swap(false, Ordering::SeqCst))
-        {
-            return Err("Controlled Chat preview read failure.".into());
-        }
         self.inner.text_preview(session)
+    }
+
+    fn read_text_preview(
+        &self,
+        session: &devworks_core::protocol::Id,
+        revisions: [u64; 2],
+    ) -> Result<TextPreviewRead, String> {
+        use devworks_core::ports::storage::StorageError;
+        use devworks_engine::providers::live::{PreviewHandover, PreviewOutcome};
+        let operation = "text_preview";
+        let refuse = self.gate.host_call(operation, b"{}")
+            || (operation == self.gate.operation
+                && self.gate.fail_query.swap(false, Ordering::SeqCst));
+        let mut read = self.inner.read_text_preview(session, revisions)?;
+        if refuse && let PreviewOutcome::Current(turn) = &read.outcome {
+            read.outcome = PreviewOutcome::Failed {
+                error: StorageError::Busy,
+                handover: turn.as_ref().and_then(PreviewHandover::from_turn),
+            };
+        }
+        Ok(read)
     }
 
     fn text_preview_revisions(&self, session: &str) -> [u64; 2] {

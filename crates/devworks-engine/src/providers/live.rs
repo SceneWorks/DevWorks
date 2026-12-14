@@ -33,6 +33,62 @@ impl LiveTurn {
     }
 }
 
+/// Identity of a finalized preview already shown by an authorized host. Contains no text.
+#[derive(Debug)]
+pub struct PreviewHandover {
+    session_id: Id,
+    attempt_id: AttemptId,
+    context_epoch: i64,
+    through: i64,
+}
+
+impl PreviewHandover {
+    pub fn from_turn(turn: &LiveTurn) -> Option<Self> {
+        Some(Self {
+            session_id: turn.session_id.clone(),
+            attempt_id: turn.attempt_id.clone(),
+            context_epoch: turn.context_epoch,
+            through: turn.finalized_through?,
+        })
+    }
+
+    pub fn matches_scope(&self, session: &Id, epoch: i64) -> bool {
+        self.session_id == *session && self.context_epoch == epoch
+    }
+
+    pub fn matches(&self, turn: &LiveTurn) -> bool {
+        self.matches_scope(&turn.session_id, turn.context_epoch)
+            && self.attempt_id == turn.attempt_id
+            && turn.finalized_through == Some(self.through)
+    }
+}
+
+#[derive(Debug)]
+pub struct PreviewRead {
+    pub revision: u64,
+    pub outcome: PreviewOutcome,
+}
+
+#[derive(Debug)]
+pub enum PreviewOutcome {
+    Current(Option<LiveTurn>),
+    Denied,
+    Failed {
+        error: StorageError,
+        handover: Option<PreviewHandover>,
+    },
+}
+
+impl PreviewOutcome {
+    pub fn into_result(self) -> Result<Option<LiveTurn>, StorageError> {
+        match self {
+            Self::Current(turn) => Ok(turn),
+            Self::Denied => Ok(None),
+            Self::Failed { error, .. } => Err(error),
+        }
+    }
+}
+
 pub(crate) enum PreviewDelta<'a> {
     Answer(&'a str),
     Reasoning(&'a str),
@@ -61,12 +117,19 @@ impl LiveTurns {
             self.changes.send_modify(|revision| *revision += 1);
         }
     }
-    pub fn snapshot(&self, session: &Id) -> Option<LiveTurn> {
-        self.turns
-            .locked()
-            .get(session.as_str())
+    #[cfg(test)]
+    fn snapshot(&self, session: &Id) -> Option<LiveTurn> {
+        self.capture(session).1
+    }
+
+    pub fn capture(&self, session: &Id) -> (u64, Option<LiveTurn>) {
+        let turns = self.turns.locked();
+        let current = turns.get(session.as_str());
+        let revision = current.map_or(0, |turn| turn.revision);
+        let candidate = current
             .filter(|turn| !turn.text.is_empty() || !turn.reasoning.is_empty())
-            .cloned()
+            .cloned();
+        (revision, candidate)
     }
     pub fn text(
         &self,

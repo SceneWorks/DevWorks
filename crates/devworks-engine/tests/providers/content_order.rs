@@ -3,6 +3,7 @@ use devworks_core::{
     providers::decode::DecodedFrame,
     services::usage::host::{InferenceFrame, OwnedInferenceSource},
 };
+use devworks_engine::providers::live::PreviewOutcome;
 use devworks_test_support::LoseAcks;
 use std::{sync::mpsc, time::Duration};
 
@@ -161,9 +162,14 @@ fn typed_reasoning_preview_uses_the_owned_sink_and_never_enters_the_answer() {
             assert_eq!(both.reasoning, "reasoning one and two");
             if matches!(ending, PreviewEnd::Completed) {
                 read_faults.fail_next_read(StorageError::Busy);
+                let failed = f.driver.read_text_preview(&session).unwrap();
+                assert_eq!(failed.revision, both.revision);
                 assert!(matches!(
-                    f.driver.try_text_preview(&session),
-                    Err(StorageError::Busy)
+                    failed.outcome,
+                    PreviewOutcome::Failed {
+                        error: StorageError::Busy,
+                        handover: None
+                    }
                 ));
                 let retried = f.driver.try_text_preview(&session).unwrap().unwrap();
                 assert_eq!(retried.revision, both.revision);
@@ -315,6 +321,23 @@ fn typed_reasoning_preview_uses_the_owned_sink_and_never_enters_the_answer() {
                 assert!(finalized.reasoning.is_empty());
                 assert_eq!(finalized.text, "visible answer");
                 assert_eq!(finalized.finalized_through, rows.last().map(|r| r.sequence));
+                read_faults.fail_next_read(StorageError::Busy);
+                let failed = f.driver.read_text_preview(&session).unwrap();
+                assert_eq!(failed.revision, finalized.revision);
+                assert!(matches!(
+                    failed.outcome,
+                    PreviewOutcome::Failed {
+                        error: StorageError::Busy,
+                        handover: Some(handover),
+                    } if handover.matches(&finalized)
+                ));
+                for error in [StorageError::ScopeDenied, StorageError::Cancelled] {
+                    read_faults.fail_next_read(error);
+                    assert!(matches!(
+                        f.driver.read_text_preview(&session).unwrap().outcome,
+                        PreviewOutcome::Failed { handover: None, .. }
+                    ));
+                }
             } else {
                 assert!(
                     finalized.is_none(),

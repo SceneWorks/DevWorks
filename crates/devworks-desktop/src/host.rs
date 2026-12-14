@@ -8,7 +8,7 @@
 //! The shell never sees the store: it receives [`DesktopBackend`], which admits queries and
 //! commands through [`Runtime::query`] / [`Runtime::command`] with the host-bound human
 //! [`InvocationContext`], exactly as an agent tool reaches the same use cases (ARCH-02).
-use crate::backend::{Backend, Waker};
+use crate::backend::{Backend, TextPreviewRead, Waker};
 use crate::platform::{HostIds, StoreAuthority, SystemClock, user_display_name};
 use devworks_adapters::browser::NativeBrowserPlatform;
 use devworks_adapters::diagnostics::DiagnosticExports;
@@ -2666,30 +2666,70 @@ impl Backend for DesktopBackend {
         &self,
         session: &Id,
     ) -> Result<Option<devworks_engine::providers::live::LiveTurn>, String> {
+        self.read_text_preview(session, [0; 2])?
+            .outcome
+            .into_result()
+            .map_err(|error| error.to_string())
+    }
+
+    fn read_text_preview(
+        &self,
+        session: &Id,
+        mut revisions: [u64; 2],
+    ) -> Result<TextPreviewRead, String> {
+        use devworks_engine::providers::live::PreviewOutcome;
+
         let record = crate::ops::session_record(self.query(
             "sessions.get",
             &crate::ops::session_get(self, session.as_str()),
         ))
         .map_err(|e| e.describe())?;
-        if record.root_id.is_none()
+        if record.closed || record.id != *session {
+            return Ok(TextPreviewRead {
+                revisions,
+                epoch: None,
+                outcome: PreviewOutcome::Denied,
+            });
+        }
+        let epoch = record.context_epoch.get();
+        let runtime = &self.host.runtime;
+        let mut outcome = if record.root_id.is_none()
             && record.project_id.is_some()
-            && let Some(preview) = self
-                .host
-                .runtime
-                .hosted_chat_preview(&self.host.ctx, session)
+            && let Some(read) = runtime
+                .read_hosted_chat_preview(&self.host.ctx, session)
                 .map_err(|error| error.to_string())?
         {
-            return Ok(preview);
-        }
-        let Some(providers) = self.host.runtime.providers() else {
-            return Ok(None);
+            revisions[0] = read.revision;
+            read.outcome
+        } else if let Some(providers) = runtime.providers() {
+            let read = providers
+                .read_text_preview(session)
+                .map_err(|error| error.to_string())?;
+            revisions[1] = read.revision;
+            read.outcome
+        } else {
+            PreviewOutcome::Current(None)
         };
-        let preview = providers
-            .try_text_preview(session)
-            .map_err(|error| error.to_string())?;
-        Ok(preview.filter(|turn| {
-            turn.session_id == record.id && turn.context_epoch == record.context_epoch.get()
-        }))
+        match &mut outcome {
+            PreviewOutcome::Current(Some(turn))
+                if turn.session_id != record.id || turn.context_epoch != epoch =>
+            {
+                outcome = PreviewOutcome::Denied;
+            }
+            PreviewOutcome::Failed { handover, .. }
+                if handover
+                    .as_ref()
+                    .is_some_and(|candidate| !candidate.matches_scope(session, epoch)) =>
+            {
+                *handover = None;
+            }
+            _ => {}
+        }
+        Ok(TextPreviewRead {
+            revisions,
+            epoch: Some(epoch),
+            outcome,
+        })
     }
     fn text_preview_revisions(&self, session: &str) -> [u64; 2] {
         self.host.runtime.live_text_revisions(session)
