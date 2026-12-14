@@ -8,6 +8,7 @@ pub mod rollout_capture;
 pub mod rubric;
 pub mod runs;
 mod scope;
+pub mod sealed_comparison;
 pub mod task_qualification;
 pub mod training_dataset;
 pub mod training_pilot;

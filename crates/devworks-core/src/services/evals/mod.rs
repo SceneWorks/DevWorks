@@ -18,6 +18,7 @@ pub mod rollout_capture;
 pub(crate) mod router_rollback;
 pub mod rubric;
 pub mod runs;
+pub mod sealed_comparison;
 pub mod skill_delivery;
 mod suite_results;
 mod suite_run_evidence;
