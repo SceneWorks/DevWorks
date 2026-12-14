@@ -8,10 +8,13 @@ import subprocess
 import sys
 
 REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+# Same opaque identifier format as the common capture's text_id check.
+ATTEMPT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 PROFILE_FIELDS = {"kind", "planSha256", "desktopSha256", "storeId", "disclosure", "boots", "attempts", "snapshotStates"}
 DISCLOSURE_FIELDS = {"approvalId", "attemptId", "requestId", "sessionId", "connectionId", "modelId",
                      "sourceContextSha256", "localSnapshot", "localConnectionId", "transcriptSequence",
-                     "inputSha256", "dispatchLineageSha256", "endpointSha256", "createdMs", "approvedMs"}
+                     "inputSha256", "dispatchLineageSha256", "endpointSha256", "createdMs", "approvedMs",
+                     "remoteAttemptIds"}
 KINDS = {"profile": "DW-472InstalledProfile", "snapshot": "DW-472Snapshot", "offline": "DW-472Offline"}
 
 
@@ -34,9 +37,22 @@ def make_reference(source, destination, name, kind, plan_sha, desktop_sha):
     if ((evidence["kind"], evidence["planSha256"]) != (kind, plan_sha)
             or ("desktopSha256" in evidence and evidence["desktopSha256"] != desktop_sha)):
         raise ValueError("case evidence did not bind the exact installed plan")
-    if kind == "DW-472InstalledProfile" and (set(evidence) != PROFILE_FIELDS or
-            (evidence["disclosure"] is not None and set(evidence["disclosure"]) - DISCLOSURE_FIELDS)):
-        raise ValueError("unexpected data in redacted installed profile capture")
+    if kind == "DW-472InstalledProfile":
+        if set(evidence) != PROFILE_FIELDS:
+            raise ValueError("unexpected data in redacted installed profile capture")
+        disclosure = evidence["disclosure"]
+        if disclosure is not None:
+            if not isinstance(disclosure, dict) or set(disclosure) - DISCLOSURE_FIELDS:
+                raise ValueError("unexpected data in redacted installed profile capture")
+            attempts = evidence["attempts"]
+            chain = disclosure.get("remoteAttemptIds")
+            if (not isinstance(attempts, dict) or not isinstance(chain, list) or not chain
+                    or any(not isinstance(attempt, str) or not ATTEMPT_ID.fullmatch(attempt) or attempt not in attempts
+                           for attempt in chain)
+                    or len(chain) != len(set(chain))
+                    or any(not isinstance(attempts[attempt], dict) or attempts[attempt].get("attempt_id") != attempt
+                           for attempt in chain)):
+                raise ValueError("redacted disclosure must reference distinct captured remote attempts")
     dst = destination / name
     if dst.exists() and sha256(dst) != sha256(path):
         raise ValueError("different case witnesses reused an evidence filename")
