@@ -190,11 +190,12 @@ function WaitDisclosure($pattern, $state, [int]$milliseconds) {
 }
 
 function SendVerifiedSpace($element) {
-    Add-Type -TypeDefinition @'
+    if (!('DevWorksVerifiedWindowInput' -as [type])) {
+        Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
-public static class DevWorksDisclosureInput {
+public static class DevWorksVerifiedWindowInput {
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
     [DllImport("user32.dll")]
@@ -217,17 +218,21 @@ public static class DevWorksDisclosureInput {
     }
 }
 '@
+    }
     $app = Get-Process -Id $ProcessId
     $window = $app.MainWindowHandle
     $focused = $A::FocusedElement
     if ($app.Path -ine $Desktop -or $app.SessionId -ne (Get-Process -Id $PID).SessionId -or
         $window -eq [IntPtr]::Zero -or !$focused -or !$focused.Equals($element) -or
-        ![DevWorksDisclosureInput]::PostSpace($window, [uint32]$ProcessId)) {
+        ![DevWorksVerifiedWindowInput]::PostSpace($window, [uint32]$ProcessId)) {
         throw 'The verified desktop window did not accept the selection key.'
     }
 }
 
 function FocusVerifiedControl($element) {
+    if ($element.Current.ProcessId -ne $ProcessId -or $element.Current.IsOffscreen -or !$element.Current.IsEnabled) {
+        throw 'Expected a visible enabled control in the verified desktop.'
+    }
     $element.SetFocus()
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
@@ -297,7 +302,7 @@ if ($mode -eq 'inventory') {
     ConvertTo-Json -InputObject @{action='inventory'; processId=$ProcessId; controls=$result} -Depth 5 -Compress
     exit 0
 }
-$element = FindTarget $data.selector
+$element = if ($mode -cne 'selectModel') { FindTarget $data.selector }
 $receipt = @{action=$mode; processId=$ProcessId}
 if ($data.selector.modelRow) {
     $receipt.modelRow = $data.selector.modelRow
@@ -324,20 +329,28 @@ switch ($mode) {
         $name = $data.selector.name
         $choices = @('Qwen/Qwen4-35B-A3B Q4 (candle)', 'Qwen/Qwen4-35B-A3B Q8 (candle)',
                      'Qwen/Qwen4-35B-A3B BF16 (candle)', 'Qwen/Qwen3.8-27B BF16 (candle)')
-        if ($name -cnotin $choices -or $data.selector.type -cne 'Button' -or
-            $element.Current.ProcessId -ne $ProcessId -or $element.Current.IsOffscreen -or
-            !$element.Current.IsEnabled) { throw 'Expected an exact visible official CUDA model choice.' }
+        if ($name -cnotin $choices -or $data.selector.type -cne 'Button') {
+            throw 'Expected an exact official CUDA model choice.'
+        }
         $combo = FindTarget @{name='Model or tier'; type='ComboBox'}
         if (!$combo.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
             throw 'The exact model picker did not expose its selected value.'
         }
-        # Selectable popup rows expose ExpandCollapse on Windows, but leaf rows cannot expand.
-        FocusVerifiedControl $element
-        SendVerifiedSpace $element
-        $clock = [Diagnostics.Stopwatch]::StartNew()
-        while ($pattern.Current.Value -cne $name) {
-            if ($clock.ElapsedMilliseconds -ge 2000) { throw 'The model picker did not confirm the requested model.' }
-            Start-Sleep -Milliseconds 50
+        if ($pattern.Current.Value -cne $name) {
+            $openChoices = @(foreach ($window in @(AppWindows)) { Elements $data.selector $window })
+            if (!$openChoices.Count) {
+                FocusVerifiedControl $combo
+                SendVerifiedSpace $combo
+            }
+            # Popup controls can expose ExpandCollapse for a leaf. Use the ordinary focused key action.
+            $element = FindTarget $data.selector
+            FocusVerifiedControl $element
+            SendVerifiedSpace $element
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            while ($pattern.Current.Value -cne $name) {
+                if ($clock.ElapsedMilliseconds -ge 2000) { throw 'The model picker did not confirm the requested model.' }
+                Start-Sleep -Milliseconds 50
+            }
         }
         $receipt.selectedModel = $name
         break
