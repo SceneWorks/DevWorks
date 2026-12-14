@@ -86,11 +86,16 @@ function Confirm-Policy {
     $networkType = $rule | Get-NetFirewallInterfaceTypeFilter
     $service = $rule | Get-NetFirewallServiceFilter
     $security = $rule | Get-NetFirewallSecurityFilter
+    # ActiveStore can report both Full (1) and InactiveProfile (5) for an all-profile rule.
+    # Other status codes can indicate that a configured filter did not take effect.
+    $enforcement = @($rule.CimInstanceProperties['EnforcementStatus'].Value)
+    $unenforced = @($enforcement | Where-Object { $_ -notin 1, 5 })
+    $interfaceType = $networkType.CimInstanceProperties['InterfaceType'].Value
     if ($rule.Enabled -ne 'True' -or $rule.Profile -ne 'Any' -or $rule.Direction -ne 'Outbound' -or
-        $rule.Action -ne 'Block' -or [string]$rule.EnforcementStatus -ne 'Full' -or
+        $rule.Action -ne 'Block' -or $enforcement -notcontains 1 -or $unenforced.Count -ne 0 -or
         $program.Program -ine $Desktop -or !(Is-Any $program.Package) -or !(Is-Any $address.LocalAddress) -or
         !(Is-Any $ports.Protocol) -or !(Is-Any $ports.LocalPort) -or !(Is-Any $ports.RemotePort) -or
-        !(Is-Any $network.InterfaceAlias) -or !(Is-Any $networkType.InterfaceType) -or !(Is-Any $service.Service) -or
+        !(Is-Any $network.InterfaceAlias) -or $interfaceType -ne 0 -or !(Is-Any $service.Service) -or
         !(Is-Any $security.LocalUser) -or !(Is-Any $security.RemoteUser) -or !(Is-Any $security.RemoteMachine) -or
         [string]$security.Authentication -notin @('','NotRequired') -or [string]$security.Encryption -notin @('','NotRequired')) {
         throw 'Active policy must block outbound traffic for this exact desktop on every network profile and interface'
