@@ -4,6 +4,7 @@
 pub mod adoption;
 pub mod failures;
 mod monitor;
+pub mod rollout_capture;
 pub mod rubric;
 pub mod runs;
 mod scope;

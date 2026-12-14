@@ -1114,6 +1114,8 @@ impl NativeProviders {
                 faults: serde_json::from_value(body["faults"].clone())
                     .map_err(|_| invalid("stored provider fault"))?,
                 retry_at_ms: body["retryAtMs"].as_i64(),
+                sampler_observation: None,
+                sampler_capture_error: None,
             });
         }
 
@@ -1955,6 +1957,17 @@ impl OwnedInferenceSink for LazySink {
         self.get()?
             .ok_or(StorageError::ScopeDenied)?
             .response_head(a, h, w)
+    }
+
+    fn sampler_observation(
+        &mut self,
+        a: &StoredInferenceAttempt,
+        o: devworks_core::providers::sampler::SamplerTurnCapture,
+        w: &WriteFence,
+    ) -> Result<(), StorageError> {
+        self.get()?
+            .ok_or(StorageError::ScopeDenied)?
+            .sampler_observation(a, o, w)
     }
 
     fn accept(

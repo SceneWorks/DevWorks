@@ -11,6 +11,7 @@ use devworks_core::{
     providers::{
         PreparedRequest, ResponseMode,
         decode::{DecodedFrame, DecodedOutcome, Decoder},
+        sampler::{SamplerAttemptOutcome, SamplerBridgeDecoder, SamplerTurnCapture},
     },
     services::{
         router::connections::{AccessCredential, ConnectionService},
@@ -39,6 +40,9 @@ pub struct NativeProviderSource {
     ended: bool,
     terminal: Option<AttemptEnd>,
     completed_items: Vec<DecodedFrame>,
+    sampler: SamplerBridgeDecoder,
+    sampler_capture: Option<SamplerTurnCapture>,
+    sampler_emitted: bool,
     usage_sequence: i64,
     provider_model: Option<String>,
     status: u16,
@@ -72,6 +76,9 @@ impl NativeProviderSource {
             ended: false,
             terminal: None,
             completed_items: Vec::new(),
+            sampler: SamplerBridgeDecoder::new(),
+            sampler_capture: None,
+            sampler_emitted: false,
             usage_sequence: 0,
             provider_model: None,
             status: 0,
@@ -100,6 +107,12 @@ impl NativeProviderSource {
                 if let DecodedFrame::Native { observation } = &mut frame {
                     observation.continuation = None;
                 }
+            }
+            if self.prepared.profile == EndpointProfile::CompatibleChat
+                && let DecodedFrame::Native { observation } = &frame
+                && observation.kind == "chat_completion"
+            {
+                self.sampler.observe_chat_completion(&observation.value);
             }
             match &frame {
                 DecodedFrame::Identity { model, .. } => {
@@ -192,11 +205,16 @@ impl NativeProviderSource {
                     {
                         self.completed_items.clear();
                     }
-                    self.terminal = Some(if self.status >= 300 {
+                    let end = if self.status >= 300 {
                         AttemptEnd::Failed
                     } else {
                         outcome_kind(outcome)
-                    });
+                    };
+                    if !self.sampler_emitted {
+                        self.sampler_emitted = true;
+                        self.sampler_capture = self.sampler.finish(sampler_outcome(end));
+                    }
+                    self.terminal = Some(end);
                     continue;
                 }
                 _ => {}
@@ -226,6 +244,16 @@ fn outcome_kind(outcome: &DecodedOutcome) -> AttemptEnd {
         DecodedOutcome::Cancelled => AttemptEnd::Cancelled,
         DecodedOutcome::Failed => AttemptEnd::Failed,
         DecodedOutcome::OutcomeUnknown => AttemptEnd::UnknownTail,
+    }
+}
+fn sampler_outcome(outcome: AttemptEnd) -> SamplerAttemptOutcome {
+    match outcome {
+        AttemptEnd::Completed => SamplerAttemptOutcome::Completed,
+        AttemptEnd::ToolCallsReady => SamplerAttemptOutcome::ToolCallsReady,
+        AttemptEnd::Incomplete => SamplerAttemptOutcome::Incomplete,
+        AttemptEnd::Cancelled => SamplerAttemptOutcome::Cancelled,
+        AttemptEnd::Failed => SamplerAttemptOutcome::Failed,
+        AttemptEnd::UnknownTail => SamplerAttemptOutcome::UnknownTail,
     }
 }
 impl OwnedInferenceSource for NativeProviderSource {
@@ -423,6 +451,10 @@ impl OwnedInferenceSource for NativeProviderSource {
                 self.close()?;
                 self.pending
                     .extend(self.completed_items.drain(..).map(InferenceFrame::Output));
+                if let Some(capture) = self.sampler_capture.take() {
+                    self.pending
+                        .push_back(InferenceFrame::SamplerObservation(capture));
+                }
                 self.pending.push_back(InferenceFrame::Terminal(terminal));
                 continue;
             }
