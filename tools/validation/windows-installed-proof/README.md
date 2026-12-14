@@ -145,6 +145,10 @@ endpoint**, **Add connection**, and the exact row's **Test connection**.
 Use the two synthetic names `DW-472 blocked control` and `DW-472 loopback control`.
 Use `$controlBlocked` and `$controlLoopback` as the exact text values for
 the two endpoints. On restart, use the existing disposable probe rows.
+After adding a connection, use the `disclosure` action on its exact `Details of …`
+button. Set `value` to `true` before **Test connection** and `false` before opening
+the other row. The driver checks the resulting native state. An older installed
+build may need one Space press on the exact focused button to reach that state.
 The button's credential-free account inspection performs GET
 `<endpoint>/models`. The negative target is the reserved TEST-NET address
 `192.0.2.1` at a fixed unused port. The positive target is the controller's

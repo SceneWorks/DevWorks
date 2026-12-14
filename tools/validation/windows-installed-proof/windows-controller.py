@@ -22,10 +22,11 @@ CHAT_PATH = "crates/devworks-desktop/src/chat.rs"
 SAFETY = runpy.run_path(str(HERE / "windows-safety.py"))
 REQUIRED_CAMPAIGN_COMMITS = ("88d8c8b99a27c8a33b1806709febed699feb0efd", "5ae57bcd4149166beb1b28d822b7924a3bfa9a5c")
 MODEL_FOLDER_PICKERS = {"Import folder", "Repair by import"}
+PROBE_DISCLOSURES = {"Details of DW-472 blocked control", "Details of DW-472 loopback control"}
 PROBE_BUTTONS = {"Settings", "Provider connections settings", "Chat", "Edit", "Close editor", "New connection",
                  "Add connection", "Save connection", "Test connection", "Remove connection",
-                 "Remove connection and models", "Cancel", "Add OpenAI-compatible endpoint", "OpenAI-compatible endpoint",
-                 "Details of DW-472 blocked control", "Details of DW-472 loopback control"}
+                 "Remove connection and models", "Cancel", "Add OpenAI-compatible endpoint",
+                 "OpenAI-compatible endpoint"} | PROBE_DISCLOSURES
 MIGRATIONS = "crates/devworks-adapters/src/storage/sqlite/migrations"
 LOOPBACK = re.compile(r"http://127\.0\.0\.1:[1-9]\d{0,4}/v1\Z")
 
@@ -33,6 +34,15 @@ LOOPBACK = re.compile(r"http://127\.0\.0\.1:[1-9]\d{0,4}/v1\Z")
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def is_probe_disclosure(instruction):
+    selector = instruction.get("selector", {})
+    return (set(instruction) <= {"op", "action", "selector", "value", "timeoutSeconds"}
+            and instruction.get("op") == "ui" and instruction.get("action") == "disclosure"
+            and isinstance(selector, dict) and set(selector) == {"name", "type"}
+            and isinstance(selector["name"], str) and selector["type"] == "Button"
+            and selector["name"] in PROBE_DISCLOSURES and type(instruction.get("value")) is bool)
 
 
 def read(path):
@@ -333,6 +343,7 @@ def inside(args):
                     require(instruction["op"] == "ui", "connection probes use ordinary native UI controls only")
                     kind = instruction["action"]
                     require(kind in {"wait", "inventory"}
+                            or is_probe_disclosure(instruction)
                             or (kind == "invoke" and instruction["selector"]["name"] in PROBE_BUTTONS)
                             or (kind == "set" and instruction["value"] in
                                 {"$controlBlocked", "$controlLoopback", "DW-472 blocked control", "DW-472 loopback control"}),
@@ -477,7 +488,8 @@ def inside(args):
         elif op == "ui":
             require(desktop_pid is not None, "no previously verified DevWorks window")
             request = {key: val for key, val in instruction.items() if key not in {"op", "tag"}}
-            require(request["action"] in {"invoke", "set", "check", "wait", "inventory", "checkFolderClosed", "selectFolder"},
+            require(request["action"] in {"invoke", "set", "check", "wait", "inventory", "checkFolderClosed", "selectFolder"}
+                    or (probe_active and is_probe_disclosure(instruction)),
                     "unsupported UI action")
             if request["action"] == "selectFolder":
                 key = request.get("picker")
