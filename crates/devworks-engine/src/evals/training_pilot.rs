@@ -41,20 +41,27 @@ use devworks_core::{
         TRAINING_RNG_STREAM_VERSION, TaskProvenance, TrainingMetricsSnapshot, TrainingPilotError,
         TrainingProvenance, assert_redaction_clean, clipped_surrogate_token_objective,
         encode_safetensors, ensure_disjoint_artifact_dirs, inspect_safetensors_header,
-        probe_and_build_grpo_batch, read_and_validate_committed_resume,
-        validate_bundle_permissions, verify_peft_checkpoint_dir, verify_single_adapter_tensor_key,
-        write_committed_resume_bundle, write_peft_checkpoint,
+        is_valid_digest_ref, probe_and_build_grpo_batch, read_and_validate_committed_resume,
+        reject_parent_dir_components, validate_bundle_permissions, verify_peft_checkpoint_dir,
+        verify_single_adapter_tensor_key, write_committed_resume_bundle, write_peft_checkpoint,
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt, fs,
+    fmt,
+    fs::{self, File},
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+static ENGINE_STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Error returned by engine-level training pilot orchestration.
 #[derive(Clone, Debug)]
@@ -115,6 +122,8 @@ pub struct GroupedStepRequest {
     pub rejected_groups_so_far: u64,
     pub flat_reward_groups_so_far: u64,
     pub rng_draw_counter: u64,
+    pub remaining_gpu_seconds: u64,
+    pub remaining_spend_usd: f64,
 }
 
 /// Output returned by [`TrainingPilotBackend::execute_grouped_step`].
@@ -752,6 +761,7 @@ impl TrainingPilotBackend for NativeInferenceProcessBackend {
         let job_path = parent.join(format!("step-{}-job.json", request.step));
         let group_path = parent.join(format!("step-{}-group.json", request.step));
         let out_path = parent.join(format!("step-{}-response.json", request.step));
+        remove_stale_file(&out_path)?;
         fs::write(
             &job_path,
             jcs::canonicalize(
@@ -791,10 +801,24 @@ impl TrainingPilotBackend for NativeInferenceProcessBackend {
             .arg(&out_path)
             .arg("--step")
             .arg(request.step.to_string())
+            .arg("--optimizer-step")
+            .arg(request.optimizer_step.to_string())
+            .arg("--behavior-policy-version")
+            .arg(&request.behavior_policy_version)
+            .arg("--post-step-policy-version")
+            .arg(&request.post_step_policy_version)
+            .arg("--rng-draw-counter")
+            .arg(request.rng_draw_counter.to_string())
+            .arg("--accepted-groups-so-far")
+            .arg(request.accepted_groups_so_far.to_string())
+            .arg("--rejected-groups-so-far")
+            .arg(request.rejected_groups_so_far.to_string())
+            .arg("--flat-reward-groups-so-far")
+            .arg(request.flat_reward_groups_so_far.to_string())
             .arg("--max-gpu-seconds")
-            .arg(request.config.caps.max_gpu_seconds.to_string())
+            .arg(request.remaining_gpu_seconds.to_string())
             .arg("--max-spend-usd")
-            .arg(format!("{:.6}", request.config.caps.max_spend_usd));
+            .arg(format!("{:.6}", request.remaining_spend_usd.max(0.0)));
         if let Some(resume) = &request.resume_from {
             cmd.arg("--resume-peft-dir")
                 .arg(&resume.peft_dir)
@@ -853,50 +877,96 @@ impl TrainingPilotBackend for NativeInferenceProcessBackend {
                 found: request.dev_bundle.split,
             });
         }
-        let evaluated = request.dev_bundle.episodes.len() as u64;
-        if evaluated == 0 {
+        if request.dev_bundle.episodes.is_empty() {
             return Err(TrainingPilotError::InvalidField {
                 field: "dev_bundle.episodes".into(),
                 reason: "development bundle must contain at least one episode".into(),
             });
         }
-        let mean_dev_score = request
-            .dev_bundle
-            .episodes
-            .iter()
-            .map(|e| e.reward.score)
-            .sum::<f64>()
-            / evaluated as f64;
-        let pass_rate = request
-            .dev_bundle
-            .episodes
-            .iter()
-            .filter(|e| e.reward.passed)
-            .count() as f64
-            / evaluated as f64;
-        let eval_payload = json!({
-            "step": request.step,
-            "split": request.dev_bundle.split,
-            "dev_dataset_manifest_digest": request.config.dev_dataset_manifest_digest,
-            "dev_bundle_fixture_digest": request.dev_bundle.fixture_digest,
-            "adapter_digest": request.peft_receipt.adapter_digest,
-            "mean_dev_score": mean_dev_score,
-            "pass_rate": pass_rate,
-            "evaluated_episodes": evaluated,
-        });
-        let eval_hex = canonical_digest(&eval_payload)
-            .map_err(|e| TrainingPilotError::CanonicalizationFailed(e.to_string()))?;
-        Ok(DevCandidateEvaluation {
-            step: request.step,
-            split: DatasetSplit::Development,
-            dev_dataset_manifest_digest: request.config.dev_dataset_manifest_digest.clone(),
-            dev_bundle_fixture_digest: request.dev_bundle.fixture_digest.clone(),
-            adapter_digest: request.peft_receipt.adapter_digest.clone(),
-            mean_dev_score,
-            pass_rate,
-            evaluated_episodes: evaluated,
-            evaluation_digest: format!("sha256:{eval_hex}"),
-        })
+        let peft_dir = PathBuf::from(&request.peft_receipt.peft_dir);
+        reject_parent_dir_components(&peft_dir, "peft_receipt.peft_dir")?;
+        let work_parent = peft_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(work_parent).map_err(|e| TrainingPilotError::Io {
+            path: work_parent.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        let job_spec = request.config.to_native_training_job_spec()?;
+        let job_path = work_parent.join(format!("step-{}-dev-eval-job.json", request.step));
+        let dev_bundle_path =
+            work_parent.join(format!("step-{}-dev-eval-bundle.json", request.step));
+        let out_path = work_parent.join(format!("step-{}-dev-eval-response.json", request.step));
+        remove_stale_file(&out_path)?;
+
+        fs::write(
+            &job_path,
+            jcs::canonicalize(
+                &serde_json::to_value(&job_spec)
+                    .map_err(|e| TrainingPilotError::CanonicalizationFailed(e.to_string()))?,
+            )
+            .map_err(|e| TrainingPilotError::CanonicalizationFailed(e.to_string()))?,
+        )
+        .map_err(|e| TrainingPilotError::Io {
+            path: job_path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        fs::write(
+            &dev_bundle_path,
+            request
+                .dev_bundle
+                .canonical_json()
+                .map_err(|e| TrainingPilotError::CanonicalizationFailed(e.to_string()))?,
+        )
+        .map_err(|e| TrainingPilotError::Io {
+            path: dev_bundle_path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+
+        let mut cmd = Command::new(&self.executable);
+        cmd.args(&self.extra_args)
+            .arg("dev-eval")
+            .arg("--job-spec")
+            .arg(&job_path)
+            .arg("--peft-dir")
+            .arg(&peft_dir)
+            .arg("--dev-bundle")
+            .arg(&dev_bundle_path)
+            .arg("--step")
+            .arg(request.step.to_string())
+            .arg("--output-json")
+            .arg(&out_path);
+
+        let output = cmd.output().map_err(|e| TrainingPilotError::Io {
+            path: self.executable.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(TrainingPilotError::IntegrityViolation(format!(
+                "native inference backend dev-eval exited with {}: {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
+        let resp_bytes = fs::read(&out_path).map_err(|e| TrainingPilotError::Io {
+            path: out_path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        let eval: DevCandidateEvaluation = serde_json::from_slice(&resp_bytes).map_err(|e| {
+            TrainingPilotError::IntegrityViolation(format!(
+                "invalid native trainer dev-eval response JSON: {e}"
+            ))
+        })?;
+        validate_dev_candidate_evaluation(
+            &eval,
+            &request.config,
+            request.step,
+            &request.peft_receipt.adapter_digest,
+            &request.dev_bundle,
+        )?;
+        Ok(eval)
     }
 }
 
@@ -957,7 +1027,7 @@ impl EvalSupervisor {
                 Ok(result)
             }
             Err(err) => {
-                self.persist_refusal_best_effort(
+                self.persist_refusal_audit(
                     ctx,
                     &owner_project,
                     &run_id,
@@ -1021,7 +1091,7 @@ impl EvalSupervisor {
         ctx: &InvocationContext,
         owner_project: ProjectId,
         request: BoundedPilotRequest,
-        backend: &dyn TrainingPilotBackend,
+        backend: Arc<dyn TrainingPilotBackend>,
         redactor: Redactor,
     ) -> Result<BoundedPilotExecution, EngineTrainingPilotError> {
         self.verify_pilot_scope(
@@ -1034,7 +1104,15 @@ impl EvalSupervisor {
         )
         .await?;
 
-        let run_result = self.execute_pilot_inner(&request, backend, &redactor);
+        let exec_request = request.clone();
+        let exec_redactor = redactor.clone();
+        let run_result = tokio::task::spawn_blocking(move || {
+            Self::execute_pilot_inner(&exec_request, backend.as_ref(), &exec_redactor)
+        })
+        .await
+        .map_err(|e| {
+            EngineTrainingPilotError::Backend(format!("blocking pilot execution task failed: {e}"))
+        })?;
         match run_result {
             Ok(execution) => {
                 let write_ctx = ctx.clone();
@@ -1080,7 +1158,7 @@ impl EvalSupervisor {
                 Ok(execution)
             }
             Err(err) => {
-                self.persist_refusal_best_effort(
+                self.persist_refusal_audit(
                     ctx,
                     &owner_project,
                     &request.run_id,
@@ -1097,7 +1175,6 @@ impl EvalSupervisor {
     }
 
     fn execute_pilot_inner(
-        &self,
         request: &BoundedPilotRequest,
         backend: &dyn TrainingPilotBackend,
         redactor: &Redactor,
@@ -1112,26 +1189,50 @@ impl EvalSupervisor {
         // Fail closed on train/dev case or lineage overlap (split contamination).
         check_train_dev_disjoint(&request.train_bundles, &request.dev_bundle)?;
 
-        // Validate committed resume state BEFORE dispatch when resuming.
+        // Validate committed resume state and policy-version parity BEFORE dispatch.
         let validated_resume = match &request.resume_from {
             Some(resume_paths) => {
+                if let Some(explicit_pv) = &resume_paths.expected_policy_version
+                    && explicit_pv != &request.expected_policy.policy_version
+                {
+                    return Err(TrainingPilotError::ResumeIdentityConflict {
+                        field: "expected_policy_version".into(),
+                        expected: request.expected_policy.policy_version.clone(),
+                        found: explicit_pv.clone(),
+                    });
+                }
+                let effective_expected_pv = resume_paths
+                    .expected_policy_version
+                    .as_deref()
+                    .or(Some(request.expected_policy.policy_version.as_str()));
                 let validated = read_and_validate_committed_resume(
                     &resume_paths.resume_dir,
                     &resume_paths.peft_dir,
                     config,
                     resume_paths.expected_checkpoint_digest.as_deref(),
-                    resume_paths.expected_policy_version.as_deref(),
+                    effective_expected_pv,
                 )?;
                 Some(validated)
             }
-            None => None,
+            None => {
+                if request.expected_policy.policy_version != config.initial_policy_version {
+                    return Err(TrainingPilotError::InvalidField {
+                        field: "expected_policy.policy_version".into(),
+                        reason: format!(
+                            "fresh pilot run expected_policy.policy_version `{}` != config.initial_policy_version `{}`",
+                            request.expected_policy.policy_version, config.initial_policy_version
+                        ),
+                    });
+                }
+                None
+            }
         };
 
         let starting_step = validated_resume.as_ref().map_or(0, |r| r.state.step);
         let starting_opt_step = validated_resume
             .as_ref()
             .map_or(0, |r| r.state.optimizer_step);
-        let mut active_policy_version = validated_resume.as_ref().map_or_else(
+        let active_policy_version = validated_resume.as_ref().map_or_else(
             || request.expected_policy.policy_version.clone(),
             |r| r.state.policy_version.clone(),
         );
@@ -1294,11 +1395,17 @@ impl EvalSupervisor {
                 .join(format!("step-{next_step:04}"));
             ensure_disjoint_artifact_dirs(&peft_dir, &resume_dir)?;
 
+            let remaining_gpu_seconds = config
+                .caps
+                .max_gpu_seconds
+                .saturating_sub(consumed_gpu_seconds);
+            let remaining_spend_usd = (config.caps.max_spend_usd - consumed_spend_usd).max(0.0);
+
             let step_output = backend.execute_grouped_step(&GroupedStepRequest {
                 config: config.clone(),
                 step: next_step,
                 optimizer_step: next_opt_step,
-                behavior_policy_version: active_policy_version.clone(),
+                behavior_policy_version: group.policy.policy_version.clone(),
                 post_step_policy_version: post_step_policy_version.clone(),
                 group: group.clone(),
                 peft_output_dir: peft_dir.clone(),
@@ -1311,7 +1418,31 @@ impl EvalSupervisor {
                     .saturating_add(probe.counts.unavailable),
                 flat_reward_groups_so_far: probe.counts.flat,
                 rng_draw_counter,
+                remaining_gpu_seconds,
+                remaining_spend_usd,
             })?;
+
+            // Validate backend-reported numeric outputs before trusting them.
+            if !step_output.policy_loss.is_finite()
+                || !step_output.kl_penalty.is_finite()
+                || step_output.kl_penalty < 0.0
+                || !step_output.total_loss.is_finite()
+                || !step_output.grad_norm.is_finite()
+                || step_output.grad_norm < 0.0
+                || !step_output.step_spend_usd.is_finite()
+                || step_output.step_spend_usd < 0.0
+                || step_output.trainable_tokens == 0
+            {
+                return Err(TrainingPilotError::IntegrityViolation(format!(
+                    "step {next_step} returned invalid backend metrics (policy_loss={}, kl_penalty={}, total_loss={}, grad_norm={}, step_spend_usd={}, trainable_tokens={})",
+                    step_output.policy_loss,
+                    step_output.kl_penalty,
+                    step_output.total_loss,
+                    step_output.grad_norm,
+                    step_output.step_spend_usd,
+                    step_output.trainable_tokens,
+                )));
+            }
 
             // Enforce frozen-base immutability.
             if step_output.frozen_base_digest_before != frozen_before
@@ -1349,6 +1480,29 @@ impl EvalSupervisor {
                 Some(&step_output.resume_receipt.checkpoint_digest),
                 Some(&post_step_policy_version),
             )?;
+            if verified_resume.state.step != next_step {
+                return Err(TrainingPilotError::ResumeIdentityConflict {
+                    field: "step".into(),
+                    expected: next_step.to_string(),
+                    found: verified_resume.state.step.to_string(),
+                });
+            }
+            if verified_resume.state.optimizer_step != next_opt_step {
+                return Err(TrainingPilotError::ResumeIdentityConflict {
+                    field: "optimizer_step".into(),
+                    expected: next_opt_step.to_string(),
+                    found: verified_resume.state.optimizer_step.to_string(),
+                });
+            }
+            // Derive persisted CommittedResumeReceipt strictly from verified on-disk state.
+            let verified_resume_receipt = CommittedResumeReceipt {
+                resume_dir: verified_resume.resume_dir.display().to_string(),
+                checkpoint_digest: verified_resume.manifest.checkpoint_digest.clone(),
+                job_identity_digest: verified_resume.state.job_identity_digest.clone(),
+                adapter_digest: verified_peft.adapter_digest.clone(),
+                step: verified_resume.state.step,
+                optimizer_step: verified_resume.state.optimizer_step,
+            };
 
             // Evaluate candidate strictly on the `development` split (never `sealed_final`).
             let dev_eval = backend.evaluate_dev_candidate(&DevEvaluationRequest {
@@ -1357,12 +1511,13 @@ impl EvalSupervisor {
                 peft_receipt: verified_peft.clone(),
                 dev_bundle: request.dev_bundle.clone(),
             })?;
-            if dev_eval.split != DatasetSplit::Development {
-                return Err(TrainingPilotError::InvalidSplitAssignment {
-                    field: "dev_evaluation.split".into(),
-                    found: dev_eval.split,
-                });
-            }
+            validate_dev_candidate_evaluation(
+                &dev_eval,
+                config,
+                next_step,
+                &verified_peft.adapter_digest,
+                &request.dev_bundle,
+            )?;
 
             consumed_gpu_seconds =
                 consumed_gpu_seconds.saturating_add(step_output.step_gpu_seconds);
@@ -1371,8 +1526,7 @@ impl EvalSupervisor {
             current_opt_step = next_opt_step;
             accepted_groups_so_far = accepted_groups_so_far.saturating_add(1);
             rng_draw_counter = step_output.rng_draw_counter_after;
-            active_policy_version = post_step_policy_version.clone();
-            final_resume_receipt = Some(step_output.resume_receipt.clone());
+            final_resume_receipt = Some(verified_resume_receipt.clone());
             current_resume = Some(ResumeArtifactPaths {
                 peft_dir: peft_dir.clone(),
                 resume_dir: resume_dir.clone(),
@@ -1404,9 +1558,31 @@ impl EvalSupervisor {
                 step_gpu_seconds: step_output.step_gpu_seconds,
                 step_spend_usd: step_output.step_spend_usd,
                 peft_receipt: verified_peft,
-                resume_receipt: step_output.resume_receipt,
+                resume_receipt: verified_resume_receipt,
             });
             dev_evaluations.push(dev_eval);
+
+            // Detect post-step GPU/spend cap breach accurately even on the final group.
+            if consumed_gpu_seconds > config.caps.max_gpu_seconds {
+                cap_stop = Some((
+                    "max_gpu_seconds".into(),
+                    format!(
+                        "consumed_gpu_seconds ({consumed_gpu_seconds}s) exceeded max_gpu_seconds ({}s)",
+                        config.caps.max_gpu_seconds
+                    ),
+                ));
+                break;
+            }
+            if consumed_spend_usd > config.caps.max_spend_usd {
+                cap_stop = Some((
+                    "max_spend_usd".into(),
+                    format!(
+                        "consumed_spend_usd (${consumed_spend_usd:.4}) exceeded max_spend_usd (${:.4})",
+                        config.caps.max_spend_usd
+                    ),
+                ));
+                break;
+            }
         }
 
         let frozen_after = backend.frozen_base_digest()?;
@@ -1655,7 +1831,7 @@ impl EvalSupervisor {
         .await?;
 
         if denied_source.is_some() {
-            self.persist_refusal_best_effort(
+            self.persist_refusal_audit(
                 ctx,
                 owner_project,
                 run_id,
@@ -1672,7 +1848,7 @@ impl EvalSupervisor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn persist_refusal_best_effort(
+    async fn persist_refusal_audit(
         &self,
         ctx: &InvocationContext,
         owner_project: &ProjectId,
@@ -1694,21 +1870,13 @@ impl EvalSupervisor {
         let write_ctx = ctx.clone();
         let persist_owner = owner_project.clone();
         let persist_redactor = redactor.clone();
-        let res = store::write(&self.store, WriteOptions::host_state(), move |tx| {
+        store::write(&self.store, WriteOptions::host_state(), move |tx| {
             scope::authorize_tx(tx, &write_ctx)?;
             scope::project_tx(tx, &write_ctx, &persist_owner)?;
-            let _ = training_pilot::persist_pilot_refusal(
-                tx,
-                &persist_owner,
-                &audit,
-                &persist_redactor,
-            );
+            training_pilot::persist_pilot_refusal(tx, &persist_owner, &audit, &persist_redactor)?;
             Ok(())
         })
-        .await;
-        if let Err(StorageError::ScopeDenied) = res {
-            return Err(EngineTrainingPilotError::Storage(StorageError::ScopeDenied));
-        }
+        .await?;
         Ok(())
     }
 }
@@ -1737,6 +1905,20 @@ fn validate_dev_bundle(
             found: dev_bundle.split,
         });
     }
+    if dev_bundle.episodes.is_empty() {
+        return Err(TrainingPilotError::InvalidField {
+            field: "dev_bundle.episodes".into(),
+            reason: "development split bundle must contain at least one episode".into(),
+        });
+    }
+    for ep in &dev_bundle.episodes {
+        if !ep.reward.score.is_finite() {
+            return Err(TrainingPilotError::InvalidField {
+                field: "dev_bundle.episodes.reward.score".into(),
+                reason: format!("episode `{}` has non-finite reward score", ep.episode_id),
+            });
+        }
+    }
     validate_bundle_permissions(&dev_bundle.permissions)?;
     let canonical = dev_bundle
         .canonical_json()
@@ -1745,16 +1927,95 @@ fn validate_dev_bundle(
     dev_bundle
         .verify_fixture_digest()
         .map_err(|e| TrainingPilotError::IntegrityViolation(e.to_string()))?;
-    if dev_bundle.episodes.is_empty() {
-        return Err(TrainingPilotError::InvalidField {
-            field: "dev_bundle.episodes".into(),
-            reason: "development split bundle must contain at least one episode".into(),
-        });
-    }
     if dev_bundle.dataset_manifest_digest != config.dev_dataset_manifest_digest {
         return Err(TrainingPilotError::IntegrityViolation(format!(
             "dev_bundle dataset_manifest_digest `{}` != config dev_dataset_manifest_digest `{}`",
             dev_bundle.dataset_manifest_digest, config.dev_dataset_manifest_digest
+        )));
+    }
+    Ok(())
+}
+
+fn validate_dev_candidate_evaluation(
+    eval: &DevCandidateEvaluation,
+    config: &PilotRunConfig,
+    expected_step: u32,
+    expected_adapter_digest: &str,
+    dev_bundle: &RolloutInterchangeBundle,
+) -> Result<(), TrainingPilotError> {
+    if eval.split.is_sealed() {
+        return Err(TrainingPilotError::SealedFinalSplitForbidden);
+    }
+    if eval.split != DatasetSplit::Development {
+        return Err(TrainingPilotError::InvalidSplitAssignment {
+            field: "dev_evaluation.split".into(),
+            found: eval.split,
+        });
+    }
+    if eval.step != expected_step {
+        return Err(TrainingPilotError::IntegrityViolation(format!(
+            "dev_evaluation.step ({}) != expected step ({expected_step})",
+            eval.step
+        )));
+    }
+    if eval.adapter_digest != expected_adapter_digest {
+        return Err(TrainingPilotError::IntegrityViolation(format!(
+            "dev_evaluation.adapter_digest `{}` != verified PEFT adapter_digest `{expected_adapter_digest}`",
+            eval.adapter_digest
+        )));
+    }
+    if eval.dev_dataset_manifest_digest != config.dev_dataset_manifest_digest {
+        return Err(TrainingPilotError::IntegrityViolation(format!(
+            "dev_evaluation.dev_dataset_manifest_digest `{}` != config `{}`",
+            eval.dev_dataset_manifest_digest, config.dev_dataset_manifest_digest
+        )));
+    }
+    if eval.dev_bundle_fixture_digest != dev_bundle.fixture_digest {
+        return Err(TrainingPilotError::IntegrityViolation(format!(
+            "dev_evaluation.dev_bundle_fixture_digest `{}` != dev_bundle `{}`",
+            eval.dev_bundle_fixture_digest, dev_bundle.fixture_digest
+        )));
+    }
+    if eval.evaluated_episodes == 0 {
+        return Err(TrainingPilotError::IntegrityViolation(
+            "dev_evaluation.evaluated_episodes must be > 0".into(),
+        ));
+    }
+    if !eval.mean_dev_score.is_finite() {
+        return Err(TrainingPilotError::IntegrityViolation(format!(
+            "dev_evaluation.mean_dev_score ({}) must be finite",
+            eval.mean_dev_score
+        )));
+    }
+    if !eval.pass_rate.is_finite() || !(0.0..=1.0).contains(&eval.pass_rate) {
+        return Err(TrainingPilotError::IntegrityViolation(format!(
+            "dev_evaluation.pass_rate ({}) must be finite and in [0.0, 1.0]",
+            eval.pass_rate
+        )));
+    }
+    if !is_valid_digest_ref(&eval.evaluation_digest) {
+        return Err(TrainingPilotError::IntegrityViolation(format!(
+            "dev_evaluation.evaluation_digest `{}` is not a valid sha256 digest ref",
+            eval.evaluation_digest
+        )));
+    }
+    let expected_payload = json!({
+        "step": eval.step,
+        "split": eval.split,
+        "dev_dataset_manifest_digest": eval.dev_dataset_manifest_digest,
+        "dev_bundle_fixture_digest": eval.dev_bundle_fixture_digest,
+        "adapter_digest": eval.adapter_digest,
+        "mean_dev_score": eval.mean_dev_score,
+        "pass_rate": eval.pass_rate,
+        "evaluated_episodes": eval.evaluated_episodes,
+    });
+    let expected_hex = canonical_digest(&expected_payload)
+        .map_err(|e| TrainingPilotError::CanonicalizationFailed(e.to_string()))?;
+    let expected_digest = format!("sha256:{expected_hex}");
+    if eval.evaluation_digest != expected_digest {
+        return Err(TrainingPilotError::IntegrityViolation(format!(
+            "dev_evaluation.evaluation_digest `{}` != computed `{expected_digest}`",
+            eval.evaluation_digest
         )));
     }
     Ok(())
@@ -1799,21 +2060,115 @@ fn select_best_dev_candidate(evals: &[DevCandidateEvaluation]) -> Option<&DevCan
 }
 
 fn copy_verified_peft_dir(src: &Path, dst: &Path) -> Result<(), TrainingPilotError> {
-    if dst.exists() {
-        fs::remove_dir_all(dst).map_err(|e| TrainingPilotError::Io {
-            path: dst.display().to_string(),
-            reason: e.to_string(),
-        })?;
-    }
-    fs::create_dir_all(dst).map_err(|e| TrainingPilotError::Io {
-        path: dst.display().to_string(),
+    reject_parent_dir_components(src, "src_peft_dir")?;
+    reject_parent_dir_components(dst, "dst_peft_dir")?;
+
+    let src_meta = fs::symlink_metadata(src).map_err(|e| TrainingPilotError::Io {
+        path: src.display().to_string(),
         reason: e.to_string(),
     })?;
-    for fname in [PEFT_ADAPTER_CONFIG_FILENAME, PEFT_ADAPTER_WEIGHTS_FILENAME] {
-        fs::copy(src.join(fname), dst.join(fname)).map_err(|e| TrainingPilotError::Io {
-            path: dst.join(fname).display().to_string(),
-            reason: e.to_string(),
-        })?;
+    if src_meta.file_type().is_symlink() {
+        return Err(TrainingPilotError::SymlinkNotAllowed(
+            src.display().to_string(),
+        ));
+    }
+    if !src_meta.file_type().is_dir() {
+        return Err(TrainingPilotError::PeftVerificationFailed(format!(
+            "source PEFT path `{}` is not a directory",
+            src.display()
+        )));
+    }
+
+    let dst_exists = match fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(TrainingPilotError::SymlinkNotAllowed(
+                    dst.display().to_string(),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(TrainingPilotError::PeftVerificationFailed(format!(
+                    "destination PEFT path `{}` exists and is not a directory",
+                    dst.display()
+                )));
+            }
+            true
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(TrainingPilotError::Io {
+                path: dst.display().to_string(),
+                reason: e.to_string(),
+            });
+        }
+    };
+
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| TrainingPilotError::Io {
+        path: parent.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let staging = unique_engine_staging_path(parent, ".selected-peft-staging");
+    fs::create_dir(&staging).map_err(|e| TrainingPilotError::Io {
+        path: staging.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let stage_res = (|| -> Result<(), TrainingPilotError> {
+        for fname in [PEFT_ADAPTER_CONFIG_FILENAME, PEFT_ADAPTER_WEIGHTS_FILENAME] {
+            let src_file = src.join(fname);
+            let fmeta = fs::symlink_metadata(&src_file).map_err(|e| TrainingPilotError::Io {
+                path: src_file.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            if fmeta.file_type().is_symlink() {
+                return Err(TrainingPilotError::SymlinkNotAllowed(
+                    src_file.display().to_string(),
+                ));
+            }
+            if !fmeta.file_type().is_file() {
+                return Err(TrainingPilotError::PeftVerificationFailed(format!(
+                    "source PEFT entry `{}` is not a regular file",
+                    src_file.display()
+                )));
+            }
+            let bytes = fs::read(&src_file).map_err(|e| TrainingPilotError::Io {
+                path: src_file.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            write_and_sync_file(&staging.join(fname), &bytes)?;
+        }
+        sync_dir(&staging);
+        if dst_exists {
+            let backup = unique_engine_staging_path(parent, ".selected-peft-backup");
+            fs::rename(dst, &backup).map_err(|e| TrainingPilotError::Io {
+                path: dst.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            if let Err(err) = fs::rename(&staging, dst) {
+                let _ = fs::rename(&backup, dst);
+                return Err(TrainingPilotError::Io {
+                    path: dst.display().to_string(),
+                    reason: err.to_string(),
+                });
+            }
+            let _ = fs::remove_dir_all(&backup);
+        } else {
+            fs::rename(&staging, dst).map_err(|e| TrainingPilotError::Io {
+                path: dst.display().to_string(),
+                reason: e.to_string(),
+            })?;
+        }
+        sync_dir(parent);
+        Ok(())
+    })();
+    if let Err(err) = stage_res {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
     }
     Ok(())
 }
@@ -1823,13 +2178,101 @@ fn write_provenance_file(
     provenance: &PilotProvenanceManifest,
     redactor: &Redactor,
 ) -> Result<(), TrainingPilotError> {
+    reject_parent_dir_components(path, "provenance_manifest_path")?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(TrainingPilotError::SymlinkNotAllowed(
+                path.display().to_string(),
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(TrainingPilotError::Io {
+                path: path.display().to_string(),
+                reason: "provenance manifest path exists and is not a regular file".into(),
+            });
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(TrainingPilotError::Io {
+                path: path.display().to_string(),
+                reason: e.to_string(),
+            });
+        }
+    }
     let canonical = provenance.canonical_json()?;
     assert_redaction_clean(&canonical, redactor)?;
-    fs::write(path, canonical.as_bytes()).map_err(|e| TrainingPilotError::Io {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| TrainingPilotError::Io {
+        path: parent.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    let tmp = unique_engine_staging_path(parent, ".provenance-manifest-staging");
+    let res = (|| -> Result<(), TrainingPilotError> {
+        write_and_sync_file(&tmp, canonical.as_bytes())?;
+        fs::rename(&tmp, path).map_err(|e| TrainingPilotError::Io {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        sync_dir(parent);
+        Ok(())
+    })();
+    if let Err(err) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn remove_stale_file(path: &Path) -> Result<(), TrainingPilotError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => fs::remove_file(path).map_err(|e| TrainingPilotError::Io {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(TrainingPilotError::Io {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        }),
+    }
+}
+
+fn unique_engine_staging_path(parent: &Path, prefix: &str) -> PathBuf {
+    let nonce = ENGINE_STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!("{prefix}-{}-{nonce}", std::process::id()))
+}
+
+fn write_and_sync_file(path: &Path, bytes: &[u8]) -> Result<(), TrainingPilotError> {
+    let mut f = File::create(path).map_err(|e| TrainingPilotError::Io {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    f.write_all(bytes).map_err(|e| TrainingPilotError::Io {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    f.sync_all().map_err(|e| TrainingPilotError::Io {
         path: path.display().to_string(),
         reason: e.to_string(),
     })?;
     Ok(())
+}
+
+fn sync_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = File::open(path) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 fn collect_provenance_sections(

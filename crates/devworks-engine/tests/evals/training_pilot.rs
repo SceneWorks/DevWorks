@@ -19,13 +19,18 @@ use devworks_core::{
 };
 use devworks_engine::evals::training_pilot::{
     BoundedPilotRequest, DeterministicPilotBackend, DevEvaluationRequest, EngineTrainingPilotError,
-    GroupedStepOutput, GroupedStepRequest, ResumeArtifactPaths, TrainingPilotBackend,
+    GroupedStepOutput, GroupedStepRequest, NativeInferenceProcessBackend, ResumeArtifactPaths,
+    TrainingPilotBackend,
 };
 use devworks_test_support::seed;
 use std::{
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 fn hex(seed: &str) -> String {
@@ -526,7 +531,8 @@ fn dw476_ac1_refuses_sealed_final_split_caps_contamination_and_persists_refusal_
             usable_eps.clone(),
         );
         let dev_bundle = dev_bundle_for(&policy);
-        let backend = DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe);
+        let backend: Arc<dyn TrainingPilotBackend> =
+            Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe));
 
         // 1. SealedFinal in dev_bundle MUST be refused AND persist a sanitized refusal audit.
         let mut sealed_dev = dev_bundle.clone();
@@ -548,7 +554,7 @@ fn dw476_ac1_refuses_sealed_final_split_caps_contamination_and_persists_refusal_
                     artifact_root: h.root.join("sealed-dev-out"),
                     resume_from: None,
                 },
-                &backend,
+                Arc::clone(&backend),
                 Redactor::new(),
             )
             .await
@@ -614,7 +620,7 @@ fn dw476_ac1_refuses_sealed_final_split_caps_contamination_and_persists_refusal_
                     artifact_root: h.root.join("contam-out"),
                     resume_from: None,
                 },
-                &backend,
+                Arc::clone(&backend),
                 Redactor::new(),
             )
             .await
@@ -641,7 +647,7 @@ fn dw476_ac1_refuses_sealed_final_split_caps_contamination_and_persists_refusal_
                     artifact_root: h.root.join("cap-exceeded-out"),
                     resume_from: None,
                 },
-                &backend,
+                Arc::clone(&backend),
                 Redactor::new(),
             )
             .await
@@ -673,8 +679,9 @@ fn dw476_ac1_refuses_sealed_final_split_caps_contamination_and_persists_refusal_
             dref("dw476-train-ds"),
             two_group_eps,
         );
-        let mid_backend =
-            DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe).with_step_gpu_seconds(100);
+        let mid_backend = Arc::new(
+            DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe).with_step_gpu_seconds(100),
+        );
         let mid_exec = evals
             .run_bounded_training_pilot(
                 &human,
@@ -689,7 +696,7 @@ fn dw476_ac1_refuses_sealed_final_split_caps_contamination_and_persists_refusal_
                     artifact_root: h.root.join("mid-cap-out"),
                     resume_from: None,
                 },
-                &mid_backend,
+                mid_backend,
                 Redactor::new(),
             )
             .await
@@ -735,7 +742,7 @@ fn dw476_ac1_committed_only_resume_and_refusal_of_uncommitted_corrupt_mismatched
             .collect();
         let g1_bundle = seal_bundle(DatasetSplit::Training, dref("dw476-train-ds"), g1_eps);
         let dev_bundle = dev_bundle_for(&policy_v1);
-        let backend1 = DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe);
+        let backend1 = Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe));
         let step1_root = h.root.join("resume-step1");
         let exec1 = evals
             .run_bounded_training_pilot(
@@ -751,7 +758,7 @@ fn dw476_ac1_committed_only_resume_and_refusal_of_uncommitted_corrupt_mismatched
                     artifact_root: step1_root.clone(),
                     resume_from: None,
                 },
-                &backend1,
+                backend1,
                 Redactor::new(),
             )
             .await
@@ -794,7 +801,7 @@ fn dw476_ac1_committed_only_resume_and_refusal_of_uncommitted_corrupt_mismatched
         let g2_bundle = seal_bundle(DatasetSplit::Training, dref("dw476-train-ds"), g2_eps);
 
         // Positive: resume cleanly from committed step-1 state -> advances to step 2.
-        let backend2 = DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe);
+        let backend2 = Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe));
         let exec2 = evals
             .run_bounded_training_pilot(
                 &human,
@@ -814,7 +821,7 @@ fn dw476_ac1_committed_only_resume_and_refusal_of_uncommitted_corrupt_mismatched
                         expected_policy_version: Some(post_step1_pv.clone()),
                     }),
                 },
-                &backend2,
+                backend2,
                 Redactor::new(),
             )
             .await
@@ -858,7 +865,7 @@ fn dw476_ac1_committed_only_resume_and_refusal_of_uncommitted_corrupt_mismatched
                         expected_policy_version: None,
                     }),
                 },
-                &DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe),
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
                 Redactor::new(),
             )
             .await
@@ -928,7 +935,7 @@ fn dw476_ac1_committed_only_resume_and_refusal_of_uncommitted_corrupt_mismatched
                         expected_policy_version: None,
                     }),
                 },
-                &DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe),
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
                 Redactor::new(),
             )
             .await
@@ -975,7 +982,7 @@ fn dw476_ac1_committed_only_resume_and_refusal_of_uncommitted_corrupt_mismatched
                         expected_policy_version: None,
                     }),
                 },
-                &DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe),
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
                 Redactor::new(),
             )
             .await
@@ -1005,7 +1012,7 @@ fn dw476_ac1_committed_only_resume_and_refusal_of_uncommitted_corrupt_mismatched
                         expected_policy_version: Some("wrong-policy-v999".into()),
                     }),
                 },
-                &DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe),
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
                 Redactor::new(),
             )
             .await
@@ -1052,9 +1059,11 @@ fn dw476_ac2_fresh_grouped_update_mutates_only_target_adapters_selects_dev_check
         let train_bundle = seal_bundle(DatasetSplit::Training, dref("dw476-train-ds"), train_eps);
         let dev_bundle = dev_bundle_for(&policy);
 
-        let backend = DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)
-            .with_dev_score_override(1, 0.92, 0.90)
-            .with_dev_score_override(2, 0.70, 0.60);
+        let backend = Arc::new(
+            DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)
+                .with_dev_score_override(1, 0.92, 0.90)
+                .with_dev_score_override(2, 0.70, 0.60),
+        );
         let run_id = id("run-ac2-full");
         let exec = evals
             .run_bounded_training_pilot(
@@ -1070,7 +1079,7 @@ fn dw476_ac2_fresh_grouped_update_mutates_only_target_adapters_selects_dev_check
                     artifact_root: h.root.join("ac2-full-out"),
                     resume_from: None,
                 },
-                &backend,
+                backend,
                 Redactor::new(),
             )
             .await
@@ -1184,7 +1193,7 @@ fn dw476_ac2_fresh_grouped_update_mutates_only_target_adapters_selects_dev_check
                     artifact_root: h.root.join("denied-out"),
                     resume_from: None,
                 },
-                &DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe),
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
                 Redactor::new(),
             )
             .await
@@ -1274,12 +1283,12 @@ fn dw476_ac2_backend_tamper_guards_fail_closed_on_frozen_base_or_unexpected_tens
         let dev_bundle = dev_bundle_for(&policy);
 
         // 1. Frozen base mutated -> FrozenBaseMutated.
-        let b1 = TamperingBackend {
+        let b1 = Arc::new(TamperingBackend {
             inner: DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe),
             mutate_frozen_base: true,
             report_forbidden_tensor: false,
             leak_optimizer_into_peft: false,
-        };
+        });
         let err1 = evals
             .run_bounded_training_pilot(
                 &human,
@@ -1294,7 +1303,7 @@ fn dw476_ac2_backend_tamper_guards_fail_closed_on_frozen_base_or_unexpected_tens
                     artifact_root: h.root.join("tamper-1"),
                     resume_from: None,
                 },
-                &b1,
+                b1,
                 Redactor::new(),
             )
             .await
@@ -1305,12 +1314,12 @@ fn dw476_ac2_backend_tamper_guards_fail_closed_on_frozen_base_or_unexpected_tens
         ));
 
         // 2. Routed expert tensor mutated -> UnsupportedOrFrozenTarget.
-        let b2 = TamperingBackend {
+        let b2 = Arc::new(TamperingBackend {
             inner: DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe),
             mutate_frozen_base: false,
             report_forbidden_tensor: true,
             leak_optimizer_into_peft: false,
-        };
+        });
         let err2 = evals
             .run_bounded_training_pilot(
                 &human,
@@ -1325,7 +1334,7 @@ fn dw476_ac2_backend_tamper_guards_fail_closed_on_frozen_base_or_unexpected_tens
                     artifact_root: h.root.join("tamper-2"),
                     resume_from: None,
                 },
-                &b2,
+                b2,
                 Redactor::new(),
             )
             .await
@@ -1336,12 +1345,12 @@ fn dw476_ac2_backend_tamper_guards_fail_closed_on_frozen_base_or_unexpected_tens
         ));
 
         // 3. Optimizer file leaked into PEFT directory -> PeftVerificationFailed.
-        let b3 = TamperingBackend {
+        let b3 = Arc::new(TamperingBackend {
             inner: DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe),
             mutate_frozen_base: false,
             report_forbidden_tensor: false,
             leak_optimizer_into_peft: true,
-        };
+        });
         let err3 = evals
             .run_bounded_training_pilot(
                 &human,
@@ -1356,7 +1365,7 @@ fn dw476_ac2_backend_tamper_guards_fail_closed_on_frozen_base_or_unexpected_tens
                     artifact_root: h.root.join("tamper-3"),
                     resume_from: None,
                 },
-                &b3,
+                b3,
                 Redactor::new(),
             )
             .await
@@ -1457,10 +1466,10 @@ fn dw476_ac3_zero_eligible_groups_stops_cleanly_with_rejection_counts_and_missin
 
         let train_bundle = seal_bundle(DatasetSplit::Training, dref("dw476-train-ds"), episodes);
         let dev_bundle = dev_bundle_for(&policy);
-        let backend = CountingBackend {
+        let backend = Arc::new(CountingBackend {
             inner: DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe),
             step_calls: AtomicUsize::new(0),
-        };
+        });
         let run_id = id("run-ac3-zero-usable");
         let exec = evals
             .run_bounded_training_pilot(
@@ -1476,7 +1485,7 @@ fn dw476_ac3_zero_eligible_groups_stops_cleanly_with_rejection_counts_and_missin
                     artifact_root: h.root.join("ac3-zero-out"),
                     resume_from: None,
                 },
-                &backend,
+                Arc::clone(&backend) as Arc<dyn TrainingPilotBackend>,
                 Redactor::new(),
             )
             .await
@@ -1554,8 +1563,42 @@ fn dw476_tools_configs_parse_into_rust_schema_and_secret_and_overlap_refusals_ho
     let q38_job = q38_cfg.to_native_training_job_spec().unwrap();
     assert_eq!(q4_job.base.repo_id, QWEN4_OFFICIAL_BASE_REPO);
     assert_eq!(q38_job.base.repo_id, QWEN38_OFFICIAL_BASE_REPO);
-    assert!(q4_job.identity_digest().unwrap().starts_with("sha256:"));
-    assert!(q38_job.identity_digest().unwrap().starts_with("sha256:"));
+    let q4_rust_digest = q4_job.identity_digest().unwrap();
+    let q38_rust_digest = q38_job.identity_digest().unwrap();
+    assert!(q4_rust_digest.starts_with("sha256:"));
+    assert!(q38_rust_digest.starts_with("sha256:"));
+
+    // Exact bit-for-bit Rust <-> Python `job_identity_digest` parity on both pinned configs.
+    let pilot_py = repo_root.join("tools/training-pilot/pilot.py");
+    for (cfg_rel, rust_digest) in [
+        (
+            "tools/training-pilot/configs/qwen4-35b-a3b-pilot.json",
+            q4_rust_digest,
+        ),
+        (
+            "tools/training-pilot/configs/qwen38-27b-dry-run.json",
+            q38_rust_digest,
+        ),
+    ] {
+        let out = Command::new("python3")
+            .arg(&pilot_py)
+            .arg("validate-config")
+            .arg("--config")
+            .arg(repo_root.join(cfg_rel))
+            .output()
+            .expect("python3 pilot.py validate-config");
+        assert!(
+            out.status.success(),
+            "pilot.py failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            parsed["job_identity_digest"].as_str(),
+            Some(rust_digest.as_str()),
+            "Rust and Python job_identity_digest must match bit-for-bit for {cfg_rel}"
+        );
+    }
 
     // Overlapping artifact directories fail closed.
     let err_overlap =
@@ -1589,4 +1632,945 @@ fn dw476_tools_configs_parse_into_rust_schema_and_secret_and_overlap_refusals_ho
     )
     .unwrap();
     assert!(!audit.canonical_json().unwrap().contains(secret));
+}
+
+#[test]
+fn dw476_resume_and_peft_path_traversal_symlink_and_dangling_symlink_guards() {
+    runtime().block_on(async {
+        let h = Harness::new();
+        let store = h.open();
+        seed_pilot_projects(store.as_ref());
+        let evals = supervisor(&h, store.clone());
+        let human = principal(store.as_ref(), "pilot-operator", PrincipalKind::Human);
+        let owner = ProjectId(id("proj-owner"));
+        let train_proj = ProjectId(id("proj-train"));
+
+        let policy_v1 = qwen4_policy("qwen4-35b-a3b-pol-v1");
+        let cfg = qwen4_config("pilot-path-guards");
+        let g1_eps: Vec<RolloutEpisode> = [(0, 0.0), (1, 1.0), (2, 0.0), (3, 1.0)]
+            .into_iter()
+            .map(|(r, s)| {
+                make_episode(
+                    "grp-pg-1",
+                    r,
+                    "task-pg-1",
+                    &policy_v1,
+                    s,
+                    EpisodeOutcomeKind::Completed,
+                    true,
+                )
+            })
+            .collect();
+        let g1_bundle = seal_bundle(DatasetSplit::Training, dref("dw476-train-ds"), g1_eps);
+        let dev_bundle = dev_bundle_for(&policy_v1);
+        let exec1 = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-pg-step1"),
+                    source_projects: vec![train_proj.clone()],
+                    config: cfg.clone(),
+                    expected_policy: policy_v1.clone(),
+                    train_bundles: vec![g1_bundle],
+                    dev_bundle: dev_bundle.clone(),
+                    artifact_root: h.root.join("pg-step1"),
+                    resume_from: None,
+                },
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                Redactor::new(),
+            )
+            .await
+            .unwrap();
+        let step1_peft = PathBuf::from(
+            &exec1.provenance.training.step_ledger[0]
+                .peft_receipt
+                .peft_dir,
+        );
+        let step1_resume = PathBuf::from(
+            &exec1.provenance.training.step_ledger[0]
+                .resume_receipt
+                .resume_dir,
+        );
+        let post_pv = exec1.provenance.training.step_ledger[0]
+            .post_step_policy_version
+            .clone();
+        let policy_v2 = qwen4_policy(&post_pv);
+        let g2_eps: Vec<RolloutEpisode> = [(0, 0.0), (1, 1.0), (2, 0.0), (3, 1.0)]
+            .into_iter()
+            .map(|(r, s)| {
+                make_episode(
+                    "grp-pg-2",
+                    r,
+                    "task-pg-2",
+                    &policy_v2,
+                    s,
+                    EpisodeOutcomeKind::Completed,
+                    true,
+                )
+            })
+            .collect();
+        let g2_bundle = seal_bundle(DatasetSplit::Training, dref("dw476-train-ds"), g2_eps);
+
+        // 1. Parent-dir traversal (`..`) in resume_dir and peft_dir MUST fail closed.
+        for (tag, peft_path, resume_path) in [
+            (
+                "trav-resume",
+                step1_peft.clone(),
+                step1_resume.join("..").join("step-0001"),
+            ),
+            (
+                "trav-peft",
+                step1_peft.join("..").join("peft"),
+                step1_resume.clone(),
+            ),
+        ] {
+            let err = evals
+                .run_bounded_training_pilot(
+                    &human,
+                    owner.clone(),
+                    BoundedPilotRequest {
+                        run_id: id(&format!("run-{tag}")),
+                        source_projects: vec![train_proj.clone()],
+                        config: cfg.clone(),
+                        expected_policy: policy_v2.clone(),
+                        train_bundles: vec![g2_bundle.clone()],
+                        dev_bundle: dev_bundle.clone(),
+                        artifact_root: h.root.join(format!("out-{tag}")),
+                        resume_from: Some(ResumeArtifactPaths {
+                            peft_dir: peft_path,
+                            resume_dir: resume_path,
+                            expected_checkpoint_digest: None,
+                            expected_policy_version: None,
+                        }),
+                    },
+                    Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                    Redactor::new(),
+                )
+                .await
+                .expect_err("path traversal MUST fail closed");
+            assert!(
+                matches!(
+                    err,
+                    EngineTrainingPilotError::Pilot(TrainingPilotError::InvalidField { .. })
+                ),
+                "expected InvalidField for {tag}, got {err:?}"
+            );
+        }
+
+        // 2. Symlinked dirs, symlinked files, and dangling symlinks MUST fail closed with SymlinkNotAllowed.
+        #[cfg(unix)]
+        {
+            let link_resume = h.root.join("symlink-resume-dir");
+            std::os::unix::fs::symlink(&step1_resume, &link_resume).unwrap();
+            let link_peft = h.root.join("symlink-peft-dir");
+            std::os::unix::fs::symlink(&step1_peft, &link_peft).unwrap();
+            let dangling_resume = h.root.join("dangling-resume-dir");
+            std::os::unix::fs::symlink(h.root.join("nonexistent-target-1"), &dangling_resume)
+                .unwrap();
+            let dangling_peft = h.root.join("dangling-peft-dir");
+            std::os::unix::fs::symlink(h.root.join("nonexistent-target-2"), &dangling_peft)
+                .unwrap();
+
+            // Resume dir with a symlinked child file (`complete.json` -> real file).
+            let child_link_resume = h.root.join("child-link-resume");
+            fs::create_dir_all(&child_link_resume).unwrap();
+            for fname in [
+                RESUME_STATE_FILENAME,
+                RESUME_OPTIMIZER_FILENAME,
+                "policy_state.json",
+            ] {
+                fs::copy(step1_resume.join(fname), child_link_resume.join(fname)).unwrap();
+            }
+            std::os::unix::fs::symlink(
+                step1_resume.join(RESUME_COMPLETE_FILENAME),
+                child_link_resume.join(RESUME_COMPLETE_FILENAME),
+            )
+            .unwrap();
+
+            // PEFT dir with a symlinked child file (`adapter_config.json` -> real file).
+            let child_link_peft = h.root.join("child-link-peft");
+            fs::create_dir_all(&child_link_peft).unwrap();
+            fs::copy(
+                step1_peft.join(PEFT_ADAPTER_WEIGHTS_FILENAME),
+                child_link_peft.join(PEFT_ADAPTER_WEIGHTS_FILENAME),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                step1_peft.join(PEFT_ADAPTER_CONFIG_FILENAME),
+                child_link_peft.join(PEFT_ADAPTER_CONFIG_FILENAME),
+            )
+            .unwrap();
+
+            for (tag, peft_path, resume_path) in [
+                ("link-resume", step1_peft.clone(), link_resume),
+                ("link-peft", link_peft, step1_resume.clone()),
+                ("dangling-resume", step1_peft.clone(), dangling_resume),
+                ("dangling-peft", dangling_peft, step1_resume.clone()),
+                ("child-link-resume", step1_peft.clone(), child_link_resume),
+                ("child-link-peft", child_link_peft, step1_resume.clone()),
+            ] {
+                let err = evals
+                    .run_bounded_training_pilot(
+                        &human,
+                        owner.clone(),
+                        BoundedPilotRequest {
+                            run_id: id(&format!("run-{tag}")),
+                            source_projects: vec![train_proj.clone()],
+                            config: cfg.clone(),
+                            expected_policy: policy_v2.clone(),
+                            train_bundles: vec![g2_bundle.clone()],
+                            dev_bundle: dev_bundle.clone(),
+                            artifact_root: h.root.join(format!("out-{tag}")),
+                            resume_from: Some(ResumeArtifactPaths {
+                                peft_dir: peft_path,
+                                resume_dir: resume_path,
+                                expected_checkpoint_digest: None,
+                                expected_policy_version: None,
+                            }),
+                        },
+                        Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                        Redactor::new(),
+                    )
+                    .await
+                    .expect_err("symlink MUST fail closed");
+                assert!(
+                    matches!(
+                        err,
+                        EngineTrainingPilotError::Pilot(TrainingPilotError::SymlinkNotAllowed(_))
+                    ),
+                    "expected SymlinkNotAllowed for {tag}, got {err:?}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn dw476_native_inference_process_backend_end_to_end_handoff_and_dev_eval() {
+    runtime().block_on(async {
+        let h = Harness::new();
+        let store = h.open();
+        seed_pilot_projects(store.as_ref());
+        let evals = supervisor(&h, store.clone());
+        let human = principal(store.as_ref(), "pilot-operator", PrincipalKind::Human);
+        let owner = ProjectId(id("proj-owner"));
+        let train_proj = ProjectId(id("proj-train"));
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let pilot_dir = repo_root.join("tools/training-pilot");
+        let calls_log = h.root.join("mock_native_calls.jsonl");
+        let mock_script = h.root.join("mock_native_trainer.py");
+        let frozen_digest = dref("native-mock-frozen-base");
+
+        // Write a self-contained mock native trainer script exercising both step & dev-eval.
+        let script_src = format!(
+            r#"#!/usr/bin/env python3
+import argparse, hashlib, json, struct, sys
+from pathlib import Path
+
+sys.path.insert(0, {pilot_dir:?})
+import pilot
+
+LOG_PATH = Path({calls_log:?})
+FROZEN_DIGEST = {frozen_digest:?}
+
+def append_log(entry):
+    with LOG_PATH.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+def sha256_hex(b):
+    return hashlib.sha256(b).hexdigest()
+
+def handle_dev_eval(argv):
+    p = argparse.ArgumentParser()
+    p.add_argument("--job-spec", required=True)
+    p.add_argument("--peft-dir", required=True)
+    p.add_argument("--dev-bundle", required=True)
+    p.add_argument("--step", type=int, required=True)
+    p.add_argument("--output-json", required=True)
+    args = p.parse_args(argv)
+    append_log({{"mode": "dev-eval", "argv": argv, "step": args.step}})
+
+    peft_dir = Path(args.peft_dir)
+    cfg_sha = sha256_hex((peft_dir / "adapter_config.json").read_bytes())
+    w_sha = sha256_hex((peft_dir / "adapter_model.safetensors").read_bytes())
+    adapter_digest = "sha256:" + sha256_hex(f"config_sha256={{cfg_sha}}\nweights_sha256={{w_sha}}\n".encode())
+    dev_bundle = json.loads(Path(args.dev_bundle).read_text(encoding="utf-8"))
+    mean_score = 0.91 if args.step == 1 else 0.72
+    pass_rate = 0.85 if args.step == 1 else 0.50
+    evaluated = len(dev_bundle["episodes"])
+    payload = {{
+        "step": args.step,
+        "split": "development",
+        "dev_dataset_manifest_digest": dev_bundle["dataset_manifest_digest"],
+        "dev_bundle_fixture_digest": dev_bundle["fixture_digest"],
+        "adapter_digest": adapter_digest,
+        "mean_dev_score": mean_score,
+        "pass_rate": pass_rate,
+        "evaluated_episodes": evaluated,
+    }}
+    eval_digest = "sha256:" + sha256_hex(pilot.jcs_canonicalize(payload).encode("utf-8"))
+    resp = dict(payload, evaluation_digest=eval_digest)
+    Path(args.output_json).write_text(json.dumps(resp), encoding="utf-8")
+
+def handle_step(argv):
+    p = argparse.ArgumentParser()
+    p.add_argument("--job-spec", required=True)
+    p.add_argument("--group-input", required=True)
+    p.add_argument("--peft-output-dir", required=True)
+    p.add_argument("--resume-output-dir", required=True)
+    p.add_argument("--response-out", required=True)
+    p.add_argument("--step", type=int, required=True)
+    p.add_argument("--optimizer-step", type=int, required=True)
+    p.add_argument("--behavior-policy-version", required=True)
+    p.add_argument("--post-step-policy-version", required=True)
+    p.add_argument("--rng-draw-counter", type=int, required=True)
+    p.add_argument("--accepted-groups-so-far", type=int, required=True)
+    p.add_argument("--rejected-groups-so-far", type=int, required=True)
+    p.add_argument("--flat-reward-groups-so-far", type=int, required=True)
+    p.add_argument("--max-gpu-seconds", type=int, required=True)
+    p.add_argument("--max-spend-usd", type=float, required=True)
+    p.add_argument("--resume-peft-dir")
+    p.add_argument("--resume-state-dir")
+    args = p.parse_args(argv)
+    append_log({{
+        "mode": "step",
+        "step": args.step,
+        "optimizer_step": args.optimizer_step,
+        "behavior_policy_version": args.behavior_policy_version,
+        "post_step_policy_version": args.post_step_policy_version,
+        "rng_draw_counter": args.rng_draw_counter,
+        "accepted_groups_so_far": args.accepted_groups_so_far,
+        "rejected_groups_so_far": args.rejected_groups_so_far,
+        "flat_reward_groups_so_far": args.flat_reward_groups_so_far,
+        "max_gpu_seconds": args.max_gpu_seconds,
+        "max_spend_usd": args.max_spend_usd,
+        "has_resume": bool(args.resume_peft_dir and args.resume_state_dir),
+    }})
+
+    # Verify stale response file was removed before spawn.
+    assert not Path(args.response_out).exists(), "stale response-out must be removed before spawn"
+
+    job = json.loads(Path(args.job_spec).read_text(encoding="utf-8"))
+    group = json.loads(Path(args.group_input).read_text(encoding="utf-8"))
+    peft_dir = Path(args.peft_output_dir)
+    resume_dir = Path(args.resume_output_dir)
+    peft_dir.mkdir(parents=True, exist_ok=True)
+    resume_dir.mkdir(parents=True, exist_ok=True)
+
+    # Write clean PEFT 0.22 output.
+    acfg = {{
+        "peft_type": "LORA",
+        "task_type": "CAUSAL_LM",
+        "base_model_name_or_path": job["base"]["repo_id"],
+        "revision": job["base"]["revision"],
+        "r": job["lora"]["rank"],
+        "lora_alpha": job["lora"]["alpha"],
+        "use_rslora": job["lora"]["use_rslora"],
+        "bias": "none",
+        "target_modules": job["lora"]["target_modules"],
+        "target_parameters": [],
+    }}
+    acfg_bytes = pilot.jcs_canonicalize(acfg).encode("utf-8")
+    tensors = {{}}
+    mutated = []
+    for idx, mod in enumerate(job["lora"]["target_modules"]):
+        stem = f"base_model.model.model.language_model.layers.0.{{mod}}"
+        ka = f"{{stem}}.lora_A.weight"
+        kb = f"{{stem}}.lora_B.weight"
+        tensors[ka] = [0.01 * (idx + 1) * args.step] * 8
+        tensors[kb] = [0.002 * (idx + 1) * args.step] * 8
+        mutated.extend([ka, kb])
+    w_bytes = pilot.encode_f32_safetensors(tensors)
+    (peft_dir / "adapter_config.json").write_bytes(acfg_bytes)
+    (peft_dir / "adapter_model.safetensors").write_bytes(w_bytes)
+    cfg_sha = sha256_hex(acfg_bytes)
+    w_sha = sha256_hex(w_bytes)
+    adapter_digest = "sha256:" + sha256_hex(f"config_sha256={{cfg_sha}}\nweights_sha256={{w_sha}}\n".encode())
+
+    # Compute exact SW-F383 job_identity_digest directly from job spec.
+    lora = job["lora"]
+    opt = job["optimizer"]
+    grpo = job["grpo"]
+    tpl = job["template"]
+    canon_job = {{
+        "schema_version": job["schema_version"],
+        "job_id": job["job_id"],
+        "objective": job["objective"],
+        "base": {{
+            "family": job["base"]["family"],
+            "repo_id": job["base"]["repo_id"],
+            "revision": job["base"]["revision"],
+            "config_sha256": job["base"]["config_sha256"],
+            "build_dtype": job["base"]["build_dtype"],
+            "proof_base": bool(job["base"].get("proof_base", False)),
+        }},
+        "lora": {{
+            "rank": lora["rank"],
+            "alpha_bits": pilot.canonical_f64_bits(lora["alpha"]),
+            "use_rslora": lora["use_rslora"],
+            "target_modules": lora["target_modules"],
+            "target_parameters": lora.get("target_parameters", []),
+            "rank_pattern": {{k: lora["rank_pattern"][k] for k in sorted(lora.get("rank_pattern", {{}}))}},
+            "alpha_pattern_bits": {{k: pilot.canonical_f64_bits(lora["alpha_pattern"][k]) for k in sorted(lora.get("alpha_pattern", {{}}))}},
+            "init_seed": lora["init_seed"],
+        }},
+        "template": {{
+            "tokenizer_sha256": tpl["tokenizer_sha256"],
+            "chat_template_sha256": tpl["chat_template_sha256"],
+            "renderer_id": tpl["renderer_id"],
+            "renderer_revision": tpl["renderer_revision"],
+        }},
+        "dataset_digest": job["dataset_digest"],
+        "interchange_schema_version": job["interchange_schema_version"],
+        "producer_revision": job["producer_revision"],
+        "optimizer": {{
+            "lr_bits": pilot.canonical_f64_bits(opt["lr"]),
+            "beta1_bits": pilot.canonical_f64_bits(opt["beta1"]),
+            "beta2_bits": pilot.canonical_f64_bits(opt["beta2"]),
+            "eps_bits": pilot.canonical_f64_bits(opt["eps"]),
+            "weight_decay_bits": pilot.canonical_f64_bits(opt["weight_decay"]),
+            "max_grad_norm_bits": pilot.canonical_f64_bits(opt["max_grad_norm"]),
+            "grad_accum_steps": opt["grad_accum_steps"],
+        }},
+        "grpo": {{
+            "group_size": grpo["group_size"],
+            "clip_eps_low_bits": pilot.canonical_f64_bits(grpo["clip_eps_low"]),
+            "clip_eps_high_bits": pilot.canonical_f64_bits(grpo["clip_eps_high"]),
+            "kl_beta_bits": pilot.canonical_f64_bits(grpo["kl_beta"]),
+            "reward_std_eps_bits": pilot.canonical_f64_bits(grpo["reward_std_eps"]),
+            "allow_budget_exhausted": bool(grpo.get("allow_budget_exhausted", False)),
+        }},
+        "seed": job["seed"],
+        "max_steps": job["max_steps"],
+        "max_seq_len": job["max_seq_len"],
+        "memory_budget_bytes": job["memory_budget_bytes"],
+    }}
+    job_digest = "sha256:" + sha256_hex(b"sceneworks.llm_lora_job.v1.identity\n" + json.dumps(canon_job, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+    trainable_tokens = sum(t["trainable_token_count"] for ep in group["episodes"] for t in ep["turns"])
+    rng_after = args.rng_draw_counter + trainable_tokens
+    resume_state = {{
+        "schema_version": "sceneworks.llm_lora_resume.v1",
+        "status": "committed",
+        "job_identity_digest": job_digest,
+        "base": job["base"],
+        "template": job["template"],
+        "dataset_digest": job["dataset_digest"],
+        "step": args.step,
+        "optimizer_step": args.optimizer_step,
+        "policy_version": args.post_step_policy_version,
+        "adapter_digest": adapter_digest,
+        "peft_weights_sha256": w_sha,
+        "peft_config_sha256": cfg_sha,
+        "rng_state": {{"seed": job["seed"], "step_cursor": args.step, "draw_counter": rng_after, "stream_version": "sw-rng-v1"}},
+        "metrics": {{"loss": 0.25, "mean_reward": group["mean_reward"], "kl_divergence": 0.01, "grad_norm": 0.5, "tokens_processed": trainable_tokens}},
+    }}
+    policy_state = {{
+        "policy_version": args.post_step_policy_version,
+        "accepted_groups": args.accepted_groups_so_far + 1,
+        "rejected_groups": args.rejected_groups_so_far,
+        "flat_reward_groups": args.flat_reward_groups_so_far,
+        "last_committed_group_ids": [group["group_id"]],
+        "last_committed_episode_ids": [ep["episode_id"] for ep in group["episodes"]],
+    }}
+    opt_bytes = pilot.encode_f32_safetensors({{"m.step": [0.1] * 8}})
+    rs_bytes = pilot.jcs_canonicalize(resume_state).encode("utf-8")
+    ps_bytes = pilot.jcs_canonicalize(policy_state).encode("utf-8")
+    files = {{
+        "optimizer_state.safetensors": {{"size_bytes": len(opt_bytes), "sha256": sha256_hex(opt_bytes)}},
+        "policy_state.json": {{"size_bytes": len(ps_bytes), "sha256": sha256_hex(ps_bytes)}},
+        "resume_state.json": {{"size_bytes": len(rs_bytes), "sha256": sha256_hex(rs_bytes)}},
+    }}
+    ch = hashlib.sha256()
+    ch.update(b"schema_version=sceneworks.llm_lora_resume.v1\n")
+    for k in sorted(files):
+        ch.update(f"{{k}} {{files[k]['size_bytes']}} {{files[k]['sha256']}}\n".encode("utf-8"))
+    cd = "sha256:" + ch.hexdigest()
+    complete = {{"schema_version": "sceneworks.llm_lora_resume.v1", "checkpoint_digest": cd, "files": files}}
+    (resume_dir / "resume_state.json").write_bytes(rs_bytes)
+    (resume_dir / "policy_state.json").write_bytes(ps_bytes)
+    (resume_dir / "optimizer_state.safetensors").write_bytes(opt_bytes)
+    (resume_dir / "complete.json").write_bytes(pilot.jcs_canonicalize(complete).encode("utf-8"))
+
+    resp = {{
+        "policy_loss": 0.24,
+        "kl_penalty": 0.01,
+        "total_loss": 0.25,
+        "grad_norm": 0.5,
+        "trainable_tokens": trainable_tokens,
+        "mutated_tensor_keys": mutated,
+        "frozen_base_digest_before": FROZEN_DIGEST,
+        "frozen_base_digest_after": FROZEN_DIGEST,
+        "step_gpu_seconds": 120,
+        "step_spend_usd": 0.15,
+        "peft_receipt": {{
+            "peft_dir": str(peft_dir),
+            "config_sha256": cfg_sha,
+            "weights_sha256": w_sha,
+            "adapter_digest": adapter_digest,
+            "tensor_count": len(tensors),
+        }},
+        "resume_receipt": {{
+            "resume_dir": str(resume_dir),
+            "checkpoint_digest": cd,
+            "job_identity_digest": job_digest,
+            "adapter_digest": adapter_digest,
+            "step": args.step,
+            "optimizer_step": args.optimizer_step,
+        }},
+        "rng_draw_counter_after": rng_after,
+    }}
+    Path(args.response_out).write_text(json.dumps(resp), encoding="utf-8")
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "dev-eval":
+        handle_dev_eval(sys.argv[2:])
+    else:
+        handle_step(sys.argv[1:])
+"#,
+            pilot_dir = pilot_dir.display().to_string(),
+            calls_log = calls_log.display().to_string(),
+            frozen_digest = frozen_digest,
+        );
+        fs::write(&mock_script, script_src).unwrap();
+
+        let policy = qwen4_policy("qwen4-35b-a3b-pol-v1");
+        let cfg = qwen4_config("pilot-native-process");
+        let mut train_eps = Vec::new();
+        for (gid, task_id) in [("grp-np-1", "task-np-1"), ("grp-np-2", "task-np-2")] {
+            for (r, s) in [(0, 0.0), (1, 1.0), (2, 0.0), (3, 1.0)] {
+                train_eps.push(make_episode(
+                    gid,
+                    r,
+                    task_id,
+                    &policy,
+                    s,
+                    EpisodeOutcomeKind::Completed,
+                    true,
+                ));
+            }
+        }
+        let train_bundle = seal_bundle(DatasetSplit::Training, dref("dw476-train-ds"), train_eps);
+        let dev_bundle = dev_bundle_for(&policy);
+        let artifact_root = h.root.join("native-process-out");
+
+        // Pre-seed stale response files to prove NativeInferenceProcessBackend deletes them before spawn.
+        let stale_resume_parent = artifact_root.join("resume");
+        fs::create_dir_all(&stale_resume_parent).unwrap();
+        fs::write(stale_resume_parent.join("step-1-response.json"), b"STALE").unwrap();
+
+        let backend = Arc::new(NativeInferenceProcessBackend::new(
+            "native-mock-backend",
+            PathBuf::from("python3"),
+            vec![mock_script.display().to_string()],
+            frozen_digest,
+        ));
+        let exec = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner,
+                BoundedPilotRequest {
+                    run_id: id("run-native-proc"),
+                    source_projects: vec![train_proj],
+                    config: cfg,
+                    expected_policy: policy,
+                    train_bundles: vec![train_bundle],
+                    dev_bundle,
+                    artifact_root,
+                    resume_from: None,
+                },
+                backend,
+                Redactor::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(exec.receipt.status, PilotRunStatus::CompletedWithCheckpoint);
+        assert_eq!(exec.receipt.steps_completed, 2);
+        // Mock dev-eval returned 0.91 for step 1 and 0.72 for step 2 -> step 1 selected!
+        assert_eq!(exec.provenance.training.selected_candidate_step, Some(1));
+        assert_eq!(exec.provenance.training.dev_evaluations.len(), 2);
+        assert!((exec.provenance.training.dev_evaluations[0].mean_dev_score - 0.91).abs() < 1e-9);
+        assert!((exec.provenance.training.dev_evaluations[1].mean_dev_score - 0.72).abs() < 1e-9);
+
+        // Verify mock received every handoff argument across both steps and both dev-eval calls.
+        let log_lines: Vec<serde_json::Value> = fs::read_to_string(&calls_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(log_lines.len(), 4);
+        assert_eq!(log_lines[0]["mode"], "step");
+        assert_eq!(log_lines[0]["step"], 1);
+        assert_eq!(log_lines[0]["optimizer_step"], 1);
+        assert_eq!(log_lines[0]["behavior_policy_version"], "qwen4-35b-a3b-pol-v1");
+        assert_eq!(log_lines[0]["post_step_policy_version"], "qwen4-35b-a3b-pol-v1-step-1");
+        assert_eq!(log_lines[0]["max_gpu_seconds"], 1800);
+        assert_eq!(log_lines[0]["has_resume"], false);
+
+        assert_eq!(log_lines[1]["mode"], "dev-eval");
+        assert_eq!(log_lines[1]["step"], 1);
+
+        assert_eq!(log_lines[2]["mode"], "step");
+        assert_eq!(log_lines[2]["step"], 2);
+        assert_eq!(log_lines[2]["optimizer_step"], 2);
+        assert_eq!(log_lines[2]["behavior_policy_version"], "qwen4-35b-a3b-pol-v1");
+        assert_eq!(log_lines[2]["post_step_policy_version"], "qwen4-35b-a3b-pol-v1-step-2");
+        assert_eq!(log_lines[2]["accepted_groups_so_far"], 1);
+        assert_eq!(log_lines[2]["max_gpu_seconds"], 1680);
+        assert_eq!(log_lines[2]["has_resume"], true);
+
+        assert_eq!(log_lines[3]["mode"], "dev-eval");
+        assert_eq!(log_lines[3]["step"], 2);
+    });
+}
+
+struct MetricTamperBackend {
+    inner: DeterministicPilotBackend,
+    bad_spend_usd: Option<f64>,
+    spoof_resume_receipt_step: Option<u32>,
+    bad_dev_eval_split: Option<DatasetSplit>,
+    bad_dev_eval_pass_rate: Option<f64>,
+}
+
+impl TrainingPilotBackend for MetricTamperBackend {
+    fn backend_id(&self) -> &str {
+        "metric-tamper-backend"
+    }
+
+    fn frozen_base_digest(&self) -> Result<String, TrainingPilotError> {
+        self.inner.frozen_base_digest()
+    }
+
+    fn execute_grouped_step(
+        &self,
+        request: &GroupedStepRequest,
+    ) -> Result<GroupedStepOutput, TrainingPilotError> {
+        let mut out = self.inner.execute_grouped_step(request)?;
+        if let Some(s) = self.bad_spend_usd {
+            out.step_spend_usd = s;
+        }
+        if let Some(fake_step) = self.spoof_resume_receipt_step {
+            out.resume_receipt.step = fake_step;
+        }
+        Ok(out)
+    }
+
+    fn evaluate_dev_candidate(
+        &self,
+        request: &DevEvaluationRequest,
+    ) -> Result<DevCandidateEvaluation, TrainingPilotError> {
+        let mut eval = self.inner.evaluate_dev_candidate(request)?;
+        if let Some(sp) = self.bad_dev_eval_split {
+            eval.split = sp;
+        }
+        if let Some(pr) = self.bad_dev_eval_pass_rate {
+            eval.pass_rate = pr;
+        }
+        Ok(eval)
+    }
+}
+
+#[test]
+fn dw476_policy_version_drift_post_step_cap_breach_and_unvalidated_backend_output_guards() {
+    runtime().block_on(async {
+        let h = Harness::new();
+        let store = h.open();
+        seed_pilot_projects(store.as_ref());
+        let evals = supervisor(&h, store.clone());
+        let human = principal(store.as_ref(), "pilot-operator", PrincipalKind::Human);
+        let owner = ProjectId(id("proj-owner"));
+        let train_proj = ProjectId(id("proj-train"));
+
+        let policy_v1 = qwen4_policy("qwen4-35b-a3b-pol-v1");
+        let cfg = qwen4_config("pilot-drift-caps");
+        let eps: Vec<RolloutEpisode> = [(0, 0.0), (1, 1.0), (2, 0.0), (3, 1.0)]
+            .into_iter()
+            .map(|(r, s)| {
+                make_episode(
+                    "grp-dc-1",
+                    r,
+                    "task-dc-1",
+                    &policy_v1,
+                    s,
+                    EpisodeOutcomeKind::Completed,
+                    true,
+                )
+            })
+            .collect();
+        let train_bundle = seal_bundle(DatasetSplit::Training, dref("dw476-train-ds"), eps);
+        let dev_bundle = dev_bundle_for(&policy_v1);
+
+        // 1. Fresh run with expected_policy.policy_version != config.initial_policy_version fails closed.
+        let wrong_fresh_policy = qwen4_policy("qwen4-35b-a3b-pol-WRONG");
+        let err_fresh = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-fresh-pv-drift"),
+                    source_projects: vec![train_proj.clone()],
+                    config: cfg.clone(),
+                    expected_policy: wrong_fresh_policy,
+                    train_bundles: vec![train_bundle.clone()],
+                    dev_bundle: dev_bundle.clone(),
+                    artifact_root: h.root.join("out-fresh-pv-drift"),
+                    resume_from: None,
+                },
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                Redactor::new(),
+            )
+            .await
+            .expect_err("fresh run policy_version drift MUST fail closed");
+        assert!(matches!(
+            err_fresh,
+            EngineTrainingPilotError::Pilot(TrainingPilotError::InvalidField { .. })
+        ));
+
+        // 2. Non-finite reward inside dev_bundle fails closed.
+        let mut nan_dev = dev_bundle.clone();
+        nan_dev.episodes[0].reward.score = f64::NAN;
+        let err_nan_dev = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-nan-dev"),
+                    source_projects: vec![train_proj.clone()],
+                    config: cfg.clone(),
+                    expected_policy: policy_v1.clone(),
+                    train_bundles: vec![train_bundle.clone()],
+                    dev_bundle: nan_dev,
+                    artifact_root: h.root.join("out-nan-dev"),
+                    resume_from: None,
+                },
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                Redactor::new(),
+            )
+            .await
+            .expect_err("NaN dev_bundle reward MUST fail closed");
+        assert!(matches!(
+            err_nan_dev,
+            EngineTrainingPilotError::Pilot(TrainingPilotError::InvalidField { .. })
+        ));
+
+        // 3. Post-step GPU cap breach on the final (only) group reports StoppedCapExhausted.
+        let mut post_cap_cfg = cfg.clone();
+        post_cap_cfg.caps.estimated_gpu_seconds_per_step = 100;
+        post_cap_cfg.caps.max_gpu_seconds = 150;
+        let post_cap_exec = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-post-step-cap"),
+                    source_projects: vec![train_proj.clone()],
+                    config: post_cap_cfg,
+                    expected_policy: policy_v1.clone(),
+                    train_bundles: vec![train_bundle.clone()],
+                    dev_bundle: dev_bundle.clone(),
+                    artifact_root: h.root.join("out-post-step-cap"),
+                    resume_from: None,
+                },
+                Arc::new(
+                    DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)
+                        .with_step_gpu_seconds(200),
+                ),
+                Redactor::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_cap_exec.receipt.steps_completed, 1);
+        assert_eq!(post_cap_exec.receipt.consumed_gpu_seconds, 200);
+        assert!(matches!(
+            post_cap_exec.receipt.status,
+            PilotRunStatus::StoppedCapExhausted { ref cap, .. } if cap == "max_gpu_seconds"
+        ));
+
+        // 4. Resume with expected_policy_version: None defaults to request.expected_policy.policy_version
+        //    and fails closed when it disagrees with the committed resume bundle.
+        let step1_peft = PathBuf::from(
+            &post_cap_exec.provenance.training.step_ledger[0]
+                .peft_receipt
+                .peft_dir,
+        );
+        let step1_resume = PathBuf::from(
+            &post_cap_exec.provenance.training.step_ledger[0]
+                .resume_receipt
+                .resume_dir,
+        );
+        let err_resume_drift = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-resume-default-pv-drift"),
+                    source_projects: vec![train_proj.clone()],
+                    config: cfg.clone(),
+                    expected_policy: policy_v1.clone(), // still v1, while resume committed v1-step-1!
+                    train_bundles: vec![train_bundle.clone()],
+                    dev_bundle: dev_bundle.clone(),
+                    artifact_root: h.root.join("out-resume-default-pv-drift"),
+                    resume_from: Some(ResumeArtifactPaths {
+                        peft_dir: step1_peft,
+                        resume_dir: step1_resume,
+                        expected_checkpoint_digest: None,
+                        expected_policy_version: None,
+                    }),
+                },
+                Arc::new(DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe)),
+                Redactor::new(),
+            )
+            .await
+            .expect_err(
+                "resume policy_version drift with expected_policy_version=None MUST fail closed",
+            );
+        assert!(matches!(
+            err_resume_drift,
+            EngineTrainingPilotError::Pilot(TrainingPilotError::ResumeIdentityConflict { .. })
+        ));
+
+        // 5. Negative step_spend_usd from backend fails closed with IntegrityViolation.
+        let err_neg_spend = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-neg-spend"),
+                    source_projects: vec![train_proj.clone()],
+                    config: cfg.clone(),
+                    expected_policy: policy_v1.clone(),
+                    train_bundles: vec![train_bundle.clone()],
+                    dev_bundle: dev_bundle.clone(),
+                    artifact_root: h.root.join("out-neg-spend"),
+                    resume_from: None,
+                },
+                Arc::new(MetricTamperBackend {
+                    inner: DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe),
+                    bad_spend_usd: Some(-0.5),
+                    spoof_resume_receipt_step: None,
+                    bad_dev_eval_split: None,
+                    bad_dev_eval_pass_rate: None,
+                }),
+                Redactor::new(),
+            )
+            .await
+            .expect_err("negative step_spend_usd MUST fail closed");
+        assert!(matches!(
+            err_neg_spend,
+            EngineTrainingPilotError::Pilot(TrainingPilotError::IntegrityViolation(_))
+        ));
+
+        // 6. Spoofed SealedFinal in DevCandidateEvaluation fails closed with SealedFinalSplitForbidden.
+        let err_sealed_eval = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-sealed-eval"),
+                    source_projects: vec![train_proj.clone()],
+                    config: cfg.clone(),
+                    expected_policy: policy_v1.clone(),
+                    train_bundles: vec![train_bundle.clone()],
+                    dev_bundle: dev_bundle.clone(),
+                    artifact_root: h.root.join("out-sealed-eval"),
+                    resume_from: None,
+                },
+                Arc::new(MetricTamperBackend {
+                    inner: DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe),
+                    bad_spend_usd: None,
+                    spoof_resume_receipt_step: None,
+                    bad_dev_eval_split: Some(DatasetSplit::SealedFinal),
+                    bad_dev_eval_pass_rate: None,
+                }),
+                Redactor::new(),
+            )
+            .await
+            .expect_err("SealedFinal dev eval MUST fail closed");
+        assert!(matches!(
+            err_sealed_eval,
+            EngineTrainingPilotError::Pilot(TrainingPilotError::SealedFinalSplitForbidden)
+        ));
+
+        // 7. Out-of-bounds pass_rate in DevCandidateEvaluation fails closed with IntegrityViolation.
+        let err_bad_pr = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner.clone(),
+                BoundedPilotRequest {
+                    run_id: id("run-bad-pass-rate"),
+                    source_projects: vec![train_proj.clone()],
+                    config: cfg.clone(),
+                    expected_policy: policy_v1.clone(),
+                    train_bundles: vec![train_bundle.clone()],
+                    dev_bundle: dev_bundle.clone(),
+                    artifact_root: h.root.join("out-bad-pass-rate"),
+                    resume_from: None,
+                },
+                Arc::new(MetricTamperBackend {
+                    inner: DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe),
+                    bad_spend_usd: None,
+                    spoof_resume_receipt_step: None,
+                    bad_dev_eval_split: None,
+                    bad_dev_eval_pass_rate: Some(1.5),
+                }),
+                Redactor::new(),
+            )
+            .await
+            .expect_err("out-of-bounds pass_rate MUST fail closed");
+        assert!(matches!(
+            err_bad_pr,
+            EngineTrainingPilotError::Pilot(TrainingPilotError::IntegrityViolation(_))
+        ));
+
+        // 8. Spoofed backend resume_receipt.step is ignored: persisted receipt is derived strictly
+        //    from verified on-disk resume state (step == 1, NOT 999).
+        let exec_spoof = evals
+            .run_bounded_training_pilot(
+                &human,
+                owner,
+                BoundedPilotRequest {
+                    run_id: id("run-verified-receipt-derivation"),
+                    source_projects: vec![train_proj],
+                    config: cfg,
+                    expected_policy: policy_v1,
+                    train_bundles: vec![train_bundle],
+                    dev_bundle,
+                    artifact_root: h.root.join("out-verified-receipt"),
+                    resume_from: None,
+                },
+                Arc::new(MetricTamperBackend {
+                    inner: DeterministicPilotBackend::new(BaseModelFamily::Qwen4Moe),
+                    bad_spend_usd: None,
+                    spoof_resume_receipt_step: Some(999),
+                    bad_dev_eval_split: None,
+                    bad_dev_eval_pass_rate: None,
+                }),
+                Redactor::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            exec_spoof.provenance.training.step_ledger[0]
+                .resume_receipt
+                .step,
+            1
+        );
+        assert_eq!(
+            exec_spoof
+                .receipt
+                .final_resume_receipt
+                .as_ref()
+                .unwrap()
+                .step,
+            1
+        );
+    });
 }

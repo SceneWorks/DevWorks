@@ -40,7 +40,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     fs::{self, File},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -1090,9 +1090,14 @@ impl PilotResourceCaps {
                 ),
             });
         }
+        if !consumed_spend_usd.is_finite() || consumed_spend_usd < 0.0 {
+            return Err(TrainingPilotError::InvalidResourceCaps(format!(
+                "consumed_spend_usd ({consumed_spend_usd}) must be finite and >= 0"
+            )));
+        }
         let next_spend = consumed_spend_usd
             + self.estimated_spend_for_gpu_seconds(self.estimated_gpu_seconds_per_step);
-        if !consumed_spend_usd.is_finite() || next_spend > self.max_spend_usd {
+        if next_spend > self.max_spend_usd {
             return Err(TrainingPilotError::PreDispatchCapExceeded {
                 cap: "max_spend_usd".into(),
                 reason: format!(
@@ -1867,14 +1872,37 @@ pub fn clipped_surrogate_token_objective(
         ("new_logprob", new_logprob),
         ("old_logprob", old_logprob),
         ("ref_logprob", ref_logprob),
-        ("advantage", advantage),
     ] {
-        if !val.is_finite() {
+        if !val.is_finite() || val > 0.0 {
             return Err(TrainingPilotError::InvalidField {
                 field: name.into(),
-                reason: format!("must be finite, got {val}"),
+                reason: format!("must be finite and <= 0.0, got {val}"),
             });
         }
+    }
+    if !advantage.is_finite() {
+        return Err(TrainingPilotError::InvalidField {
+            field: "advantage".into(),
+            reason: format!("must be finite, got {advantage}"),
+        });
+    }
+    if !clip_eps_low.is_finite() || clip_eps_low <= 0.0 || clip_eps_low >= 1.0 {
+        return Err(TrainingPilotError::InvalidField {
+            field: "clip_eps_low".into(),
+            reason: format!("must be finite and in (0, 1), got {clip_eps_low}"),
+        });
+    }
+    if !clip_eps_high.is_finite() || clip_eps_high <= 0.0 {
+        return Err(TrainingPilotError::InvalidField {
+            field: "clip_eps_high".into(),
+            reason: format!("must be finite and > 0, got {clip_eps_high}"),
+        });
+    }
+    if !kl_beta.is_finite() || kl_beta < 0.0 {
+        return Err(TrainingPilotError::InvalidField {
+            field: "kl_beta".into(),
+            reason: format!("must be finite and >= 0, got {kl_beta}"),
+        });
     }
     let log_ratio = (new_logprob - old_logprob).clamp(-GRPO_LOG_RATIO_CLAMP, GRPO_LOG_RATIO_CLAMP);
     let ratio = log_ratio.exp();
@@ -2894,11 +2922,25 @@ pub fn write_peft_checkpoint(
     lora.validate_for_pilot(base.family)?;
     let normalized_lora = lora.normalized();
 
-    if peft_dir.exists() {
-        return Err(TrainingPilotError::PeftVerificationFailed(format!(
-            "refusing to overwrite existing PEFT directory `{}`",
-            peft_dir.display()
-        )));
+    match fs::symlink_metadata(peft_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(TrainingPilotError::SymlinkNotAllowed(
+                peft_dir.display().to_string(),
+            ));
+        }
+        Ok(_) => {
+            return Err(TrainingPilotError::PeftVerificationFailed(format!(
+                "refusing to overwrite existing PEFT directory `{}`",
+                peft_dir.display()
+            )));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(TrainingPilotError::Io {
+                path: peft_dir.display().to_string(),
+                reason: e.to_string(),
+            });
+        }
     }
     if entries.is_empty() {
         return Err(TrainingPilotError::PeftVerificationFailed(
@@ -2977,20 +3019,36 @@ pub fn verify_peft_checkpoint_dir(
     lora: &LoraTrainingSpec,
     expected_receipt: Option<&PeftCheckpointReceipt>,
 ) -> Result<PeftCheckpointReceipt, TrainingPilotError> {
-    if !peft_dir.is_dir() {
-        return Err(TrainingPilotError::PeftVerificationFailed(format!(
-            "PEFT directory `{}` does not exist",
-            peft_dir.display()
-        )));
-    }
-    let dir_meta = fs::symlink_metadata(peft_dir).map_err(|e| TrainingPilotError::Io {
-        path: peft_dir.display().to_string(),
-        reason: e.to_string(),
-    })?;
+    reject_parent_dir_components(peft_dir, "peft_dir")?;
+    base.validate()?;
+    lora.validate_for_pilot(base.family)?;
+    let normalized_lora = lora.normalized();
+
+    let dir_meta = match fs::symlink_metadata(peft_dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(TrainingPilotError::PeftVerificationFailed(format!(
+                "PEFT directory `{}` does not exist",
+                peft_dir.display()
+            )));
+        }
+        Err(e) => {
+            return Err(TrainingPilotError::Io {
+                path: peft_dir.display().to_string(),
+                reason: e.to_string(),
+            });
+        }
+    };
     if dir_meta.file_type().is_symlink() {
         return Err(TrainingPilotError::SymlinkNotAllowed(
             peft_dir.display().to_string(),
         ));
+    }
+    if !dir_meta.file_type().is_dir() {
+        return Err(TrainingPilotError::PeftVerificationFailed(format!(
+            "PEFT path `{}` is not a directory",
+            peft_dir.display()
+        )));
     }
 
     let mut found_files = BTreeSet::new();
@@ -3011,6 +3069,12 @@ pub fn verify_peft_checkpoint_dir(
             return Err(TrainingPilotError::SymlinkNotAllowed(
                 path.display().to_string(),
             ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(TrainingPilotError::PeftVerificationFailed(format!(
+                "PEFT entry `{}` must be a regular file",
+                path.display()
+            )));
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         if name != PEFT_ADAPTER_CONFIG_FILENAME && name != PEFT_ADAPTER_WEIGHTS_FILENAME {
@@ -3044,20 +3108,111 @@ pub fn verify_peft_checkpoint_dir(
         .get("base_model_name_or_path")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if !cfg_base.eq_ignore_ascii_case(&base.repo_id) {
+    if !cfg_base.eq_ignore_ascii_case(base.repo_id.trim()) {
         return Err(TrainingPilotError::PeftVerificationFailed(format!(
             "adapter_config.json base_model_name_or_path `{cfg_base}` != expected `{}`",
             base.repo_id
         )));
     }
+    let cfg_rev = cfg_val
+        .get("revision")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if cfg_rev != base.revision.trim() {
+        return Err(TrainingPilotError::PeftVerificationFailed(format!(
+            "adapter_config.json revision `{cfg_rev}` != expected `{}`",
+            base.revision
+        )));
+    }
+    if cfg_val.get("r").and_then(Value::as_u64) != Some(u64::from(normalized_lora.rank)) {
+        return Err(TrainingPilotError::PeftVerificationFailed(format!(
+            "adapter_config.json r must equal configured rank {}",
+            normalized_lora.rank
+        )));
+    }
+    let cfg_alpha = cfg_val.get("lora_alpha").and_then(Value::as_f64);
+    if !cfg_alpha.is_some_and(|a| {
+        a.is_finite() && canonical_f64_bits(a) == canonical_f64_bits(normalized_lora.alpha)
+    }) {
+        return Err(TrainingPilotError::PeftVerificationFailed(format!(
+            "adapter_config.json lora_alpha must equal configured alpha {}",
+            normalized_lora.alpha
+        )));
+    }
+    if cfg_val.get("use_rslora").and_then(Value::as_bool) != Some(normalized_lora.use_rslora) {
+        return Err(TrainingPilotError::PeftVerificationFailed(format!(
+            "adapter_config.json use_rslora must equal configured {}",
+            normalized_lora.use_rslora
+        )));
+    }
+    if let Some(tp_val) = cfg_val.get("target_parameters")
+        && !tp_val.is_null()
+    {
+        let Some(tp_arr) = tp_val.as_array() else {
+            return Err(TrainingPilotError::PeftVerificationFailed(
+                "adapter_config.json target_parameters must be an empty array or absent".into(),
+            ));
+        };
+        if let Some(first_param) = tp_arr.first() {
+            return Err(TrainingPilotError::UnsupportedOrFrozenTarget {
+                target: first_param
+                    .as_str()
+                    .map_or_else(|| first_param.to_string(), str::to_owned),
+                reason:
+                    "adapter_config.json target_parameters must remain empty in the bounded pilot"
+                        .into(),
+            });
+        }
+    }
+    let Some(cfg_modules_arr) = cfg_val.get("target_modules").and_then(Value::as_array) else {
+        return Err(TrainingPilotError::PeftVerificationFailed(
+            "adapter_config.json target_modules must be an array of strings".into(),
+        ));
+    };
+    let mut cfg_modules_set = BTreeSet::new();
+    for item in cfg_modules_arr {
+        let Some(s) = item.as_str() else {
+            return Err(TrainingPilotError::PeftVerificationFailed(
+                "adapter_config.json target_modules entries must be strings".into(),
+            ));
+        };
+        let trimmed = s.trim().to_owned();
+        if trimmed.is_empty() || !cfg_modules_set.insert(trimmed) {
+            return Err(TrainingPilotError::PeftVerificationFailed(format!(
+                "adapter_config.json target_modules contains empty or duplicate entry `{s}`"
+            )));
+        }
+    }
+    let expected_modules_set: BTreeSet<String> =
+        normalized_lora.target_modules.iter().cloned().collect();
+    if cfg_modules_set != expected_modules_set {
+        return Err(TrainingPilotError::PeftVerificationFailed(
+            "adapter_config.json target_modules does not match configured lora.target_modules"
+                .into(),
+        ));
+    }
 
     let header = inspect_safetensors_header(&weights_path)?;
+    for meta_key in header.metadata.keys() {
+        let lower = meta_key.to_ascii_lowercase();
+        if lower.contains("optimizer")
+            || lower.contains("resume")
+            || lower.contains("adam")
+            || lower.contains("rng")
+            || lower.contains("policy_state")
+            || lower.contains("checkpoint")
+        {
+            return Err(TrainingPilotError::PeftVerificationFailed(format!(
+                "adapter_model.safetensors __metadata__ contains forbidden optimizer/resume key `{meta_key}`"
+            )));
+        }
+    }
     if header.tensors.is_empty() {
         return Err(TrainingPilotError::PeftVerificationFailed(
             "adapter_model.safetensors contains zero tensors".into(),
         ));
     }
-    let allowed_targets = lora.normalized().target_modules;
+    let allowed_targets = normalized_lora.target_modules;
     for key in header.tensors.keys() {
         verify_single_adapter_tensor_key(base.family, &allowed_targets, key)?;
     }
@@ -3254,15 +3409,46 @@ pub fn compute_checkpoint_digest(
     Ok(format!("sha256:{}", sha256_finalize_hex(hasher)))
 }
 
+/// Reject empty paths or any `..` parent-directory traversal component.
+pub fn reject_parent_dir_components(path: &Path, field: &str) -> Result<(), TrainingPilotError> {
+    if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return Err(TrainingPilotError::InvalidField {
+            field: field.to_owned(),
+            reason: "artifact path must not be empty".into(),
+        });
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(TrainingPilotError::InvalidField {
+            field: field.to_owned(),
+            reason: format!(
+                "path `{}` must not contain parent-directory traversal (`..`)",
+                path.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Ensure PEFT output and resume state directories are strictly disjoint (neither equals nor
-/// nests inside the other).
+/// nests inside the other, across both absolutized lexical paths and canonicalized existing
+/// ancestor paths so relative/absolute and symlinked-parent aliases cannot bypass disjointness).
 pub fn ensure_disjoint_artifact_dirs(
     peft_dir: &Path,
     resume_dir: &Path,
 ) -> Result<(), TrainingPilotError> {
-    let a = normalize_lexical_path(peft_dir);
-    let b = normalize_lexical_path(resume_dir);
-    if a == b || a.starts_with(&b) || b.starts_with(&a) {
+    reject_parent_dir_components(peft_dir, "peft_dir")?;
+    reject_parent_dir_components(resume_dir, "resume_dir")?;
+    let a_lex = normalize_lexical_path(&absolutize_path(peft_dir)?);
+    let b_lex = normalize_lexical_path(&absolutize_path(resume_dir)?);
+    if a_lex == b_lex || a_lex.starts_with(&b_lex) || b_lex.starts_with(&a_lex) {
+        return Err(TrainingPilotError::OverlappingArtifactDirectories {
+            peft_dir: peft_dir.display().to_string(),
+            resume_dir: resume_dir.display().to_string(),
+        });
+    }
+    let a_res = resolve_path_for_disjointness(&a_lex);
+    let b_res = resolve_path_for_disjointness(&b_lex);
+    if a_res == b_res || a_res.starts_with(&b_res) || b_res.starts_with(&a_res) {
         return Err(TrainingPilotError::OverlappingArtifactDirectories {
             peft_dir: peft_dir.display().to_string(),
             resume_dir: resume_dir.display().to_string(),
@@ -3287,11 +3473,25 @@ pub fn write_committed_resume_bundle(
 ) -> Result<CommittedResumeReceipt, TrainingPilotError> {
     ensure_disjoint_artifact_dirs(peft_dir, resume_dir)?;
     let parent = validated_output_parent(resume_dir, "resume_dir")?;
-    if resume_dir.exists() {
-        return Err(TrainingPilotError::CorruptResumeState {
-            path: resume_dir.display().to_string(),
-            reason: "refusing to overwrite existing resume directory".into(),
-        });
+    match fs::symlink_metadata(resume_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(TrainingPilotError::SymlinkNotAllowed(
+                resume_dir.display().to_string(),
+            ));
+        }
+        Ok(_) => {
+            return Err(TrainingPilotError::CorruptResumeState {
+                path: resume_dir.display().to_string(),
+                reason: "refusing to overwrite existing resume directory".into(),
+            });
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(TrainingPilotError::Io {
+                path: resume_dir.display().to_string(),
+                reason: e.to_string(),
+            });
+        }
     }
     require_non_empty("policy_state.policy_version", &policy_state.policy_version)?;
     require_non_empty("rng_state.stream_version", &rng_state.stream_version)?;
@@ -3421,21 +3621,29 @@ pub fn read_and_validate_committed_resume(
 ) -> Result<ValidatedResumeBundle, TrainingPilotError> {
     ensure_disjoint_artifact_dirs(peft_dir, resume_dir)?;
     let path_str = resume_dir.display().to_string();
-    if !resume_dir.is_dir() {
+    let dir_meta = match fs::symlink_metadata(resume_dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(TrainingPilotError::IncompleteResumeState {
+                path: path_str,
+                reason: "resume directory does not exist".into(),
+            });
+        }
+        Err(e) => {
+            return Err(TrainingPilotError::Io {
+                path: path_str,
+                reason: e.to_string(),
+            });
+        }
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(TrainingPilotError::SymlinkNotAllowed(path_str));
+    }
+    if !dir_meta.file_type().is_dir() {
         return Err(TrainingPilotError::IncompleteResumeState {
             path: path_str,
-            reason: "resume directory does not exist".into(),
+            reason: "resume path is not a directory".into(),
         });
-    }
-    if fs::symlink_metadata(resume_dir)
-        .map_err(|e| TrainingPilotError::Io {
-            path: path_str.clone(),
-            reason: e.to_string(),
-        })?
-        .file_type()
-        .is_symlink()
-    {
-        return Err(TrainingPilotError::SymlinkNotAllowed(path_str));
     }
 
     let allowed_files: BTreeSet<&str> = [
@@ -3456,17 +3664,20 @@ pub fn read_and_validate_committed_resume(
             reason: e.to_string(),
         })?;
         let p = entry.path();
-        if fs::symlink_metadata(&p)
-            .map_err(|e| TrainingPilotError::Io {
-                path: p.display().to_string(),
-                reason: e.to_string(),
-            })?
-            .file_type()
-            .is_symlink()
-        {
+        let entry_meta = fs::symlink_metadata(&p).map_err(|e| TrainingPilotError::Io {
+            path: p.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        if entry_meta.file_type().is_symlink() {
             return Err(TrainingPilotError::SymlinkNotAllowed(
                 p.display().to_string(),
             ));
+        }
+        if !entry_meta.file_type().is_file() {
+            return Err(TrainingPilotError::CorruptResumeState {
+                path: path_str.clone(),
+                reason: format!("resume entry `{}` must be a regular file", p.display()),
+            });
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         if !allowed_files.contains(name.as_str()) {
@@ -4540,16 +4751,45 @@ fn validated_output_parent<'a>(
     path: &'a Path,
     field: &str,
 ) -> Result<&'a Path, TrainingPilotError> {
-    if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
-        return Err(TrainingPilotError::InvalidField {
-            field: field.to_owned(),
-            reason: "output directory path must not be empty".into(),
-        });
-    }
+    reject_parent_dir_components(path, field)?;
     Ok(path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new(".")))
+}
+
+fn absolutize_path(path: &Path) -> Result<PathBuf, TrainingPilotError> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| TrainingPilotError::Io {
+            path: ".".into(),
+            reason: e.to_string(),
+        })?;
+        Ok(cwd.join(path))
+    }
+}
+
+fn resolve_path_for_disjointness(abs_path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(abs_path) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = abs_path;
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut resolved = canon_parent;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        cursor = parent;
+    }
+    abs_path.to_path_buf()
 }
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
@@ -4930,5 +5170,183 @@ mod tests {
         assert_eq!(result.batch.total_groups, 1);
         assert_eq!(result.batch.groups[0].group_id, "grp-usable");
         assert!(result.probe.missing_acceptance_evidence.is_empty());
+    }
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(tag: &str) -> Self {
+            let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("dw476-core-{tag}-{}-{nonce}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn clipped_surrogate_and_caps_reject_invalid_numeric_inputs_without_panicking() {
+        // Invalid clip_eps_low / clip_eps_high / kl_beta / positive logprobs must return Err, never panic.
+        assert!(clipped_surrogate_token_objective(-0.5, -0.5, -0.5, 1.0, 0.2, 0.2, 0.01).is_ok());
+        for bad in [
+            clipped_surrogate_token_objective(0.1, -0.5, -0.5, 1.0, 0.2, 0.2, 0.01),
+            clipped_surrogate_token_objective(-0.5, 0.1, -0.5, 1.0, 0.2, 0.2, 0.01),
+            clipped_surrogate_token_objective(-0.5, -0.5, 0.1, 1.0, 0.2, 0.2, 0.01),
+            clipped_surrogate_token_objective(-0.5, -0.5, -0.5, 1.0, 0.0, 0.2, 0.01),
+            clipped_surrogate_token_objective(-0.5, -0.5, -0.5, 1.0, 1.0, 0.2, 0.01),
+            clipped_surrogate_token_objective(-0.5, -0.5, -0.5, 1.0, 1.5, 0.2, 0.01),
+            clipped_surrogate_token_objective(-0.5, -0.5, -0.5, 1.0, f64::NAN, 0.2, 0.01),
+            clipped_surrogate_token_objective(-0.5, -0.5, -0.5, 1.0, 0.2, 0.0, 0.01),
+            clipped_surrogate_token_objective(-0.5, -0.5, -0.5, 1.0, 0.2, -0.5, 0.01),
+            clipped_surrogate_token_objective(-0.5, -0.5, -0.5, 1.0, 0.2, f64::INFINITY, 0.01),
+            clipped_surrogate_token_objective(-0.5, -0.5, -0.5, 1.0, 0.2, 0.2, -0.01),
+            clipped_surrogate_token_objective(-0.5, -0.5, -0.5, 1.0, 0.2, 0.2, f64::NAN),
+        ] {
+            assert!(matches!(bad, Err(TrainingPilotError::InvalidField { .. })));
+        }
+
+        // Negative or non-finite consumed_spend_usd fails closed in check_pre_dispatch.
+        let caps = PilotResourceCaps::default_bounded();
+        assert!(matches!(
+            caps.check_pre_dispatch(0, 0, -1.0),
+            Err(TrainingPilotError::InvalidResourceCaps(_))
+        ));
+        assert!(matches!(
+            caps.check_pre_dispatch(0, 0, f64::NAN),
+            Err(TrainingPilotError::InvalidResourceCaps(_))
+        ));
+        assert!(matches!(
+            caps.check_pre_dispatch(0, 0, f64::INFINITY),
+            Err(TrainingPilotError::InvalidResourceCaps(_))
+        ));
+    }
+
+    #[test]
+    fn peft_verification_enforces_adapter_config_safetensors_meta_and_path_guards() {
+        let tmp = TempTestDir::new("peft-verify");
+        let base = TrainingBaseSpec::official_qwen4();
+        let lora = LoraTrainingSpec::default_for_family(BaseModelFamily::Qwen4Moe, 16, 32.0, 42);
+        let entry = SafetensorsWriteEntry {
+            name: "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight"
+                .into(),
+            dtype: SafetensorsDType::F32,
+            shape: vec![2, 2],
+            bytes: vec![0u8; 16],
+        };
+        let peft_dir = tmp.0.join("valid_peft");
+        let receipt =
+            write_peft_checkpoint(&peft_dir, &base, &lora, std::slice::from_ref(&entry)).unwrap();
+        verify_peft_checkpoint_dir(&peft_dir, &base, &lora, Some(&receipt)).unwrap();
+
+        // Parent traversal `..` is refused.
+        let traversal = peft_dir.join("..").join("valid_peft");
+        assert!(matches!(
+            verify_peft_checkpoint_dir(&traversal, &base, &lora, None),
+            Err(TrainingPilotError::InvalidField { .. })
+        ));
+        assert!(matches!(
+            ensure_disjoint_artifact_dirs(&traversal, &tmp.0.join("resume")),
+            Err(TrainingPilotError::InvalidField { .. })
+        ));
+
+        // Relative vs absolute aliasing is caught by ensure_disjoint_artifact_dirs.
+        let cwd = std::env::current_dir().unwrap();
+        assert!(matches!(
+            ensure_disjoint_artifact_dirs(Path::new("rel-peft"), &cwd.join("rel-peft")),
+            Err(TrainingPilotError::OverlappingArtifactDirectories { .. })
+        ));
+
+        // Helper to copy valid_peft and mutate adapter_config.json or safetensors metadata.
+        let copy_peft = |name: &str| -> PathBuf {
+            let dst = tmp.0.join(name);
+            fs::create_dir_all(&dst).unwrap();
+            for f in [PEFT_ADAPTER_CONFIG_FILENAME, PEFT_ADAPTER_WEIGHTS_FILENAME] {
+                fs::copy(peft_dir.join(f), dst.join(f)).unwrap();
+            }
+            dst
+        };
+
+        for (case_name, mutator) in [
+            (
+                "bad-rev",
+                Box::new(|v: &mut Value| v["revision"] = json!("wrong-rev"))
+                    as Box<dyn Fn(&mut Value)>,
+            ),
+            ("bad-rank", Box::new(|v: &mut Value| v["r"] = json!(8))),
+            (
+                "bad-alpha",
+                Box::new(|v: &mut Value| v["lora_alpha"] = json!(64.0)),
+            ),
+            (
+                "bad-rslora",
+                Box::new(|v: &mut Value| v["use_rslora"] = json!(true)),
+            ),
+            (
+                "bad-target-modules",
+                Box::new(|v: &mut Value| v["target_modules"] = json!(["self_attn.q_proj"])),
+            ),
+        ] {
+            let dir = copy_peft(case_name);
+            let cfg_path = dir.join(PEFT_ADAPTER_CONFIG_FILENAME);
+            let mut val: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+            mutator(&mut val);
+            fs::write(&cfg_path, serde_json::to_vec(&val).unwrap()).unwrap();
+            assert!(
+                matches!(
+                    verify_peft_checkpoint_dir(&dir, &base, &lora, None),
+                    Err(TrainingPilotError::PeftVerificationFailed(_))
+                ),
+                "case `{case_name}` must fail PEFT verification"
+            );
+        }
+
+        // Non-empty target_parameters must fail with UnsupportedOrFrozenTarget.
+        let tp_dir = copy_peft("bad-target-params");
+        let tp_cfg = tp_dir.join(PEFT_ADAPTER_CONFIG_FILENAME);
+        let mut tp_val: Value = serde_json::from_slice(&fs::read(&tp_cfg).unwrap()).unwrap();
+        tp_val["target_parameters"] = json!(["mlp.experts.down_proj"]);
+        fs::write(&tp_cfg, serde_json::to_vec(&tp_val).unwrap()).unwrap();
+        assert!(matches!(
+            verify_peft_checkpoint_dir(&tp_dir, &base, &lora, None),
+            Err(TrainingPilotError::UnsupportedOrFrozenTarget { .. })
+        ));
+
+        // Forbidden optimizer/resume __metadata__ key inside adapter_model.safetensors must fail.
+        let meta_dir = copy_peft("bad-st-meta");
+        let mut bad_meta = BTreeMap::new();
+        bad_meta.insert("format".to_owned(), "pt".to_owned());
+        bad_meta.insert("optimizer_version".to_owned(), "adamw-fp32-v1".to_owned());
+        let bad_weights = encode_safetensors(&[entry], &bad_meta).unwrap();
+        fs::write(meta_dir.join(PEFT_ADAPTER_WEIGHTS_FILENAME), bad_weights).unwrap();
+        assert!(matches!(
+            verify_peft_checkpoint_dir(&meta_dir, &base, &lora, None),
+            Err(TrainingPilotError::PeftVerificationFailed(_))
+        ));
+
+        // Dangling symlink and symlinked parent aliasing on Unix.
+        #[cfg(unix)]
+        {
+            let dangling = tmp.0.join("dangling_peft");
+            std::os::unix::fs::symlink(tmp.0.join("does_not_exist"), &dangling).unwrap();
+            assert!(matches!(
+                verify_peft_checkpoint_dir(&dangling, &base, &lora, None),
+                Err(TrainingPilotError::SymlinkNotAllowed(_))
+            ));
+
+            let real_parent = tmp.0.join("real_parent");
+            fs::create_dir_all(&real_parent).unwrap();
+            let link_parent = tmp.0.join("link_parent");
+            std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+            assert!(matches!(
+                ensure_disjoint_artifact_dirs(&real_parent.join("out"), &link_parent.join("out")),
+                Err(TrainingPilotError::OverlappingArtifactDirectories { .. })
+            ));
+        }
     }
 }
