@@ -1260,6 +1260,21 @@ fn cancelled_cold_load_quarantines_and_replays_waiters_only_if_retirement_failed
     runtime().block_on(async {
         for fail_retirement in [false, true] {
             let mut f = local_session();
+            // The cancelled turn can append a terminal entry before the waiter reaches its
+            // dispatch check. Use two sessions to exercise the shared worker independently.
+            let waiting_session = id("waiting-during-cold-load-session");
+            let session_id = waiting_session.clone();
+            write(f.store.as_ref(), move |tx| {
+                let mut session = tx.sessions().session(&id("session"))?.unwrap();
+                session.id = session_id;
+                session.conversation_id = id("waiting-during-cold-load-conversation");
+                tx.sessions().insert_session(&session)?;
+                let mut pin = tx.router().session_pin(&id("session"))?.unwrap();
+                pin.session_id = session.id;
+                pin.pin_id = id("waiting-during-cold-load-pin");
+                tx.router().put_session_pin(&pin, None).map(|_| ())
+            })
+            .unwrap();
             let local = Arc::new(LocalFixture::new(ScriptFinish::Answer, false));
             let (release, resume) = mpsc::channel();
             let entered = Arc::new(tokio::sync::Notify::new());
@@ -1289,22 +1304,31 @@ fn cancelled_cold_load_quarantines_and_replays_waiters_only_if_retirement_failed
             let mut waiting = f.generation(vec![]);
             waiting.request_id = id("waiting-during-cold-load");
             waiting.options.deadline_ms = 15_000;
+            waiting.attribution = Attribution::Workspace {
+                session_id: waiting_session.clone(),
+            };
+            let InferenceInput::Generation { session_id, .. } = &mut waiting.input else {
+                unreachable!();
+            };
+            *session_id = waiting_session.clone();
             let waiting_invocation = || {
                 let mut admitted = invocation(&f, waiting.clone());
+                admitted.context = admitted.context.with_session(waiting_session.clone());
+                admitted.logical.session_id = Some(waiting_session.clone());
                 admitted.attempt.admission_key = id("waiting-during-cold-load-admission");
                 admitted
             };
-            let pending = {
+            let mut pending = {
                 let driver = f.driver.clone();
                 let admitted = waiting_invocation();
                 tokio::spawn(async move { driver.produce_cancellable(admitted, None).await })
             };
             tokio::time::timeout(Duration::from_secs(8), async {
                 while f.driver.fixture_local_waiters() == 0 {
-                    assert!(
-                        !pending.is_finished(),
-                        "waiting attempt refused before native queue"
-                    );
+                    if pending.is_finished() {
+                        let error = (&mut pending).await.unwrap().err();
+                        panic!("waiting attempt ended before entering the native queue: {error:?}");
+                    }
                     tokio::task::yield_now().await;
                 }
             })
@@ -1356,15 +1380,19 @@ fn cancelled_cold_load_quarantines_and_replays_waiters_only_if_retirement_failed
                         attempt.request_id == waiting.request_id
                     );
                 }
-                assert!(f.transcript().iter().all(|row| {
-                    row.kind != "ToolCallRecorded"
-                        && row
-                            .body
-                            .get("visibleText")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .is_empty()
-                }));
+                for session in [id("session"), waiting_session] {
+                    let transcript =
+                        read(f.store.as_ref(), |s| s.sessions().entries(&session, 0, 500));
+                    assert!(transcript.iter().all(|row| {
+                        row.kind != "ToolCallRecorded"
+                            && row
+                                .body
+                                .get("visibleText")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .is_empty()
+                    }));
+                }
                 assert_eq!(local.loads.load(Ordering::SeqCst), 1);
                 assert!(local.runs.lock().unwrap().is_empty());
             } else {
