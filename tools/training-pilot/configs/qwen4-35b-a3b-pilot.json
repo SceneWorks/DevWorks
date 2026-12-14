@@ -1,0 +1,113 @@
+{
+  "schema_version": "devworks.training_pilot_config.v1",
+  "pilot_id": "dw-476-qwen4-35b-a3b-pilot-v1",
+  "job_id": "dw-476-qwen4-grpo-pilot",
+  "producer_revision": "devworks-dw-476-v1",
+  "base": {
+    "family": "qwen4_moe",
+    "repo_id": "Qwen/Qwen4-35B-A3B",
+    "revision": "849378c8db0d4537b7c6731738147378729d8920",
+    "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+    "build_dtype": "bf16",
+    "proof_base": false
+  },
+  "template": {
+    "tokenizer_sha256": "90e020ff42bf38ac23b39aefa28dec4d78883d005732635237609269737dff04",
+    "chat_template_sha256": "c4f59ed8002be2d1cacd37c9fd05cc3fbfab241eb66e2775ee736bcbf80587fc",
+    "renderer_id": "core-llm::qwen4::Qwen4ChatTemplate",
+    "renderer_revision": "runtime-2026.12.1"
+  },
+  "train_split": "training",
+  "dev_split": "development",
+  "train_dataset_manifest_digest": "sha256:9d0bb4754efc3db912b3e5a82c1f72a121bc5b1dfa235738c258bc32ec6ce8d0",
+  "dev_dataset_manifest_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "lora": {
+    "rank": 16,
+    "alpha": 32.0,
+    "use_rslora": false,
+    "target_modules": [
+      "self_attn.q_proj",
+      "self_attn.k_proj",
+      "self_attn.v_proj",
+      "self_attn.o_proj",
+      "linear_attn.in_proj_qkv",
+      "linear_attn.in_proj_z",
+      "linear_attn.in_proj_a",
+      "linear_attn.in_proj_b",
+      "linear_attn.out_proj",
+      "mlp.shared_expert.gate_proj",
+      "mlp.shared_expert.up_proj",
+      "mlp.shared_expert.down_proj"
+    ],
+    "target_parameters": [],
+    "init_seed": 20261214
+  },
+  "frozen_module_families": [
+    "routed_experts",
+    "router",
+    "lookup_table",
+    "residual_mixing",
+    "sparse_attention_index",
+    "mtp_head",
+    "vision_encoder",
+    "embeddings_and_lm_head"
+  ],
+  "toolchain": {
+    "backend_id": "sceneworks-inference-native",
+    "backend_revision": "runtime-2026.12.1",
+    "interchange_schema_version": "devworks.rollout_interchange.v1",
+    "job_schema_version": "sceneworks.llm_lora_job.v1",
+    "resume_schema_version": "sceneworks.llm_lora_resume.v1",
+    "peft_format_version": "peft-0.22"
+  },
+  "optimizer": {
+    "optimizer_name": "adamw",
+    "optimizer_version": "adamw-fp32-v1",
+    "lr": 1e-05,
+    "beta1": 0.9,
+    "beta2": 0.999,
+    "eps": 1e-08,
+    "weight_decay": 0.01,
+    "max_grad_norm": 1.0,
+    "grad_accum_steps": 1
+  },
+  "sampler": {
+    "sampler_version": "core-llm-sampler-v1",
+    "support": {
+      "support_kind": "top_k_top_p_filtered",
+      "temperature": 0.75,
+      "top_p": 0.9375,
+      "top_k": 40,
+      "presence_penalty": 0.0,
+      "presence_penalty_generated_only": true,
+      "repetition_penalty": 1.0,
+      "repetition_context": 64
+    }
+  },
+  "grouping": {
+    "attempts_per_case": 4,
+    "min_group_size": 4,
+    "allow_budget_exhausted": false,
+    "reward_std_eps": 1e-08,
+    "grouping_key": "group_id+task_id+case_identity+policy_version"
+  },
+  "grpo": {
+    "group_size": 4,
+    "clip_eps_low": 0.2,
+    "clip_eps_high": 0.2,
+    "kl_beta": 0.01,
+    "reward_std_eps": 1e-08,
+    "allow_budget_exhausted": false
+  },
+  "caps": {
+    "max_gpu_seconds": 1800,
+    "max_steps": 4,
+    "max_spend_usd": 25.0,
+    "estimated_gpu_seconds_per_step": 120,
+    "estimated_usd_per_gpu_hour": 4.5,
+    "memory_budget_bytes": 85899345920
+  },
+  "seed": 20261214,
+  "max_seq_len": 8192,
+  "initial_policy_version": "qwen4-35b-a3b-pol-v1"
+}
