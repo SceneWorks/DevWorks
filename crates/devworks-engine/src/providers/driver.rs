@@ -1975,11 +1975,11 @@ impl OwnedInferenceSource for LazySource {
             && self.request.options.deadline_ms == 120_000
             && let Some(local) = &mut prepared.local
         {
-            // Native load and prefill need time before the first token. Keep the
-            // journaled request and disclosure digest stable across upgrades.
+            // An installed model can spend several minutes loading and prefilling before
+            // the first token. Keep the journaled request and disclosure digest stable.
             Arc::get_mut(local)
                 .ok_or_else(|| invalid("prepared local request already shared"))?
-                .deadline_ms = 300_000;
+                .deadline_ms = 900_000;
         }
         if self.dream_reserve_input.is_some_and(|reserved| {
             u64::try_from(reserved).is_err() || prepared.body.len() as u64 > reserved as u64

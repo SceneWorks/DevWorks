@@ -1895,7 +1895,7 @@ fn owner_thinking_off_reaches_only_its_exact_embedded_reply_and_preserves_pin_ef
             _: &Cancellation,
             event: &mut dyn FnMut(local::Delta),
         ) -> Result<local::Output, local::Fault> {
-            assert_eq!(request.deadline_ms, 300_000);
+            assert_eq!(request.deadline_ms, 900_000);
             self.0.lock().unwrap().push(request.effort);
             event(local::Delta::Text("Native answer".into()));
             Ok(local::Output {

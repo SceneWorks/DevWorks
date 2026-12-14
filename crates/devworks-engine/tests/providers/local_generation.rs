@@ -35,6 +35,7 @@ enum ScriptFinish {
 
 #[derive(Debug, PartialEq)]
 struct Observed {
+    deadline_ms: u32,
     effort: Option<NativeEffort>,
     images: usize,
     tool_result: bool,
@@ -124,6 +125,7 @@ impl local::Loaded for LocalFixture {
             matches!(message.role, local::Role::Tool) && !message.content.is_empty()
         });
         self.runs.lock().unwrap().push(Observed {
+            deadline_ms: request.deadline_ms,
             effort: request.effort,
             images: request.messages.iter().flat_map(|message| &message.content)
                 .filter(|content| matches!(content, local::Content::Image { bytes, .. } if bytes == b"fixture image"))
@@ -388,6 +390,7 @@ fn embedded_generation_uses_the_owned_broker_and_replays_its_result() {
             local.runs.lock().unwrap().as_slice(),
             &[
                 Observed {
+                    deadline_ms: 2_000,
                     effort: None,
                     images: 0,
                     tool_result: false,
@@ -395,6 +398,7 @@ fn embedded_generation_uses_the_owned_broker_and_replays_its_result() {
                     schema: false
                 },
                 Observed {
+                    deadline_ms: 2_000,
                     effort: None,
                     images: 0,
                     tool_result: true,
@@ -786,6 +790,7 @@ fn embedded_generation_qualifies_effort_thinking_schema_and_authorized_image_mat
                 assert_eq!(
                     local.runs.lock().unwrap().as_slice(),
                     &[Observed {
+                        deadline_ms: 2_000,
                         effort: Some(effort),
                         images: 1,
                         tool_result: false,
