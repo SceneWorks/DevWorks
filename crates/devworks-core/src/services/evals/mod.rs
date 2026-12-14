@@ -14,6 +14,7 @@ pub mod monitor;
 pub mod production;
 pub mod production_tools;
 pub mod records;
+pub mod rollout_capture;
 pub(crate) mod router_rollback;
 pub mod rubric;
 pub mod runs;

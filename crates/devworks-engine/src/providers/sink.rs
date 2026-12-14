@@ -7,6 +7,7 @@ use devworks_core::{
     providers::{
         PreparedRequest,
         decode::{DecodedFrame, DecodedToolCall},
+        sampler::{RolloutFinishReason, SamplerTurnCapture, SamplerTurnObservation},
     },
     services::{
         artifacts::{ArtifactService, version_ref},
@@ -44,6 +45,11 @@ pub struct ProviderResult {
     pub outcome: Option<AttemptEnd>,
     pub faults: Vec<String>,
     pub retry_at_ms: Option<i64>,
+    /// Exact sampler-side turn observation captured at the serving boundary (DW-475).
+    /// Populated only when the attempt settled cleanly with valid sampler telemetry.
+    pub sampler_observation: Option<SamplerTurnObservation>,
+    /// Fail-closed refusal reason when sampler telemetry was corrupt or the attempt was partial.
+    pub sampler_capture_error: Option<String>,
 }
 pub type ResultChannel = Arc<Mutex<ProviderResult>>;
 
@@ -116,6 +122,7 @@ pub struct ProviderSink {
     access: Option<devworks_core::providers::ProviderAccessBasis>,
     evidence: Vec<Value>,
     evidence_bytes: usize,
+    sampler_capture: Option<SamplerTurnCapture>,
 }
 impl ProviderSink {
     pub fn new(
@@ -165,6 +172,7 @@ impl ProviderSink {
             access: None,
             evidence: Vec::new(),
             evidence_bytes: 0,
+            sampler_capture: None,
         }
     }
     pub(crate) fn with_compaction(mut self) -> Self {
@@ -756,6 +764,25 @@ impl OwnedInferenceSink for ProviderSink {
         Ok(())
     }
 
+    fn sampler_observation(
+        &mut self,
+        attempt: &StoredInferenceAttempt,
+        observation: SamplerTurnCapture,
+        _fence: &WriteFence,
+    ) -> Result<(), StorageError> {
+        if attempt.attempt_id != self.prepared.identity.attempt_id.0 {
+            return Err(StorageError::ScopeDenied);
+        }
+        if self.sampler_capture.is_some() {
+            self.sampler_capture = Some(SamplerTurnCapture::Rejected {
+                reason: "duplicate sampler observation for a single attempt".into(),
+            });
+            return Ok(());
+        }
+        self.sampler_capture = Some(observation);
+        Ok(())
+    }
+
     fn accept(
         &mut self,
         attempt: &StoredInferenceAttempt,
@@ -979,6 +1006,25 @@ impl OwnedInferenceSink for ProviderSink {
         fence: &WriteFence,
     ) -> Result<(), StorageError> {
         self.finish_output(attempt, outcome, fence)?;
+        let sampler_capture = self.sampler_capture.take();
+        let clean_terminal = matches!(outcome, AttemptEnd::Completed | AttemptEnd::ToolCallsReady)
+            && (200..300).contains(&self.http_status);
+        let (sampler_observation, sampler_capture_error) = match sampler_capture {
+            Some(SamplerTurnCapture::Complete(obs))
+                if clean_terminal && obs.finish_reason == RolloutFinishReason::Stop =>
+            {
+                (Some(obs), None)
+            }
+            Some(SamplerTurnCapture::Complete(obs)) => (
+                None,
+                Some(format!(
+                    "refused sampler capture for non-trainable terminal (outcome={outcome:?}, http={}, finish_reason={:?})",
+                    self.http_status, obs.finish_reason
+                )),
+            ),
+            Some(SamplerTurnCapture::Rejected { reason }) => (None, Some(reason)),
+            None => (None, None),
+        };
         let result = {
             let mut result = self.result.locked();
             result.attempt_id = Some(AttemptId(attempt.attempt_id.clone()));
@@ -986,6 +1032,8 @@ impl OwnedInferenceSink for ProviderSink {
             result.turn_start_sequence = self.turn_start_sequence;
             result.source_context = self.source_context.clone();
             result.instruction_targets = self.instruction_targets.clone();
+            result.sampler_observation = sampler_observation;
+            result.sampler_capture_error = sampler_capture_error;
             result.clone()
         };
         let context = self.context.clone();

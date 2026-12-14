@@ -58,11 +58,31 @@ pub fn canonical_digest(value: &Value) -> Result<String, JcsError> {
     jcs::canonicalize(value).map(|canonical| sha256_hex(canonical.as_bytes()))
 }
 
+/// Recursively sort all JSON object keys lexicographically so `Value::to_string()` is
+/// deterministic regardless of whether `serde_json/preserve_order` is enabled via Cargo feature
+/// unification.
+pub fn sorted_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut sorted = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                sorted.insert(k.clone(), sorted_json(v));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sorted_json).collect()),
+        other => other.clone(),
+    }
+}
+
 /// [`canonical_digest`], except that a value JCS cannot represent (an exact integer outside the
-/// I-JSON range) is hashed as its serde_json text, so the exact integer is kept rather than
-/// refused. Stored digests of such values were computed this way.
+/// I-JSON range) is hashed as its lexicographically sorted serde_json text, so the exact integer
+/// is kept rather than refused and key order stays deterministic even under `preserve_order`.
 pub fn canonical_digest_or_text(value: &Value) -> String {
-    canonical_digest(value).unwrap_or_else(|_| sha256_hex(value.to_string().as_bytes()))
+    canonical_digest(value)
+        .unwrap_or_else(|_| sha256_hex(sorted_json(value).to_string().as_bytes()))
 }
 
 /// The versioned document that is canonicalized and hashed for one admitted request.
@@ -106,12 +126,19 @@ mod tests {
             canonical_digest(&json!({"a": 1, "b": 2})).unwrap(),
             canonical_digest(&json!({"b": 2, "a": 1})).unwrap()
         );
-        // An integer JCS cannot represent is refused, or hashed exactly as text.
+        // An integer JCS cannot represent is refused, or hashed deterministically as sorted text.
         let huge = json!({"n": u64::MAX});
         assert!(canonical_digest(&huge).is_err());
         assert_eq!(
             canonical_digest_or_text(&huge),
-            sha256_hex(huge.to_string().as_bytes())
+            sha256_hex(sorted_json(&huge).to_string().as_bytes())
+        );
+        // Key order does not change the fallback text digest even when preserve_order is enabled.
+        let huge_a = json!({"z": 1, "a": {"d": 2, "c": u64::MAX}});
+        let huge_b = json!({"a": {"c": u64::MAX, "d": 2}, "z": 1});
+        assert_eq!(
+            canonical_digest_or_text(&huge_a),
+            canonical_digest_or_text(&huge_b)
         );
     }
 }

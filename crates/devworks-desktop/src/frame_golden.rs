@@ -519,9 +519,9 @@ fn settings_and_mcp_content_frames_match_the_earlier_json_builders() {
         .unwrap()
         .schema_ref();
     let validate = |scope: serde_json::Value, revision: i64, value: serde_json::Value| {
-        json!({"mode":"Query","protocol":ops::PROTOCOL,"queryId":"q","body":{"kind":"settings.validate",
+        devworks_core::fingerprint::sorted_json(&json!({"mode":"Query","protocol":ops::PROTOCOL,"queryId":"q","body":{"kind":"settings.validate",
             "scope":scope,"expectedRevision":revision.to_string(),
-            "entries":[{"key":key,"value":{"schema":schema,"value":value}}]}})
+            "entries":[{"key":key,"value":{"schema":schema,"value":value}}]}}))
         .to_string()
         .into_bytes()
     };
@@ -543,7 +543,7 @@ fn settings_and_mcp_content_frames_match_the_earlier_json_builders() {
     let server: Id = from(json!("server-a"));
     let project: devworks_core::protocol::ProjectId = from(json!("project-a"));
     let read = |body: serde_json::Value| {
-        json!({"mode":"Query","protocol":ops::PROTOCOL,"queryId":"q","schemaRevision":8,"body":body})
+        devworks_core::fingerprint::sorted_json(&json!({"mode":"Query","protocol":ops::PROTOCOL,"queryId":"q","schemaRevision":8,"body":body}))
             .to_string()
             .into_bytes()
     };
