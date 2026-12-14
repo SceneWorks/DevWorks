@@ -25,6 +25,8 @@ class WindowsMixedEvidence(unittest.TestCase):
         profile = dict(kind="DW-472InstalledProfile", planSha256=plan_sha, desktopSha256=desktop_sha,
                        storeId="store", disclosure=None, boots=[], snapshotStates={},
                        attempts={attempt: {"attempt_id": attempt} for attempt in chain})
+        nonopaque_id = "raw session text"
+        profile["attempts"][nonopaque_id] = {"attempt_id": nonopaque_id}
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary).resolve()
             destination = source / "seal-input"
@@ -38,6 +40,7 @@ class WindowsMixedEvidence(unittest.TestCase):
                 ({"remoteAttemptIds": chain, "rawSessionText": "private"}, False),
                 ({"remoteAttemptIds": [chain[0], {"rawSessionText": "private"}]}, False),
                 ({"remoteAttemptIds": [chain[0], "attempt-missing"]}, False),
+                ({"remoteAttemptIds": [chain[0], nonopaque_id]}, False),
                 ({"remoteAttemptIds": [chain[0], chain[0]]}, False),
                 ({"remoteAttemptIds": chain[0]}, False),
             ):

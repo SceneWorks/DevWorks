@@ -8,6 +8,8 @@ import subprocess
 import sys
 
 REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+# Same opaque identifier format as the common capture's text_id check.
+ATTEMPT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 PROFILE_FIELDS = {"kind", "planSha256", "desktopSha256", "storeId", "disclosure", "boots", "attempts", "snapshotStates"}
 DISCLOSURE_FIELDS = {"approvalId", "attemptId", "requestId", "sessionId", "connectionId", "modelId",
                      "sourceContextSha256", "localSnapshot", "localConnectionId", "transcriptSequence",
@@ -45,7 +47,8 @@ def make_reference(source, destination, name, kind, plan_sha, desktop_sha):
             attempts = evidence["attempts"]
             chain = disclosure.get("remoteAttemptIds")
             if (not isinstance(attempts, dict) or not isinstance(chain, list) or not chain
-                    or any(not isinstance(attempt, str) or not attempt or attempt not in attempts for attempt in chain)
+                    or any(not isinstance(attempt, str) or not ATTEMPT_ID.fullmatch(attempt) or attempt not in attempts
+                           for attempt in chain)
                     or len(chain) != len(set(chain))
                     or any(not isinstance(attempts[attempt], dict) or attempts[attempt].get("attempt_id") != attempt
                            for attempt in chain)):
