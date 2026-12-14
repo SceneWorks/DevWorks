@@ -137,20 +137,19 @@ struct Events {
 }
 
 impl Events {
-    fn send(&self, cancellation: &Cancellation, deadline: Instant, frame: DecodedFrame) -> bool {
+    fn send(&self, cancellation: &Cancellation, deadline: Instant, frame: DecodedFrame) {
         let mut event = InferenceFrame::Output(frame);
         loop {
             let generation = self.space.generation();
             if cancellation.is_cancelled() {
-                return false;
+                return;
             }
             if Instant::now() >= deadline {
                 cancellation.cancel();
-                return false;
+                return;
             }
             match self.sender.try_send(event) {
-                Ok(()) => return true,
-                Err(mpsc::TrySendError::Disconnected(_)) => return false,
+                Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => return,
                 Err(mpsc::TrySendError::Full(frame)) => {
                     #[cfg(test)]
                     if let Some(full) = &self.full {
@@ -445,20 +444,7 @@ fn execute(
     let mut usage = Usage::default();
     let mut touched = false;
     let mut gate_failure = None;
-    use super::preview_trace::{self, Details, Event};
-    let trace = |event| preview_trace::attempt(&job.attempt_id, event, Details::default());
-    let send = |frame| {
-        job.events.send(cancel, job.deadline, frame);
-    };
-    let send_delta = |nonempty, frame, started, queued, rejected| {
-        if nonempty {
-            trace(started);
-        }
-        let sent = job.events.send(cancel, job.deadline, frame);
-        if nonempty {
-            trace(if sent { queued } else { rejected });
-        }
-    };
+    let send = |frame| job.events.send(cancel, job.deadline, frame);
     let result = (|| {
         let current_publication = if let Some(current) = resident.as_ref()
             && current.snapshot == job.snapshot
@@ -499,47 +485,22 @@ fn execute(
             return Ok(None);
         }
         touched = true;
-        let output =
-            current
-                .loaded
-                .model
-                .generate(&job.request, cancel, &mut |event| match event {
-                    Delta::Text(text) => {
-                        if !text.is_empty() {
-                            trace(Event::NativeAnswer);
-                        }
-                        send_delta(
-                            !text.is_empty(),
-                            DecodedFrame::TextDelta {
-                                block_index: 0,
-                                content_index: 0,
-                                text,
-                            },
-                            Event::AnswerQueueStarted,
-                            Event::AnswerQueued,
-                            Event::AnswerQueueRejected,
-                        );
-                    }
-                    Delta::Reasoning(text) => {
-                        if !text.is_empty() {
-                            trace(Event::NativeReasoning);
-                        }
-                        if job.request.effort != Some(NativeEffort::None) {
-                            send_delta(
-                                !text.is_empty(),
-                                DecodedFrame::ReasoningDelta { text },
-                                Event::ReasoningQueueStarted,
-                                Event::ReasoningQueued,
-                                Event::ReasoningQueueRejected,
-                            );
-                        } else if !text.is_empty() {
-                            trace(Event::ReasoningDisabled);
-                        }
-                    }
-                    Delta::Usage(observed) => usage = observed,
-                });
-        trace(Event::NativeReturned);
-        output.map(Some)
+        current
+            .loaded
+            .model
+            .generate(&job.request, cancel, &mut |event| match event {
+                Delta::Text(text) => send(DecodedFrame::TextDelta {
+                    block_index: 0,
+                    content_index: 0,
+                    text,
+                }),
+                Delta::Reasoning(text) if job.request.effort != Some(NativeEffort::None) => {
+                    send(DecodedFrame::ReasoningDelta { text });
+                }
+                Delta::Reasoning(_) => {}
+                Delta::Usage(observed) => usage = observed,
+            })
+            .map(Some)
     })();
     if let Ok(Some(output)) = &result {
         usage = Usage {

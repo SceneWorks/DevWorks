@@ -653,11 +653,7 @@ pub(crate) fn grouped(digits: &str) -> String {
 
 /// A muted caption.
 pub fn caption(ui: &mut Ui, text: impl Into<String>) {
-    caption_response(ui, text);
-}
-
-pub(crate) fn caption_response(ui: &mut Ui, text: impl Into<String>) -> egui::Response {
-    ui.label(RichText::new(text.into()).small().color(theme::DIM))
+    ui.label(RichText::new(text.into()).small().color(theme::DIM));
 }
 
 /// Painted icons (the default fonts carry no icon glyphs).

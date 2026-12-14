@@ -546,7 +546,6 @@ impl NativeProviders {
         session: &Id,
     ) -> Result<super::live::PreviewRead, StorageError> {
         use super::live::{PreviewHandover, PreviewOutcome, PreviewRead};
-        use super::preview_trace::{self, Details, Event};
         if self.usage.accounting_fence().is_closed() {
             self.live.clear();
             return Ok(PreviewRead {
@@ -557,14 +556,6 @@ impl NativeProviders {
         self.usage.accounting_fence().publication(|| {
             let (revision, candidate) = self.live.capture(session);
             let Some(preview) = candidate else {
-                preview_trace::session(
-                    session.as_str(),
-                    Event::RegistryEmpty,
-                    Details {
-                        revision: Some(revision),
-                        ..Details::default()
-                    },
-                );
                 return Ok(PreviewRead {
                     revision,
                     outcome: PreviewOutcome::Current(None),
@@ -589,16 +580,6 @@ impl NativeProviders {
                         attempt.state == AttemptState::Dispatched
                     })
             });
-            let event = match &current {
-                Ok(true) => Event::RegistryAuthorized,
-                Ok(false) => Event::RegistryDenied,
-                Err(_) => Event::RegistryFailed,
-            };
-            preview_trace::attempt(
-                preview.attempt_id.0.as_str(),
-                event,
-                Details::turn(&preview),
-            );
             let outcome = match current {
                 Ok(true) => PreviewOutcome::Current(Some(preview)),
                 Ok(false) => {
@@ -2244,11 +2225,6 @@ impl OwnedInferenceSource for LazySource {
         }
         let mut source: Box<dyn OwnedInferenceSource> =
             if prepared.profile == EndpointProfile::EmbeddedLocal {
-                if self.context.workspace_reply().is_some()
-                    && let Some(session) = &attempt.session_id
-                {
-                    super::preview_trace::register(session.as_str(), attempt.attempt_id.as_str());
-                }
                 Box::new(super::local::Source {
                     snapshot: attempt.catalog_model_id.as_str().into(),
                     prepared: prepared.clone(),
@@ -2377,27 +2353,23 @@ impl LazySink {
             )
             .with_private_route_health(self.private_route_health)
             .with_turn_start_sequence(self.turn_start_sequence);
-            use super::preview_trace::{self, Details, Event};
-            let (sink, mode) = if matches!(self.request.purpose, InferencePurpose::Compaction) {
-                (sink.with_compaction(), Event::OtherSink)
-            } else if self.managed_tools {
-                (sink.with_managed_turn(), Event::OtherSink)
-            } else if matches!(self.request.purpose, InferencePurpose::Vision) {
-                (sink.with_document_vision(), Event::OtherSink)
-            } else if matches!(self.request.purpose, InferencePurpose::Dreaming) {
-                (sink.with_dreaming(), Event::OtherSink)
-            } else if self.detached {
-                (sink.with_sampled_text(), Event::OtherSink)
-            } else if self.intermediate {
-                (
-                    sink.with_intermediate_tool_window(),
-                    Event::IntermediateSink,
-                )
-            } else {
-                (sink.with_live(self.owner.live.clone()), Event::LiveSink)
-            };
-            preview_trace::attempt(sink.trace_attempt_id(), mode, Details::default());
-            self.inner = Some(sink);
+            self.inner = Some(
+                if matches!(self.request.purpose, InferencePurpose::Compaction) {
+                    sink.with_compaction()
+                } else if self.managed_tools {
+                    sink.with_managed_turn()
+                } else if matches!(self.request.purpose, InferencePurpose::Vision) {
+                    sink.with_document_vision()
+                } else if matches!(self.request.purpose, InferencePurpose::Dreaming) {
+                    sink.with_dreaming()
+                } else if self.detached {
+                    sink.with_sampled_text()
+                } else if self.intermediate {
+                    sink.with_intermediate_tool_window()
+                } else {
+                    sink.with_live(self.owner.live.clone())
+                },
+            );
         }
         Ok(self.inner.as_mut())
     }

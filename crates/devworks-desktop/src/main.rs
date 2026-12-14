@@ -256,12 +256,10 @@ fn main() -> eframe::Result {
         control,
         version: VERSION.to_owned(),
     });
-    devworks_engine::providers::preview_trace::begin();
     let result = eframe::run_native(
         "DevWorks",
         options,
-        Box::new(move |cc| {
-            devworks_desktop::chat::install_preview_trace(&cc.egui_ctx);
+        Box::new(move |_cc| {
             Ok(Box::new(App {
                 shell,
                 launched: Instant::now(),
@@ -273,7 +271,6 @@ fn main() -> eframe::Result {
             }))
         }),
     );
-    devworks_engine::providers::preview_trace::finish();
     eprintln!("devworks: exited");
     result
 }

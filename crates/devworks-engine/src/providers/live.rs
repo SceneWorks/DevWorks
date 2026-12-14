@@ -224,29 +224,14 @@ impl LiveTurns {
         if turn.context_epoch != epoch || turn.finalized_through.is_some() {
             return Err(StorageError::ScopeDenied);
         }
-        use super::preview_trace::{self, Details, Event};
-        let event = match delta {
-            PreviewDelta::Answer(text) => {
-                turn.text.push_str(text);
-                Event::AnswerPublished
-            }
-            PreviewDelta::Reasoning(text) => {
-                turn.reasoning.push_str(text);
-                Event::ReasoningPublished
-            }
-        };
+        match delta {
+            PreviewDelta::Answer(text) => turn.text.push_str(text),
+            PreviewDelta::Reasoning(text) => turn.reasoning.push_str(text),
+        }
         self.changes.send_modify(|revision| {
             *revision += 1;
             turn.revision = *revision;
         });
-        preview_trace::attempt(
-            attempt.0.as_str(),
-            event,
-            Details {
-                revision: Some(turn.revision),
-                ..Details::default()
-            },
-        );
         Ok(())
     }
     pub fn watch_reasoning_cancellation(
@@ -287,8 +272,6 @@ impl LiveTurns {
                 *revision += 1;
                 turn.revision = *revision;
             });
-            use super::preview_trace::{self, Details, Event};
-            preview_trace::attempt(attempt.0.as_str(), Event::Finalized, Details::turn(turn));
         }
     }
     pub fn discard(&self, session: &Id, attempt: &AttemptId) {
@@ -306,16 +289,9 @@ impl LiveTurns {
 
     fn discard_matching(&self, session: &Id, matches: impl FnOnce(&LiveTurn) -> bool) {
         let mut turns = self.turns.locked();
-        if turns.get(session.as_str()).is_some_and(matches)
-            && let Some(removed) = turns.remove(session.as_str())
-        {
+        if turns.get(session.as_str()).is_some_and(matches) {
+            turns.remove(session.as_str());
             self.changes.send_modify(|revision| *revision += 1);
-            use super::preview_trace::{self, Details, Event};
-            preview_trace::attempt(
-                removed.attempt_id.0.as_str(),
-                Event::Discarded,
-                Details::turn(&removed),
-            );
         }
     }
 }
