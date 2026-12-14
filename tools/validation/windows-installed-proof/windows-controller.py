@@ -21,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 CHAT_PATH = "crates/devworks-desktop/src/chat.rs"
 SAFETY = runpy.run_path(str(HERE / "windows-safety.py"))
 REQUIRED_CAMPAIGN_COMMITS = ("88d8c8b99a27c8a33b1806709febed699feb0efd", "5ae57bcd4149166beb1b28d822b7924a3bfa9a5c")
+MODEL_FOLDER_PICKERS = {"Import folder", "Repair by import"}
 PROBE_BUTTONS = {"Settings", "Provider connections settings", "Chat", "Edit", "Close editor", "New connection",
                  "Add connection", "Save connection", "Test connection", "Remove connection",
                  "Remove connection and models", "Cancel", "Add OpenAI-compatible endpoint", "OpenAI-compatible endpoint",
@@ -418,7 +419,7 @@ def inside(args):
         elif op == "ui":
             require(desktop_pid is not None, "no previously verified DevWorks window")
             request = {key: val for key, val in instruction.items() if key not in {"op", "tag"}}
-            require(request["action"] in {"invoke", "set", "check", "wait", "inventory", "selectFolder"},
+            require(request["action"] in {"invoke", "set", "check", "wait", "inventory", "checkFolderClosed", "selectFolder"},
                     "unsupported UI action")
             if request["action"] == "selectFolder":
                 key = request.get("picker")
@@ -427,8 +428,9 @@ def inside(args):
                         and isinstance(key, str) and set(picker_invocations) == {key},
                         "selectFolder requires one pending model picker and a provisioned snapshot")
                 picker, picker_request, _ = picker_invocations[key]
-                require(picker.poll() is None and read(picker_request)["selector"]["name"] in
-                        {"Import folder", "Repair by import"},
+                # UI Automation may return before the asynchronous native dialog has appeared.
+                require(picker.poll() in (None, 0) and read(picker_request)["selector"]["name"] in
+                        MODEL_FOLDER_PICKERS,
                         "selectFolder requires an active model import or repair picker")
                 request["value"] = selector_text(request)
                 del request["picker"], request["snapshotFolder"]
@@ -439,6 +441,11 @@ def inside(args):
             if request["action"] == "invoke":
                 name = request["selector"]["name"]
                 require(name not in {"Download", "Repair by download"}, "controller admits only prepositioned snapshot imports")
+                if name in MODEL_FOLDER_PICKERS:
+                    require(mode == "campaign" and request.get("pickerInvoke") and not picker_invocations
+                            and request["selector"].get("modelRow"),
+                            "open one exact model import or repair picker at a time")
+                    action({"op": "ui", "action": "checkFolderClosed"}, f"{number}-folder-closed")
                 if name == "Approve exact proposal":
                     require(mode == "campaign" and config.get("approveSyntheticLoopback") is True
                             and endpoint and LOOPBACK.fullmatch(endpoint)
@@ -457,7 +464,7 @@ def inside(args):
             if instruction.get("pickerInvoke"):
                 key = instruction["pickerInvoke"]
                 require(key not in picker_invocations and request["action"] == "invoke"
-                        and request["selector"]["name"] in {"Import folder", "Repair by import", "Attach images or files"},
+                        and request["selector"]["name"] in MODEL_FOLDER_PICKERS | {"Attach images or files"},
                         "background invoke is restricted to the known native pickers")
                 proc = subprocess.Popen(command, stdout=subprocess.PIPE, encoding="utf-8-sig")
                 picker_invocations[key] = (proc, instruction_path, actions_dir / f"{number}.json")

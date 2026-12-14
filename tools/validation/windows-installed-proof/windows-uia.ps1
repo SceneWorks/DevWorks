@@ -90,6 +90,25 @@ function FindTarget($selector) {
     throw "UI selector was not visible before timeout: $($selector.name)"
 }
 
+function ModelFolderDialogs {
+    AppWindows | Where-Object {
+        $_.Current.ClassName -ceq '#32770' -and $_.Current.Name -ceq 'Choose a directory' -and
+        !$_.Current.IsOffscreen
+    }
+}
+
+function AssertModelFolderWindows($dialogHwnd, $editHwnd, $submitHwnd) {
+    foreach ($hwnd in @($dialogHwnd, $editHwnd, $submitHwnd)) {
+        $ownerId = [uint32]0
+        $null = [DevWorksFolderPicker]::GetWindowThreadProcessId($hwnd, [ref]$ownerId)
+        if ($ownerId -ne $ProcessId) { throw 'The native folder controls left the verified process.' }
+    }
+    if (![DevWorksFolderPicker]::IsChild($dialogHwnd, $editHwnd) -or
+        ![DevWorksFolderPicker]::IsChild($dialogHwnd, $submitHwnd)) {
+        throw 'The native folder controls left the verified dialog.'
+    }
+}
+
 function SelectModelFolder($folder) {
     if ($folder -isnot [string] -or $folder -notmatch '^[a-zA-Z]:[\\/]' -or
         !(Test-Path -LiteralPath $folder -PathType Container)) {
@@ -97,10 +116,7 @@ function SelectModelFolder($folder) {
     }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
-        $dialogs = @(AppWindows | Where-Object {
-            $_.Current.ClassName -ceq '#32770' -and $_.Current.Name -ceq 'Choose a directory' -and
-            !$_.Current.IsOffscreen
-        })
+        $dialogs = @(ModelFolderDialogs)
         if ($dialogs.Count -gt 1) { throw 'The native model folder picker is ambiguous.' }
         if ($dialogs.Count -eq 1) { break }
         Start-Sleep -Milliseconds 100
@@ -132,26 +148,17 @@ public static class DevWorksFolderPicker {
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
     [DllImport("user32.dll")]
-    public static extern IntPtr GetParent(IntPtr window);
-    [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool IsChild(IntPtr parent, IntPtr child);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsWindow(IntPtr window);
 }
 '@
     $dialogHwnd = [IntPtr]$dialog.Current.NativeWindowHandle
     $editHwnd = [IntPtr]$edit[0].Current.NativeWindowHandle
     $submitHwnd = [IntPtr]$submit[0].Current.NativeWindowHandle
-    foreach ($hwnd in @($dialogHwnd, $editHwnd, $submitHwnd)) {
-        $ownerId = [uint32]0
-        $null = [DevWorksFolderPicker]::GetWindowThreadProcessId($hwnd, [ref]$ownerId)
-        if ($ownerId -ne $ProcessId) { throw 'The native folder controls left the verified process.' }
-    }
-    $receiver = [DevWorksFolderPicker]::GetParent($submitHwnd)
-    if (![DevWorksFolderPicker]::IsChild($dialogHwnd, $editHwnd) -or
-        ![DevWorksFolderPicker]::IsChild($dialogHwnd, $submitHwnd) -or
-        ($receiver -ne $dialogHwnd -and ![DevWorksFolderPicker]::IsChild($dialogHwnd, $receiver))) {
-        throw 'The native folder controls left the verified dialog.'
-    }
+    AssertModelFolderWindows $dialogHwnd $editHwnd $submitHwnd
     $wmSetText = 0x000c
     $abortIfHung = 2
     $changed = [UIntPtr]::Zero
@@ -161,16 +168,25 @@ public static class DevWorksFolderPicker {
         throw 'The verified model folder field rejected its value.'
     }
 
-    # BN_CLICKED is zero, so the low word contains only the Select Folder control ID.
-    $wmCommand = 0x0111
-    if (![DevWorksFolderPicker]::PostMessage($receiver, $wmCommand, [UIntPtr]1, $submitHwnd)) {
+    $buttonClick = 0x00f5
+    AssertModelFolderWindows $dialogHwnd $editHwnd $submitHwnd
+    if (![DevWorksFolderPicker]::PostMessage($submitHwnd, $buttonClick, [UIntPtr]::Zero, [IntPtr]::Zero)) {
         throw 'The verified model folder picker rejected selection.'
+    }
+    $timer.Restart()
+    while ([DevWorksFolderPicker]::IsWindow($dialogHwnd)) {
+        if ($timer.Elapsed.TotalSeconds -ge $timeout) { throw 'The verified model folder picker did not close.' }
+        Start-Sleep -Milliseconds 100
     }
 }
 
 $mode = [string]$data.action
-if ($mode -ceq 'selectFolder') {
-    SelectModelFolder $data.value
+if ($mode -cin @('checkFolderClosed', 'selectFolder')) {
+    if ($mode -ceq 'checkFolderClosed') {
+        if (@(ModelFolderDialogs).Count) { throw 'Close the existing model folder dialog before opening another.' }
+    } else {
+        SelectModelFolder $data.value
+    }
     ConvertTo-Json -InputObject @{action=$mode; processId=$ProcessId;
         timeMs=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()} -Compress
     exit 0
