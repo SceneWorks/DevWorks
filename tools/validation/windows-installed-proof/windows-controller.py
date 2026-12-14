@@ -625,6 +625,7 @@ def inside(args):
             # A rename preserves the original bytes inside this disposable profile. A sharing
             # violation fails the witness instead of changing the shared source or truncating a live file.
             shard.rename(quarantine / shard.name)
+            verified_models.discard("qwen4-q4")
             disturbance = {"attemptId": attempt, "generationStartedMs": created, "disturbedMs": epoch_ms(),
                            "disturbedFileSha256": digest, "snapshot": identity, "pid": desktop_pid}
             write(output("position-table-disturbance.json"), disturbance)
@@ -645,6 +646,7 @@ def inside(args):
             verified = output(instruction["verifiedFile"])
             local_tool("verify-snapshot", *bound_plan(), "--case", "qwen4-q4", "--snapshot",
                        profile / "model-snapshots" / disturbance["snapshot"], "--output", verified)
+            verified_models.add("qwen4-q4")
             common = {"kind": "DW-472Observation", "case": "device-release", "planSha256": sha256(plan),
                       "desktopSha256": receipt["desktop"]["sha256"]}
             write(output(instruction["unreadableWitness"]), {
