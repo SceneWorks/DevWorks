@@ -1235,6 +1235,7 @@ fn a_structured_home_reply_requires_direct_owner_input_and_the_exact_schema() {
         ));
         let requests = wire.requests.lock().unwrap();
         assert_eq!(requests.len(), 2, "tool and continuation only");
+        assert_eq!(*wire.deadlines.lock().unwrap(), [120_000, 120_000]);
         for request in requests.iter() {
             assert_eq!(
                 request["response_format"]["json_schema"]["schema"],
@@ -1473,6 +1474,7 @@ fn a_settled_workspace_reply_recovers_after_restart_before_context_publication()
 #[derive(Default)]
 struct WorkspaceWire {
     requests: Mutex<Vec<Value>>,
+    deadlines: Mutex<Vec<u64>>,
     release_first: (Mutex<bool>, std::sync::Condvar),
     answer_only: bool,
     later_window_call_at: Option<usize>,
@@ -1491,7 +1493,7 @@ impl StreamingHttp for WorkspaceWire {
     fn open(
         &self,
         request: &HttpRequest,
-        _: &StreamLimits,
+        limits: &StreamLimits,
         _: &Cancellation,
     ) -> Result<Box<dyn HttpStream>, TransportError> {
         let payload: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
@@ -1515,6 +1517,7 @@ impl StreamingHttp for WorkspaceWire {
                     .to_owned()
             });
             requests.push(payload);
+            self.deadlines.lock().unwrap().push(limits.deadline_ms);
             (index, later_tool)
         };
         let (delta, finish) = if let Some(tool) = later_tool {
@@ -1892,6 +1895,7 @@ fn owner_thinking_off_reaches_only_its_exact_embedded_reply_and_preserves_pin_ef
             _: &Cancellation,
             event: &mut dyn FnMut(local::Delta),
         ) -> Result<local::Output, local::Fault> {
+            assert_eq!(request.deadline_ms, 300_000);
             self.0.lock().unwrap().push(request.effort);
             event(local::Delta::Text("Native answer".into()));
             Ok(local::Output {
