@@ -188,7 +188,7 @@ impl local::Runtime for Runtime {
             publication: resolved.publication,
             model: Box::new(Loaded {
                 model,
-                qwen4: snapshot.model == Model::Qwen4,
+                family: snapshot.model,
                 snapshots: self.snapshots.clone(),
                 identity: identity.to_owned(),
                 publication: resolved.publication,
@@ -203,7 +203,7 @@ fn equal_members<T: PartialEq>(left: &[T], right: &[T]) -> bool {
 
 struct Loaded {
     model: Box<dyn llm::TextLlm>,
-    qwen4: bool,
+    family: Model,
     snapshots: Arc<SnapshotManager>,
     identity: String,
     publication: u64,
@@ -219,9 +219,7 @@ impl local::Loaded for Loaded {
         let (flag, _registration) = cancellation_flag(cancellation);
         flag.check().map_err(runtime_fault)?;
         let mut native = materialize(request, flag)?;
-        if self.qwen4 {
-            native.speculative = Some(llm::Speculative::Auto);
-        }
+        prepare_family_request(self.family, &mut native)?;
         self.model.validate(&native).map_err(runtime_fault)?;
         let (output, tool_completion) =
             generate_native(&*self.model, &native, &mut |observed| match observed {
@@ -249,6 +247,41 @@ impl local::Loaded for Loaded {
             .synchronize_before_release()
             .map_err(|error| fault("LocalSynchronizationFailed", error.to_string()))
     }
+}
+
+fn prepare_family_request(
+    family: Model,
+    request: &mut llm::TextLlmRequest,
+) -> Result<(), local::Fault> {
+    match family {
+        Model::Qwen4 => request.speculative = Some(llm::Speculative::Auto),
+        Model::Qwen38 => {
+            // The publisher's template accepts exactly one leading system message.
+            let leading = request
+                .messages
+                .iter()
+                .take_while(|message| matches!(message.role, llm::Role::System))
+                .count();
+            if leading > 1 {
+                if request.messages[..leading]
+                    .iter()
+                    .any(|message| message.thinking.is_some() || !message.tool_calls.is_empty())
+                {
+                    return Err(fault(
+                        "LocalUnsupportedRequest",
+                        "System instructions cannot carry reasoning or tool calls.",
+                    ));
+                }
+                let remaining: Vec<_> = request.messages.drain(1..leading).collect();
+                let system = &mut request.messages[0].content;
+                for message in remaining {
+                    system.push(llm::Content::Text("\n\n".into()));
+                    system.extend(message.content);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn generate_native(
@@ -581,6 +614,53 @@ fn runtime_cause(error: &llm::Error) -> local::Fault {
 mod tests {
     use super::*;
     use devworks_core::providers::context::GenerationParameters;
+
+    #[test]
+    fn qwen38_combines_leading_system_instructions_only() {
+        let message = |role, text: &str| llm::Message {
+            role,
+            content: vec![llm::Content::Text(text.into())],
+            thinking: None,
+            tool_calls: Vec::new(),
+        };
+        let input = || {
+            llm::TextLlmRequest::new(
+                vec![
+                    message(llm::Role::System, "First instruction"),
+                    message(llm::Role::System, "Second instruction"),
+                    message(llm::Role::User, "Synthetic request"),
+                    message(llm::Role::Assistant, "Synthetic reply"),
+                    message(llm::Role::Tool, "Synthetic tool result"),
+                ],
+                20,
+            )
+        };
+        let mut qwen38 = input();
+        prepare_family_request(Model::Qwen38, &mut qwen38).unwrap();
+        assert_eq!(qwen38.messages.len(), 4);
+        assert!(matches!(qwen38.messages[0].role, llm::Role::System));
+        assert!(matches!(qwen38.messages[1].role, llm::Role::User));
+        assert!(matches!(qwen38.messages[2].role, llm::Role::Assistant));
+        assert!(matches!(qwen38.messages[3].role, llm::Role::Tool));
+        let [
+            llm::Content::Text(first),
+            llm::Content::Text(separator),
+            llm::Content::Text(second),
+        ] = qwen38.messages[0].content.as_slice()
+        else {
+            panic!("system instructions should remain separated text blocks");
+        };
+        assert_eq!(
+            (first.as_str(), separator.as_str(), second.as_str()),
+            ("First instruction", "\n\n", "Second instruction")
+        );
+
+        let mut qwen4 = input();
+        prepare_family_request(Model::Qwen4, &mut qwen4).unwrap();
+        assert_eq!(qwen4.messages.len(), 5);
+        assert!(matches!(qwen4.messages[1].role, llm::Role::System));
+        assert!(matches!(qwen4.speculative, Some(llm::Speculative::Auto)));
+    }
 
     #[test]
     fn failed_load_retirement_takes_precedence_over_cancellation_and_memory() {
