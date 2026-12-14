@@ -288,17 +288,24 @@ time.sleep(15)
                         ('window','{"outcome":"Completed","finished_at_ms":29}'),
                         ('final','{"outcome":"Completed","finished_at_ms":45}');
                     CREATE TABLE operations (id, capability, state, created_at, payload_json);
+                    CREATE TABLE transcript_chunks (session_id, entry_id, kind, payload_json);
+                    INSERT INTO transcript_chunks VALUES
+                        ('owner','requested','UserMessage','{"content":[{"kind":"Text","text":"Synthetic request."}]}'),
+                        ('owner','unrelated','UserMessage','{"content":[{"kind":"Text","text":"Different request."}]}');
                     INSERT INTO operations VALUES
-                        ('old','workspace.reply','ObservedComplete',5,'{"sessionId":"owner"}'),
-                        ('different-session','workspace.reply','ObservedComplete',11,'{"sessionId":"other"}'),
-                        ('current','workspace.reply','Running',10,'{"sessionId":"owner"}');
+                        ('old','workspace.reply','ObservedComplete',5,'{"sessionId":"owner","userEntryId":"requested"}'),
+                        ('watcher','workspace.reply','ObservedComplete',11,'{"sessionId":"owner","userEntryId":"requested","watcherSource":"synthetic"}'),
+                        ('other','workspace.reply','ObservedComplete',12,'{"sessionId":"owner","userEntryId":"unrelated"}'),
+                        ('current','workspace.reply','Running',10,'{"sessionId":"owner","userEntryId":"requested"}');
                     CREATE TABLE operation_attempts (operation_id, state, observations_json);
                     INSERT INTO operation_attempts VALUES
                         ('old','ObservedComplete','[{"replySettlement":{"kind":"WorkspaceReplyCompleted","attemptId":"window"}}]'),
-                        ('different-session','ObservedComplete','[{"replySettlement":{"kind":"WorkspaceReplyCompleted","attemptId":"window"}}]'),
+                        ('watcher','ObservedComplete','[{"replySettlement":{"kind":"WorkspaceReplyCompleted","attemptId":"window"}}]'),
+                        ('other','ObservedComplete','[{"replySettlement":{"kind":"WorkspaceReplyCompleted","attemptId":"window"}}]'),
                         ('current','ObservedComplete','[{"requestId":"first-request"},{"replySettlement":{"kind":"WorkspaceReplyCompleted","attemptId":"final"}}]');
                 """)
-                row = {"purpose": "Conversation", "snapshot": "snap", "outcome": "Completed", "ownerReply": True}
+                row = {"purpose": "Conversation", "snapshot": "snap", "outcome": "Completed",
+                       "ownerReply": True, "ownerPrompt": "Synthetic request."}
                 self.assertEqual(c.finished_attempts(profile, row, 10), [])
                 database.execute("UPDATE operations SET state='ObservedComplete' WHERE id='current'")
             self.assertEqual(c.await_attempt(profile, row, 10)["attempt_id"], "final")
@@ -308,6 +315,11 @@ time.sleep(15)
                                  (json.dumps([{"reconciliation": {"evidence": {
                                      "kind": "WorkspaceReplyCompleted", "attemptId": "final"}}}]),))
             self.assertEqual(c.await_attempt(profile, row, 10)["attempt_id"], "final")
+            with sqlite3.connect(profile / "workspace.sqlite") as database:
+                database.execute("INSERT INTO operations SELECT 'duplicate',capability,'Running',created_at,payload_json "
+                                 "FROM operations WHERE id='current'")
+            with self.assertRaisesRegex(ValueError, "multiple owner operations"):
+                c.await_attempt(profile, row, 10)
 
     def test_native_ax_press_input_and_close_on_synthetic_app(self):
         trusted = json.loads(c.output(c.AX, "trust"))

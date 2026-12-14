@@ -34,6 +34,7 @@ PROFILES = {"offline": "offline-profile", "acquire": "offline-profile",
             "mixed": "mixed-profile", "acquire-mixed": "mixed-profile"}
 SNAPSHOT_SETTINGS_ROWS = {"Qwen4-35B-A3B Q4": "qwen4-q4", "Qwen3.8-27B BF16": "qwen38-bf16",
                           "Qwen4-35B-A3B Q8": "qwen4-q8", "Qwen4-35B-A3B BF16": "qwen4-bf16"}
+HOME_COMPOSER = "Message the workspace coordinator"
 SYNTHETIC_SOCKET_PROBE = """import errno,socket,sys
 try:
     with socket.create_connection((sys.argv[1], int(sys.argv[2])), 2): pass
@@ -403,6 +404,9 @@ def selected(row, attempt):
 
 
 def finished_attempts(profile, row, cutoff):
+    owner_prompt = row.get("ownerPrompt")
+    if row.get("ownerReply"):
+        need(isinstance(owner_prompt, str) and owner_prompt, "observe the accepted synthetic Home prompt before its owner reply")
     candidates = [attempt for attempt in select_attempts(profile, cutoff)
                   if selected(row, attempt) and attempt["finishedMs"] is not None]
     if not candidates or not row.get("ownerReply"):
@@ -410,6 +414,26 @@ def finished_attempts(profile, row, cutoff):
     path = profile / "workspace.sqlite"
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as database:
+            database.execute("BEGIN")
+            intents = database.execute("""
+                SELECT o.id
+                FROM operations o
+                JOIN transcript_chunks t
+                  ON t.session_id = json_extract(o.payload_json, '$.sessionId')
+                 AND t.entry_id = json_extract(o.payload_json, '$.userEntryId')
+                WHERE o.capability = 'workspace.reply' AND o.created_at >= ?
+                  AND json_type(o.payload_json, '$.watcherSource') IS NULL AND t.kind = 'UserMessage'
+                  AND EXISTS (
+                      SELECT 1 FROM json_each(t.payload_json, '$.content') AS part
+                      WHERE CASE WHEN part.type = 'object' THEN
+                          CASE WHEN json_extract(part.value, '$.kind') = 'Text'
+                              THEN json_extract(part.value, '$.text') END
+                          END = ?
+                  )
+            """, (cutoff, owner_prompt)).fetchall()
+            need(len(intents) <= 1, "multiple owner operations match the marked synthetic Home prompt")
+            if not intents:
+                return []
             published = set(database.execute("""
                 SELECT json_extract(o.payload_json, '$.sessionId'),
                        CASE
@@ -421,10 +445,10 @@ def finished_attempts(profile, row, cutoff):
                 FROM operations o
                 JOIN operation_attempts a ON a.operation_id = o.id
                 JOIN json_each(a.observations_json) AS entry
-                WHERE o.capability = 'workspace.reply' AND o.state = 'ObservedComplete'
+                WHERE o.id = ? AND o.state = 'ObservedComplete'
                   AND a.state = 'ObservedComplete'
-                  AND o.created_at >= ? AND entry.type = 'object'
-            """, (cutoff,)))
+                  AND entry.type = 'object'
+            """, (intents[0][0],)))
     except sqlite3.OperationalError as fault:
         if "locked" in str(fault):
             return []
@@ -550,6 +574,7 @@ def session(args):
             log("session", pid=app.pid, source=prepared["source"], planSha256=prepared["planSha256"],
                 mode=args.mode, lease=lease, egressControl=policy)
             cutoff = started
+            owner_prompt = None
             observer = None
             try:
                 ax(app.pid, "watch", "AXCheckBox", "Notifications", timeout=40)
@@ -565,6 +590,11 @@ def session(args):
                         if args.mode.startswith("acquire") and op == "press" and row["label"] in ("Download", "Repair by download"):
                             log("acquisition-space", **acquisition_space(work, profile, row))
                         result = ui_step(work, app.pid, row)
+                        if op == "input" and row["label"] == HOME_COMPOSER:
+                            payload = input_file(work, row["file"]).read_bytes()
+                            need(hashlib.sha256(payload).hexdigest() == result["valueSha256"],
+                                 "the synthetic Home prompt changed while the native composer read it")
+                            owner_prompt = payload.decode("utf-8").strip()
                     elif op == "mark":
                         cutoff, result = now(), None
                     elif op == "observe":
@@ -575,9 +605,9 @@ def session(args):
                     elif op == "stop-work":
                         result = stop_work(app.pid, profile, row, cutoff)
                     elif op == "settle":
-                        result = await_attempt(profile, row, cutoff)
+                        result = await_attempt(profile, {**row, "ownerPrompt": owner_prompt}, cutoff)
                     elif op == "preview":
-                        result = watch_preview(app.pid, app, profile, row, cutoff)
+                        result = watch_preview(app.pid, app, profile, {**row, "ownerPrompt": owner_prompt}, cutoff)
                     elif op == "hold":
                         marker = evidence_file(work / "private", row["name"], ".continue")
                         need(not marker.exists(), "create the intentional resume marker only after this hold starts")
@@ -708,7 +738,6 @@ def recipe(args):
     plan = read(work / "plan/plan.json")
     case = next(case for case in plan["cases"] if case["id"] == args.case)
     snapshot = case["snapshot"]["identity"]
-    composer = "Message the workspace coordinator"
     steps = []
 
     def press(label):
@@ -719,7 +748,7 @@ def recipe(args):
         path = evidence_file(work / "private", name, ".txt")
         with path.open("x", encoding="utf-8") as handle:
             handle.write(text)
-        steps.extend([*setup, {"op": "input", "label": composer, "file": str(path.relative_to(work))},
+        steps.extend([*setup, {"op": "input", "label": HOME_COMPOSER, "file": str(path.relative_to(work))},
                       {"op": "mark"}, press("Send message")])
         steps.append({"op": "preview" if observation else "settle", "name": name, "profile": "EmbeddedLocal",
                       "purpose": "Conversation", "snapshot": snapshot, "outcome": outcome,
