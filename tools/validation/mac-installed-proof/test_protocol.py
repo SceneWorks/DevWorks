@@ -292,17 +292,22 @@ time.sleep(15)
                         ('old','workspace.reply','ObservedComplete',5,'{"sessionId":"owner"}'),
                         ('different-session','workspace.reply','ObservedComplete',11,'{"sessionId":"other"}'),
                         ('current','workspace.reply','Running',10,'{"sessionId":"owner"}');
-                    CREATE TABLE operation_attempts (operation_id, observations_json);
+                    CREATE TABLE operation_attempts (operation_id, state, observations_json);
                     INSERT INTO operation_attempts VALUES
-                        ('old','[{"replySettlement":{"attemptId":"window"}}]'),
-                        ('different-session','[{"replySettlement":{"attemptId":"window"}}]'),
-                        ('current','[{"requestId":"first-request"},{"replySettlement":{"attemptId":"final"}}]');
+                        ('old','ObservedComplete','[{"replySettlement":{"kind":"WorkspaceReplyCompleted","attemptId":"window"}}]'),
+                        ('different-session','ObservedComplete','[{"replySettlement":{"kind":"WorkspaceReplyCompleted","attemptId":"window"}}]'),
+                        ('current','ObservedComplete','[{"requestId":"first-request"},{"replySettlement":{"kind":"WorkspaceReplyCompleted","attemptId":"final"}}]');
                 """)
                 row = {"purpose": "Conversation", "snapshot": "snap", "outcome": "Completed", "ownerReply": True}
                 self.assertEqual(c.finished_attempts(profile, row, 10), [])
                 database.execute("UPDATE operations SET state='ObservedComplete' WHERE id='current'")
             self.assertEqual(c.await_attempt(profile, row, 10)["attempt_id"], "final")
             self.assertEqual(c.await_attempt(profile, {"outcome": "ToolCallsReady"}, 10)["attempt_id"], "tool")
+            with sqlite3.connect(profile / "workspace.sqlite") as database:
+                database.execute("UPDATE operation_attempts SET observations_json=? WHERE operation_id='current'",
+                                 (json.dumps([{"reconciliation": {"evidence": {
+                                     "kind": "WorkspaceReplyCompleted", "attemptId": "final"}}}]),))
+            self.assertEqual(c.await_attempt(profile, row, 10)["attempt_id"], "final")
 
     def test_native_ax_press_input_and_close_on_synthetic_app(self):
         trusted = json.loads(c.output(c.AX, "trust"))

@@ -412,11 +412,17 @@ def finished_attempts(profile, row, cutoff):
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as database:
             published = set(database.execute("""
                 SELECT json_extract(o.payload_json, '$.sessionId'),
-                       json_extract(entry.value, '$.replySettlement.attemptId')
+                       CASE
+                           WHEN json_extract(entry.value, '$.replySettlement.kind') = 'WorkspaceReplyCompleted'
+                               THEN json_extract(entry.value, '$.replySettlement.attemptId')
+                           WHEN json_extract(entry.value, '$.reconciliation.evidence.kind') = 'WorkspaceReplyCompleted'
+                               THEN json_extract(entry.value, '$.reconciliation.evidence.attemptId')
+                       END
                 FROM operations o
                 JOIN operation_attempts a ON a.operation_id = o.id
                 JOIN json_each(a.observations_json) AS entry
                 WHERE o.capability = 'workspace.reply' AND o.state = 'ObservedComplete'
+                  AND a.state = 'ObservedComplete'
                   AND o.created_at >= ? AND entry.type = 'object'
             """, (cutoff,)))
     except sqlite3.OperationalError as fault:
