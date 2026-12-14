@@ -7,6 +7,7 @@ mod monitor;
 pub mod rubric;
 pub mod runs;
 mod scope;
+pub mod training_dataset;
 use crate::store;
 use crate::workers::Ticker;
 use devworks_core::context::InvocationContext;

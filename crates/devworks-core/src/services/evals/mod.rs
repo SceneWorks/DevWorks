@@ -21,6 +21,7 @@ pub mod skill_delivery;
 mod suite_results;
 mod suite_run_evidence;
 mod suite_run_history;
+pub mod training_dataset;
 pub(crate) mod treatment;
 pub mod trial;
 
