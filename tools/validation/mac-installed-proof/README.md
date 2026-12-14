@@ -145,6 +145,13 @@ python3.12 -I "$runtime/scripts/ci/inference_metal_launcher.py" --wait-seconds 9
 
 The generated Home scripts perform the declared effort sweep, normal streaming, structured reply, and Qwen4 Q4 thinking-off control. They open the attachment picker and pause for the exact `plan/authorized-red-square.png`; the captured owner intent and artifact digest still govern the image witness. If the native panel's controls cannot be reached from the target process, use that checkpoint. The AX stream watcher records hashes under the native Preview captions. Before relying on the separate reasoning witness, verify that the candidate exposes the reasoning and visible answer separately in its AX tree. A tool attempt passes only with a native `ToolCallsReady`, one `Completed` transcript result, and matching continuation hashes. If the synthetic session exposes no read-only tool, use an ordinary synthetic work session with its existing allowlist and record that route's same proofs. Never treat an action request alone as an effect.
 
+For a completed Home response, the generated steps set `ownerReply`. They wait
+for the successful `workspace.reply` operation to name the matching local
+attempt in its final settlement. This keeps intermediate tool-window attempts
+from advancing the script. The stream watcher retains updates from the final
+attempt's observed interval. The explicit `ToolCallsReady` step still identifies
+the earlier provider attempt that requested the tool.
+
 For Q4 and Qwen3.8 full cases additionally open the same tool conversation after a clean restart. Use `recipe --phase recovery` only when you can reopen the original session at its checkpoint. Capture the exact new attempt and replayed tool digest. Use the released full controls for Qwen3.8; its thinking-off role is optional unless an explicit compatible owner request is available. For Qwen4 Q8 and BF16 use the shortened scope with its one declared effort. Don't run untracked variants.
 
 For the full capacity role, use an approved synthetic Work coordinator card with the actual `plan/coordinator-input.txt`. Submit through the owning planning or implementation entry point, then collect an exact rooted native `Planning` or `Implementation` attempt. The native rendered input and actual reserved output must reach 16,384. If the first submission falls short, retry on a fresh synthetic attempt with more innocuous text through the same entry point and use the actual measured receipt. Do not write a context artifact or token count directly into the database.

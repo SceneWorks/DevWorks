@@ -144,6 +144,22 @@ class Protocol(unittest.TestCase):
                 c.watch_preview(999, process, None, {"seconds": 2}, 0)
             invoke.assert_called_once()
 
+    def test_preview_excludes_samples_outside_the_owner_attempt(self):
+        anchor = c.hashlib.sha256(b"Streaming response").hexdigest()
+
+        def tree(text_hash):
+            return [{"path": [0, 0], "labelSha256s": [anchor]},
+                    {"path": [0, 1], "labelSha256s": [text_hash]}]
+
+        candidate = {"attempt_id": "final", "created_at": 30, "finishedMs": 50}
+        snapshots = [tree("earlier"), tree("visible-first"), tree("visible-second"), tree("crossing-end")]
+        with (patch.object(c, "ax", side_effect=snapshots),
+              patch.object(c, "finished_attempts", side_effect=[[], [], [], [candidate]]),
+              patch.object(c, "now", side_effect=[12, 13, 32, 33, 34, 35, 49, 51]),
+              patch.object(c.time, "sleep")):
+            result = c.watch_preview(999, SimpleNamespace(poll=lambda: None), None, {"seconds": 2}, 0)
+        self.assertEqual([sample["atMs"] for sample in result["previewSamples"]["stream"]], [33, 35])
+
     def test_ax_admission_requires_trusted_helper_on_current_console(self):
         with tempfile.TemporaryDirectory(dir=c.HERE) as temporary, patch.object(native, "bind_ax_helper"):
             original_output = native.c.output
@@ -251,6 +267,42 @@ time.sleep(15)
             self.assertEqual(sum(1 for step in full["steps"] if step.get("label") == "Effort"), 4)
             self.assertEqual(sum(1 for step in short["steps"] if step.get("label") == "Effort"), 1)
             self.assertEqual([s["outcome"] for s in full["steps"] if s.get("outcome") == "ToolCallsReady"], ["ToolCallsReady"])
+            for step in full["steps"]:
+                if step["op"] in ("settle", "preview"):
+                    self.assertEqual(step.get("ownerReply", False), step["outcome"] == "Completed")
+
+    def test_home_completion_uses_the_settled_owner_operation(self):
+        with tempfile.TemporaryDirectory(dir=c.HERE) as temporary:
+            profile = Path(temporary)
+            with sqlite3.connect(profile / "workspace.sqlite") as database:
+                database.executescript("""
+                    CREATE TABLE usage_attempts (attempt_id, session_id, request_id, purpose, endpoint_profile,
+                        catalog_model_id, created_at, state, execution_root_id);
+                    CREATE TABLE usage_attempt_balances (attempt_id, summary_json);
+                    INSERT INTO usage_attempts VALUES
+                        ('tool','owner','tool-request','Conversation','EmbeddedLocal','snap',12,'Settled',NULL),
+                        ('window','owner','first-request','Conversation','EmbeddedLocal','snap',20,'Settled',NULL),
+                        ('final','owner','last-request','Conversation','EmbeddedLocal','snap',30,'Settled',NULL);
+                    INSERT INTO usage_attempt_balances VALUES
+                        ('tool','{"outcome":"ToolCallsReady","finished_at_ms":15}'),
+                        ('window','{"outcome":"Completed","finished_at_ms":29}'),
+                        ('final','{"outcome":"Completed","finished_at_ms":45}');
+                    CREATE TABLE operations (id, capability, state, created_at, payload_json);
+                    INSERT INTO operations VALUES
+                        ('old','workspace.reply','ObservedComplete',5,'{"sessionId":"owner"}'),
+                        ('different-session','workspace.reply','ObservedComplete',11,'{"sessionId":"other"}'),
+                        ('current','workspace.reply','Running',10,'{"sessionId":"owner"}');
+                    CREATE TABLE operation_attempts (operation_id, observations_json);
+                    INSERT INTO operation_attempts VALUES
+                        ('old','[{"replySettlement":{"attemptId":"window"}}]'),
+                        ('different-session','[{"replySettlement":{"attemptId":"window"}}]'),
+                        ('current','[{"requestId":"first-request"},{"replySettlement":{"attemptId":"final"}}]');
+                """)
+                row = {"purpose": "Conversation", "snapshot": "snap", "outcome": "Completed", "ownerReply": True}
+                self.assertEqual(c.finished_attempts(profile, row, 10), [])
+                database.execute("UPDATE operations SET state='ObservedComplete' WHERE id='current'")
+            self.assertEqual(c.await_attempt(profile, row, 10)["attempt_id"], "final")
+            self.assertEqual(c.await_attempt(profile, {"outcome": "ToolCallsReady"}, 10)["attempt_id"], "tool")
 
     def test_native_ax_press_input_and_close_on_synthetic_app(self):
         trusted = json.loads(c.output(c.AX, "trust"))

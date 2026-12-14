@@ -402,10 +402,34 @@ def selected(row, attempt):
                 ("session", "session_id"), ("workRoot", "execution_root_id"), ("outcome", "outcome")))
 
 
+def finished_attempts(profile, row, cutoff):
+    candidates = [attempt for attempt in select_attempts(profile, cutoff)
+                  if selected(row, attempt) and attempt["finishedMs"] is not None]
+    if not candidates or not row.get("ownerReply"):
+        return candidates
+    path = profile / "workspace.sqlite"
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as database:
+            published = set(database.execute("""
+                SELECT json_extract(o.payload_json, '$.sessionId'),
+                       json_extract(entry.value, '$.replySettlement.attemptId')
+                FROM operations o
+                JOIN operation_attempts a ON a.operation_id = o.id
+                JOIN json_each(a.observations_json) AS entry
+                WHERE o.capability = 'workspace.reply' AND o.state = 'ObservedComplete'
+                  AND o.created_at >= ? AND entry.type = 'object'
+            """, (cutoff,)))
+    except sqlite3.OperationalError as fault:
+        if "locked" in str(fault):
+            return []
+        raise
+    return [attempt for attempt in candidates if (attempt["session_id"], attempt["attempt_id"]) in published]
+
+
 def await_attempt(profile, row, cutoff):
     deadline = time.monotonic() + row.get("seconds", 900)
     while time.monotonic() < deadline:
-        candidates = [item for item in select_attempts(profile, cutoff) if selected(row, item) and item["finishedMs"] is not None]
+        candidates = finished_attempts(profile, row, cutoff)
         if candidates:
             need(len(candidates) == 1, "multiple durable attempts match; supply the exact session and expected kind")
             return candidates[0]
@@ -420,6 +444,7 @@ def watch_preview(pid, process, profile, row, cutoff):
     signatures = {name: [] for name in anchors}
     candidate = None
     while process.poll() is None and time.monotonic() < deadline:
+        sample_started = now()
         try:
             result = ax(pid, "tree", timeout=15)
         except AXOutcomeUnknown:
@@ -435,17 +460,24 @@ def watch_preview(pid, process, profile, row, cutoff):
                 siblings = [item for item in result[index + 1:index + 7] if item["path"][:1] == entry["path"][:1]]
                 signature = hashlib.sha256(json.dumps(siblings, sort_keys=True).encode()).hexdigest()
                 samples = signatures[name]
-                if not samples or samples[-1]["sha256"] != signature:
-                    samples.append({"atMs": now(), "sha256": signature})
+                samples.append({"startedMs": sample_started, "atMs": now(), "sha256": signature})
                 break
-        candidates = [item for item in select_attempts(profile, cutoff) if selected(row, item) and item["finishedMs"] is not None]
+        candidates = finished_attempts(profile, row, cutoff)
         if len(candidates) == 1:
             candidate = candidates[0]
             break
         need(not candidates, "multiple preview attempt matches")
         time.sleep(0.12)
     need(candidate is not None, "preview did not identify one settled attempt")
-    return {"candidate": candidate, "anchorSha256s": anchors, "previewSamples": signatures}
+    preview = {name: [] for name in anchors}
+    for name, samples in signatures.items():
+        for sample in samples:
+            if not candidate["created_at"] <= sample["startedMs"] <= sample["atMs"] <= candidate["finishedMs"]:
+                continue
+            seen = preview[name]
+            if not seen or seen[-1]["sha256"] != sample["sha256"]:
+                seen.append({"atMs": sample["atMs"], "sha256": sample["sha256"]})
+    return {"candidate": candidate, "anchorSha256s": anchors, "previewSamples": preview}
 
 
 def stop_work(pid, profile, row, cutoff):
@@ -684,7 +716,8 @@ def recipe(args):
         steps.extend([*setup, {"op": "input", "label": composer, "file": str(path.relative_to(work))},
                       {"op": "mark"}, press("Send message")])
         steps.append({"op": "preview" if observation else "settle", "name": name, "profile": "EmbeddedLocal",
-                      "purpose": "Conversation", "snapshot": snapshot, "outcome": outcome})
+                      "purpose": "Conversation", "snapshot": snapshot, "outcome": outcome,
+                      **({"ownerReply": True} if outcome == "Completed" else {})})
 
     if args.phase == "home":
         steps.extend([press("Home"), press("Model or tier"), press(args.model_label)])
@@ -708,7 +741,7 @@ def recipe(args):
             prompt("tool", f"Use the {args.tool_label} read-only tool exactly once to read this synthetic session, then answer briefly.",
                    outcome="ToolCallsReady")
             steps.append({"op": "settle", "name": f"{args.case}-continuation", "profile": "EmbeddedLocal",
-                          "purpose": "Conversation", "snapshot": snapshot, "outcome": "Completed"})
+                          "purpose": "Conversation", "snapshot": snapshot, "outcome": "Completed", "ownerReply": True})
     else:
         steps.extend([{"op": "hold", "name": f"{args.case}-open-original-session"}])
         prompt("recovery", "Use the earlier recorded tool result from this session and summarize it. Do not call the tool again.")
