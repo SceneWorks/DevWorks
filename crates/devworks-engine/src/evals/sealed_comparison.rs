@@ -17,12 +17,13 @@ use crate::store;
 use devworks_core::{
     authority::redact::Redactor,
     context::InvocationContext,
-    ports::storage::{StorageError, Unavailable, WriteOptions},
+    ports::storage::{ReadSnapshot, StorageError, Unavailable, WriteOptions, WriteTransaction},
     protocol::{Id, ProjectId, provider::Digest},
     services::evals::sealed_comparison::{
         self, ArmCaseObservation, BuildParityEvidence, SealedComparisonError,
         SealedComparisonPreregistration, SealedComparisonRefusalAudit, SealedComparisonReport,
-        SpentSealedSplitRecord, evaluate_sealed_comparison, is_valid_digest_ref,
+        SpentSealedSplitMatch, SpentSealedSplitRecord, evaluate_sealed_comparison,
+        is_valid_digest_ref,
     },
 };
 use std::{collections::BTreeSet, fmt};
@@ -82,13 +83,13 @@ pub struct SealedComparisonRequest {
 
 enum AtomicCommitOutcome {
     Committed,
-    AlreadySpent(Box<SpentSealedSplitRecord>),
+    AlreadySpent(SpentSealedSplitMatch),
     PreregistrationTampered { expected: String, found: String },
 }
 
 enum AtomicPreregOutcome {
     Committed,
-    AlreadySpent(Box<SpentSealedSplitRecord>),
+    AlreadySpent(SpentSealedSplitMatch),
 }
 
 impl EvalSupervisor {
@@ -142,13 +143,14 @@ impl EvalSupervisor {
             for p in &write_projects {
                 scope::project_tx(tx, &write_ctx, p)?;
             }
-            if let Some(prior) = sealed_comparison::find_spent_sealed_split_across_projects(
-                tx.evals(),
+            if let Some(spent) = find_spent_sealed_split_scoped_tx(
+                tx,
+                &write_ctx,
                 &write_owner,
                 &write_projects,
                 &write_prereg.bindings.sealed_split_manifest_digest,
             )? {
-                return Ok(AtomicPreregOutcome::AlreadySpent(Box::new(prior)));
+                return Ok(AtomicPreregOutcome::AlreadySpent(spent));
             }
             sealed_comparison::persist_sealed_preregistration(
                 tx,
@@ -164,13 +166,8 @@ impl EvalSupervisor {
 
         match commit {
             AtomicPreregOutcome::Committed => Ok(preregistration),
-            AtomicPreregOutcome::AlreadySpent(prior) => {
-                let err = SealedComparisonError::SealedSplitAlreadySpent {
-                    sealed_split_manifest_digest: prior.sealed_split_manifest_digest,
-                    prior_comparison_id: prior.comparison_id,
-                    prior_preregistration_digest: prior.preregistration_digest,
-                    prior_adapter_digest: prior.adapter_digest,
-                };
+            AtomicPreregOutcome::AlreadySpent(spent) => {
+                let err = spent.into_error();
                 let audit = self
                     .persist_sealed_refusal_audit(
                         ctx,
@@ -236,8 +233,9 @@ impl EvalSupervisor {
                 &read_run,
             )?;
             let spent = if is_valid_digest_ref(&split_digest) {
-                sealed_comparison::find_spent_sealed_split_across_projects(
-                    snapshot.evals(),
+                find_spent_sealed_split_scoped_snapshot(
+                    snapshot,
+                    &read_ctx,
                     &read_owner,
                     &read_projects,
                     &split_digest,
@@ -352,13 +350,14 @@ impl EvalSupervisor {
                     found: write_prereg.preregistration_digest,
                 });
             }
-            if let Some(prior) = sealed_comparison::find_spent_sealed_split_across_projects(
-                tx.evals(),
+            if let Some(spent) = find_spent_sealed_split_scoped_tx(
+                tx,
+                &write_ctx,
                 &write_owner,
                 &write_projects,
                 &write_prereg.bindings.sealed_split_manifest_digest,
             )? {
-                return Ok(AtomicCommitOutcome::AlreadySpent(Box::new(prior)));
+                return Ok(AtomicCommitOutcome::AlreadySpent(spent));
             }
             sealed_comparison::persist_sealed_comparison_outcome(
                 tx,
@@ -375,13 +374,8 @@ impl EvalSupervisor {
 
         match commit {
             AtomicCommitOutcome::Committed => Ok(report),
-            AtomicCommitOutcome::AlreadySpent(prior) => {
-                let err = SealedComparisonError::SealedSplitAlreadySpent {
-                    sealed_split_manifest_digest: prior.sealed_split_manifest_digest,
-                    prior_comparison_id: prior.comparison_id,
-                    prior_preregistration_digest: prior.preregistration_digest,
-                    prior_adapter_digest: prior.adapter_digest,
-                };
+            AtomicCommitOutcome::AlreadySpent(spent) => {
+                let err = spent.into_error();
                 let audit = self
                     .persist_sealed_refusal_audit(
                         ctx,
@@ -595,6 +589,110 @@ impl EvalSupervisor {
         .await?;
 
         Ok(audit)
+    }
+}
+
+fn find_spent_sealed_split_scoped_snapshot(
+    snapshot: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+    owner_project: &ProjectId,
+    authorized_projects: &[ProjectId],
+    sealed_split_manifest_digest: &str,
+) -> Result<Option<SpentSealedSplitMatch>, StorageError> {
+    let Some((found_project, prior)) = sealed_comparison::find_spent_sealed_split_in_snapshot(
+        snapshot,
+        owner_project,
+        authorized_projects,
+        sealed_split_manifest_digest,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let mut allowed: BTreeSet<&str> = authorized_projects.iter().map(|p| p.0.as_str()).collect();
+    allowed.insert(owner_project.0.as_str());
+
+    let mut in_scope = allowed.contains(found_project.0.as_str())
+        && project_visible_in_snapshot(snapshot, ctx, &found_project)?;
+    if in_scope {
+        for p in &prior.source_projects {
+            if !allowed.contains(p.0.as_str()) || !project_visible_in_snapshot(snapshot, ctx, p)? {
+                in_scope = false;
+                break;
+            }
+        }
+    }
+
+    if in_scope {
+        Ok(Some(SpentSealedSplitMatch::InScope(Box::new(prior))))
+    } else {
+        Ok(Some(SpentSealedSplitMatch::CrossProjectRedacted {
+            sealed_split_manifest_digest: prior.sealed_split_manifest_digest,
+        }))
+    }
+}
+
+fn find_spent_sealed_split_scoped_tx(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    owner_project: &ProjectId,
+    authorized_projects: &[ProjectId],
+    sealed_split_manifest_digest: &str,
+) -> Result<Option<SpentSealedSplitMatch>, StorageError> {
+    let Some((found_project, prior)) = sealed_comparison::find_spent_sealed_split_in_tx(
+        tx,
+        owner_project,
+        authorized_projects,
+        sealed_split_manifest_digest,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let mut allowed: BTreeSet<&str> = authorized_projects.iter().map(|p| p.0.as_str()).collect();
+    allowed.insert(owner_project.0.as_str());
+
+    let mut in_scope = allowed.contains(found_project.0.as_str())
+        && project_visible_in_tx(tx, ctx, &found_project)?;
+    if in_scope {
+        for p in &prior.source_projects {
+            if !allowed.contains(p.0.as_str()) || !project_visible_in_tx(tx, ctx, p)? {
+                in_scope = false;
+                break;
+            }
+        }
+    }
+
+    if in_scope {
+        Ok(Some(SpentSealedSplitMatch::InScope(Box::new(prior))))
+    } else {
+        Ok(Some(SpentSealedSplitMatch::CrossProjectRedacted {
+            sealed_split_manifest_digest: prior.sealed_split_manifest_digest,
+        }))
+    }
+}
+
+fn project_visible_in_snapshot(
+    snapshot: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+    project: &ProjectId,
+) -> Result<bool, StorageError> {
+    match scope::project(snapshot, ctx, project) {
+        Ok(()) => Ok(true),
+        Err(StorageError::ScopeDenied) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn project_visible_in_tx(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    project: &ProjectId,
+) -> Result<bool, StorageError> {
+    match scope::project_tx(tx, ctx, project) {
+        Ok(()) => Ok(true),
+        Err(StorageError::ScopeDenied) => Ok(false),
+        Err(err) => Err(err),
     }
 }
 

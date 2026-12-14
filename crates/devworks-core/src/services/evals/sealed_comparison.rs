@@ -31,7 +31,10 @@ use crate::{
     authority::redact::Redactor,
     fingerprint::canonical_digest,
     jcs,
-    ports::storage::{EvalEvidence, EvalRead, StorageError, WriteTransaction},
+    ports::storage::{
+        ACTIVE, ARCHIVED, DELETED, EvalEvidence, EvalRead, ProjectFilter, ProjectPosition,
+        ProjectRead, ReadSnapshot, StorageError, WriteTransaction,
+    },
     protocol::{Id, ProjectId, Revision, provider::Digest},
 };
 use serde::{Deserialize, Serialize};
@@ -160,9 +163,9 @@ pub enum SealedComparisonError {
     },
     SealedSplitAlreadySpent {
         sealed_split_manifest_digest: String,
-        prior_comparison_id: String,
-        prior_preregistration_digest: String,
-        prior_adapter_digest: String,
+        prior_comparison_id: Option<String>,
+        prior_preregistration_digest: Option<String>,
+        prior_adapter_digest: Option<String>,
     },
     UnpairedOrMismatchedLineage {
         detail: String,
@@ -268,12 +271,23 @@ impl fmt::Display for SealedComparisonError {
                 prior_comparison_id,
                 prior_preregistration_digest,
                 prior_adapter_digest,
-            } => write!(
-                f,
-                "sealed split `{sealed_split_manifest_digest}` was already spent by comparison \
-                 `{prior_comparison_id}` (preregistration `{prior_preregistration_digest}`, \
-                 adapter `{prior_adapter_digest}`); retuned candidates require a fresh sealed split"
-            ),
+            } => match (
+                prior_comparison_id,
+                prior_preregistration_digest,
+                prior_adapter_digest,
+            ) {
+                (Some(cmp_id), Some(prereg_digest), Some(adapter_digest)) => write!(
+                    f,
+                    "sealed split `{sealed_split_manifest_digest}` was already spent by comparison \
+                     `{cmp_id}` (preregistration `{prereg_digest}`, adapter `{adapter_digest}`); \
+                     retuned candidates require a fresh sealed split"
+                ),
+                _ => write!(
+                    f,
+                    "sealed split `{sealed_split_manifest_digest}` was already spent in another \
+                     project scope; retuned candidates require a fresh sealed split"
+                ),
+            },
             Self::UnpairedOrMismatchedLineage { detail } => {
                 write!(f, "unpaired or mismatched task lineage: {detail}")
             }
@@ -571,8 +585,14 @@ impl BuildParityGateSpec {
 pub struct BuildParityEvidence {
     pub offered_build: RuntimeBuildBinding,
     pub evaluated_build: RuntimeBuildBinding,
+    pub base_model: BaseModelBinding,
+    /// Exact `sha256:<64-hex>` digest of the frozen base checkpoint evaluated for parity.
+    pub base_checkpoint_digest: String,
     pub adapter_digest: String,
-    pub base_model_config_sha256: String,
+    /// Exact DevWorks harness revision used for the parity run.
+    pub harness_revision: String,
+    /// Exact immutable grader digest used for the parity run.
+    pub grader_digest: Digest,
     pub sample_count: u32,
     /// Absolute pass-rate delta between evaluated build and offered native build (`0.0..=1.0`).
     pub measured_pass_rate_delta: f64,
@@ -591,18 +611,24 @@ impl BuildParityEvidence {
             .validate("parity_evidence.offered_build")?;
         self.evaluated_build
             .validate("parity_evidence.evaluated_build")?;
+        self.base_model.validate()?;
+        if !is_valid_digest_ref(&self.base_checkpoint_digest) {
+            return Err(SealedComparisonError::InvalidDigest {
+                field: "parity_evidence.base_checkpoint_digest".into(),
+                value: self.base_checkpoint_digest.clone(),
+            });
+        }
         if !is_valid_digest_ref(&self.adapter_digest) {
             return Err(SealedComparisonError::InvalidDigest {
                 field: "parity_evidence.adapter_digest".into(),
                 value: self.adapter_digest.clone(),
             });
         }
-        if !is_valid_sha256_hex(&self.base_model_config_sha256) {
-            return Err(SealedComparisonError::InvalidDigest {
-                field: "parity_evidence.base_model_config_sha256".into(),
-                value: self.base_model_config_sha256.clone(),
-            });
-        }
+        validate_bounded_str(
+            "parity_evidence.harness_revision",
+            &self.harness_revision,
+            MAX_SHORT_LABEL_BYTES,
+        )?;
         validate_unit_interval(
             "parity_evidence.measured_pass_rate_delta",
             self.measured_pass_rate_delta,
@@ -1193,7 +1219,8 @@ impl SealedComparisonPreregistration {
             });
         }
         let mut seen_case_ids = BTreeSet::new();
-        let mut seen_lineage_keys = BTreeSet::new();
+        let mut seen_case_identities = BTreeSet::new();
+        let mut seen_lineage_ids = BTreeSet::new();
         for case in &self.planned_cases {
             if !case.split.is_sealed() {
                 return Err(SealedComparisonError::NonSealedSplitForbidden {
@@ -1206,13 +1233,22 @@ impl SealedComparisonPreregistration {
                     detail: format!("duplicate planned case_id `{}`", case.case_id.as_str()),
                 });
             }
-            let pair_key = (case.case_identity.as_str(), case.lineage_id.as_str());
-            if !seen_lineage_keys.insert(pair_key) {
+            if !seen_case_identities.insert(case.case_identity.as_str()) {
                 return Err(SealedComparisonError::DuplicateCaseOrSeed {
                     detail: format!(
-                        "duplicate planned (case_identity, lineage_id) `({}, {})`",
+                        "duplicate planned case_identity `{}` on case `{}`",
                         case.case_identity.as_str(),
-                        case.lineage_id.as_str()
+                        case.case_id.as_str()
+                    ),
+                });
+            }
+            if !seen_lineage_ids.insert(case.lineage_id.as_str()) {
+                return Err(SealedComparisonError::DuplicateCaseOrSeed {
+                    detail: format!(
+                        "duplicate planned lineage_id `{}` on case `{}`; every planned sealed \
+                         case must belong to an independent task lineage",
+                        case.lineage_id.as_str(),
+                        case.case_id.as_str()
                     ),
                 });
             }
@@ -1507,8 +1543,13 @@ pub struct EfficiencyMetricSummary {
     /// `adapter_mean - base_mean` (negative means faster / fewer tokens / fewer turns).
     pub absolute_delta: f64,
     /// `(base_total - adapter_total) / base_total` (positive means improvement / savings).
+    /// When `base_total <= 0.0 && adapter_total > 0.0`, saturates to `-1.0` (finite JSON-safe)
+    /// and sets `unbounded_regression = true`.
     pub relative_reduction: f64,
     pub relative_reduction_ci: ConfidenceInterval,
+    /// True when `base_total <= 0.0 && adapter_total > 0.0` (infinite relative increase);
+    /// unconditionally trips any configured efficiency regression guard for this metric.
+    pub unbounded_regression: bool,
 }
 
 /// Combined efficiency section covering wall time, tokens, and turns separately (AC2).
@@ -1594,6 +1635,11 @@ pub enum QualificationGateFailure {
     InsufficientCoverage {
         coverage: f64,
         required: f64,
+    },
+    InsufficientWorkflowCoverage {
+        workflow: WorkflowKind,
+        paired_evaluable: u32,
+        planned: u32,
     },
     ExcessiveInfrastructureLoss {
         surface: String,
@@ -1762,6 +1808,44 @@ impl SpentSealedSplitRecord {
     }
 }
 
+/// Result of checking the store-wide spent-sealed-split ledger.
+///
+/// Distinguishes matches inside the caller's authorized project scope (where prior comparison
+/// metadata can be surfaced) from matches in other projects (where the split is still refused
+/// while redacting cross-project metadata to preserve strict project isolation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpentSealedSplitMatch {
+    InScope(Box<SpentSealedSplitRecord>),
+    CrossProjectRedacted {
+        sealed_split_manifest_digest: String,
+    },
+}
+
+impl SpentSealedSplitMatch {
+    pub fn into_error(self) -> SealedComparisonError {
+        match self {
+            Self::InScope(prior) => SealedComparisonError::SealedSplitAlreadySpent {
+                sealed_split_manifest_digest: prior.sealed_split_manifest_digest,
+                prior_comparison_id: Some(prior.comparison_id),
+                prior_preregistration_digest: Some(prior.preregistration_digest),
+                prior_adapter_digest: Some(prior.adapter_digest),
+            },
+            Self::CrossProjectRedacted {
+                sealed_split_manifest_digest,
+            } => SealedComparisonError::SealedSplitAlreadySpent {
+                sealed_split_manifest_digest,
+                prior_comparison_id: None,
+                prior_preregistration_digest: None,
+                prior_adapter_digest: None,
+            },
+        }
+    }
+
+    pub fn to_error(&self) -> SealedComparisonError {
+        self.clone().into_error()
+    }
+}
+
 /// Sanitized content-addressed refusal audit persisted when a sealed comparison is refused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1853,7 +1937,7 @@ pub fn evaluate_sealed_comparison(
     base_observations: &[ArmCaseObservation],
     adapter_observations: &[ArmCaseObservation],
     parity_evidence: Option<&BuildParityEvidence>,
-    spent_split_ledger_entry: Option<&SpentSealedSplitRecord>,
+    spent_split_ledger_entry: Option<&SpentSealedSplitMatch>,
     redactor: &Redactor,
 ) -> Result<SealedComparisonReport, SealedComparisonError> {
     preregistration.validate(redactor)?;
@@ -1865,25 +1949,23 @@ pub fn evaluate_sealed_comparison(
     }
 
     if let Some(prior) = spent_split_ledger_entry {
-        return Err(SealedComparisonError::SealedSplitAlreadySpent {
-            sealed_split_manifest_digest: prior.sealed_split_manifest_digest.clone(),
-            prior_comparison_id: prior.comparison_id.clone(),
-            prior_preregistration_digest: prior.preregistration_digest.clone(),
-            prior_adapter_digest: prior.adapter_digest.clone(),
-        });
+        return Err(prior.to_error());
     }
 
     let max_infra_retries = preregistration.base_arm.execution.max_infra_retries;
+    let max_turns = preregistration.base_arm.execution.max_turns;
     let base_map = index_and_validate_arm_observations(
         ComparisonArmKind::Base,
         base_observations,
         max_infra_retries,
+        max_turns,
         redactor,
     )?;
     let adapter_map = index_and_validate_arm_observations(
         ComparisonArmKind::Adapter,
         adapter_observations,
         max_infra_retries,
+        max_turns,
         redactor,
     )?;
 
@@ -2163,8 +2245,11 @@ pub fn evaluate_sealed_comparison(
             resamples,
             derive_rng_seed(seed_base, &format!("workflow:{}", wf.as_str())),
         );
-        let regression_band_passed = pairs.is_empty()
-            || wf_corr.delta >= -preregistration.thresholds.max_workflow_regression;
+        let regression_band_passed = if planned_count > 0 && pairs.is_empty() {
+            false
+        } else {
+            pairs.is_empty() || wf_corr.delta >= -preregistration.thresholds.max_workflow_regression
+        };
         workflows.push(WorkflowComparison {
             workflow: wf,
             planned_cases: planned_count,
@@ -2200,7 +2285,7 @@ pub fn evaluate_sealed_comparison(
     let mut efficiency_regression_failures = Vec::new();
     if let Some(limit) = preregistration.efficiency_gate.max_wall_time_regression
         && wall_summary.paired_cases > 0
-        && wall_summary.relative_reduction < -limit
+        && (wall_summary.unbounded_regression || wall_summary.relative_reduction < -limit)
     {
         efficiency_regression_failures.push(
             QualificationGateFailure::EfficiencyRegressionGuardTripped {
@@ -2212,7 +2297,7 @@ pub fn evaluate_sealed_comparison(
     }
     if let Some(limit) = preregistration.efficiency_gate.max_token_regression
         && token_summary.paired_cases > 0
-        && token_summary.relative_reduction < -limit
+        && (token_summary.unbounded_regression || token_summary.relative_reduction < -limit)
     {
         efficiency_regression_failures.push(
             QualificationGateFailure::EfficiencyRegressionGuardTripped {
@@ -2224,7 +2309,7 @@ pub fn evaluate_sealed_comparison(
     }
     if let Some(limit) = preregistration.efficiency_gate.max_turns_regression
         && turn_summary.paired_cases > 0
-        && turn_summary.relative_reduction < -limit
+        && (turn_summary.unbounded_regression || turn_summary.relative_reduction < -limit)
     {
         efficiency_regression_failures.push(
             QualificationGateFailure::EfficiencyRegressionGuardTripped {
@@ -2242,6 +2327,7 @@ pub fn evaluate_sealed_comparison(
         EfficiencyMetricKind::TurnsUsed => &turn_summary,
     };
     let meets_gain_threshold = primary_eff.paired_cases > 0
+        && !primary_eff.unbounded_regression
         && primary_eff.relative_reduction_ci.lower
             >= preregistration.efficiency_gate.min_relative_reduction;
 
@@ -2257,6 +2343,7 @@ pub fn evaluate_sealed_comparison(
     // Build parity assessment (AC3).
     let build_parity = evaluate_build_parity(
         &preregistration.bindings,
+        &preregistration.base_arm.frozen_checkpoint_digest,
         &preregistration.parity_gate,
         parity_evidence,
         redactor,
@@ -2367,7 +2454,13 @@ fn decide_qualification(
 
     // 2. Per-workflow, broker refusal, early completion, efficiency regression, and parity gates.
     for wf in workflows {
-        if !wf.regression_band_passed {
+        if wf.planned_cases > 0 && wf.paired_evaluable_cases == 0 {
+            coverage_failures.push(QualificationGateFailure::InsufficientWorkflowCoverage {
+                workflow: wf.workflow,
+                paired_evaluable: 0,
+                planned: wf.planned_cases,
+            });
+        } else if !wf.regression_band_passed {
             hard_failures.push(QualificationGateFailure::WorkflowRegression {
                 workflow: wf.workflow,
                 delta: wf.correctness.delta,
@@ -2477,6 +2570,7 @@ fn decide_qualification(
 
 fn evaluate_build_parity(
     bindings: &SealedComparisonBindings,
+    base_checkpoint_digest: &str,
     gate: &BuildParityGateSpec,
     evidence: Option<&BuildParityEvidence>,
     redactor: &Redactor,
@@ -2524,13 +2618,25 @@ fn evaluate_build_parity(
         reasons
             .push("parity evidence evaluated_build does not match bindings.evaluated_build".into());
     }
+    if ev.base_model != bindings.base_model {
+        reasons.push("parity evidence base_model does not match bindings.base_model".into());
+    }
+    if ev.base_checkpoint_digest != base_checkpoint_digest {
+        reasons.push(
+            "parity evidence base_checkpoint_digest does not match base_arm.frozen_checkpoint_digest"
+                .into(),
+        );
+    }
     if ev.adapter_digest != bindings.adapter.adapter_digest {
         reasons.push("parity evidence adapter_digest does not match bindings.adapter".into());
     }
-    if ev.base_model_config_sha256 != bindings.base_model.config_sha256 {
+    if ev.harness_revision != bindings.harness_revision {
         reasons.push(
-            "parity evidence base_model_config_sha256 does not match bindings.base_model".into(),
+            "parity evidence harness_revision does not match bindings.harness_revision".into(),
         );
+    }
+    if ev.grader_digest != bindings.grader_digest {
+        reasons.push("parity evidence grader_digest does not match bindings.grader_digest".into());
     }
     if ev.sample_count < gate.min_parity_samples {
         reasons.push(format!(
@@ -2580,6 +2686,7 @@ fn index_and_validate_arm_observations<'a>(
     expected_arm: ComparisonArmKind,
     observations: &'a [ArmCaseObservation],
     max_infra_retries: u8,
+    max_turns: u16,
     redactor: &Redactor,
 ) -> Result<BTreeMap<String, &'a ArmCaseObservation>, SealedComparisonError> {
     let mut map = BTreeMap::new();
@@ -2621,7 +2728,19 @@ fn index_and_validate_arm_observations<'a>(
                     turns_used,
                     budget_limit,
                 } => {
-                    if *budget_limit == 0
+                    if *budget_limit != max_turns {
+                        return Err(SealedComparisonError::ArmAsymmetry {
+                            mismatches: vec![format!(
+                                "{}_observations[{}][{}].budget_limit (observed={}, preregistered_max_turns={})",
+                                expected_arm.as_str(),
+                                obs.case_id.as_str(),
+                                att.seed,
+                                budget_limit,
+                                max_turns
+                            )],
+                        });
+                    }
+                    if *turns_used == 0
                         || *turns_used > *budget_limit
                         || *turns_used != att.turns_used
                     {
@@ -2643,7 +2762,19 @@ fn index_and_validate_arm_observations<'a>(
                     reason,
                 } => {
                     validate_bounded_str("attempt.outcome.reason", reason, MAX_REASON_BYTES)?;
-                    if *budget_limit == 0
+                    if *budget_limit != max_turns {
+                        return Err(SealedComparisonError::ArmAsymmetry {
+                            mismatches: vec![format!(
+                                "{}_observations[{}][{}].budget_limit (observed={}, preregistered_max_turns={})",
+                                expected_arm.as_str(),
+                                obs.case_id.as_str(),
+                                att.seed,
+                                budget_limit,
+                                max_turns
+                            )],
+                        });
+                    }
+                    if *turns_used == 0
                         || *turns_used > *budget_limit
                         || *turns_used != att.turns_used
                     {
@@ -2665,7 +2796,19 @@ fn index_and_validate_arm_observations<'a>(
                     tokens_used,
                     wall_time_ms,
                 } => {
-                    if *budget_limit == 0
+                    if *budget_limit != max_turns {
+                        return Err(SealedComparisonError::ArmAsymmetry {
+                            mismatches: vec![format!(
+                                "{}_observations[{}][{}].budget_limit (observed={}, preregistered_max_turns={})",
+                                expected_arm.as_str(),
+                                obs.case_id.as_str(),
+                                att.seed,
+                                budget_limit,
+                                max_turns
+                            )],
+                        });
+                    }
+                    if *turns_used == 0
                         || *turns_used > *budget_limit
                         || *turns_used != att.turns_used
                         || *tokens_used != att.total_tokens
@@ -2982,6 +3125,7 @@ fn compute_efficiency_summary(
                 confidence_level,
                 method: UncertaintyIntervalMethod::PairedBootstrapPercentile,
             },
+            unbounded_regression: false,
         };
     }
     let nf = n as f64;
@@ -2992,19 +3136,22 @@ fn compute_efficiency_summary(
     let absolute_delta = adapter_mean - base_mean;
 
     if base_sum <= 0.0 {
+        let unbounded_regression = adapter_sum > 0.0;
+        let bound = if unbounded_regression { -1.0 } else { 0.0 };
         return EfficiencyMetricSummary {
             metric,
             paired_cases: n as u32,
             base_mean,
             adapter_mean,
             absolute_delta,
-            relative_reduction: 0.0,
+            relative_reduction: bound,
             relative_reduction_ci: ConfidenceInterval {
-                lower: 0.0,
-                upper: 0.0,
+                lower: bound,
+                upper: bound,
                 confidence_level,
                 method: UncertaintyIntervalMethod::PairedBootstrapPercentile,
             },
+            unbounded_regression,
         };
     }
 
@@ -3020,7 +3167,13 @@ fn compute_efficiency_summary(
             bs += b;
             as_ += a;
         }
-        let red = if bs > 0.0 { (bs - as_) / bs } else { 0.0 };
+        let red = if bs > 0.0 {
+            (bs - as_) / bs
+        } else if as_ > 0.0 {
+            -1.0
+        } else {
+            0.0
+        };
         stats.push(red);
     }
     let (lower, upper) = percentile_bounds(&mut stats, confidence_level);
@@ -3037,13 +3190,27 @@ fn compute_efficiency_summary(
             confidence_level,
             method: UncertaintyIntervalMethod::PairedBootstrapPercentile,
         },
+        unbounded_regression: false,
     }
 }
 
 /// Wilson score confidence interval for a bounded proportion `p in [0, 1]` over `n > 0` observations.
 pub fn wilson_score_interval(p: f64, n: f64, confidence_level: f64) -> ConfidenceInterval {
+    if !n.is_finite() || n <= 0.0 || !p.is_finite() || !confidence_level.is_finite() {
+        return ConfidenceInterval {
+            lower: 0.0,
+            upper: 1.0,
+            confidence_level: if confidence_level.is_finite() {
+                confidence_level.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            method: UncertaintyIntervalMethod::WilsonScore,
+        };
+    }
     let p = p.clamp(0.0, 1.0);
-    let z = standard_normal_quantile(0.5 + 0.5 * confidence_level);
+    let conf = confidence_level.clamp(0.0, 1.0);
+    let z = standard_normal_quantile(0.5 + 0.5 * conf);
     let z2 = z * z;
     let denom = 1.0 + z2 / n;
     let center = (p + z2 / (2.0 * n)) / denom;
@@ -3052,14 +3219,15 @@ pub fn wilson_score_interval(p: f64, n: f64, confidence_level: f64) -> Confidenc
     ConfidenceInterval {
         lower: (center - half).clamp(0.0, 1.0),
         upper: (center + half).clamp(0.0, 1.0),
-        confidence_level,
+        confidence_level: conf,
         method: UncertaintyIntervalMethod::WilsonScore,
     }
 }
 
 /// Deterministic paired bootstrap percentile CI for bounded paired differences `d_i in [-1, 1]`.
-/// When all paired differences are identical (degenerate zero variance), applies a small-sample
-/// Wilson continuity half-width `z^2 / (2*n + z^2)` so tiny samples cannot claim zero uncertainty.
+/// When all paired differences are identical (degenerate zero variance), applies the paired
+/// Wilson/Tango score half-width `z^2 / (n + z^2)` so tiny or underpowered samples cannot claim
+/// zero uncertainty.
 fn paired_diff_bootstrap_ci(
     diffs: &[f64],
     confidence_level: f64,
@@ -3076,7 +3244,7 @@ fn paired_diff_bootstrap_ci(
     if all_equal {
         let z = standard_normal_quantile(0.5 + 0.5 * confidence_level);
         let z2 = z * z;
-        let half = z2 / (2.0 * nf + z2);
+        let half = z2 / (nf + z2);
         return ConfidenceInterval {
             lower: (mean - half).clamp(-1.0, 1.0),
             upper: (mean + half).clamp(-1.0, 1.0),
@@ -3147,6 +3315,9 @@ impl SplitMix64 {
 /// Acklam rational approximation of the inverse standard normal CDF `Φ⁻¹(p)` for `p in (0, 1)`.
 /// Max relative error `< 1.15e-9`.
 pub fn standard_normal_quantile(p: f64) -> f64 {
+    if !p.is_finite() {
+        return 0.0;
+    }
     const A: [f64; 6] = [
         -3.969_683_028_665_376e+01,
         2.209_460_984_245_205e+02,
@@ -3233,8 +3404,8 @@ pub fn persist_sealed_preregistration(
     preregistration
         .validate(redactor)
         .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
-    if find_spent_sealed_split_across_projects(
-        tx.evals(),
+    if find_spent_sealed_split_in_tx(
+        tx,
         owner_project,
         source_projects,
         &preregistration.bindings.sealed_split_manifest_digest,
@@ -3287,8 +3458,8 @@ pub fn persist_sealed_comparison_outcome(
     }
 
     // Re-check spent-split ledger inside the write transaction to close TOCTOU windows.
-    if find_spent_sealed_split_across_projects(
-        tx.evals(),
+    if find_spent_sealed_split_in_tx(
+        tx,
         owner_project,
         source_projects,
         &preregistration.bindings.sealed_split_manifest_digest,
@@ -3433,6 +3604,35 @@ pub fn load_spent_sealed_split(
     Ok(Some(record))
 }
 
+const PROJECT_SCAN_PAGE_SIZE: u16 = 500;
+
+/// Paginate every project ID in the store across all lifecycles (`Active`, `Archived`, `Deleted`).
+pub fn list_all_store_project_ids(
+    projects: &dyn ProjectRead,
+) -> Result<Vec<ProjectId>, StorageError> {
+    let filter = ProjectFilter {
+        only: None,
+        lifecycles: vec![ACTIVE.into(), ARCHIVED.into(), DELETED.into()],
+    };
+    let mut out = Vec::new();
+    let mut after: Option<ProjectPosition> = None;
+    loop {
+        let page = projects.projects(&filter, after.as_ref(), PROJECT_SCAN_PAGE_SIZE)?;
+        let done = page.len() < usize::from(PROJECT_SCAN_PAGE_SIZE);
+        if let Some(last) = page.last() {
+            after = Some(ProjectPosition {
+                created_at_ms: last.created_at_ms,
+                id: last.id.clone(),
+            });
+        }
+        out.extend(page.into_iter().map(|p| p.id));
+        if done {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// Check `owner_project` and every project in `source_projects` for an existing spent-split marker.
 pub fn find_spent_sealed_split_across_projects(
     read: &dyn EvalRead,
@@ -3446,6 +3646,73 @@ pub fn find_spent_sealed_split_across_projects(
         if let Some(spent) = load_spent_sealed_split(read, &project, sealed_split_manifest_digest)?
         {
             return Ok(Some(spent));
+        }
+    }
+    Ok(None)
+}
+
+/// Scan the spent-sealed-split ledger across ALL projects in the store (every lifecycle) from a
+/// read snapshot, checking `owner_project` and `source_projects` first and returning the project
+/// where the ledger row was found alongside the verified record.
+pub fn find_spent_sealed_split_in_snapshot(
+    snapshot: &dyn ReadSnapshot,
+    owner_project: &ProjectId,
+    source_projects: &[ProjectId],
+    sealed_split_manifest_digest: &str,
+) -> Result<Option<(ProjectId, SpentSealedSplitRecord)>, StorageError> {
+    let mut checked = BTreeSet::new();
+    let mut priority = source_projects.to_vec();
+    priority.push(owner_project.clone());
+    for project in normalize_projects(&priority) {
+        checked.insert(project.0.as_str().to_owned());
+        if let Some(spent) =
+            load_spent_sealed_split(snapshot.evals(), &project, sealed_split_manifest_digest)?
+        {
+            return Ok(Some((project, spent)));
+        }
+    }
+    for project in list_all_store_project_ids(snapshot.projects())? {
+        if !checked.insert(project.0.as_str().to_owned()) {
+            continue;
+        }
+        if let Some(spent) =
+            load_spent_sealed_split(snapshot.evals(), &project, sealed_split_manifest_digest)?
+        {
+            return Ok(Some((project, spent)));
+        }
+    }
+    Ok(None)
+}
+
+/// Scan the spent-sealed-split ledger across ALL projects in the store (every lifecycle) inside a
+/// write transaction, checking `owner_project` and `source_projects` first and returning the
+/// project where the ledger row was found alongside the verified record.
+pub fn find_spent_sealed_split_in_tx(
+    tx: &mut dyn WriteTransaction,
+    owner_project: &ProjectId,
+    source_projects: &[ProjectId],
+    sealed_split_manifest_digest: &str,
+) -> Result<Option<(ProjectId, SpentSealedSplitRecord)>, StorageError> {
+    let mut checked = BTreeSet::new();
+    let mut priority = source_projects.to_vec();
+    priority.push(owner_project.clone());
+    for project in normalize_projects(&priority) {
+        checked.insert(project.0.as_str().to_owned());
+        if let Some(spent) =
+            load_spent_sealed_split(tx.evals(), &project, sealed_split_manifest_digest)?
+        {
+            return Ok(Some((project, spent)));
+        }
+    }
+    let store_projects = list_all_store_project_ids(tx.projects())?;
+    for project in store_projects {
+        if !checked.insert(project.0.as_str().to_owned()) {
+            continue;
+        }
+        if let Some(spent) =
+            load_spent_sealed_split(tx.evals(), &project, sealed_split_manifest_digest)?
+        {
+            return Ok(Some((project, spent)));
         }
     }
     Ok(None)
@@ -3819,9 +4086,10 @@ mod tests {
 
     #[test]
     fn qualifies_via_noninferiority_with_efficiency_gain() {
-        // 100 identical-correctness cases with 25% wall-time/token reduction:
-        // zero-variance Wilson guard half-width for n=100 is 3.84/(203.84) = 0.0188 < 0.02!
-        let cases = sample_planned_cases(100);
+        // 200 identical-correctness cases with 30% wall-time/token reduction:
+        // paired Wilson/Tango zero-variance guard half-width for n=200 is
+        // z^2 / (200 + z^2) = 3.8415 / 203.8415 = 0.0188 < 0.02!
+        let cases = sample_planned_cases(200);
         let prereg =
             sample_preregistration(cases.clone(), native_bf16_build(), native_bf16_build());
         let mut base_obs = Vec::new();
@@ -4094,7 +4362,7 @@ mod tests {
 
     #[test]
     fn nonqualifying_when_ci_rules_out_both_lift_and_efficiency() {
-        // 100 paired cases with identical correctness (delta = 0.0, CI [-0.0188, +0.0188] < 0.05)
+        // 100 paired cases with identical correctness (delta = 0.0, CI [-0.0370, +0.0370] < 0.05)
         // and NO efficiency gain (same latency/tokens/turns -> relative_reduction = 0.0 < 0.15).
         let cases = sample_planned_cases(100);
         let prereg =
@@ -4282,5 +4550,680 @@ mod tests {
             contam,
             SealedComparisonError::ContaminatedTrialDetected { .. }
         ));
+    }
+
+    #[test]
+    fn zero_evaluable_planned_workflow_is_inconclusive_even_when_overall_coverage_passes() {
+        // 40 cases: 38 across Chat/Coding/ToolUse + 2 in Review.
+        // 100% infra loss hits Review (2/40 = 5% unavailable <= 10%, 38/40 = 95% coverage >= 90%).
+        let workflows = [
+            WorkflowKind::Chat,
+            WorkflowKind::Coding,
+            WorkflowKind::ToolUse,
+        ];
+        let cases: Vec<SealedCaseSpec> = (0..40)
+            .map(|i| SealedCaseSpec {
+                case_id: id(&format!("wf-zero-case-{i:03}")),
+                case_identity: digest_from_label(&format!("wf-zero-ident-{i:03}")),
+                lineage_id: id(&format!("wf-zero-lineage-{i:03}")),
+                project_id: project("proj-sealed"),
+                workflow: if i < 2 {
+                    WorkflowKind::Review
+                } else {
+                    workflows[i % workflows.len()]
+                },
+                split: DatasetSplit::SealedFinal,
+                required_seeds: vec![101, 202],
+            })
+            .collect();
+        let prereg =
+            sample_preregistration(cases.clone(), native_bf16_build(), native_bf16_build());
+
+        let mut base_obs = Vec::new();
+        let mut adapter_obs = Vec::new();
+        for (i, c) in cases.iter().enumerate() {
+            base_obs.push(ArmCaseObservation {
+                arm: ComparisonArmKind::Base,
+                case_id: c.case_id.clone(),
+                case_identity: c.case_identity.clone(),
+                lineage_id: c.lineage_id.clone(),
+                project_id: c.project_id.clone(),
+                workflow: c.workflow,
+                split: DatasetSplit::SealedFinal,
+                attempts: c
+                    .required_seeds
+                    .iter()
+                    .map(|&s| make_attempt(s, i % 2 == 0, 1000, 1200, 6))
+                    .collect(),
+            });
+            adapter_obs.push(ArmCaseObservation {
+                arm: ComparisonArmKind::Adapter,
+                case_id: c.case_id.clone(),
+                case_identity: c.case_identity.clone(),
+                lineage_id: c.lineage_id.clone(),
+                project_id: c.project_id.clone(),
+                workflow: c.workflow,
+                split: DatasetSplit::SealedFinal,
+                attempts: if c.workflow == WorkflowKind::Review {
+                    c.required_seeds
+                        .iter()
+                        .map(|&s| SealedAttemptObservation {
+                            seed: s,
+                            outcome: SealedAttemptOutcome::InfrastructureUnavailable {
+                                infra_error_class: InfraErrorClass::InferenceTransport,
+                                infra_retries_used: 2,
+                                detail: "transport_timeout".into(),
+                            },
+                            infra_retries_used: 2,
+                            broker_refusal: false,
+                            early_completion: false,
+                            wall_time_ms: 0,
+                            total_tokens: 0,
+                            turns_used: 0,
+                        })
+                        .collect()
+                } else {
+                    c.required_seeds
+                        .iter()
+                        .map(|&s| make_attempt(s, true, 1000, 1200, 6))
+                        .collect()
+                },
+            });
+        }
+
+        let report = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &base_obs,
+            &adapter_obs,
+            None,
+            None,
+            &Redactor::default(),
+        )
+        .unwrap();
+
+        assert!(report.paired_denominators.effective_coverage_rate >= 0.90);
+        assert!(report.adapter_denominators.unavailable_rate <= 0.10);
+        assert_eq!(report.decision, QualificationDecision::Inconclusive);
+        assert_eq!(report.qualification_path, None);
+        let review_wf = report
+            .workflows
+            .iter()
+            .find(|w| w.workflow == WorkflowKind::Review)
+            .expect("review workflow present");
+        assert_eq!(review_wf.planned_cases, 2);
+        assert_eq!(review_wf.paired_evaluable_cases, 0);
+        assert!(!review_wf.regression_band_passed);
+        assert!(report.failed_gates.iter().any(|g| matches!(
+            g,
+            QualificationGateFailure::InsufficientWorkflowCoverage {
+                workflow: WorkflowKind::Review,
+                paired_evaluable: 0,
+                planned: 2,
+            }
+        )));
+        assert!(!report.failed_gates.iter().any(|g| matches!(
+            g,
+            QualificationGateFailure::WorkflowRegression {
+                workflow: WorkflowKind::Review,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn zero_variance_wilson_guard_matches_exact_tango_radius_and_blocks_underpowered_noninferiority()
+     {
+        // n = 100 with 0 discordant pairs at 95% CI:
+        // half-width MUST equal z^2 / (n + z^2) ≈ 0.03699 > 0.02 noninferiority margin!
+        let cases = sample_planned_cases(100);
+        let prereg =
+            sample_preregistration(cases.clone(), native_bf16_build(), native_bf16_build());
+        let mut base_obs = Vec::new();
+        let mut adapter_obs = Vec::new();
+        for (i, c) in cases.iter().enumerate() {
+            let pass = i % 5 != 0;
+            base_obs.push(ArmCaseObservation {
+                arm: ComparisonArmKind::Base,
+                case_id: c.case_id.clone(),
+                case_identity: c.case_identity.clone(),
+                lineage_id: c.lineage_id.clone(),
+                project_id: c.project_id.clone(),
+                workflow: c.workflow,
+                split: DatasetSplit::SealedFinal,
+                attempts: c
+                    .required_seeds
+                    .iter()
+                    .map(|&s| make_attempt(s, pass, 2000, 2400, 10))
+                    .collect(),
+            });
+            adapter_obs.push(ArmCaseObservation {
+                arm: ComparisonArmKind::Adapter,
+                case_id: c.case_id.clone(),
+                case_identity: c.case_identity.clone(),
+                lineage_id: c.lineage_id.clone(),
+                project_id: c.project_id.clone(),
+                workflow: c.workflow,
+                split: DatasetSplit::SealedFinal,
+                attempts: c
+                    .required_seeds
+                    .iter()
+                    .map(|&s| make_attempt(s, pass, 1400, 1700, 7))
+                    .collect(),
+            });
+        }
+
+        let report = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &base_obs,
+            &adapter_obs,
+            None,
+            None,
+            &Redactor::default(),
+        )
+        .unwrap();
+
+        let z = standard_normal_quantile(0.975);
+        let z2 = z * z;
+        let expected_half = z2 / (100.0 + z2);
+        assert_eq!(
+            report.correctness.delta_ci.method,
+            UncertaintyIntervalMethod::PairedBootstrapWithZeroVarianceWilsonGuard
+        );
+        assert!((report.correctness.delta_ci.lower - (-expected_half)).abs() < 1e-12);
+        assert!((report.correctness.delta_ci.upper - expected_half).abs() < 1e-12);
+        assert!(report.correctness.delta_ci.lower < -0.02);
+        assert_eq!(report.decision, QualificationDecision::Inconclusive);
+        assert!(report.failed_gates.iter().any(|g| matches!(
+            g,
+            QualificationGateFailure::ConfidenceIntervalStraddlesBand { .. }
+        )));
+    }
+
+    #[test]
+    fn rejects_duplicate_case_identity_and_duplicate_lineage_id() {
+        let bindings = sample_bindings(native_bf16_build(), native_bf16_build(), "split-dup");
+        let exec = sample_execution();
+        let base_arm = FrozenArmConfig {
+            arm_kind: ComparisonArmKind::Base,
+            frozen_checkpoint_digest: digest_ref("base-dup"),
+            mutable_weights: false,
+            execution: exec.clone(),
+        };
+        let adapter_arm = FrozenArmConfig {
+            arm_kind: ComparisonArmKind::Adapter,
+            frozen_checkpoint_digest: bindings.adapter.adapter_digest.clone(),
+            mutable_weights: false,
+            execution: exec,
+        };
+        let thresholds = PreregisteredThresholds {
+            confidence_level: 0.95,
+            bootstrap_resamples: 500,
+            min_paired_cases: 2,
+            min_coverage: 0.9,
+            max_unavailable_rate: 0.1,
+            min_correctness_lift: 0.05,
+            noninferiority_margin: 0.02,
+            max_workflow_regression: 0.05,
+            max_broker_refusal_regression: 0.03,
+            max_early_completion_regression: 0.03,
+        };
+        let eff_gate = EfficiencyGateSpec {
+            primary_metric: EfficiencyMetricKind::WallTimeMs,
+            min_relative_reduction: 0.10,
+            max_wall_time_regression: None,
+            max_token_regression: None,
+            max_turns_regression: None,
+        };
+        let parity_gate = BuildParityGateSpec {
+            min_parity_samples: 10,
+            max_pass_rate_delta: 0.02,
+            max_output_divergence: 0.05,
+            max_logit_delta: None,
+        };
+
+        // Duplicate case_identity with distinct case_id and distinct lineage_id.
+        let mut dup_identity_cases = sample_planned_cases(4);
+        dup_identity_cases[1].case_identity = dup_identity_cases[0].case_identity.clone();
+        let err_ident = SealedComparisonPreregistration::build(
+            "cmp-dup-identity",
+            bindings.clone(),
+            base_arm.clone(),
+            adapter_arm.clone(),
+            dup_identity_cases,
+            thresholds.clone(),
+            eff_gate.clone(),
+            parity_gate.clone(),
+            &Redactor::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_ident,
+            SealedComparisonError::DuplicateCaseOrSeed { .. }
+        ));
+
+        // Duplicate lineage_id with distinct case_id and distinct case_identity.
+        let mut dup_lineage_cases = sample_planned_cases(4);
+        dup_lineage_cases[2].lineage_id = dup_lineage_cases[0].lineage_id.clone();
+        let err_lineage = SealedComparisonPreregistration::build(
+            "cmp-dup-lineage",
+            bindings,
+            base_arm,
+            adapter_arm,
+            dup_lineage_cases,
+            thresholds,
+            eff_gate,
+            parity_gate,
+            &Redactor::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_lineage,
+            SealedComparisonError::DuplicateCaseOrSeed { .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_observed_budget_limit_mismatch_and_zero_turns_used() {
+        let cases = sample_planned_cases(4);
+        let prereg =
+            sample_preregistration(cases.clone(), native_bf16_build(), native_bf16_build());
+
+        let mk_obs = |arm: ComparisonArmKind, att: SealedAttemptObservation| {
+            cases
+                .iter()
+                .map(|c| ArmCaseObservation {
+                    arm,
+                    case_id: c.case_id.clone(),
+                    case_identity: c.case_identity.clone(),
+                    lineage_id: c.lineage_id.clone(),
+                    project_id: c.project_id.clone(),
+                    workflow: c.workflow,
+                    split: DatasetSplit::SealedFinal,
+                    attempts: c
+                        .required_seeds
+                        .iter()
+                        .map(|&s| {
+                            let mut a = att.clone();
+                            a.seed = s;
+                            a
+                        })
+                        .collect(),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let valid_base = mk_obs(
+            ComparisonArmKind::Base,
+            make_attempt(0, true, 1000, 1200, 5),
+        );
+
+        // 1. Passed with mismatched budget_limit (32 != 16).
+        let mut bad_passed = make_attempt(0, true, 1000, 1200, 5);
+        bad_passed.outcome = SealedAttemptOutcome::Passed {
+            turns_used: 5,
+            budget_limit: 32,
+        };
+        let err = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &valid_base,
+            &mk_obs(ComparisonArmKind::Adapter, bad_passed),
+            None,
+            None,
+            &Redactor::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SealedComparisonError::ArmAsymmetry { .. }));
+
+        // 2. Failed with mismatched budget_limit (8 != 16).
+        let mut bad_failed = make_attempt(0, false, 1000, 1200, 5);
+        bad_failed.outcome = SealedAttemptOutcome::Failed {
+            turns_used: 5,
+            budget_limit: 8,
+            reason: "failed".into(),
+        };
+        let err = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &valid_base,
+            &mk_obs(ComparisonArmKind::Adapter, bad_failed),
+            None,
+            None,
+            &Redactor::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SealedComparisonError::ArmAsymmetry { .. }));
+
+        // 3. ModelBudgetExhausted with mismatched budget_limit (24 != 16).
+        let bad_budget = SealedAttemptObservation {
+            seed: 0,
+            outcome: SealedAttemptOutcome::ModelBudgetExhausted {
+                turns_used: 16,
+                budget_limit: 24,
+                tokens_used: 4096,
+                wall_time_ms: 120_000,
+            },
+            infra_retries_used: 0,
+            broker_refusal: false,
+            early_completion: false,
+            wall_time_ms: 120_000,
+            total_tokens: 4096,
+            turns_used: 16,
+        };
+        let err = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &valid_base,
+            &mk_obs(ComparisonArmKind::Adapter, bad_budget),
+            None,
+            None,
+            &Redactor::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SealedComparisonError::ArmAsymmetry { .. }));
+
+        // 4. Passed with turns_used == 0 rejected.
+        let zero_turns_passed = make_attempt(0, true, 1000, 1200, 0);
+        let err = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &valid_base,
+            &mk_obs(ComparisonArmKind::Adapter, zero_turns_passed),
+            None,
+            None,
+            &Redactor::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SealedComparisonError::InvalidField { .. }));
+
+        // 5. Failed with turns_used == 0 rejected.
+        let zero_turns_failed = make_attempt(0, false, 1000, 1200, 0);
+        let err = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &valid_base,
+            &mk_obs(ComparisonArmKind::Adapter, zero_turns_failed),
+            None,
+            None,
+            &Redactor::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SealedComparisonError::InvalidField { .. }));
+
+        // 6. ModelBudgetExhausted with turns_used == 0 rejected.
+        let zero_turns_budget = SealedAttemptObservation {
+            seed: 0,
+            outcome: SealedAttemptOutcome::ModelBudgetExhausted {
+                turns_used: 0,
+                budget_limit: 16,
+                tokens_used: 4096,
+                wall_time_ms: 120_000,
+            },
+            infra_retries_used: 0,
+            broker_refusal: false,
+            early_completion: false,
+            wall_time_ms: 120_000,
+            total_tokens: 4096,
+            turns_used: 0,
+        };
+        let err = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &valid_base,
+            &mk_obs(ComparisonArmKind::Adapter, zero_turns_budget),
+            None,
+            None,
+            &Redactor::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SealedComparisonError::InvalidField { .. }));
+    }
+
+    #[test]
+    fn build_parity_rejects_mismatched_base_revision_checkpoint_harness_and_grader() {
+        let cases = sample_planned_cases(32);
+        let eval_bf16 = native_bf16_build();
+        let offered_q4 = RuntimeBuildBinding {
+            quantization_tier: BuildQuantizationTier::Q4,
+            runtime_tag: "sceneworks-mlx-0.26".into(),
+            backend: "mlx".into(),
+            externally_merged: false,
+        };
+        let prereg = sample_preregistration(cases.clone(), eval_bf16.clone(), offered_q4.clone());
+
+        let mut base_obs = Vec::new();
+        let mut adapter_obs = Vec::new();
+        for (i, c) in cases.iter().enumerate() {
+            base_obs.push(ArmCaseObservation {
+                arm: ComparisonArmKind::Base,
+                case_id: c.case_id.clone(),
+                case_identity: c.case_identity.clone(),
+                lineage_id: c.lineage_id.clone(),
+                project_id: c.project_id.clone(),
+                workflow: c.workflow,
+                split: DatasetSplit::SealedFinal,
+                attempts: c
+                    .required_seeds
+                    .iter()
+                    .map(|&s| make_attempt(s, i % 2 == 0, 1000, 1200, 6))
+                    .collect(),
+            });
+            adapter_obs.push(ArmCaseObservation {
+                arm: ComparisonArmKind::Adapter,
+                case_id: c.case_id.clone(),
+                case_identity: c.case_identity.clone(),
+                lineage_id: c.lineage_id.clone(),
+                project_id: c.project_id.clone(),
+                workflow: c.workflow,
+                split: DatasetSplit::SealedFinal,
+                attempts: c
+                    .required_seeds
+                    .iter()
+                    .map(|&s| make_attempt(s, true, 1000, 1200, 6))
+                    .collect(),
+            });
+        }
+
+        let valid_parity = BuildParityEvidence {
+            offered_build: offered_q4,
+            evaluated_build: eval_bf16,
+            base_model: prereg.bindings.base_model.clone(),
+            base_checkpoint_digest: prereg.base_arm.frozen_checkpoint_digest.clone(),
+            adapter_digest: prereg.bindings.adapter.adapter_digest.clone(),
+            harness_revision: prereg.bindings.harness_revision.clone(),
+            grader_digest: prereg.bindings.grader_digest.clone(),
+            sample_count: 32,
+            measured_pass_rate_delta: 0.01,
+            measured_output_divergence: 0.02,
+            measured_max_logit_delta: Some(0.02),
+            parity_evidence_digest: digest_ref("parity-valid"),
+        };
+
+        let ok = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &base_obs,
+            &adapter_obs,
+            Some(&valid_parity),
+            None,
+            &Redactor::default(),
+        )
+        .unwrap();
+        assert_eq!(ok.decision, QualificationDecision::Qualified);
+        assert!(ok.build_parity.parity_passed);
+
+        // 1. Mismatched base_model.revision
+        let mut bad_rev = valid_parity.clone();
+        bad_rev.base_model.revision = "different-base-revision".into();
+        let r1 = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &base_obs,
+            &adapter_obs,
+            Some(&bad_rev),
+            None,
+            &Redactor::default(),
+        )
+        .unwrap();
+        assert_eq!(r1.decision, QualificationDecision::NonQualifying);
+        assert!(!r1.build_parity.parity_passed);
+        assert!(r1.failed_gates.iter().any(|g| matches!(
+            g,
+            QualificationGateFailure::MissingOrFailedBuildParity { .. }
+        )));
+
+        // 2. Mismatched base_checkpoint_digest
+        let mut bad_ckpt = valid_parity.clone();
+        bad_ckpt.base_checkpoint_digest = digest_ref("other-base-checkpoint");
+        let r2 = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &base_obs,
+            &adapter_obs,
+            Some(&bad_ckpt),
+            None,
+            &Redactor::default(),
+        )
+        .unwrap();
+        assert_eq!(r2.decision, QualificationDecision::NonQualifying);
+        assert!(!r2.build_parity.parity_passed);
+
+        // 3. Mismatched harness_revision
+        let mut bad_harness = valid_parity.clone();
+        bad_harness.harness_revision = "devworks-harness-old-rev".into();
+        let r3 = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &base_obs,
+            &adapter_obs,
+            Some(&bad_harness),
+            None,
+            &Redactor::default(),
+        )
+        .unwrap();
+        assert_eq!(r3.decision, QualificationDecision::NonQualifying);
+        assert!(!r3.build_parity.parity_passed);
+
+        // 4. Mismatched grader_digest
+        let mut bad_grader = valid_parity;
+        bad_grader.grader_digest = digest_from_label("different-grader-v99");
+        let r4 = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &base_obs,
+            &adapter_obs,
+            Some(&bad_grader),
+            None,
+            &Redactor::default(),
+        )
+        .unwrap();
+        assert_eq!(r4.decision, QualificationDecision::NonQualifying);
+        assert!(!r4.build_parity.parity_passed);
+    }
+
+    #[test]
+    fn efficiency_regression_guard_trips_on_zero_base_positive_adapter_wall_time() {
+        let cases = sample_planned_cases(32);
+        let mut prereg =
+            sample_preregistration(cases.clone(), native_bf16_build(), native_bf16_build());
+        // Even with a very loose regression threshold (500%), base=0 -> adapter=10_000 MUST trip!
+        prereg.efficiency_gate.max_wall_time_regression = Some(5.0);
+        prereg.preregistration_digest = prereg.compute_digest().unwrap();
+
+        let mut base_obs = Vec::new();
+        let mut adapter_obs = Vec::new();
+        for (i, c) in cases.iter().enumerate() {
+            base_obs.push(ArmCaseObservation {
+                arm: ComparisonArmKind::Base,
+                case_id: c.case_id.clone(),
+                case_identity: c.case_identity.clone(),
+                lineage_id: c.lineage_id.clone(),
+                project_id: c.project_id.clone(),
+                workflow: c.workflow,
+                split: DatasetSplit::SealedFinal,
+                attempts: c
+                    .required_seeds
+                    .iter()
+                    .map(|&s| make_attempt(s, i % 2 == 0, 0, 1000, 5))
+                    .collect(),
+            });
+            adapter_obs.push(ArmCaseObservation {
+                arm: ComparisonArmKind::Adapter,
+                case_id: c.case_id.clone(),
+                case_identity: c.case_identity.clone(),
+                lineage_id: c.lineage_id.clone(),
+                project_id: c.project_id.clone(),
+                workflow: c.workflow,
+                split: DatasetSplit::SealedFinal,
+                attempts: c
+                    .required_seeds
+                    .iter()
+                    .map(|&s| make_attempt(s, true, 10_000, 1000, 5))
+                    .collect(),
+            });
+        }
+
+        let report = evaluate_sealed_comparison(
+            &prereg,
+            &prereg.preregistration_digest,
+            &base_obs,
+            &adapter_obs,
+            None,
+            None,
+            &Redactor::default(),
+        )
+        .unwrap();
+        assert_eq!(report.decision, QualificationDecision::NonQualifying);
+        assert!(report.efficiency.wall_time_ms.unbounded_regression);
+        assert!(
+            report
+                .efficiency
+                .wall_time_ms
+                .relative_reduction
+                .is_finite()
+        );
+        assert!(
+            report
+                .efficiency
+                .wall_time_ms
+                .relative_reduction_ci
+                .lower
+                .is_finite()
+        );
+        assert!(!report.efficiency.regression_guards_passed);
+        assert!(report.failed_gates.iter().any(|g| matches!(
+            g,
+            QualificationGateFailure::EfficiencyRegressionGuardTripped {
+                metric: EfficiencyMetricKind::WallTimeMs,
+                ..
+            }
+        )));
+        report.verify_digest().unwrap();
+        assert!(report.canonical_json().is_ok());
+    }
+
+    #[test]
+    fn wilson_score_interval_and_normal_quantile_guard_non_finite_and_invalid_inputs() {
+        assert_eq!(standard_normal_quantile(f64::NAN), 0.0);
+        assert_eq!(standard_normal_quantile(f64::INFINITY), 0.0);
+        assert_eq!(standard_normal_quantile(f64::NEG_INFINITY), 0.0);
+
+        for (p, n, conf) in [
+            (0.5, 0.0, 0.95),
+            (0.5, -10.0, 0.95),
+            (0.5, f64::NAN, 0.95),
+            (0.5, f64::INFINITY, 0.95),
+            (f64::NAN, 50.0, 0.95),
+            (f64::INFINITY, 50.0, 0.95),
+            (0.5, 50.0, f64::NAN),
+            (0.5, 50.0, f64::INFINITY),
+        ] {
+            let ci = wilson_score_interval(p, n, conf);
+            assert_eq!(ci.lower, 0.0);
+            assert_eq!(ci.upper, 1.0);
+            assert!(ci.confidence_level.is_finite());
+        }
     }
 }

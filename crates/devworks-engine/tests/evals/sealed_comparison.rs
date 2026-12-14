@@ -411,9 +411,9 @@ async fn sealed_comparison_qualifies_via_noninferiority_and_efficiency_gain() {
         vec![],
     );
 
-    // 100 paired cases with identical 80% correctness (noninferior within 0.02 margin) and 30%
-    // wall-time/token/turn reduction.
-    let cases = build_cases(100, DatasetSplit::SealedFinal);
+    // 200 paired cases with identical 80% correctness (paired Wilson/Tango half-width
+    // z^2 / (200 + z^2) = 0.0188 < 0.02 margin) and 30% wall-time/token/turn reduction.
+    let cases = build_cases(200, DatasetSplit::SealedFinal);
     let q8 = native_build(BuildQuantizationTier::Q8, "sceneworks-mlx-0.26", "mlx");
     let bindings = build_bindings("adapter-qwen4-fast", "sealed-split-eff-001", q8.clone(), q8);
     let prereg = build_preregistration(
@@ -972,8 +972,11 @@ async fn sealed_comparison_enforces_cross_build_and_externally_merged_parity_gat
     let bad_parity = BuildParityEvidence {
         offered_build: offered_q4.clone(),
         evaluated_build: eval_merged.clone(),
+        base_model: bindings_merged_bad.base_model.clone(),
+        base_checkpoint_digest: prereg_merged_bad.base_arm.frozen_checkpoint_digest.clone(),
         adapter_digest: bindings_merged_bad.adapter.adapter_digest.clone(),
-        base_model_config_sha256: bindings_merged_bad.base_model.config_sha256.clone(),
+        harness_revision: bindings_merged_bad.harness_revision.clone(),
+        grader_digest: bindings_merged_bad.grader_digest.clone(),
         sample_count: 32,
         measured_pass_rate_delta: 0.08, // exceeds 0.02 limit!
         measured_output_divergence: 0.02,
@@ -1022,8 +1025,11 @@ async fn sealed_comparison_enforces_cross_build_and_externally_merged_parity_gat
     let good_parity = BuildParityEvidence {
         offered_build: offered_q4,
         evaluated_build: eval_bf16,
+        base_model: bindings_ok.base_model.clone(),
+        base_checkpoint_digest: prereg_ok.base_arm.frozen_checkpoint_digest.clone(),
         adapter_digest: bindings_ok.adapter.adapter_digest.clone(),
-        base_model_config_sha256: bindings_ok.base_model.config_sha256.clone(),
+        harness_revision: bindings_ok.harness_revision.clone(),
+        grader_digest: bindings_ok.grader_digest.clone(),
         sample_count: 32,
         measured_pass_rate_delta: 0.01,
         measured_output_divergence: 0.02,
@@ -1536,4 +1542,460 @@ async fn sealed_comparison_refuses_preregistration_tampering_and_redacts_secrets
         .expect("sanitized refusal audit persisted");
     let serialized = serde_json::to_string(&audit).unwrap();
     assert!(!serialized.contains(secret_token));
+}
+
+// ---------------------------------------------------------------------------
+// 7. Cross-project spent-split ledger enforcement without metadata leakage
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sealed_comparison_refuses_cross_project_spent_split_reuse_without_leaking_metadata() {
+    let h = Harness::new();
+    let store = h.open();
+    seed::rows(
+        &*store,
+        &[
+            seed::ProjectSeed::new("proj-owner-a")
+                .name("Owner A")
+                .created_at(T0),
+            seed::ProjectSeed::new("proj-sealed-a")
+                .name("Sealed A")
+                .created_at(T0 + 1),
+            seed::ProjectSeed::new("proj-owner-b")
+                .name("Owner B")
+                .created_at(T0 + 2),
+            seed::ProjectSeed::new("proj-sealed-b")
+                .name("Sealed B")
+                .created_at(T0 + 3),
+        ],
+        &[],
+    )
+    .unwrap();
+    let ctx = evaluator_ctx(&*store);
+    let supervisor = EvalSupervisor::new(
+        store.clone(),
+        Arc::new(EvalService::new(h.ids.clone(), h.clock())),
+        vec![],
+    );
+
+    let owner_a = ProjectId(id("proj-owner-a"));
+    let sealed_a = ProjectId(id("proj-sealed-a"));
+    let owner_b = ProjectId(id("proj-owner-b"));
+    let sealed_b = ProjectId(id("proj-sealed-b"));
+    let bf16 = native_build(BuildQuantizationTier::Bf16, "sceneworks-mlx-0.26", "mlx");
+
+    let mut cases_a = build_cases(16, DatasetSplit::SealedFinal);
+    for c in &mut cases_a {
+        c.project_id = sealed_a.clone();
+    }
+    let bindings_a = build_bindings(
+        "adapter-private-alpha",
+        "sealed-split-shared-cross-project",
+        bf16.clone(),
+        bf16.clone(),
+    );
+    let prereg_a = build_preregistration(
+        "cmp-private-alpha-only",
+        bindings_a.clone(),
+        cases_a.clone(),
+        default_thresholds(),
+    );
+    let base_a = obs_for_arm(ComparisonArmKind::Base, &cases_a, |i, c| {
+        c.required_seeds
+            .iter()
+            .map(|&s| attempt(s, i % 2 == 0, 1000, 1200, 6, false, false))
+            .collect()
+    });
+    let adapter_a = obs_for_arm(ComparisonArmKind::Adapter, &cases_a, |_, c| {
+        c.required_seeds
+            .iter()
+            .map(|&s| attempt(s, true, 1000, 1200, 6, false, false))
+            .collect()
+    });
+
+    // Step 1: Project A spends the sealed split.
+    let report_a = supervisor
+        .run_sealed_comparison(
+            &ctx,
+            owner_a.clone(),
+            id("run-alpha-spend"),
+            vec![sealed_a.clone()],
+            SealedComparisonRequest {
+                preregistration: prereg_a.clone(),
+                expected_preregistration_digest: prereg_a.preregistration_digest.clone(),
+                base_observations: base_a,
+                adapter_observations: adapter_a,
+                parity_evidence: None,
+            },
+            Redactor::default(),
+        )
+        .await
+        .expect("project A spends sealed split");
+    assert_eq!(report_a.decision, QualificationDecision::Qualified);
+
+    // Step 2: Same-project reuse in Project A populates in-scope prior_* metadata.
+    let err_same = supervisor
+        .preregister_sealed_comparison(
+            &ctx,
+            owner_a.clone(),
+            id("run-alpha-same-reuse"),
+            vec![sealed_a.clone()],
+            prereg_a.clone(),
+            Redactor::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_same.comparison_error(),
+        Some(SealedComparisonError::SealedSplitAlreadySpent {
+            prior_comparison_id: Some(cmp_id),
+            prior_preregistration_digest: Some(prereg_digest),
+            prior_adapter_digest: Some(adapter_digest),
+            ..
+        }) if cmp_id == "cmp-private-alpha-only"
+            && prereg_digest == &prereg_a.preregistration_digest
+            && adapter_digest == &bindings_a.adapter.adapter_digest
+    ));
+
+    // Step 3: Completely disjoint Project B attempts to reuse the exact same sealed split digest
+    // via BOTH preregister_sealed_comparison and run_sealed_comparison -> MUST be refused with
+    // SealedSplitAlreadySpent AND MUST NOT leak Project A's private metadata!
+    let mut cases_b = build_cases(16, DatasetSplit::SealedFinal);
+    for c in &mut cases_b {
+        c.project_id = sealed_b.clone();
+    }
+    let bindings_b = build_bindings(
+        "adapter-beta-retuned",
+        "sealed-split-shared-cross-project", // SAME spent split digest!
+        bf16.clone(),
+        bf16,
+    );
+    let prereg_b = build_preregistration(
+        "cmp-beta-reuse-attempt",
+        bindings_b,
+        cases_b.clone(),
+        default_thresholds(),
+    );
+    let base_b = obs_for_arm(ComparisonArmKind::Base, &cases_b, |i, c| {
+        c.required_seeds
+            .iter()
+            .map(|&s| attempt(s, i % 2 == 0, 1000, 1200, 6, false, false))
+            .collect()
+    });
+    let adapter_b = obs_for_arm(ComparisonArmKind::Adapter, &cases_b, |_, c| {
+        c.required_seeds
+            .iter()
+            .map(|&s| attempt(s, true, 1000, 1200, 6, false, false))
+            .collect()
+    });
+
+    let err_b_prereg = supervisor
+        .preregister_sealed_comparison(
+            &ctx,
+            owner_b.clone(),
+            id("run-beta-prereg-reuse"),
+            vec![sealed_b.clone()],
+            prereg_b.clone(),
+            Redactor::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_b_prereg.comparison_error(),
+        Some(SealedComparisonError::SealedSplitAlreadySpent {
+            prior_comparison_id: None,
+            prior_preregistration_digest: None,
+            prior_adapter_digest: None,
+            ..
+        })
+    ));
+    let err_b_prereg_str = err_b_prereg.to_string();
+    assert!(!err_b_prereg_str.contains("cmp-private-alpha-only"));
+    assert!(!err_b_prereg_str.contains(&prereg_a.preregistration_digest));
+    assert!(!err_b_prereg_str.contains(&bindings_a.adapter.adapter_digest));
+    assert!(!err_b_prereg_str.contains("proj-owner-a"));
+    assert!(!err_b_prereg_str.contains("proj-sealed-a"));
+
+    let err_b_run = supervisor
+        .run_sealed_comparison(
+            &ctx,
+            owner_b.clone(),
+            id("run-beta-exec-reuse"),
+            vec![sealed_b.clone()],
+            SealedComparisonRequest {
+                preregistration: prereg_b.clone(),
+                expected_preregistration_digest: prereg_b.preregistration_digest.clone(),
+                base_observations: base_b.clone(),
+                adapter_observations: adapter_b.clone(),
+                parity_evidence: None,
+            },
+            Redactor::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_b_run.comparison_error(),
+        Some(SealedComparisonError::SealedSplitAlreadySpent {
+            prior_comparison_id: None,
+            prior_preregistration_digest: None,
+            prior_adapter_digest: None,
+            ..
+        })
+    ));
+    let audit_b_digest = err_b_run.audit_digest().cloned().unwrap();
+    let audit_b = supervisor
+        .load_sealed_comparison_refusal(
+            &ctx,
+            owner_b.clone(),
+            id("run-beta-exec-reuse"),
+            audit_b_digest,
+        )
+        .await
+        .unwrap()
+        .expect("cross-project refusal audit persisted");
+    assert_eq!(audit_b.reason_code, "sealed_split_already_spent");
+    let audit_b_json = serde_json::to_string(&audit_b).unwrap();
+    assert!(!audit_b_json.contains("cmp-private-alpha-only"));
+    assert!(!audit_b_json.contains(&prereg_a.preregistration_digest));
+    assert!(!audit_b_json.contains(&bindings_a.adapter.adapter_digest));
+    assert!(!audit_b_json.contains("proj-owner-a"));
+    assert!(!audit_b_json.contains("proj-sealed-a"));
+
+    // Step 4: Even after Project A is archived, scanning across all lifecycles STILL refuses reuse.
+    write(&*store, move |tx| {
+        for pid in [&owner_a, &sealed_a] {
+            let mut proj = tx.projects().project(pid)?.expect("project exists");
+            let prev_rev = proj.revision;
+            proj.lifecycle = ARCHIVED.into();
+            proj.archived_at_ms = Some(T0 + 100);
+            proj.revision += 1;
+            tx.projects().update_project(&proj, prev_rev)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let err_b_after_archive = supervisor
+        .run_sealed_comparison(
+            &ctx,
+            owner_b,
+            id("run-beta-after-alpha-archived"),
+            vec![sealed_b],
+            SealedComparisonRequest {
+                preregistration: prereg_b.clone(),
+                expected_preregistration_digest: prereg_b.preregistration_digest.clone(),
+                base_observations: base_b,
+                adapter_observations: adapter_b,
+                parity_evidence: None,
+            },
+            Redactor::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_b_after_archive.comparison_error(),
+        Some(SealedComparisonError::SealedSplitAlreadySpent {
+            prior_comparison_id: None,
+            prior_preregistration_digest: None,
+            prior_adapter_digest: None,
+            ..
+        })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// 8. Asymmetric observed budget_limit refused & audited without spending split
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sealed_comparison_refuses_and_audits_asymmetric_observed_budget_limit() {
+    let h = Harness::new();
+    let store = h.open();
+    seed_sealed_projects(&*store);
+    let ctx = evaluator_ctx(&*store);
+    let supervisor = EvalSupervisor::new(
+        store.clone(),
+        Arc::new(EvalService::new(h.ids.clone(), h.clock())),
+        vec![],
+    );
+
+    let owner = ProjectId(id("proj-owner"));
+    let sources = vec![ProjectId(id("proj-sealed"))];
+    let bf16 = native_build(BuildQuantizationTier::Bf16, "sceneworks-mlx-0.26", "mlx");
+    let cases = build_cases(16, DatasetSplit::SealedFinal);
+    let bindings = build_bindings(
+        "adapter-budget-asym",
+        "sealed-split-budget-asym",
+        bf16.clone(),
+        bf16,
+    );
+    let prereg = build_preregistration(
+        "cmp-budget-asym",
+        bindings.clone(),
+        cases.clone(),
+        default_thresholds(),
+    );
+
+    let base_obs = obs_for_arm(ComparisonArmKind::Base, &cases, |_, c| {
+        c.required_seeds
+            .iter()
+            .map(|&s| attempt(s, true, 1000, 1200, 6, false, false))
+            .collect()
+    });
+    let mut adapter_obs = obs_for_arm(ComparisonArmKind::Adapter, &cases, |_, c| {
+        c.required_seeds
+            .iter()
+            .map(|&s| attempt(s, true, 1000, 1200, 6, false, false))
+            .collect()
+    });
+    // Adapter silently ran with budget_limit=32 while preregistered max_turns=16!
+    adapter_obs[0].attempts[0].outcome = SealedAttemptOutcome::Passed {
+        turns_used: 6,
+        budget_limit: 32,
+    };
+
+    let err = supervisor
+        .run_sealed_comparison(
+            &ctx,
+            owner.clone(),
+            id("run-budget-asym"),
+            sources,
+            SealedComparisonRequest {
+                preregistration: prereg.clone(),
+                expected_preregistration_digest: prereg.preregistration_digest.clone(),
+                base_observations: base_obs,
+                adapter_observations: adapter_obs,
+                parity_evidence: None,
+            },
+            Redactor::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.comparison_error(),
+        Some(SealedComparisonError::ArmAsymmetry { .. })
+    ));
+    let audit_digest = err.audit_digest().cloned().expect("refusal audited");
+    let audit = supervisor
+        .load_sealed_comparison_refusal(&ctx, owner.clone(), id("run-budget-asym"), audit_digest)
+        .await
+        .unwrap()
+        .expect("refusal audit loaded");
+    assert_eq!(audit.reason_code, "arm_asymmetry");
+    assert!(
+        supervisor
+            .load_spent_sealed_split(&ctx, owner, bindings.sealed_split_manifest_digest)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 9. Zero-evaluable planned workflow yields Inconclusive with InsufficientWorkflowCoverage
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sealed_comparison_inconclusive_when_single_planned_workflow_has_full_infra_loss() {
+    let h = Harness::new();
+    let store = h.open();
+    seed_sealed_projects(&*store);
+    let ctx = evaluator_ctx(&*store);
+    let supervisor = EvalSupervisor::new(
+        store.clone(),
+        Arc::new(EvalService::new(h.ids.clone(), h.clock())),
+        vec![],
+    );
+
+    let workflows = [
+        WorkflowKind::Chat,
+        WorkflowKind::Coding,
+        WorkflowKind::ToolUse,
+    ];
+    let cases: Vec<SealedCaseSpec> = (0..40)
+        .map(|i| SealedCaseSpec {
+            case_id: id(&format!("wf-loss-case-{i:03}")),
+            case_identity: digest(&format!("wf-loss-ident-{i:03}")),
+            lineage_id: id(&format!("wf-loss-lineage-{i:03}")),
+            project_id: ProjectId(id("proj-sealed")),
+            workflow: if i < 2 {
+                WorkflowKind::Review
+            } else {
+                workflows[i % workflows.len()]
+            },
+            split: DatasetSplit::SealedFinal,
+            required_seeds: vec![11, 22],
+        })
+        .collect();
+    let bf16 = native_build(BuildQuantizationTier::Bf16, "sceneworks-mlx-0.26", "mlx");
+    let bindings = build_bindings(
+        "adapter-wf-loss",
+        "sealed-split-wf-loss",
+        bf16.clone(),
+        bf16,
+    );
+    let prereg =
+        build_preregistration("cmp-wf-loss", bindings, cases.clone(), default_thresholds());
+
+    let base_obs = obs_for_arm(ComparisonArmKind::Base, &cases, |i, c| {
+        c.required_seeds
+            .iter()
+            .map(|&s| attempt(s, i % 2 == 0, 1000, 1200, 6, false, false))
+            .collect()
+    });
+    let adapter_obs = obs_for_arm(ComparisonArmKind::Adapter, &cases, |_, c| {
+        if c.workflow == WorkflowKind::Review {
+            c.required_seeds
+                .iter()
+                .map(|&s| SealedAttemptObservation {
+                    seed: s,
+                    outcome: SealedAttemptOutcome::InfrastructureUnavailable {
+                        infra_error_class: InfraErrorClass::InferenceTransport,
+                        infra_retries_used: 2,
+                        detail: "worker_unavailable".into(),
+                    },
+                    infra_retries_used: 2,
+                    broker_refusal: false,
+                    early_completion: false,
+                    wall_time_ms: 0,
+                    total_tokens: 0,
+                    turns_used: 0,
+                })
+                .collect()
+        } else {
+            c.required_seeds
+                .iter()
+                .map(|&s| attempt(s, true, 1000, 1200, 6, false, false))
+                .collect()
+        }
+    });
+
+    let report = supervisor
+        .run_sealed_comparison(
+            &ctx,
+            ProjectId(id("proj-owner")),
+            id("run-wf-zero-loss"),
+            vec![ProjectId(id("proj-sealed"))],
+            SealedComparisonRequest {
+                preregistration: prereg.clone(),
+                expected_preregistration_digest: prereg.preregistration_digest.clone(),
+                base_observations: base_obs,
+                adapter_observations: adapter_obs,
+                parity_evidence: None,
+            },
+            Redactor::default(),
+        )
+        .await
+        .unwrap();
+
+    assert!(report.paired_denominators.effective_coverage_rate >= 0.90);
+    assert!(report.adapter_denominators.unavailable_rate <= 0.10);
+    assert_eq!(report.decision, QualificationDecision::Inconclusive);
+    assert!(report.failed_gates.iter().any(|g| matches!(
+        g,
+        QualificationGateFailure::InsufficientWorkflowCoverage {
+            workflow: WorkflowKind::Review,
+            paired_evaluable: 0,
+            planned: 2,
+        }
+    )));
 }
