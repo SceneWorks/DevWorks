@@ -5,6 +5,8 @@ mod common;
 mod comparison;
 #[path = "evals/rollout_capture.rs"]
 mod rollout_capture;
+#[path = "evals/sealed_comparison.rs"]
+mod sealed_comparison;
 #[path = "evals/task_qualification.rs"]
 mod task_qualification;
 #[path = "evals/training_dataset.rs"]
