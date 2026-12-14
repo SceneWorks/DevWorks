@@ -1437,6 +1437,7 @@ fn dw473_review_f6_validates_trial_receipt_and_suite_case_projects_bindings() {
         score: Some(1.0),
         passed: Some(true),
         unavailable: None,
+        outcome: None,
         detection_limit: "recorded only".into(),
         steps: vec![],
     };

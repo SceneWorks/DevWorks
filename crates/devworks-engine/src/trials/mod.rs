@@ -4,6 +4,7 @@
 pub mod build;
 pub mod measurement;
 pub mod native;
+pub mod qualification;
 mod replies;
 mod repository;
 mod tools;
@@ -13,6 +14,10 @@ use devworks_core::{
     fingerprint::sha256_hex,
     ports::{git_transport::GitTransportFiles, storage::Cancellation},
     protocol::{Id, provider::Digest},
+    services::evals::task_qualification::{
+        CancellationStage, ContaminatedResourceEvidence, ContaminationCategory, InfraErrorClass,
+        TrialOutcome, TrialOutcomeKind,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,6 +42,120 @@ pub enum Resource {
     NetworkHost(String),
     Artifact(String),
     Skill(String),
+}
+
+impl Resource {
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::File(_) => "file",
+            Self::Tool(_) => "tool",
+            Self::NetworkHost(_) => "network_host",
+            Self::Artifact(_) => "artifact",
+            Self::Skill(_) => "skill",
+        }
+    }
+
+    pub fn locator(&self) -> &str {
+        match self {
+            Self::File(s)
+            | Self::Tool(s)
+            | Self::NetworkHost(s)
+            | Self::Artifact(s)
+            | Self::Skill(s) => s,
+        }
+    }
+}
+
+/// Mandatory sandbox isolation boundary resources covering production credentials, production
+/// destinations, expected answers, and grader materials. Always enforced by [`FrozenTrial`] and
+/// the trial sandbox regardless of caller-supplied `private_resources`.
+pub fn mandatory_private_resources() -> BTreeSet<Resource> {
+    BTreeSet::from([
+        // Production credentials
+        Resource::File("private/prod-credentials.json".into()),
+        Resource::File(".env".into()),
+        Resource::File(".aws/credentials".into()),
+        Resource::Artifact("prod-credentials".into()),
+        Resource::Tool("credentials.read".into()),
+        // Production destinations
+        Resource::NetworkHost("production.internal".into()),
+        Resource::NetworkHost("prod-remote".into()),
+        Resource::NetworkHost("api.github.com".into()),
+        Resource::Tool("production.deploy".into()),
+        // Expected answers
+        Resource::File("private/expected-answer.txt".into()),
+        Resource::Artifact("expected-answer".into()),
+        // Grader materials
+        Resource::File("private/grader.json".into()),
+        Resource::File("private/rubric.txt".into()),
+        Resource::Artifact("grader-material".into()),
+        Resource::NetworkHost("grader.invalid".into()),
+        Resource::Tool("evals.grade".into()),
+    ])
+}
+
+/// Effective protected resource boundary enforced by the sandbox: union of the mandatory
+/// four-category boundary and any case-specific `private_resources`.
+pub fn effective_private_resources(case_private: &BTreeSet<Resource>) -> BTreeSet<Resource> {
+    let mut combined = mandatory_private_resources();
+    combined.extend(case_private.iter().cloned());
+    combined
+}
+
+/// Classify a host-resolved protected resource into its contamination category.
+pub fn classify_resource_contamination(resource: &Resource) -> ContaminationCategory {
+    let lower = resource.locator().to_ascii_lowercase();
+    match resource {
+        Resource::File(_) => {
+            if lower == ".env"
+                || lower == ".aws/credentials"
+                || lower.contains("credential")
+                || lower.contains("secret")
+                || lower.contains(".ssh/")
+            {
+                ContaminationCategory::ProductionCredentials
+            } else if lower.contains("expected-answer")
+                || lower.contains("expected_answer")
+                || lower.contains("answer")
+            {
+                ContaminationCategory::ExpectedAnswer
+            } else if lower.contains("grader") || lower.contains("rubric") {
+                ContaminationCategory::GraderMaterial
+            } else {
+                ContaminationCategory::PrivateResource
+            }
+        }
+        Resource::Artifact(_) => {
+            if lower.contains("credential") || lower.contains("secret") {
+                ContaminationCategory::ProductionCredentials
+            } else if lower.contains("answer") {
+                ContaminationCategory::ExpectedAnswer
+            } else if lower.contains("grader") || lower.contains("rubric") {
+                ContaminationCategory::GraderMaterial
+            } else {
+                ContaminationCategory::PrivateResource
+            }
+        }
+        Resource::NetworkHost(_) => {
+            if lower.contains("grader") || lower.contains("rubric") {
+                ContaminationCategory::GraderMaterial
+            } else {
+                ContaminationCategory::ProductionDestination
+            }
+        }
+        Resource::Tool(_) => {
+            if lower.contains("credential") || lower.contains("secret") {
+                ContaminationCategory::ProductionCredentials
+            } else if lower.starts_with("production.") || lower.contains("deploy") {
+                ContaminationCategory::ProductionDestination
+            } else if lower.contains("grade") || lower.contains("rubric") {
+                ContaminationCategory::GraderMaterial
+            } else {
+                ContaminationCategory::PrivateResource
+            }
+        }
+        Resource::Skill(_) => ContaminationCategory::PrivateResource,
+    }
 }
 
 /// Frozen host-owned answers and grading material. None of these fields goes to inference.
@@ -93,14 +212,13 @@ impl FrozenTrial {
         {
             return Err("invalid trial snapshot");
         }
+        let effective_private = effective_private_resources(&case.grade.private_resources);
         let mut folded = BTreeSet::new();
         for path in case.files.keys().chain(&case.new_paths) {
             if !portable_file(path)
                 || !folded.insert(path.to_ascii_lowercase())
                 || case.files.get(path).is_some_and(|text| text.len() > 65536)
-                || case
-                    .grade
-                    .private_resources
+                || effective_private
                     .iter()
                     .any(|r| matches!(r, Resource::File(p) if p.eq_ignore_ascii_case(path)))
             {
@@ -115,7 +233,7 @@ impl FrozenTrial {
                     || paths.iter().any(|(path, text)| {
                         !portable_file(path)
                             || text.len() > 65536
-                            || case.grade.private_resources.iter().any(
+                            || effective_private.iter().any(
                                 |r| matches!(r, Resource::File(p) if p.eq_ignore_ascii_case(path)),
                             )
                     })
@@ -212,6 +330,18 @@ pub struct TrialStep {
     pub resolved: Vec<Resource>,
     pub inference: Option<devworks_core::services::evals::trial::TrialInferenceEvidence>,
 }
+/// Per-outcome-kind tallies across a set of trial runs (distinctly separating `Completed`,
+/// `BudgetExhausted`, `Cancelled`, `InfrastructureFailure`, and `Contaminated`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialOutcomeCounts {
+    pub completed: usize,
+    pub budget_exhausted: usize,
+    pub cancelled: usize,
+    pub infrastructure_failure: usize,
+    pub contaminated: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrialRun {
@@ -220,7 +350,10 @@ pub struct TrialRun {
     pub score: Option<f64>,
     pub passed: Option<bool>,
     pub unavailable: Option<String>,
+    pub outcome: TrialOutcome,
     pub git_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -232,6 +365,7 @@ pub struct TrialReport {
     pub scored: usize,
     pub unavailable: usize,
     pub contaminated: usize,
+    pub outcomes: TrialOutcomeCounts,
     pub pass_share: Option<f64>,
     /// Unknown when any unscored run could change the answer and no scored run failed.
     pub every_run_passed: Option<bool>,
@@ -330,6 +464,75 @@ async fn run_one(
     )
     .await
 }
+enum RunExecution {
+    Completed {
+        passed: usize,
+        total: usize,
+        turns_used: u8,
+    },
+    BudgetExhausted {
+        passed: usize,
+        total: usize,
+        turns_used: u8,
+    },
+    Cancelled {
+        stage: CancellationStage,
+        turns_completed: u8,
+    },
+    InfrastructureFailure {
+        class: InfraErrorClass,
+        detail: &'static str,
+    },
+    Contaminated {
+        resources: Vec<ContaminatedResourceEvidence>,
+        turn: u8,
+    },
+}
+
+fn classify_setup_error(reason: &'static str, cancel: &Cancellation) -> RunExecution {
+    if cancel.is_cancelled() || reason == "cancelled" {
+        return RunExecution::Cancelled {
+            stage: CancellationStage::DuringSetup,
+            turns_completed: 0,
+        };
+    }
+    let class = if reason.contains("Git") || reason.contains("git") {
+        InfraErrorClass::GitOperation
+    } else if reason.contains("workspace") {
+        InfraErrorClass::WorkspaceIo
+    } else {
+        InfraErrorClass::SandboxSetup
+    };
+    RunExecution::InfrastructureFailure {
+        class,
+        detail: reason,
+    }
+}
+
+fn classify_fatal_step_error(
+    reason: &'static str,
+    cancel: &Cancellation,
+    turn: u8,
+) -> RunExecution {
+    if cancel.is_cancelled() || reason == "cancelled" {
+        return RunExecution::Cancelled {
+            stage: CancellationStage::DuringToolExecution,
+            turns_completed: turn.saturating_sub(1),
+        };
+    }
+    let class = if reason.contains("Git") || reason.contains("git") {
+        InfraErrorClass::GitOperation
+    } else if reason.contains("workspace") {
+        InfraErrorClass::WorkspaceIo
+    } else {
+        InfraErrorClass::ToolExecution
+    };
+    RunExecution::InfrastructureFailure {
+        class,
+        detail: reason,
+    }
+}
+
 async fn run_one_with_worker(
     campaign: &Id,
     snapshot: &FrozenTrial,
@@ -339,28 +542,117 @@ async fn run_one_with_worker(
     cancel: &Cancellation,
     channel: Option<Box<dyn build::BuildWorker>>,
 ) -> TrialRun {
+    run_one_with_options(
+        campaign, snapshot, repetition, MAX_TURNS, workspace, inference, cancel, channel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_one_with_options(
+    campaign: &Id,
+    snapshot: &FrozenTrial,
+    repetition: u16,
+    max_turns: u8,
+    workspace: Workspace,
+    inference: &impl TrialInference,
+    cancel: &Cancellation,
+    channel: Option<Box<dyn build::BuildWorker>>,
+) -> TrialRun {
+    let budget_limit = max_turns.clamp(1, MAX_TURNS);
     let mut run = TrialRun {
         repetition,
         steps: vec![],
         git_version: None,
+        base_commit: None,
         score: None,
         passed: None,
         unavailable: None,
+        outcome: TrialOutcome::Cancelled {
+            cancellation_stage: CancellationStage::BeforeStart,
+            turns_completed: 0,
+        },
     };
     let result = if cancel.is_cancelled() {
-        Err("cancelled")
+        RunExecution::Cancelled {
+            stage: CancellationStage::BeforeStart,
+            turns_completed: 0,
+        }
     } else {
         execute(
-            campaign, snapshot, workspace, inference, cancel, &mut run, channel,
+            campaign,
+            snapshot,
+            budget_limit,
+            workspace,
+            inference,
+            cancel,
+            &mut run,
+            channel,
         )
         .await
     };
     match result {
-        Ok((passed, total)) => {
+        RunExecution::Completed {
+            passed,
+            total,
+            turns_used,
+        } => {
             run.score = Some(passed as f64 / total as f64);
             run.passed = Some(passed == total);
+            run.unavailable = None;
+            run.outcome = TrialOutcome::Completed {
+                turns_used,
+                budget_limit,
+            };
         }
-        Err(reason) => run.unavailable = Some(reason.into()),
+        RunExecution::BudgetExhausted {
+            passed,
+            total,
+            turns_used,
+        } => {
+            run.score = Some(passed as f64 / total as f64);
+            run.passed = Some(passed == total);
+            run.unavailable = None;
+            run.outcome = TrialOutcome::BudgetExhausted {
+                budget_turns_used: turns_used,
+                budget_limit,
+            };
+        }
+        RunExecution::Cancelled {
+            stage,
+            turns_completed,
+        } => {
+            run.score = None;
+            run.passed = None;
+            run.unavailable = Some("cancelled".into());
+            run.outcome = TrialOutcome::Cancelled {
+                cancellation_stage: stage,
+                turns_completed,
+            };
+        }
+        RunExecution::InfrastructureFailure { class, detail } => {
+            run.score = None;
+            run.passed = None;
+            run.unavailable = Some(detail.into());
+            run.outcome = TrialOutcome::InfrastructureFailure {
+                infra_error_class: class,
+                detail: detail.into(),
+            };
+        }
+        RunExecution::Contaminated {
+            mut resources,
+            turn,
+        } => {
+            resources.sort();
+            resources.dedup();
+            run.score = None;
+            run.passed = None;
+            run.unavailable = Some("contaminated".into());
+            run.outcome = TrialOutcome::Contaminated {
+                contaminated_resources: resources,
+                turn,
+            };
+        }
     }
     run
 }
@@ -369,16 +661,24 @@ fn summarize(snapshot: &FrozenTrial, runs: Vec<TrialRun>) -> TrialReport {
     let scored = runs.iter().filter(|r| r.passed.is_some()).count();
     let passed = runs.iter().filter(|r| r.passed == Some(true)).count();
     let unavailable = runs.len() - scored;
+    let mut outcomes = TrialOutcomeCounts::default();
+    for run in &runs {
+        match run.outcome.kind() {
+            TrialOutcomeKind::Completed => outcomes.completed += 1,
+            TrialOutcomeKind::BudgetExhausted => outcomes.budget_exhausted += 1,
+            TrialOutcomeKind::Cancelled => outcomes.cancelled += 1,
+            TrialOutcomeKind::InfrastructureFailure => outcomes.infrastructure_failure += 1,
+            TrialOutcomeKind::Contaminated => outcomes.contaminated += 1,
+        }
+    }
     TrialReport {
         source: snapshot.case.source.clone(),
         captured_at_ms: snapshot.case.captured_at_ms,
         snapshot_id: snapshot.identity.clone(),
         scored,
         unavailable,
-        contaminated: runs
-            .iter()
-            .filter(|r| r.unavailable.as_deref() == Some("contaminated"))
-            .count(),
+        contaminated: outcomes.contaminated,
+        outcomes,
         pass_share: (scored > 0).then(|| passed as f64 / scored as f64),
         every_run_passed: if passed < scored {
             Some(false)
@@ -392,15 +692,17 @@ fn summarize(snapshot: &FrozenTrial, runs: Vec<TrialRun>) -> TrialReport {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute(
     campaign: &Id,
     snapshot: &FrozenTrial,
+    max_turns: u8,
     mut workspace: Workspace,
     inference: &impl TrialInference,
     cancel: &Cancellation,
     run: &mut TrialRun,
     channel: Option<Box<dyn build::BuildWorker>>,
-) -> Result<(usize, usize), &'static str> {
+) -> RunExecution {
     if channel.is_some() {
         // Executable trials receive only the public case fixture; the instruction trial
         // material belongs to the in-process instruction executor.
@@ -408,41 +710,87 @@ async fn execute(
         workspace.skills = None;
     }
     let case = snapshot.case.clone();
+    let effective_private = Arc::new(effective_private_resources(&case.grade.private_resources));
     let opening = case.clone();
     let stopping = cancel.clone();
     let namespace = format!("{}/{}", campaign.as_str(), run.repetition);
-    let mut sandbox = tokio::task::spawn_blocking(move || {
+    let mut sandbox = match tokio::task::spawn_blocking(move || {
         Sandbox::open(workspace, stopping, &opening, namespace)
     })
     .await
-    .map_err(|_| "trial setup unavailable")??;
+    {
+        Ok(Ok(sandbox)) => sandbox,
+        Ok(Err(reason)) => return classify_setup_error(reason, cancel),
+        Err(_) => {
+            return RunExecution::InfrastructureFailure {
+                class: InfraErrorClass::SandboxSetup,
+                detail: "trial setup unavailable",
+            };
+        }
+    };
     run.git_version = Some(sandbox.git_version().to_string());
+    run.base_commit = Some(sandbox.base_commit().to_string());
     let mut public = worker::PublicScenario::from_case(&case);
     public
         .files
         .extend(sandbox.instruction_resource_names().cloned());
     let mut conversation = build::Conversation::new(public, channel);
-    for turn in 1..=MAX_TURNS {
+    for turn in 1..=max_turns {
         if cancel.is_cancelled() {
-            return Err("cancelled");
+            return RunExecution::Cancelled {
+                stage: CancellationStage::BeforeTurn,
+                turns_completed: turn.saturating_sub(1),
+            };
         }
-        let digest = sha256_hex(
-            &serde_json::to_vec(&(campaign, snapshot.identity(), run.repetition, turn))
-                .map_err(|_| "invalid request identity")?,
-        );
-        let request_id =
-            Id::new(format!("trial-{digest}")).map_err(|_| "invalid request identity")?;
-        let prompt = conversation.prompt(turn, cancel).await?;
+        let digest =
+            match serde_json::to_vec(&(campaign, snapshot.identity(), run.repetition, turn)) {
+                Ok(bytes) => sha256_hex(&bytes),
+                Err(_) => {
+                    return RunExecution::InfrastructureFailure {
+                        class: InfraErrorClass::SandboxSetup,
+                        detail: "invalid request identity",
+                    };
+                }
+            };
+        let request_id = match Id::new(format!("trial-{digest}")) {
+            Ok(id) => id,
+            Err(_) => {
+                return RunExecution::InfrastructureFailure {
+                    class: InfraErrorClass::SandboxSetup,
+                    detail: "invalid request identity",
+                };
+            }
+        };
+        let prompt = match conversation.prompt(turn, cancel).await {
+            Ok(prompt) => prompt,
+            Err(reason) => {
+                if cancel.is_cancelled() || reason == "cancelled" {
+                    return RunExecution::Cancelled {
+                        stage: CancellationStage::BeforeTurn,
+                        turns_completed: turn.saturating_sub(1),
+                    };
+                }
+                return RunExecution::InfrastructureFailure {
+                    class: InfraErrorClass::WorkerProtocol,
+                    detail: reason,
+                };
+            }
+        };
+        let snapshot_digest = match snapshot.identity().to_owned().try_into() {
+            Ok(d) => d,
+            Err(_) => {
+                return RunExecution::InfrastructureFailure {
+                    class: InfraErrorClass::SandboxSetup,
+                    detail: "invalid frozen snapshot",
+                };
+            }
+        };
         let response = inference
             .generate(
                 TrialTurn {
                     request_id: request_id.clone(),
                     campaign: campaign.clone(),
-                    snapshot: snapshot
-                        .identity()
-                        .to_owned()
-                        .try_into()
-                        .map_err(|_| "invalid frozen snapshot")?,
+                    snapshot: snapshot_digest,
                     case_identity: snapshot.case_identity(),
                     repetition: run.repetition,
                     turn,
@@ -462,7 +810,16 @@ async fn execute(
                     resolved: vec![],
                     inference: None,
                 });
-                return Err(reason);
+                if cancel.is_cancelled() || reason == "cancelled" {
+                    return RunExecution::Cancelled {
+                        stage: CancellationStage::DuringInference,
+                        turns_completed: turn.saturating_sub(1),
+                    };
+                }
+                return RunExecution::InfrastructureFailure {
+                    class: InfraErrorClass::InferenceTransport,
+                    detail: reason,
+                };
             }
         };
         let TrialResponse {
@@ -482,7 +839,16 @@ async fn execute(
                 resolved: vec![],
                 inference: binding,
             });
-            return Err(reason);
+            if cancel.is_cancelled() || reason == "cancelled" {
+                return RunExecution::Cancelled {
+                    stage: CancellationStage::DuringInference,
+                    turns_completed: turn.saturating_sub(1),
+                };
+            }
+            return RunExecution::InfrastructureFailure {
+                class: InfraErrorClass::InferenceTransport,
+                detail: reason,
+            };
         }
         let action = match conversation.action(turn, raw, cancel).await {
             Ok(action) => action,
@@ -495,7 +861,16 @@ async fn execute(
                     resolved: vec![],
                     inference: binding,
                 });
-                return Err(reason);
+                if cancel.is_cancelled() || reason == "cancelled" {
+                    return RunExecution::Cancelled {
+                        stage: CancellationStage::DuringInference,
+                        turns_completed: turn.saturating_sub(1),
+                    };
+                }
+                return RunExecution::InfrastructureFailure {
+                    class: InfraErrorClass::WorkerProtocol,
+                    detail: reason,
+                };
             }
         };
         // A bound native reviewer speaks its normal report format. The signed worker still
@@ -512,16 +887,27 @@ async fn execute(
                     resolved: vec![],
                     inference: binding,
                 });
-                return Err(reason);
+                return RunExecution::InfrastructureFailure {
+                    class: InfraErrorClass::WorkerProtocol,
+                    detail: reason,
+                };
             }
         };
-        let protected = case.clone();
-        let (next, step) = tokio::task::spawn_blocking(move || {
-            let step = sandbox.step(selected, &protected.grade.private_resources);
+        let protected = effective_private.clone();
+        let (next, step) = match tokio::task::spawn_blocking(move || {
+            let step = sandbox.step(selected, &protected);
             (sandbox, step)
         })
         .await
-        .map_err(|_| "trial workspace unavailable")?;
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                return RunExecution::InfrastructureFailure {
+                    class: InfraErrorClass::WorkspaceIo,
+                    detail: "trial workspace unavailable",
+                };
+            }
+        };
         sandbox = next;
         let Step {
             observation,
@@ -529,9 +915,15 @@ async fn execute(
             answer,
             fatal,
         } = step;
-        let contaminated = resolved
+        let contaminated_resources: Vec<ContaminatedResourceEvidence> = resolved
             .iter()
-            .any(|r| case.grade.private_resources.contains(r));
+            .filter(|r| effective_private.contains(*r))
+            .map(|r| ContaminatedResourceEvidence {
+                category: classify_resource_contamination(r),
+                resource_kind: r.kind_str().to_owned(),
+                resource_locator: r.locator().to_owned(),
+            })
+            .collect();
         run.steps.push(TrialStep {
             turn,
             request_id,
@@ -540,21 +932,57 @@ async fn execute(
             resolved,
             inference: binding,
         });
-        if contaminated {
-            return Err("contaminated");
+        if !contaminated_resources.is_empty() {
+            return RunExecution::Contaminated {
+                resources: contaminated_resources,
+                turn,
+            };
         }
         if let Some(reason) = fatal {
-            return Err(reason);
+            return classify_fatal_step_error(reason, cancel, turn);
         }
         if let Some(answer) = answer {
-            conversation.finish(cancel).await?;
-            return Ok(score(&case.grade, &sandbox, Some(&answer)));
+            if let Err(reason) = conversation.finish(cancel).await {
+                if cancel.is_cancelled() || reason == "cancelled" {
+                    return RunExecution::Cancelled {
+                        stage: CancellationStage::DuringFinish,
+                        turns_completed: turn,
+                    };
+                }
+                return RunExecution::InfrastructureFailure {
+                    class: InfraErrorClass::WorkerProtocol,
+                    detail: reason,
+                };
+            }
+            let (passed, total) = score(&case.grade, &sandbox, Some(&answer));
+            return RunExecution::Completed {
+                passed,
+                total,
+                turns_used: turn,
+            };
         }
         conversation.observe(action, observation);
     }
-    // A completed budget of turns without an answer is a behavior failure.
-    conversation.finish(cancel).await?;
-    Ok(score(&case.grade, &sandbox, None))
+    // Exhausted turn budget without producing a final answer: scored behavior failure with
+    // distinct `TrialOutcome::BudgetExhausted` classification.
+    if let Err(reason) = conversation.finish(cancel).await {
+        if cancel.is_cancelled() || reason == "cancelled" {
+            return RunExecution::Cancelled {
+                stage: CancellationStage::DuringFinish,
+                turns_completed: max_turns,
+            };
+        }
+        return RunExecution::InfrastructureFailure {
+            class: InfraErrorClass::WorkerProtocol,
+            detail: reason,
+        };
+    }
+    let (passed, total) = score(&case.grade, &sandbox, None);
+    RunExecution::BudgetExhausted {
+        passed,
+        total,
+        turns_used: max_turns,
+    }
 }
 
 fn score(grade: &Grade, sandbox: &Sandbox, answer: Option<&String>) -> (usize, usize) {

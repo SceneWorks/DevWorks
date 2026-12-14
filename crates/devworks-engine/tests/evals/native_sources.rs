@@ -112,6 +112,7 @@ pub(super) fn bound_native_receipts(
                     }),
                     passed: Some(passed[usize::from(candidate)]),
                     unavailable: None,
+                    outcome: None,
                     detection_limit: "Only recorded accesses were checked.".into(),
                     steps: vec![step.id.clone()],
                 };

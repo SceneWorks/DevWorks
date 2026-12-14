@@ -3,6 +3,8 @@
 mod common;
 #[path = "evals/comparison.rs"]
 mod comparison;
+#[path = "evals/task_qualification.rs"]
+mod task_qualification;
 #[path = "evals/training_dataset.rs"]
 mod training_dataset;
 use common::*;
