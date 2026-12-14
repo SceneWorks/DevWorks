@@ -48,6 +48,12 @@ After a clean close, a capture role can use `{"ownerReply":"q4-stream"}` in
 its `attempts` map. Use explicit attempt IDs or time bounds for roles such
 as the initial tool call or a rooted Work attempt.
 
+Use `startObserve` before sending the preview prompt and `endObserve` after the
+owner reply settles. Expand **Reasoning** during the full model cases. After a
+clean close and `capture`, use `previewWitness` with the observer name, profile
+capture, attempt role, case and output file. It counts distinct section hashes
+only within the selected attempt and leaves the UI journal private.
+
 For a separately approved learned dispatch, select `local-cuda-campaign`
 and include an approved `cuda_free_mib` at or above the exact catalogue load
 floor. Request workspace headroom in addition to that floor. The runner owner

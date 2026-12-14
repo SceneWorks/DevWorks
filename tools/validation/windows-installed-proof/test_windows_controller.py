@@ -83,6 +83,49 @@ class WindowsInstalledDiscovery(unittest.TestCase):
         self.assertFalse(regex.fullmatch("https://127.0.0.1:48888/v1"))
 
 
+class WindowsPreviewEvidence(unittest.TestCase):
+    def setUp(self):
+        self.case = {"id": "qwen4-q4", "scope": "full", "snapshot": {"identity": "offline-q4"}}
+        self.attempt = {"attempt_id": "owner-terminal", "created_at": 100, "finishedAtMs": 200, "processId": 433,
+                        "endpoint_profile": "EmbeddedLocal", "catalog_model_id": "offline-q4", "purpose": "Conversation",
+                        "state": "Settled", "outcome": "Completed", "ownerReply": {"completed": 1}}
+
+    def sample(self, begun, ended, answer, reason, **changes):
+        return {"timeMs": begun, "sampleEndedMs": ended, "processId": 433, "streaming": ["1.2"],
+                "reasoning": ["1.3"], "streamingTextSha256": answer * 64, "reasoningTextSha256": reason * 64,
+                **changes}
+
+    def witness(self, samples):
+        return controller["native_preview_witness"](samples, self.attempt, self.case, "a" * 64, "b" * 64)
+
+    def test_binds_separate_preview_states_to_the_whole_sample_interval(self):
+        observes = [
+            self.sample(99, 105, "1", "1"),
+            self.sample(110, 115, "a", "c"),
+            self.sample(120, 126, "a", "c", labelSetHash="an unrelated update"),
+            self.sample(130, 134, "2", "2", processId=721),
+            self.sample(140, 150, "3", "3", streaming=["1.9", "1.10"]),
+            self.sample(160, 163, "b", "d"),
+            self.sample(190, 201, "4", "4"),
+        ]
+        receipt = self.witness(observes)
+        self.assertEqual((receipt["attemptId"], receipt["previewUpdates"], receipt["reasoningPreviewUpdates"]),
+                         ("owner-terminal", 2, 2))
+        self.assertEqual((receipt["firstPreviewMs"], receipt["finalMs"]), (110, 200))
+        self.assertTrue(receipt["separateFromAnswer"])
+        self.assertNotIn("an unrelated update", json.dumps(receipt))
+
+    def test_requires_multiple_answer_contents_and_independent_reasoning(self):
+        first = self.sample(110, 115, "a", "", reasoning=[])
+        alias = self.sample(120, 123, "b", "c", reasoning=["1.2"])
+        with self.assertRaisesRegex(ValueError, "separately observed"):
+            self.witness([first, alias])
+        self.case["scope"] = "short"
+        self.assertFalse(self.witness([first, alias])["separateFromAnswer"])
+        with self.assertRaisesRegex(ValueError, "separately observed"):
+            self.witness([first, self.sample(135, 140, "a", "d", labelSetHash="changed elsewhere")])
+
+
 class WindowsCampaignSafety(unittest.TestCase):
     safety = controller["SAFETY"]
 

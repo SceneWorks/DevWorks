@@ -164,6 +164,42 @@ def inventory(profile, marks):
     return {"attempts": attempts, "approvals": approvals, "markersMs": marks}
 
 
+def native_preview_witness(samples, attempt, case, plan_sha, desktop_sha):
+    started, finished, pid = (attempt[key] for key in ("created_at", "finishedAtMs", "processId"))
+    require(type(started) is int and type(finished) is int and started < finished
+            and type(pid) is int and pid > 0 and attempt["endpoint_profile"] == "EmbeddedLocal"
+            and attempt["catalog_model_id"] == case["snapshot"]["identity"]
+            and attempt["purpose"] == "Conversation" and attempt["state"] == "Settled"
+            and attempt["outcome"] == "Completed" and attempt["ownerReply"]["completed"] == 1,
+            "preview witness needs one final, settled owner attempt for the exact model")
+    observed = {"streaming": set(), "reasoning": set()}
+    first_answer_ms = None
+    for sample in samples:
+        begin, end = sample.get("timeMs"), sample.get("sampleEndedMs")
+        if (sample.get("processId") != pid or type(begin) is not int or type(end) is not int
+                or not started <= begin <= end <= finished or begin == finished):
+            continue
+        stream, reason = sample.get("streaming"), sample.get("reasoning")
+        if not isinstance(stream, list) or len(stream) != 1 or not isinstance(stream[0], str) or not stream[0]:
+            continue
+        answer_hash = sample.get("streamingTextSha256")
+        if isinstance(answer_hash, str) and re.fullmatch(r"[0-9a-f]{64}", answer_hash):
+            observed["streaming"].add(answer_hash)
+            first_answer_ms = begin if first_answer_ms is None else min(first_answer_ms, begin)
+        reason_hash = sample.get("reasoningTextSha256")
+        if (isinstance(reason, list) and len(reason) == 1 and isinstance(reason[0], str) and reason[0]
+                and reason[0] != stream[0] and isinstance(reason_hash, str) and re.fullmatch(r"[0-9a-f]{64}", reason_hash)):
+            observed["reasoning"].add(reason_hash)
+    answer_updates = len(observed["streaming"])
+    reasoning_updates = len(observed["reasoning"])
+    require(answer_updates >= 2 and (case["scope"] != "full" or reasoning_updates > 0),
+            "the exact attempt did not show enough separately observed live preview states")
+    return {"kind": "DW-472Observation", "check": "stream", "case": case["id"],
+            "planSha256": plan_sha, "desktopSha256": desktop_sha, "attemptId": attempt["attempt_id"],
+            "previewUpdates": answer_updates, "firstPreviewMs": first_answer_ms, "finalMs": finished,
+            "reasoningPreviewUpdates": reasoning_updates, "separateFromAnswer": reasoning_updates > 0}
+
+
 def settled_local_reply(profile, started, snapshot, pid, prompt):
     path = profile / "workspace.sqlite"
     try:
@@ -741,6 +777,25 @@ def inside(args):
             local_tool("capture", *bound_plan(), "--profile", profile, "--desktop", args.desktop,
                        *inputs, "--output", output(instruction["file"]))
             write(output(instruction["file"] + ".roles"), roles)
+        elif op == "previewWitness":
+            require(mode == "campaign" and desktop_pid is None and not app_window(),
+                    "derive a preview witness after the verified desktop closes")
+            name = instruction["observer"]
+            require(name not in observers, "finish the exact UI observation before deriving its witness")
+            trace = output(f"{name}.uia.jsonl")
+            require(trace.is_file() and trace.resolve() == trace and trace.stat().st_size <= 12 * 1024**2,
+                    "expected one bounded native UI observation journal")
+            capture = output(instruction["profile"])
+            captured = read(capture)
+            plan_sha, desktop_sha = sha256(plan), receipt["desktop"]["sha256"]
+            require((captured["kind"], captured["planSha256"], captured["desktopSha256"]) ==
+                    ("DW-472InstalledProfile", plan_sha, desktop_sha), "preview capture belongs to a different run")
+            roles = read(output(capture.name + ".roles"))
+            [case] = [row for row in read(plan)["cases"] if row["id"] == instruction["case"] and "snapshot" in row]
+            attempt = captured["attempts"][roles[instruction["attemptRole"]]]
+            with trace.open(encoding="utf-8-sig") as stream:
+                witness = native_preview_witness((json.loads(line) for line in stream), attempt, case, plan_sha, desktop_sha)
+            write(output(instruction["file"]), witness)
         elif op == "collectWitness":
             name = instruction["file"]
             root = Path(os.environ["DEVWORKS_CUDA_PROOF_WITNESS_DIR"]).resolve(strict=True)
