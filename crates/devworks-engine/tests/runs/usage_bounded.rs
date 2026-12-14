@@ -154,7 +154,8 @@ impl OwnedInferenceSink for DiscardingSink {
 fn denied_publication_preserves_a_closed_local_owner_cancellation() {
     struct ClosedSource {
         cancel: bool,
-        report: bool,
+        deliver_output: bool,
+        reported_outcome: Option<AttemptEnd>,
     }
 
     impl OwnedInferenceSource for ClosedSource {
@@ -166,6 +167,13 @@ fn denied_publication_preserves_a_closed_local_owner_cancellation() {
             &mut self,
             cancellation: &Cancellation,
         ) -> Result<Option<InferenceFrame>, StorageError> {
+            if std::mem::take(&mut self.deliver_output) {
+                return Ok(Some(InferenceFrame::Output(DecodedFrame::TextDelta {
+                    block_index: 0,
+                    content_index: 0,
+                    text: "revoked output".into(),
+                })));
+            }
             if self.cancel {
                 cancellation.cancel();
             }
@@ -177,15 +185,17 @@ fn denied_publication_preserves_a_closed_local_owner_cancellation() {
         }
 
         fn close_with_report(&mut self) -> Result<Option<CloseReport>, CloseFailure> {
-            Ok(self.report.then_some(CloseReport {
-                outcome: AttemptEnd::Cancelled,
+            Ok(self.reported_outcome.map(|outcome| CloseReport {
+                outcome,
                 usage: None,
                 failure: None,
             }))
         }
     }
 
-    struct RevokedSink;
+    struct RevokedSink {
+        deny_output: bool,
+    }
 
     impl OwnedInferenceSink for RevokedSink {
         fn accept(
@@ -195,7 +205,11 @@ fn denied_publication_preserves_a_closed_local_owner_cancellation() {
             _: &WriteFence,
             _: &Cancellation,
         ) -> Result<(), StorageError> {
-            panic!("cancelled source must not publish content")
+            assert!(
+                self.deny_output,
+                "cancelled source must not publish content"
+            );
+            Err(StorageError::ScopeDenied)
         }
 
         fn finish(
@@ -209,11 +223,63 @@ fn denied_publication_preserves_a_closed_local_owner_cancellation() {
     }
 
     let _native_case = native_runtime_case();
-    for (number, profile, cancel, report, outcome) in [
-        (1, "EmbeddedLocal", true, true, AttemptEnd::Cancelled),
-        (2, "EmbeddedLocal", false, true, AttemptEnd::UnknownTail),
-        (3, "EmbeddedLocal", true, false, AttemptEnd::UnknownTail),
-        (4, "CompatibleChat", true, false, AttemptEnd::UnknownTail),
+    for (number, profile, cancel, deny_output, reported_outcome, outcome) in [
+        (
+            1,
+            "EmbeddedLocal",
+            true,
+            false,
+            Some(AttemptEnd::Cancelled),
+            AttemptEnd::Cancelled,
+        ),
+        (
+            2,
+            "EmbeddedLocal",
+            false,
+            false,
+            Some(AttemptEnd::Cancelled),
+            AttemptEnd::UnknownTail,
+        ),
+        (
+            3,
+            "EmbeddedLocal",
+            true,
+            false,
+            None,
+            AttemptEnd::UnknownTail,
+        ),
+        (
+            4,
+            "CompatibleChat",
+            true,
+            false,
+            None,
+            AttemptEnd::UnknownTail,
+        ),
+        (
+            5,
+            "EmbeddedLocal",
+            true,
+            false,
+            Some(AttemptEnd::Failed),
+            AttemptEnd::UnknownTail,
+        ),
+        (
+            6,
+            "EmbeddedLocal",
+            false,
+            true,
+            Some(AttemptEnd::Cancelled),
+            AttemptEnd::Cancelled,
+        ),
+        (
+            7,
+            "CompatibleChat",
+            false,
+            true,
+            None,
+            AttemptEnd::UnknownTail,
+        ),
     ] {
         let f = Fx::new();
         let (router, model) = if profile == "EmbeddedLocal" {
@@ -237,8 +303,12 @@ fn denied_publication_preserves_a_closed_local_owner_cancellation() {
         assert!(matches!(
             host.drive_with_sink(
                 attempt.attempt_id.clone(),
-                Box::new(ClosedSource { cancel, report }),
-                Some(Box::new(RevokedSink)),
+                Box::new(ClosedSource {
+                    cancel,
+                    deliver_output: deny_output,
+                    reported_outcome
+                }),
+                Some(Box::new(RevokedSink { deny_output })),
                 Cancellation::new(),
             ),
             Err(StorageError::ScopeDenied)
@@ -249,7 +319,7 @@ fn denied_publication_preserves_a_closed_local_owner_cancellation() {
         .unwrap();
         let summary = devworks_core::services::usage::accounting::summary(&balance).unwrap();
         assert!(balance.local_quiescent);
-        assert_eq!(summary.cancellation_requested, cancel);
+        assert_eq!(summary.cancellation_requested, cancel || deny_output);
         assert_eq!(summary.outcome.as_deref(), Some(outcome.label()));
         assert_eq!(balance.unknown_tail, outcome == AttemptEnd::UnknownTail);
     }

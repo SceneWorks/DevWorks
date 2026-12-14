@@ -377,6 +377,7 @@ impl AttemptHost {
         let bound = accounting::snapshot(&attempt)?;
         let mut outcome = AttemptEnd::UnknownTail;
         let mut failure = source.start_cancellable(&attempt, &cancellation).err();
+        let mut output_denied = false;
         if failure.is_some() {
             outcome = source.start_failure_outcome();
         }
@@ -452,6 +453,7 @@ impl AttemptHost {
                             if !matches!(error, StorageError::Cancelled)
                                 || !cancellation.is_cancelled()
                             {
+                                output_denied = matches!(error, StorageError::ScopeDenied);
                                 failure = Some(error);
                                 cancellation.cancel();
                             }
@@ -473,6 +475,7 @@ impl AttemptHost {
         }
         let cancelled_before_close = cancellation.is_cancelled();
         if cancelled_before_close && let Err(error) = self.note_cancellation_requested(&attempt) {
+            output_denied = false;
             failure = Some(error);
         }
         // Keep the ownership lease until physical closure. A terminal outcome already observed
@@ -483,6 +486,7 @@ impl AttemptHost {
             && cancelled_after_close
             && let Err(error) = self.note_cancellation_requested(&attempt)
         {
+            output_denied = false;
             failure = Some(error);
         }
         // A failed close leaves the reservation and inference quiescence guard in place.
@@ -519,18 +523,22 @@ impl AttemptHost {
             error
         })?;
         let closed_local_with_cancellation = attempt.endpoint_profile == "EmbeddedLocal"
-            && report.is_some()
+            && report
+                .as_ref()
+                .is_some_and(|report| report.outcome == AttemptEnd::Cancelled)
             && cancelled_after_close;
+        let closed_after_output_denial = closed_local_with_cancellation && output_denied;
         let mut closed_failure = None;
         if let Some(report) = report {
             closed_failure = report.failure;
-            outcome = if closed_failure.is_some() || failure.is_some() {
-                AttemptEnd::Failed
-            } else if cancellation.is_cancelled() {
-                AttemptEnd::Cancelled
-            } else {
-                report.outcome
-            };
+            outcome =
+                if closed_failure.is_some() || (failure.is_some() && !closed_after_output_denial) {
+                    AttemptEnd::Failed
+                } else if cancellation.is_cancelled() {
+                    AttemptEnd::Cancelled
+                } else {
+                    report.outcome
+                };
             if let Some(observation) = report.usage {
                 let control = self.control.clone();
                 let id = id.clone();
@@ -552,7 +560,7 @@ impl AttemptHost {
                     // A stopped Work turn loses publication authority. Keep that refusal
                     // while recording the cancellation the local transport already closed.
                     if !(closed_local_with_cancellation
-                        && failure.is_none()
+                        && (failure.is_none() || closed_after_output_denial)
                         && outcome == AttemptEnd::Cancelled
                         && matches!(error, StorageError::ScopeDenied))
                     {
