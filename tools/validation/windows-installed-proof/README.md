@@ -16,6 +16,14 @@ zero inference attempts and snapshot registrations. The artifact contains the
 redacted host admission, exact plan and allowlisted native control observations.
 A runner service in Windows Session 0 fails admission before install.
 
+For a control repeated across local model cards, set `modelRow` on the UI
+selector to the exact accessible model heading, such as `Qwen4-35B-A3B Q4`.
+Pair it with the control's exact name and type, such as `Import folder` and
+`Button`. The operator selects the control between that heading and the next
+model heading or **Provider models** in the same window. A hidden or ambiguous
+row fails selection.
+Use the ordinary modal selectors for the file picker that opens afterward.
+
 For a separately approved learned dispatch, select `local-cuda-campaign`
 and include an approved `cuda_free_mib` at or above the exact catalogue load
 floor. Request workspace headroom in addition to that floor. The runner owner

@@ -37,9 +37,37 @@ function Elements($selector, $window) {
     }
 }
 
+$modelRows = @('Qwen4-35B-A3B Q4', 'Qwen4-35B-A3B Q8', 'Qwen4-35B-A3B BF16', 'Qwen3.8-27B BF16')
+$middleDot = [char]0x00b7
+$modelStatuses = @('Not installed', 'Ready', 'Files missing', 'Files invalid', 'Disabled',
+    "Disabled $middleDot Files missing", "Disabled $middleDot Files invalid")
+$modelRowControls = @('Import folder', 'Repair by import', 'Check files', 'Enable', 'Disable') +
+    $modelStatuses + @($modelStatuses | ForEach-Object { "$_ $middleDot Recommended for current memory" })
+
+function ModelRowElements($selector, $window) {
+    $index = [Array]::IndexOf($modelRows, [string]$selector.modelRow)
+    $following = ($modelRows + 'Provider models')[$index + 1]
+    $anchor = @(Elements @{name=$selector.modelRow; type='Text'} $window)
+    $next = @(Elements @{name=$following; type='Text'; includeOffscreen=$true} $window)
+    if ($anchor.Count -ne 1 -or $next.Count -ne 1) { return }
+    $heading = $anchor[0].Current.BoundingRectangle
+    $boundary = $next[0].Current.BoundingRectangle
+    if ($heading.IsEmpty -or $boundary.IsEmpty -or $boundary.Top -le $heading.Bottom) { return }
+    Elements $selector $window | Where-Object {
+        $bounds = $_.Current.BoundingRectangle
+        !$_.Current.IsOffscreen -and !$bounds.IsEmpty -and
+            $bounds.Top -ge $heading.Bottom -and $bounds.Bottom -le $boundary.Top
+    }
+}
+
 function FindTarget($selector) {
     if (!$selector.name -or (!$selector.type -and !$selector.automationId)) {
         throw 'Every selector needs an exact accessible name and a type or automation ID.'
+    }
+    $hasModelRow = $null -ne $selector.PSObject.Properties['modelRow']
+    if ($hasModelRow -and ($selector.modelRow -isnot [string] -or $selector.modelRow -cnotin $modelRows -or
+        $selector.name -cnotin $modelRowControls -or $selector.ancestor -or $selector.modal)) {
+        throw 'A model row selector requires a named local model and a model row control.'
     }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while ($timer.Elapsed.TotalSeconds -lt $timeout) {
@@ -49,7 +77,9 @@ function FindTarget($selector) {
             $windows = @($windows | Where-Object { $_.Current.ClassName -eq '#32770' })
         }
         foreach ($w in $windows) {
-            if ($selector.ancestor) {
+            if ($hasModelRow) {
+                $found += @(ModelRowElements $selector $w)
+            } elseif ($selector.ancestor) {
                 foreach ($parent in @(Elements $selector.ancestor $w)) { $found += @(Elements $selector $parent) }
             } else { $found += @(Elements $selector $w) }
         }
@@ -109,6 +139,11 @@ if ($mode -eq 'inventory') {
     exit 0
 }
 $element = FindTarget $data.selector
+$receipt = @{action=$mode; processId=$ProcessId}
+if ($data.selector.modelRow) {
+    $receipt.modelRow = $data.selector.modelRow
+    $receipt.targetTop = $element.Current.BoundingRectangle.Top
+}
 $pattern = $null
 switch ($mode) {
     'wait' { break }
@@ -164,4 +199,5 @@ switch ($mode) {
     }
     default { throw 'Unsupported synthetic qualification UI action.' }
 }
-ConvertTo-Json -InputObject @{action=$mode; processId=$ProcessId; timeMs=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()} -Compress
+$receipt.timeMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+ConvertTo-Json -InputObject $receipt -Compress
