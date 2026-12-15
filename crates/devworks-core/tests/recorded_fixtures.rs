@@ -48,9 +48,6 @@ fn dto<T: DeserializeOwned>(
     let typed: T = serde_json::from_value(value).map_err(|e| e.to_string())?;
     check(&typed)
 }
-fn ok<T>(_: &T) -> Result<(), String> {
-    Ok(())
-}
 /// `<schema>.rN` is schema revision N's document of `<schema>`; a plain name is revision 1.
 fn entry_revision(entry: &str) -> (&str, u32) {
     if let Some((base, alias)) = entry.rsplit_once(".compat")
