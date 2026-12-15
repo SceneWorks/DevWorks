@@ -135,6 +135,16 @@ model run as part of ordinary CI or installer preparation.
 
 ## Windows campaign custody and controls
 
+When the Windows local application data drive cannot hold an official
+snapshot, the installed qualification phase can use
+`windows-profile-storage.ps1`. Call `Enter-QualificationProfileStorage` after
+the installer verifies its layout and before starting the controller. Pass the
+installed product's disposable profile path and the campaign's private work
+directory under `DEV_HOST_ROOT`. The Start shortcut keeps its original
+profile argument and the controller measures the resolved storage. Call
+`Exit-QualificationProfileStorage` after the exact app closes and evidence is
+captured. It removes the temporary junction and its owned data directory.
+
 Discovery includes a boolean-only readiness receipt for the interactive desktop,
 Base Filtering Engine, Windows Firewall, active profile coverage, WFP success and
 failure auditing, and Security-log readability. Discovery does not exercise
