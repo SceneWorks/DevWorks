@@ -537,20 +537,28 @@ class WindowsCampaignSafety(unittest.TestCase):
             self.assertFalse(allows(bad))
 
     def test_live_reasoning_disclosure_requires_the_exact_open_and_running_observer(self):
-        allows = controller["is_live_reasoning_disclosure"]
+        find = controller["live_reasoning_observer"]
+        verify = controller["require_reasoning_expansion"]
         step = {"action": "disclosure", "value": True, "selector": {"name": "Reasoning", "type": "Button"}}
         process = Mock()
-        observers = {"visible": (process, Mock())}
+        observers = {"visible": (process, Mock(), 433)}
         process.poll.return_value = None
-        self.assertTrue(allows(step, observers))
+        self.assertIs(find(step, observers, 433), process)
+        self.assertIsNone(find(step, observers, 434))
         for invalid in ({**step, "value": False}, {**step, "value": "true"},
                         {**step, "selector": {"name": "Built-in tools", "type": "Button"}},
                         {**step, "selector": {"name": "Reasoning", "type": "Text"}},
                         {**step, "selector": {**step["selector"], "includeOffscreen": True}}):
-            self.assertFalse(allows(invalid, observers))
-        self.assertFalse(allows(step, {}))
+            self.assertIsNone(find(invalid, observers, 433))
+        self.assertIsNone(find(step, {}, 433))
+        confirmed = {"expanded": True, "processId": 433}
+        verify(confirmed, 433, process)
+        with self.assertRaisesRegex(ValueError, "original observer"):
+            verify({"expanded": False, "processId": 433}, 433, process)
         process.poll.return_value = 0
-        self.assertFalse(allows(step, observers))
+        self.assertIsNone(find(step, observers, 433))
+        with self.assertRaisesRegex(ValueError, "original observer"):
+            verify(confirmed, 433, process)
 
     def test_restart_probes_only_use_the_existing_synthetic_connections(self):
         validate = controller["require_restart_probes"]

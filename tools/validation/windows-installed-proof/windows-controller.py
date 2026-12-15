@@ -137,10 +137,17 @@ def is_tool_settings_disclosure(request):
     return is_exact_open_disclosure(request, "Built-in tools")
 
 
-def is_live_reasoning_disclosure(request, observers):
-    return is_exact_open_disclosure(request, "Reasoning") and any(
-        process.poll() is None for process, _ in observers.values()
-    )
+def live_reasoning_observer(request, observers, desktop_pid):
+    if is_exact_open_disclosure(request, "Reasoning"):
+        return next((process for process, _, observed_pid in observers.values()
+                     if observed_pid == desktop_pid and process.poll() is None), None)
+    return None
+
+
+def require_reasoning_expansion(result, desktop_pid, observer):
+    require(observer is not None and observer.poll() is None
+            and result.get("expanded") is True and result.get("processId") == desktop_pid,
+            "the live reasoning section did not confirm expansion with its original observer")
 
 
 def is_attachment_picker_choice(request, picker_request):
@@ -935,7 +942,7 @@ def inside(args):
         return attempts[0]
 
     def close_observer(name):
-        process, stop = observers.pop(name)
+        process, stop, _ = observers.pop(name)
         failure = stop_ui_observer(process, stop)
         if failure is not None:
             observer_failures[name] = failure
@@ -1001,12 +1008,13 @@ def inside(args):
         elif op == "ui":
             require(desktop_pid is not None, "no previously verified DevWorks window")
             request = {key: val for key, val in instruction.items() if key not in {"op", "tag"}}
+            reasoning_observer = live_reasoning_observer(request, observers, desktop_pid)
             require(request["action"] in {"invoke", "set", "check", "wait", "inventory", "checkFolderClosed",
                                           "checkAttachmentClosed", "selectFolder", "selectAttachment"}
                     or (mode == "campaign" and not probe_active and
                         (request["action"] in {"selectModel", "selectLoopbackModel", "selectEffort"}
                          or is_tool_settings_disclosure(request)
-                         or is_live_reasoning_disclosure(request, observers)))
+                         or reasoning_observer is not None))
                     or (probe_active and is_probe_disclosure(instruction)),
                     "unsupported UI action")
             if request["action"] == "selectModel":
@@ -1103,9 +1111,8 @@ def inside(args):
                                 and result.get("selectedEffort") == request["selector"]["name"]
                                 and result.get("processId") == desktop_pid,
                                 "the exact window did not confirm its model and effort selection")
-                    elif is_exact_open_disclosure(request, "Reasoning"):
-                        require(result.get("expanded") is True and result.get("processId") == desktop_pid,
-                                "the exact live reasoning section did not confirm expansion")
+                    elif reasoning_observer is not None:
+                        require_reasoning_expansion(result, desktop_pid, reasoning_observer)
                     write(actions_dir / f"{number}.json", result)
                 finally:
                     instruction_path.unlink()
@@ -1133,7 +1140,7 @@ def inside(args):
                 proc = subprocess.Popen([*powershell, "-STA", "-File", str(HERE / "windows-uia.ps1"),
                                          "-ProcessId", str(desktop_pid), "-Desktop", str(args.desktop),
                                          "-Instruction", str(request)], stdout=samples)
-            observers[name] = (proc, stop)
+            observers[name] = (proc, stop, desktop_pid)
         elif op == "endObserve":
             failure = close_observer(instruction["name"])
             require(failure is None, failure)
