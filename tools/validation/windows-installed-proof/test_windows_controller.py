@@ -533,6 +533,39 @@ class WindowsOwnerReply(unittest.TestCase):
 
 
 class WindowsAuditWitness(unittest.TestCase):
+    def test_response_open_denial_is_retried_until_deadline(self):
+        witness = runpy.run_path(Path(__file__).with_name("windows-witness.py"))["AuditWitness"]
+        response = {"session": "a" * 32, "sequence": 1, "nonce": "b" * 32,
+                    "kind": "health", "result": {"record": 17}}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root / "requests").mkdir()
+            (root / "responses").mkdir()
+            client = witness({"directory": str(root), "session": response["session"]})
+            client.response.write_text(json.dumps(response), encoding="utf-8")
+            open_response = Path.open
+            for persistent, expired_during_sleep in ((False, False), (True, False), (False, True)):
+                with self.subTest(persistent=persistent, expired_during_sleep=expired_during_sleep):
+                    attempts = []
+
+                    def deny_open(path, *args, **kwargs):
+                        attempts.append(path)
+                        if persistent or len(attempts) == 1:
+                            raise PermissionError("the audit response is temporarily unavailable")
+                        return open_response(path, *args, **kwargs)
+
+                    clock = (1, 2) if expired_during_sleep else (1, 1.1, 2)
+                    with (patch.object(Path, "open", deny_open),
+                          patch.object(time, "monotonic", side_effect=clock),
+                          patch.object(time, "sleep") as sleep):
+                        if persistent or expired_during_sleep:
+                            with self.assertRaises(PermissionError):
+                                client.read_response(2)
+                        else:
+                            self.assertEqual(client.read_response(2), response)
+                        self.assertEqual(attempts, [client.response] * (1 if expired_during_sleep else 2))
+                        sleep.assert_called_once_with(0.1)
+
     def test_response_must_match_the_exact_request(self):
         witness = runpy.run_path(Path(__file__).with_name("windows-witness.py"))["AuditWitness"]
         for mismatch in (False, True):

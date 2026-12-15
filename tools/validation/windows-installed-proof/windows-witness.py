@@ -8,6 +8,9 @@ import stat
 import time
 
 
+RESPONSE_TIMEOUT_SECONDS = 30
+
+
 def physical_directory(path):
     if not path.is_absolute():
         raise ValueError("the Windows audit witness needs an absolute directory")
@@ -28,15 +31,26 @@ class AuditWitness:
         self.requests = physical_directory(root / "requests")
         self.response = physical_directory(root / "responses") / "response.json"
         self.session = config["session"]
-        previous = self.read_response()
+        previous = self.read_response(time.monotonic() + RESPONSE_TIMEOUT_SECONDS)
         self.sequence = previous["sequence"] if previous else 0
 
-    def read_response(self):
-        try:
-            with self.response.open("rb") as file:
-                payload = file.read(262145)
-        except FileNotFoundError:
-            return None
+    def read_response(self, deadline):
+        while True:
+            try:
+                file = self.response.open("rb")
+                break
+            except FileNotFoundError:
+                return None
+            except PermissionError:
+                # Windows can temporarily deny opens while the operator replaces the response.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(0.1, remaining))
+                if time.monotonic() >= deadline:
+                    raise
+        with file:
+            payload = file.read(262145)
         if len(payload) > 262144:
             raise ValueError("the Windows audit witness response exceeded its limit")
         response = json.loads(payload)
@@ -53,7 +67,7 @@ class AuditWitness:
         request = {"session": self.session, "sequence": self.sequence, "nonce": nonce,
                    "kind": kind, **arguments}
         pending = self.requests / "pending.json"
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + RESPONSE_TIMEOUT_SECONDS
         with pending.open("x", encoding="utf-8") as file:
             json.dump(request, file, separators=(",", ":"))
         try:
@@ -68,7 +82,7 @@ class AuditWitness:
         finally:
             pending.unlink(missing_ok=True)
         while time.monotonic() < deadline:
-            response = self.read_response()
+            response = self.read_response(deadline)
             if response and response["sequence"] >= self.sequence:
                 if (response["sequence"], response["nonce"], response["kind"]) != (self.sequence, nonce, kind):
                     raise ValueError("the Windows audit witness did not answer this request")
