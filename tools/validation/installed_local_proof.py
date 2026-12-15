@@ -654,7 +654,8 @@ def materialized_tool_text(context, call_id, arguments, wire_name):
     return content["text"]
 
 
-def coordinator_tool_witness(database, profile, producer, continuation, recorded, raw_ref, producer_binding, receipt):
+def coordinator_tool_witness(database, profile, producer, continuation, recorded, raw_ref, producer_binding, receipt,
+                             captured_attempts):
     [call] = producer["toolCalls"]
     session, attempt_id = producer["session_id"], producer["attempt_id"]
     binding = receipt["binding"]
@@ -674,9 +675,16 @@ def coordinator_tool_witness(database, profile, producer, continuation, recorded
             and same_proof_json(context_source, expected_source)
             and all(same_proof_json(context_provenance.get(key), value) for key, value in expected_source.items()),
             "materialized provider context does not bind the exact tool session and response")
-    # A direct continuation can contain tool results from several earlier turns of this reply.
+    # A later native window can publish a fresh context that still carries this exact result.
     if context_kind == "ProviderTurnContinuation" and context_provenance["attemptId"] != attempt_id:
-        return None
+        prior_id = context_provenance["attemptId"]
+        prior = captured_attempts.get(prior_id) or read_attempt(database, prior_id)
+        require(prior["attempt_id"] == prior_id and prior["session_id"] == session
+                and (prior["ownerReply"] or {}).get("id") == workspace_reply and prior["state"] == "Settled"
+                and integer(prior["created_at"], producer["finishedAtMs"])
+                and integer(prior["finishedAtMs"], prior["created_at"])
+                and prior["finishedAtMs"] <= continuation["created_at"],
+                "the provider context predecessor is outside the exact owner reply and tool interval")
     require(integer(call["response_seq"], call["call_seq"] + 1) and call["response_seq"] <= observed_seq,
             "materialized provider context does not include the tool response sequence")
     require(recorded["capabilityId"] == call["capability_id"]
@@ -746,9 +754,7 @@ def observe_coordinator_tool_results(database, profile, attempts, materials):
             # Work replies may add host evidence to the raw gateway result before rendering.
             receipt = materials[continuation["attempt_id"]][0]
             witness = coordinator_tool_witness(database, profile, producer, continuation, recorded, raw_ref,
-                                               producer_receipt["binding"], receipt)
-            if witness is None:
-                continue
+                                               producer_receipt["binding"], receipt, attempts)
             require(digests == {witness["textSha256"]}, "provider receipt did not record the exact materialized tool result digest")
             continuation.setdefault("coordinatorToolResults", []).append(witness)
 
