@@ -246,36 +246,71 @@ function WaitCheckbox($pattern, [string]$state, [int]$milliseconds) {
     return $false
 }
 
-function SendVerifiedSpace($element) {
+function InitializeVerifiedWindowInput {
     if (!('DevWorksVerifiedWindowInput' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
 public static class DevWorksVerifiedWindowInput {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point { public int X; public int Y; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect { public int Left; public int Top; public int Right; public int Bottom; }
+
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
     [DllImport("user32.dll")]
     private static extern uint MapVirtualKeyW(uint code, uint mapType);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern bool PostMessage(IntPtr window, uint message, UIntPtr key, IntPtr state);
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll")]
+    private static extern bool ScreenToClient(IntPtr window, ref Point point);
+    [DllImport("user32.dll")]
+    private static extern bool GetClientRect(IntPtr window, out Rect rect);
 
-    private static bool PostKey(IntPtr window, uint processId, uint message, uint key, uint state) {
+    private static bool PostVerifiedMessage(IntPtr window, uint processId, uint message, uint wParam, uint state) {
         uint owner;
         return GetWindowThreadProcessId(window, out owner) != 0 && owner == processId &&
-            PostMessage(window, message, new UIntPtr(key), new IntPtr(unchecked((int)state)));
+            PostMessage(window, message, new UIntPtr(wParam), new IntPtr(unchecked((int)state)));
     }
 
     public static bool PostSpace(IntPtr window, uint processId) {
         const uint space = 0x20;
         uint scan = MapVirtualKeyW(space, 0);
         uint state = 1 | (scan << 16);
-        return scan != 0 && PostKey(window, processId, 0x0100, space, state) &&
-            PostKey(window, processId, 0x0101, space, state | 0xc0000000);
+        return scan != 0 && PostVerifiedMessage(window, processId, 0x0100, space, state) &&
+            PostVerifiedMessage(window, processId, 0x0101, space, state | 0xc0000000);
+    }
+
+    public static bool PostClick(IntPtr mainWindow, uint processId, int x, int y) {
+        var point = new Point { X = x, Y = y };
+        IntPtr target = WindowFromPoint(point);
+        uint owner;
+        Rect bounds;
+        if (mainWindow == IntPtr.Zero || target == IntPtr.Zero || GetAncestor(target, 2) != mainWindow ||
+            GetWindowThreadProcessId(target, out owner) == 0 || owner != processId ||
+            !ScreenToClient(target, ref point) || !GetClientRect(target, out bounds) ||
+            point.X < 0 || point.X >= bounds.Right || point.X > short.MaxValue ||
+            point.Y < 0 || point.Y >= bounds.Bottom || point.Y > short.MaxValue) {
+            return false;
+        }
+        uint coordinates = (uint)(point.X | (point.Y << 16));
+        return PostVerifiedMessage(target, processId, 0x0200, 0, coordinates) &&
+            PostVerifiedMessage(target, processId, 0x0201, 1, coordinates) &&
+            PostVerifiedMessage(target, processId, 0x0202, 0, coordinates);
     }
 }
 '@
     }
+}
+
+function SendVerifiedSpace($element) {
+    InitializeVerifiedWindowInput
     $app = Get-Process -Id $ProcessId
     $window = $app.MainWindowHandle
     $focused = $A::FocusedElement
@@ -284,6 +319,29 @@ public static class DevWorksVerifiedWindowInput {
         ![DevWorksVerifiedWindowInput]::PostSpace($window, [uint32]$ProcessId)) {
         throw 'The verified desktop window did not accept the selection key.'
     }
+}
+
+function SendVerifiedFixtureChoice($choice) {
+    InitializeVerifiedWindowInput
+    $app = Get-Process -Id $ProcessId
+    if ($app.Path -ine $Desktop -or $app.SessionId -ne (Get-Process -Id $PID).SessionId -or
+        $choice.Current.Name -cne 'scripted-stream-0' -or $choice.Current.ProcessId -ne $ProcessId -or
+        $choice.Current.IsOffscreen -or !$choice.Current.IsEnabled) {
+        throw 'Expected the visible fixture model in the exact installed window.'
+    }
+    $point = $choice.GetClickablePoint()
+    $point = [System.Windows.Point]::new([Math]::Round($point.X), [Math]::Round($point.Y))
+    $hit = $A::FromPoint($point)
+    $walker = [Windows.Automation.TreeWalker]::RawViewWalker
+    for ($depth = 0; $hit -and $depth -lt 6 -and $hit.Current.ProcessId -eq $ProcessId; $depth++) {
+        if ($hit.Equals($choice)) {
+            if ([DevWorksVerifiedWindowInput]::PostClick($app.MainWindowHandle, [uint32]$ProcessId,
+                    [int]$point.X, [int]$point.Y)) { return }
+            break
+        }
+        $hit = $walker.GetParent($hit)
+    }
+    throw 'The exact fixture model did not own its native clickable point.'
 }
 
 function FocusVerifiedControl($element, [switch]$allowOffscreen) {
@@ -336,17 +394,25 @@ function SetVerifiedDisclosure($element, [bool]$expanded) {
     $activation
 }
 
-function SelectVerifiedComboChoice($combo, $pattern, $selector, [string]$value, [int]$confirmMilliseconds = 2000) {
-    if ($pattern.Current.Value -ceq $value) { return }
+function SelectVerifiedComboChoice($combo, $pattern, $selector, [string]$value, [switch]$clickFixture) {
+    if ($pattern.Current.Value -ceq $value) {
+        if ($clickFixture) { throw 'The fixture model changed before the verified pointer action.' }
+        return
+    }
     $openChoices = @(foreach ($window in @(AppWindows)) { Elements $selector $window })
     if (!$openChoices.Count) {
         FocusVerifiedControl $combo
         SendVerifiedSpace $combo
     }
-    # Popup controls can expose ExpandCollapse for a leaf. Use the ordinary focused key action.
     $choice = FindTarget $selector
-    FocusVerifiedControl $choice
-    SendVerifiedSpace $choice
+    if ($clickFixture) {
+        SendVerifiedFixtureChoice $choice
+    } else {
+        # Popup controls can expose ExpandCollapse for a leaf. Use the ordinary focused key action.
+        FocusVerifiedControl $choice
+        SendVerifiedSpace $choice
+    }
+    $confirmMilliseconds = if ($clickFixture) { 15000 } else { 2000 }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ($pattern.Current.Value -cne $value) {
         if ($clock.ElapsedMilliseconds -ge $confirmMilliseconds) { throw 'The exact combo did not confirm its requested value.' }
@@ -636,12 +702,10 @@ switch ($mode) {
         if ($data.syntheticLoopback -eq $true -and $pattern.Current.Value -ceq $name) {
             throw 'The synthetic selection must activate a new value in the verified picker.'
         }
-        $selectionWait = 2000
-        if ($data.syntheticLoopback -eq $true -and $data.confirmPinnedSwitch -eq $true) {
-            $selectionWait = 15000
-        }
-        SelectVerifiedComboChoice $combo $pattern $data.selector $name $selectionWait
+        $clickFixture = $data.syntheticLoopback -eq $true -and $data.confirmPinnedSwitch -eq $true
+        SelectVerifiedComboChoice $combo $pattern $data.selector $name -clickFixture:$clickFixture
         $receipt.selectedModel = $name
+        $receipt.selectionInput = if ($clickFixture) { 'pointer' } else { 'keyboard' }
         break
     }
     'selectEffort' {

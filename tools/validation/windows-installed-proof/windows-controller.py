@@ -1222,6 +1222,7 @@ def inside(args):
                         require(result.get("selectedModel") == request["selector"]["name"]
                                 and result.get("processId") == desktop_pid, "the exact window did not confirm its model selection")
                         if original_pin is not None:
+                            require(result.get("selectionInput") == "pointer", "the exact fixture choice did not confirm pointer activation")
                             with closing(sqlite3.connect((profile / "workspace.sqlite").as_uri() + "?mode=ro",
                                                          uri=True, timeout=2)) as database:
                                 target = loopback_route(database, endpoint, fixture_started)
