@@ -572,8 +572,7 @@ class WindowsOwnerReply(unittest.TestCase):
                 """)
                 database.execute("INSERT INTO operation_attempts VALUES ('reply','ObservedComplete',?)",
                                  (json.dumps([{"requestId":"intermediate"}, {"replySettlement":settlement}]),))
-                unrelated = json.dumps([{"replySettlement": {"kind": "WorkspaceReplyCompleted",
-                                                               "attemptId": "intermediate"}}])
+                unrelated = json.dumps([{"replySettlement": {"kind": "WorkspaceReplyUnavailable", "detail": "Other reply"}}])
                 database.executemany("INSERT INTO operation_attempts VALUES (?,'ObservedComplete',?)",
                                      [("watcher", unrelated), ("another", unrelated)])
             find = controller["settled_local_reply"]
@@ -592,6 +591,17 @@ class WindowsOwnerReply(unittest.TestCase):
             with sqlite3.connect(path) as database:
                 database.execute("UPDATE usage_attempt_balances SET local_quiescent=0 WHERE attempt_id='final'")
             self.assertIsNone(find(profile, 50, "snap", 44, prompt))
+            unavailable = {"kind": "WorkspaceReplyUnavailable", "detail": "Private failure detail"}
+            with sqlite3.connect(path) as database:
+                database.execute("UPDATE operation_attempts SET state='Dispatching', observations_json=? WHERE operation_id='reply'",
+                                 (json.dumps([{"replySettlement": unavailable}]),))
+            self.assertIsNone(find(profile, 50, "snap", 44, prompt))
+            for observation in ({"replySettlement": unavailable}, {"reconciliation": {"evidence": unavailable}}):
+                with self.subTest(observation=observation), sqlite3.connect(path) as database:
+                    database.execute("UPDATE operation_attempts SET state='ObservedComplete', observations_json=? WHERE operation_id='reply'",
+                                     (json.dumps([observation]),))
+                with self.assertRaisesRegex(ValueError, "^the marked owner reply settled unavailable$"):
+                    find(profile, 50, "snap", 44, prompt)
 
 
 class WindowsAuditWitness(unittest.TestCase):
