@@ -115,7 +115,9 @@ public static class DwAuditExchange {
         for (int attempt = 0; attempt != 50; ++attempt) {
             if (MoveFileExW(pending, response, 1)) return;
             int error = Marshal.GetLastWin32Error();
-            if (error != 32 && error != 33) throw new Win32Exception(error);
+            // A temporary open during the atomic replacement can surface as
+            // ACCESS_DENIED as well as SHARING_VIOLATION or LOCK_VIOLATION.
+            if (error != 5 && error != 32 && error != 33) throw new Win32Exception(error);
             Thread.Sleep(100);
         }
         throw new IOException("The audit response could not be replaced.");

@@ -728,6 +728,20 @@ class WindowsOwnerReply(unittest.TestCase):
 
 
 class WindowsAuditWitness(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires native Windows file sharing")
+    def test_open_response_allows_atomic_replacement_on_windows(self):
+        open_response = runpy.run_path(Path(__file__).with_name("windows-witness.py"))["open_windows_response"]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            response, pending = root / "response.json", root / "pending.json"
+            response.write_bytes(b"original")
+            pending.write_bytes(b"replacement")
+            with open_response(response) as original:
+                pending.replace(response)
+                with open_response(response) as replacement:
+                    self.assertEqual(replacement.read(), b"replacement")
+                self.assertEqual(original.read(), b"original")
+
     def test_response_open_denial_is_retried_until_deadline(self):
         witness = runpy.run_path(Path(__file__).with_name("windows-witness.py"))["AuditWitness"]
         response = {"session": "a" * 32, "sequence": 1, "nonce": "b" * 32,
@@ -738,19 +752,20 @@ class WindowsAuditWitness(unittest.TestCase):
             (root / "responses").mkdir()
             client = witness({"directory": str(root), "session": response["session"]})
             client.response.write_text(json.dumps(response), encoding="utf-8")
-            open_response = Path.open
+            response_globals = witness.read_response.__globals__
+            open_response = response_globals["open_response"]
             for persistent, expired_during_sleep in ((False, False), (True, False), (False, True)):
                 with self.subTest(persistent=persistent, expired_during_sleep=expired_during_sleep):
                     attempts = []
 
-                    def deny_open(path, *args, **kwargs):
+                    def deny_open(path):
                         attempts.append(path)
                         if persistent or len(attempts) == 1:
                             raise PermissionError("the audit response is temporarily unavailable")
-                        return open_response(path, *args, **kwargs)
+                        return open_response(path)
 
                     clock = (1, 2) if expired_during_sleep else (1, 1.1, 2)
-                    with (patch.object(Path, "open", deny_open),
+                    with (patch.dict(response_globals, {"open_response": deny_open}),
                           patch.object(time, "monotonic", side_effect=clock),
                           patch.object(time, "sleep") as sleep):
                         if persistent or expired_during_sleep:

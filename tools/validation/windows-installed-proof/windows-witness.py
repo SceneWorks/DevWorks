@@ -9,6 +9,35 @@ import time
 
 
 RESPONSE_TIMEOUT_SECONDS = 30
+FILE_SHARE_READ = 0x00000001
+FILE_SHARE_DELETE = 0x00000004
+FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+
+
+def open_windows_response(path):
+    import _winapi
+    import msvcrt
+
+    # The reader keeps its immutable file handle while the protected writer
+    # replaces the directory entry with the next response.
+    handle = _winapi.CreateFile(
+        str(path), _winapi.GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0,
+        _winapi.OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, 0,
+    )
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        _winapi.CloseHandle(handle)
+        raise
+    try:
+        return os.fdopen(descriptor, "rb")
+    except OSError:
+        os.close(descriptor)
+        raise
+
+
+def open_response(path):
+    return open_windows_response(path) if os.name == "nt" else path.open("rb")
 
 
 def physical_directory(path):
@@ -37,7 +66,7 @@ class AuditWitness:
     def read_response(self, deadline):
         while True:
             try:
-                file = self.response.open("rb")
+                file = open_response(self.response)
                 break
             except FileNotFoundError:
                 return None
