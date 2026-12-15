@@ -65,8 +65,10 @@ impl std::error::Error for EngineTaskQualificationError {}
 /// corresponding [`FrozenTrial`], and its clean-reset [`TaskQualificationRun`].
 ///
 /// Verifies that the frozen trial's `case_identity`, `fixture_digest`, and `grader_digest` match
-/// the frozen manifest record, and populates `forbidden_plaintext_fragments` from the trial's
-/// private grading material so witness publication refuses any accidental leakage.
+/// the frozen manifest record, that `run` was executed against `snapshot` (matching its
+/// `case_identity`, `fixture_digest`, `snapshot_identity`, and per-verdict initial state digests),
+/// and populates `forbidden_plaintext_fragments` from the trial's private grading material so
+/// witness publication refuses any accidental leakage.
 ///
 /// Preserves the manifest case's exact `split` so downstream witness publication enforces the
 /// training-only gate (`SealedFinal` and `Development` are refused).
@@ -101,6 +103,9 @@ pub fn qualification_input_from_manifest_and_run(
             "frozen trial fixture_digest or grader_digest does not match dataset manifest".into(),
         ));
     }
+
+    run.verify_bound_to(snapshot)
+        .map_err(TaskQualificationError::ManifestBindingMismatch)?;
 
     Ok(TaskQualificationInput {
         dataset_id: manifest.dataset_id.clone(),

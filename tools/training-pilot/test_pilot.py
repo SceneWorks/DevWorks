@@ -1160,6 +1160,177 @@ if __name__ == "__main__":
                 pilot.verify_peft_dir(layer1_dir, cfg)
             self.assertEqual(ctx.exception.code, "unexpected_tensor_mutation")
 
+    def test_redaction_boundary_rejects_credential_bearing_bundles_and_never_echoes_secrets(self) -> None:
+        cfg = json.loads(QWEN38_CFG.read_text(encoding="utf-8"))
+        train_bundle = make_pinned_qwen38_train_bundle(cfg)
+        dev_bundle = make_disjoint_dev_bundle(cfg, train_bundle)
+
+        # 1. Repro from review: `Authorization: Bearer sk-testsecret1234567890` in training
+        #    episodes' `task.task_id` with recomputed `fixture_digest` MUST fail closed via `run`
+        #    (`--backend dry-run`), write NO artifacts, and NEVER echo the secret in stdout/stderr.
+        secret_token = "sk-testsecret1234567890"
+        bearer_secret = f"Authorization: Bearer {secret_token}"
+        tainted_train = copy.deepcopy(train_bundle)
+        for ep in tainted_train["episodes"]:
+            ep["task"]["task_id"] = bearer_secret
+        tainted_train["fixture_digest"] = pilot.compute_bundle_fixture_digest(tainted_train)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            train_path = root / "tainted_train.json"
+            dev_path = root / "clean_dev.json"
+            out_dir = root / "out_tainted_train"
+            probe_out = root / "probe_out.json"
+            batch_out = root / "batch_out.json"
+            train_path.write_text(json.dumps(tainted_train), encoding="utf-8")
+            dev_path.write_text(json.dumps(dev_bundle), encoding="utf-8")
+
+            res = run_cli(
+                "run",
+                "--config",
+                str(QWEN38_CFG),
+                "--train-bundle",
+                str(train_path),
+                "--dev-bundle",
+                str(dev_path),
+                "--output-dir",
+                str(out_dir),
+                "--backend",
+                "dry-run",
+            )
+            self.assertNotEqual(res.returncode, 0)
+            err = json.loads(res.stderr)
+            self.assertEqual(err["error_code"], "redaction_violation")
+            self.assertNotIn(secret_token, res.stdout)
+            self.assertNotIn(secret_token, res.stderr)
+            self.assertNotIn("Bearer", res.stdout)
+            self.assertNotIn("Bearer", res.stderr)
+            self.assertFalse((out_dir / "provenance_manifest.json").exists())
+            self.assertFalse((out_dir / "selected_peft").exists())
+            self.assertFalse((out_dir / "baseline_probe.json").exists())
+
+            # `probe` and `dry-run-batch` MUST also fail closed with no output files written.
+            for subcmd, out_file in (("probe", probe_out), ("dry-run-batch", batch_out)):
+                sub_res = run_cli(
+                    subcmd,
+                    "--config",
+                    str(QWEN38_CFG),
+                    "--bundle",
+                    str(train_path),
+                    "--out",
+                    str(out_file),
+                )
+                self.assertNotEqual(sub_res.returncode, 0)
+                self.assertEqual(json.loads(sub_res.stderr)["error_code"], "redaction_violation")
+                self.assertNotIn(secret_token, sub_res.stdout)
+                self.assertNotIn(secret_token, sub_res.stderr)
+                self.assertFalse(out_file.exists())
+
+            # 2. Credential-bearing dev bundle (`ghp_...`) MUST fail closed before writing artifacts.
+            gh_secret = "ghp" + "_1234567890abcdef1234567890abcdef"
+            tainted_dev = copy.deepcopy(dev_bundle)
+            for ep in tainted_dev["episodes"]:
+                ep["task"]["task_id"] = f"task {gh_secret}"
+            tainted_dev["fixture_digest"] = pilot.compute_bundle_fixture_digest(tainted_dev)
+            clean_train_path = root / "clean_train.json"
+            tainted_dev_path = root / "tainted_dev.json"
+            out_dev_dir = root / "out_tainted_dev"
+            clean_train_path.write_text(json.dumps(train_bundle), encoding="utf-8")
+            tainted_dev_path.write_text(json.dumps(tainted_dev), encoding="utf-8")
+
+            dev_res = run_cli(
+                "run",
+                "--config",
+                str(QWEN38_CFG),
+                "--train-bundle",
+                str(clean_train_path),
+                "--dev-bundle",
+                str(tainted_dev_path),
+                "--output-dir",
+                str(out_dev_dir),
+                "--backend",
+                "dry-run",
+            )
+            self.assertNotEqual(dev_res.returncode, 0)
+            self.assertEqual(json.loads(dev_res.stderr)["error_code"], "redaction_violation")
+            self.assertNotIn(gh_secret, dev_res.stdout)
+            self.assertNotIn(gh_secret, dev_res.stderr)
+            self.assertFalse((out_dev_dir / "provenance_manifest.json").exists())
+            self.assertFalse((out_dev_dir / "selected_peft").exists())
+
+            # 3. Credential-bearing config (`AKIA...`) MUST fail closed in `validate-config`.
+            aws_key = "AKIA" + "IOSFODNN7EXAMPLE1234"
+            tainted_cfg = copy.deepcopy(cfg)
+            tainted_cfg["pilot_id"] = f"pilot {aws_key}"
+            tainted_cfg_path = root / "tainted_cfg.json"
+            native_job_out = root / "native_job.json"
+            tainted_cfg_path.write_text(json.dumps(tainted_cfg), encoding="utf-8")
+            cfg_res = run_cli(
+                "validate-config",
+                "--config",
+                str(tainted_cfg_path),
+                "--emit-native-job",
+                str(native_job_out),
+            )
+            self.assertNotEqual(cfg_res.returncode, 0)
+            self.assertEqual(json.loads(cfg_res.stderr)["error_code"], "redaction_violation")
+            self.assertNotIn(aws_key, cfg_res.stdout)
+            self.assertNotIn(aws_key, cfg_res.stderr)
+            self.assertFalse(native_job_out.exists())
+
+        # 4. Shared redaction patterns & `_finalize_provenance` attestation gate.
+        # Construct synthetic test tokens via concatenation so GitHub push protection does not flag test literals.
+        secret_samples = [
+            "Authorization: Bearer " + "sk-" + "testsecret1234567890",
+            "sk-" + "proj1234567890abcdefghij",
+            "ghp" + "_1234567890abcdef1234567890abcdef",
+            "github_pat" + "_11ABCDEFG0123456789_abcdef0123456789",
+            "AKIA" + "IOSFODNN7EXAMPLE1234",
+            "xoxb" + "-123456789012-1234567890123-abcdefghijklmnop",
+            "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END " + "RSA PRIVATE KEY-----",
+            "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0." + "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            "ya29." + "a0AfH6SMBx7qLz9kR2Vt4Wd8Jp0Ny",
+            "api_key=" + "supersecretvalue123",
+            "password=" + "hunter2",
+            "https://alice:" + "topsecret@example.com/repo.git",
+        ]
+        for sample in secret_samples:
+            with self.assertRaises(pilot.PilotError) as ctx:
+                pilot.assert_redaction_clean({"note": sample}, "unit_sample")
+            self.assertEqual(ctx.exception.code, "redaction_violation")
+            self.assertNotIn(sample, ctx.exception.message)
+
+        # Sensitive JSON key with non-empty secret value is rejected; secretRef & metadata keys pass.
+        with self.assertRaises(pilot.PilotError) as ctx:
+            pilot.assert_redaction_clean({"api_key": "raw-value"}, "unit_key")
+        self.assertEqual(ctx.exception.code, "redaction_violation")
+        pilot.assert_redaction_clean(
+            {
+                "credential": {"secretRef": "dwsecret-0123456789abcdef0123456789abcdef"},
+                "tokenCount": 42,
+                "trainable_tokens": 128,
+                "revision": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0",
+                "digest": "sha256:9d0bb4754efc3db912b3e5a82c1f72a121bc5b1dfa235738c258bc32ec6ce8d0",
+            },
+            "unit_clean",
+        )
+
+        # `_finalize_provenance` refuses to set `redaction_verified = True` on tainted provenance.
+        tainted_prov: dict[str, Any] = {
+            "pilot_id": "dw-476-test",
+            "task": {"task_ids": [bearer_secret]},
+            "rights": {"redaction_verified": False},
+        }
+        with self.assertRaises(pilot.PilotError) as ctx:
+            pilot._finalize_provenance(tainted_prov)
+        self.assertEqual(ctx.exception.code, "redaction_violation")
+        self.assertFalse(tainted_prov["rights"]["redaction_verified"])
+
+        # `PilotError` itself redacts any accidental secret passed in its message.
+        err_obj = pilot.PilotError("integrity_violation", f"upstream failed: {bearer_secret}")
+        self.assertNotIn(secret_token, err_obj.message)
+        self.assertIn("[REDACTED]", err_obj.message)
+
 
 if __name__ == "__main__":
     unittest.main()

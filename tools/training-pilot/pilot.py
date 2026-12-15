@@ -109,14 +109,483 @@ QWEN4_REQUIRED_FROZEN = {
 }
 QWEN38_REQUIRED_FROZEN = {"vision_encoder", "embeddings_and_lm_head"}
 
+# Shared redaction boundary matching `devworks_core::authority::redact::Redactor`,
+# `devworks_core::settings::validate::{is_secret_ref, looks_like_credential}`, and
+# `devworks_core::services::evals::training_pilot::assert_redaction_clean`.
+REDACTED = "[REDACTED]"
+SECRET_REF_PREFIX = "dwsecret-"
+CREDENTIAL_PREFIXES = (
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "sk-",
+    "sk_live_",
+    "rk_live_",
+    "xoxb-",
+    "xoxp-",
+    "xapp-",
+    "AKIA",
+    "ASIA",
+    "glpat-",
+)
+SENSITIVE_PARTS = (
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "credential",
+)
+SENSITIVE_SUFFIXES = ("token", "authorization", "cookie")
+METADATA_SUFFIXES = (
+    "revision",
+    "ref",
+    "refs",
+    "generation",
+    "id",
+    "ids",
+    "count",
+    "digest",
+    "hash",
+    "kind",
+    "version",
+    "estimate",
+)
+CREDENTIAL_HEADERS = (
+    "authorization:",
+    "proxy-authorization:",
+    "cookie:",
+    "x-api-key:",
+)
+
 _STAGING_NONCE = 0
+
+
+def _is_ascii_alnum(ch: str) -> bool:
+    return ch.isascii() and ch.isalnum()
+
+
+def _split_credential_tokens(s: str) -> list[str]:
+    delims = "\"'`,;=()[]{}<>"
+    tokens: list[str] = []
+    cur: list[str] = []
+    for ch in s:
+        if ch.isspace() or ch in delims:
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
+
+
+def looks_like_credential(s: str) -> bool:
+    if "-----BEGIN" in s and "PRIVATE KEY" in s:
+        return True
+    for token in _split_credential_tokens(s):
+        if token.startswith("dw-mcp1."):
+            rest = token[len("dw-mcp1.") :].rstrip(".")
+            if "." in rest:
+                client, nonce = rest.split(".", 1)
+                if (
+                    1 <= len(client) <= 128
+                    and len(nonce) == 43
+                    and all(_is_ascii_alnum(c) or c in "_-" for c in client)
+                    and all(_is_ascii_alnum(c) or c in "_-" for c in nonce)
+                ):
+                    return True
+        if (
+            len(token) >= 20
+            and any(token.startswith(p) for p in CREDENTIAL_PREFIXES)
+            and all(_is_ascii_alnum(c) or c in "_-" for c in token[2:])
+        ):
+            return True
+    return False
+
+
+def is_secret_ref(s: str) -> bool:
+    if not s.startswith(SECRET_REF_PREFIX):
+        return False
+    opaque = s[len(SECRET_REF_PREFIX) :]
+    return (
+        16 <= len(opaque) <= 96
+        and all(_is_ascii_alnum(c) for c in opaque)
+        and not looks_like_credential(s)
+        and not looks_like_credential(opaque)
+    )
+
+
+def _sensitive_name(field: str) -> bool:
+    norm = "".join(c for c in field if c not in "_-").lower()
+    return (
+        bool(norm)
+        and not any(norm.endswith(s) for s in METADATA_SUFFIXES)
+        and (
+            any(s in norm for s in SENSITIVE_PARTS)
+            or any(norm.endswith(s) for s in SENSITIVE_SUFFIXES)
+        )
+    )
+
+
+def _mentions_sensitive_name(text: str) -> bool:
+    norm = "".join(c for c in text if c not in "_-").lower()
+    return any(s in norm for s in (*SENSITIVE_PARTS, *SENSITIVE_SUFFIXES))
+
+
+def _credential_shaped(word: str) -> bool:
+    token = word.strip("()[]{}<>;`")
+    segments = token.rstrip(".").split(".")
+    if (
+        2 <= len(segments) <= 3
+        and segments[0].startswith("eyJ")
+        and segments[1].startswith("eyJ")
+        and len(token) >= 20
+        and all(bool(seg) and all(_is_ascii_alnum(c) or c in "_-" for c in seg) for seg in segments)
+    ):
+        return True
+    if token.startswith("ya29."):
+        rest = token[len("ya29.") :]
+        if len(rest) >= 20 and all(_is_ascii_alnum(c) or c in "_-." for c in rest):
+            return True
+    return (
+        len(token) == 40
+        and all(_is_ascii_alnum(c) or c in "/+" for c in token)
+        and any(c.isascii() and c.isupper() for c in token)
+        and any(c.isascii() and c.islower() for c in token)
+        and any(c.isascii() and c.isdigit() for c in token)
+        and not token.startswith("/")
+        and token.count("/") <= 3
+    )
+
+
+def _redact_pem(text: str) -> str:
+    out: list[str] = []
+    rest = text
+    while True:
+        begin = rest.find("-----BEGIN ")
+        if begin < 0:
+            break
+        nl = rest.find("\n", begin)
+        header_end = len(rest) if nl < 0 else nl
+        header = rest[begin:header_end]
+        if "PRIVATE KEY" not in header and "ENCRYPTED" not in header:
+            out.append(rest[:header_end])
+            rest = rest[header_end:]
+            continue
+        out.append(rest[:begin])
+        out.append(REDACTED)
+        end_idx = rest.find("-----END ", begin)
+        if end_idx >= 0:
+            after = end_idx + len("-----END ")
+            close_idx = rest.find("-----", after)
+            rest = rest[close_idx + 5 :] if close_idx >= 0 else ""
+        else:
+            rest = ""
+    out.append(rest)
+    return "".join(out)
+
+
+def _redact_subtree(value: Any) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        if value == "" or is_secret_ref(value):
+            return value
+        return REDACTED
+    if isinstance(value, (int, float)):
+        return REDACTED
+    if isinstance(value, list):
+        return [_redact_subtree(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _redact_subtree(v) for k, v in value.items()}
+    return value
+
+
+def _follows_sensitive_name(before: str) -> bool:
+    line = before.rsplit("\n", 1)[-1]
+    spaced = line.rstrip()
+    if spaced.endswith((":", "=")):
+        name_part = spaced[:-1]
+        flag_only = False
+    elif len(spaced) < len(line):
+        name_part = spaced
+        flag_only = True
+    else:
+        return False
+    trimmed = name_part.rstrip().rstrip("\"'\\")
+    # Find rightmost word separated by whitespace or "\"'\\,&{[("
+    name = ""
+    for idx in range(len(trimmed) - 1, -1, -1):
+        if trimmed[idx].isspace() or trimmed[idx] in "\"'\\,&{[(":
+            name = trimmed[idx + 1 :]
+            break
+    else:
+        name = trimmed
+    if flag_only:
+        return name.startswith("-") and "=" not in name and _sensitive_name(name.lstrip("-"))
+    return _sensitive_name(name.lstrip("-?"))
+
+
+def _redact_embedded_json(text: str) -> tuple[str, list[tuple[int, int]]]:
+    parsed: list[tuple[int, int]] = []
+    if "\\u" not in text and not _mentions_sensitive_name(text):
+        return text, parsed
+    decoder = json.JSONDecoder()
+    out_parts: list[str] = []
+    out_len = 0
+    tail_line = ""
+    rest = text
+
+    def append_chunk(chunk: str) -> None:
+        nonlocal out_len, tail_line
+        if not chunk:
+            return
+        out_parts.append(chunk)
+        out_len += len(chunk)
+        nl = chunk.rfind("\n")
+        if nl >= 0:
+            tail_line = chunk[nl + 1 :]
+        else:
+            tail_line += chunk
+
+    while True:
+        brace = rest.find("{")
+        bracket = rest.find("[")
+        if brace < 0 and bracket < 0:
+            break
+        if brace < 0:
+            i = bracket
+        elif bracket < 0:
+            i = brace
+        else:
+            i = min(brace, bracket)
+        try:
+            val, end = decoder.raw_decode(rest, i)
+        except json.JSONDecodeError:
+            append_chunk(rest[: i + 1])
+            rest = rest[i + 1 :]
+            continue
+        if isinstance(val, (dict, list)):
+            append_chunk(rest[:i])
+            if _follows_sensitive_name(tail_line):
+                append_chunk(REDACTED)
+                rest = rest[end:]
+                continue
+            start = out_len
+            redacted = redact_json(val)
+            if redacted != val:
+                append_chunk(json.dumps(redacted, separators=(",", ":"), ensure_ascii=False))
+            else:
+                append_chunk(rest[i:end])
+            parsed.append((start, out_len))
+            rest = rest[end:]
+        else:
+            append_chunk(rest[: i + 1])
+            rest = rest[i + 1 :]
+    append_chunk(rest)
+    return "".join(out_parts), parsed
+
+
+def _redact_word_tail(tail: str) -> str:
+    if looks_like_credential(tail) or _credential_shaped(tail):
+        return REDACTED
+    return tail
+
+
+def _redact_word(word: str) -> str:
+    scheme_end = word.find("://")
+    if scheme_end >= 0:
+        authority_start = scheme_end + 3
+        authority_end = len(word)
+        for ch in ("/", "?", "#"):
+            pos = word.find(ch, authority_start)
+            if pos >= 0 and pos < authority_end:
+                authority_end = pos
+        at = word.rfind("@", authority_start, authority_end)
+        if at >= 0:
+            userinfo = word[authority_start:at]
+            if ":" in userinfo:
+                user = userinfo.split(":", 1)[0]
+                kept = f"{user}:{REDACTED}"
+            else:
+                kept = REDACTED
+            return word[:authority_start] + kept + _redact_word_tail(word[at:])
+
+    if word.startswith("-p"):
+        value = word[2:]
+        if (
+            len(value) >= 6
+            and any(c.isascii() and c.isdigit() for c in value)
+            and any(c.isascii() and c.isalpha() for c in value)
+            and "=" not in value
+        ):
+            return f"-p{REDACTED}"
+
+    eq_pos = word.find("=")
+    colon_pos = word.find(":")
+    sep_pos = -1
+    if eq_pos >= 0 and colon_pos >= 0:
+        sep_pos = min(eq_pos, colon_pos)
+    elif eq_pos >= 0:
+        sep_pos = eq_pos
+    elif colon_pos >= 0:
+        sep_pos = colon_pos
+    if sep_pos >= 0:
+        k = word[:sep_pos]
+        sep = word[sep_pos]
+        v = word[sep_pos + 1 :]
+        if v and _sensitive_name(k.lstrip("-?")):
+            return f"{k}{sep}{REDACTED}"
+
+    if is_secret_ref(word):
+        return word
+    if looks_like_credential(word) or _credential_shaped(word):
+        return REDACTED
+    return word
+
+
+def _redact_line(line: str, offset: int, parsed: list[tuple[int, int]]) -> str:
+    def structured(at: int) -> bool:
+        pos = offset + at
+        return any(s < pos < e for s, e in parsed)
+
+    lower = line.lower()
+    for header in CREDENTIAL_HEADERS:
+        i = lower.find(header)
+        if i >= 0:
+            trimmed = line.rstrip("\r\n")
+            line_ending = line[len(trimmed) :]
+            start = i + len(header)
+            return f"{line[:start]} {REDACTED}{line_ending}"
+
+    out: list[str] = []
+    word_chars: list[str] = []
+    pending = False
+    after_name = False
+    start = 0
+
+    def flush() -> None:
+        nonlocal pending, after_name
+        if not word_chars:
+            return
+        word = "".join(word_chars)
+        word_chars.clear()
+        bare = word.strip("\\")
+        if pending:
+            if is_secret_ref(bare) or structured(start):
+                out.append(word)
+            else:
+                out.append(REDACTED)
+            pending = False
+            after_name = False
+        elif after_name and bare in (":", "="):
+            out.append(word)
+            pending = True
+            after_name = False
+        else:
+            out.append(_redact_word(word))
+            pending = (
+                word.endswith((":", "=")) and _sensitive_name(word[:-1].lstrip("-?"))
+            ) or (
+                word.startswith("-") and "=" not in word and _sensitive_name(word.lstrip("-"))
+            )
+            after_name = not pending and (":" not in bare and "=" not in bare) and _sensitive_name(bare)
+
+    for at, ch in enumerate(line):
+        if ch.isspace() or ch in "\"',&":
+            flush()
+            out.append(ch)
+        else:
+            if not word_chars:
+                start = at
+            word_chars.append(ch)
+    flush()
+    return "".join(out)
+
+
+def redact_text(text: str) -> str:
+    out = _redact_pem(text)
+    out, parsed = _redact_embedded_json(out)
+    result: list[str] = []
+    offset = 0
+    for line in out.splitlines(keepends=True):
+        result.append(_redact_line(line, offset, parsed))
+        offset += len(line)
+    return "".join(result)
+
+
+def redact_json(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, list):
+        return [redact_json(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            k: (_redact_subtree(v) if _sensitive_name(k) else redact_json(v))
+            for k, v in value.items()
+        }
+    return value
+
+
+def _json_keys_have_secret(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(
+            (isinstance(k, str) and redact_text(k) != k) or _json_keys_have_secret(v)
+            for k, v in value.items()
+        )
+    if isinstance(value, list):
+        return any(_json_keys_have_secret(v) for v in value)
+    return False
+
+
+def assert_redaction_clean(value: Any, surface: str = "payload") -> None:
+    """Fail closed if `value` contains credential-shaped or sensitive text/keys.
+
+    Matches `devworks_core::services::evals::training_pilot::assert_redaction_clean`.
+    Never echoes credential-bearing text in the raised error message.
+    """
+    if isinstance(value, str):
+        if redact_text(value) != value:
+            raise PilotError(
+                "redaction_violation",
+                f"secret or credential-shaped content detected in {surface}",
+            )
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return
+        if redact_json(parsed) != parsed or _json_keys_have_secret(parsed):
+            raise PilotError(
+                "redaction_violation",
+                f"secret or credential-shaped content detected in {surface}",
+            )
+        return
+    if redact_json(value) != value or _json_keys_have_secret(value):
+        raise PilotError(
+            "redaction_violation",
+            f"secret or credential-shaped content detected in {surface}",
+        )
+    canonical = canonical_json(value)
+    if redact_text(canonical) != canonical:
+        raise PilotError(
+            "redaction_violation",
+            f"secret or credential-shaped content detected in {surface}",
+        )
 
 
 class PilotError(Exception):
     def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
+        safe_message = redact_text(message)
+        super().__init__(safe_message)
         self.code = code
-        self.message = message
+        self.message = safe_message
 
 
 def _next_nonce() -> int:
@@ -495,6 +964,7 @@ def validate_permissions(perms: Any) -> None:
 def validate_config(cfg: dict[str, Any]) -> None:
     if not isinstance(cfg, dict):
         raise PilotError("invalid_field", "config must be a JSON object")
+    assert_redaction_clean(cfg, "pilot_config")
     if cfg.get("schema_version") != CONFIG_SCHEMA:
         raise PilotError(
             "unsupported_schema_version",
@@ -1030,6 +1500,7 @@ def probe_and_build_batch(
     for bundle in bundles:
         if not isinstance(bundle, dict):
             raise PilotError("invalid_field", "rollout bundle must be a JSON object")
+        assert_redaction_clean(bundle, "train_bundle")
         if bundle.get("schema_version") != ROLLOUT_SCHEMA:
             raise PilotError("unsupported_schema_version", f"expected `{ROLLOUT_SCHEMA}`")
         if bundle.get("split") == "sealed_final":
@@ -1157,6 +1628,8 @@ def probe_and_build_batch(
         "total_trainable_tokens": total_trainable,
     }
     batch["batch_digest"] = "sha256:" + sha256_hex(canonical_json(batch).encode("utf-8"))
+    assert_redaction_clean(probe, "baseline_probe")
+    assert_redaction_clean(batch, "grpo_batch")
     return probe, batch
 
 
@@ -1503,6 +1976,7 @@ def verify_peft_dir(peft_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
         raise PilotError("peft_verification_failed", f"invalid adapter_config.json: {err}") from err
     if not isinstance(acfg, dict):
         raise PilotError("peft_verification_failed", "adapter_config.json must be a JSON object")
+    assert_redaction_clean(acfg, "adapter_config.json")
     if acfg.get("peft_type") != "LORA":
         raise PilotError("peft_verification_failed", "adapter_config.json peft_type must be LORA")
     base = _canonical_base(cfg["base"])
@@ -1546,6 +2020,7 @@ def verify_peft_dir(peft_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
 
     weights_path = peft_dir / "adapter_model.safetensors"
     st_header = inspect_safetensors_header(weights_path, "peft_verification_failed")
+    assert_redaction_clean(st_header["metadata"], "adapter_model.safetensors.__metadata__")
     for mk in st_header["metadata"]:
         lower = mk.lower()
         if any(sub in lower for sub in FORBIDDEN_PEFT_METADATA_SUBSTRINGS):
@@ -1626,6 +2101,7 @@ def verify_resume_dir(
         raise PilotError("corrupt_resume_state", f"invalid complete.json: {err}") from err
     if not isinstance(manifest, dict):
         raise PilotError("corrupt_resume_state", "complete.json must be a JSON object")
+    assert_redaction_clean(manifest, "complete.json")
     if manifest.get("schema_version") != NATIVE_RESUME_SCHEMA:
         raise PilotError("unsupported_schema_version", f"expected `{NATIVE_RESUME_SCHEMA}`")
     manifest_files = manifest.get("files")
@@ -1662,6 +2138,7 @@ def verify_resume_dir(
         raise PilotError("corrupt_resume_state", f"invalid resume_state.json: {err}") from err
     if not isinstance(state, dict):
         raise PilotError("corrupt_resume_state", "resume_state.json must be a JSON object")
+    assert_redaction_clean(state, "resume_state.json")
     if state.get("schema_version") != NATIVE_RESUME_SCHEMA:
         raise PilotError("unsupported_schema_version", f"expected `{NATIVE_RESUME_SCHEMA}` in resume_state.json")
     if state.get("status") != "committed":
@@ -1698,6 +2175,7 @@ def verify_resume_dir(
         raise PilotError("corrupt_resume_state", f"invalid policy_state.json: {err}") from err
     if not isinstance(policy_state, dict):
         raise PilotError("corrupt_resume_state", "policy_state.json must be a JSON object")
+    assert_redaction_clean(policy_state, "policy_state.json")
     if policy_state.get("policy_version") != state["policy_version"]:
         raise PilotError("resume_identity_conflict", "policy_state.json policy_version != resume_state.json policy_version")
     if expected_policy_version is not None and state["policy_version"] != expected_policy_version:
@@ -1871,6 +2349,7 @@ def _validate_rollout_turn_strict(turn: Any, episode_id: str, expected_pv: str) 
 def validate_dev_bundle(cfg: dict[str, Any], dev_bundle: dict[str, Any]) -> None:
     if not isinstance(dev_bundle, dict):
         raise PilotError("invalid_field", "dev_bundle must be a JSON object")
+    assert_redaction_clean(dev_bundle, "dev_bundle")
     if dev_bundle.get("schema_version") != ROLLOUT_SCHEMA:
         raise PilotError("unsupported_schema_version", f"expected `{ROLLOUT_SCHEMA}`")
     if dev_bundle.get("split") == "sealed_final":
@@ -2082,6 +2561,7 @@ def validate_native_step_response(
     consumed_spend_usd_so_far: float,
     expected_frozen_before: str | None,
 ) -> dict[str, Any]:
+    assert_redaction_clean(resp, "native_step_response")
     policy_loss = resp.get("policy_loss")
     kl_penalty = resp.get("kl_penalty")
     total_loss = resp.get("total_loss")
@@ -2211,6 +2691,7 @@ def validate_dev_candidate_evaluation(
 ) -> dict[str, Any]:
     if not isinstance(eval_obj, dict):
         raise PilotError("integrity_violation", "dev_evaluation must be a JSON object")
+    assert_redaction_clean(eval_obj, "dev_evaluation")
     split = eval_obj.get("split")
     if split == "sealed_final":
         raise PilotError("sealed_final_split_forbidden", "dev_evaluation.split must never be `sealed_final`")
@@ -2381,9 +2862,18 @@ def _collect_provenance_sections(
         "destinations": sorted(destinations),
         "external_use_approved": external_approved,
         "denied_or_quarantined": False,
-        "redaction_verified": True,
+        "redaction_verified": False,
     }
     return task_prov, data_prov, rights_prov
+
+
+def _finalize_provenance(provenance: dict[str, Any]) -> dict[str, Any]:
+    """Verify full provenance payload is secret-free before attesting `redaction_verified=True`."""
+    assert_redaction_clean(provenance, "provenance_manifest")
+    provenance["rights"]["redaction_verified"] = True
+    provenance["provenance_digest"] = "sha256:" + sha256_hex(canonical_json(provenance).encode("utf-8"))
+    assert_redaction_clean(provenance, "provenance_manifest")
+    return provenance
 
 
 def encode_f32_safetensors(tensors: dict[str, list[float]]) -> bytes:
@@ -2404,20 +2894,19 @@ def cmd_validate_config(args: argparse.Namespace) -> int:
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
     validate_config(cfg)
     native_job = to_native_job_spec(cfg)
+    assert_redaction_clean(native_job, "native_job_spec")
     job_digest = compute_job_identity_digest(cfg)
     if args.emit_native_job:
         atomic_write_text(Path(args.emit_native_job), canonical_json(native_job) + "\n")
-    print(
-        canonical_json(
-            {
-                "valid": True,
-                "pilot_id": cfg["pilot_id"],
-                "job_identity_digest": job_digest,
-                "base": _canonical_base(cfg["base"]),
-                "native_job": native_job,
-            }
-        )
-    )
+    out_payload = {
+        "valid": True,
+        "pilot_id": cfg["pilot_id"],
+        "job_identity_digest": job_digest,
+        "base": _canonical_base(cfg["base"]),
+        "native_job": native_job,
+    }
+    assert_redaction_clean(out_payload, "validate_config_output")
+    print(canonical_json(out_payload))
     return 0
 
 
@@ -2446,6 +2935,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
     validate_config(cfg)
     train_bundles = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.train_bundle]
+    for b in train_bundles:
+        if not isinstance(b, dict):
+            raise PilotError("invalid_field", "rollout bundle must be a JSON object")
+        assert_redaction_clean(b, "train_bundle")
     dev_bundle = json.loads(Path(args.dev_bundle).read_text(encoding="utf-8"))
     validate_dev_bundle(cfg, dev_bundle)
     check_train_dev_disjoint(train_bundles, dev_bundle)
@@ -2523,7 +3016,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "rejection_breakdown": probe["rejection_breakdown"],
             "missing_acceptance_evidence": probe["missing_acceptance_evidence"],
         }
-        provenance["provenance_digest"] = "sha256:" + sha256_hex(canonical_json(provenance).encode("utf-8"))
+        provenance = _finalize_provenance(provenance)
         atomic_write_text(out_dir / "provenance_manifest.json", canonical_json(provenance) + "\n")
         print(canonical_json(provenance))
         return 0
@@ -2859,7 +3352,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         },
         "rights": rights_prov,
     }
-    provenance["provenance_digest"] = "sha256:" + sha256_hex(canonical_json(provenance).encode("utf-8"))
+    provenance = _finalize_provenance(provenance)
     atomic_write_text(out_dir / "provenance_manifest.json", canonical_json(provenance) + "\n")
     print(canonical_json(provenance))
     return 0

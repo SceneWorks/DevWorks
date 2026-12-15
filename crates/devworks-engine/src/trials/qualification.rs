@@ -139,11 +139,53 @@ pub struct QualificationControlArms<'a> {
 /// Outcome of running all qualification control arms from independent clean resets.
 #[derive(Clone, Debug)]
 pub struct TaskQualificationRun {
+    /// Substantive case identity of the [`FrozenTrial`] whose control arms were executed.
+    pub case_identity: Digest,
+    /// Fixture digest of the [`FrozenTrial`] whose control arms were executed.
+    pub fixture_digest: Digest,
+    /// Full frozen snapshot identity (including private grading material) executed by this run.
+    pub snapshot_identity: Digest,
     pub verdicts: Vec<ControlArmVerdict>,
     pub runs: Vec<(ControlArmKind, TrialRun)>,
 }
 
 impl TaskQualificationRun {
+    /// Verify that this qualification run's recorded identities and control verdicts were
+    /// executed against `snapshot` and not transplanted from another task.
+    pub fn verify_bound_to(&self, snapshot: &FrozenTrial) -> Result<(), String> {
+        if self.case_identity != snapshot.case_identity() {
+            return Err("qualification run case_identity does not match frozen trial".into());
+        }
+        if self.fixture_digest != snapshot.fixture_digest() {
+            return Err("qualification run fixture_digest does not match frozen trial".into());
+        }
+        if self.snapshot_identity.as_str() != snapshot.identity() {
+            return Err("qualification run snapshot_identity does not match frozen trial".into());
+        }
+        if self.verdicts.len() != self.runs.len() {
+            return Err(
+                "qualification run verdict count does not match executed trial run count".into(),
+            );
+        }
+        for (verdict, (arm, trial_run)) in self.verdicts.iter().zip(&self.runs) {
+            if verdict.arm != *arm {
+                return Err(
+                    "qualification run control verdict arm does not match executed trial run"
+                        .into(),
+                );
+            }
+            let expected_initial =
+                compute_initial_state_digest(snapshot, trial_run.base_commit.as_deref());
+            if verdict.initial_state_digest != expected_initial {
+                return Err(
+                    "qualification run control verdict initial_state_digest does not match frozen trial"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Collect sensitive plaintext fragments from the frozen task's private grading material so
     /// witness publication can verify zero leakage into the exported bundle.
     pub fn forbidden_plaintext_fragments(snapshot: &FrozenTrial) -> Vec<String> {
@@ -291,7 +333,18 @@ pub async fn qualify_frozen_task(
         runs.push((arm_kind, run));
     }
 
-    TaskQualificationRun { verdicts, runs }
+    let case_identity = snapshot.case_identity();
+    let fixture_digest = snapshot.fixture_digest();
+    let snapshot_identity =
+        Digest::try_from(snapshot.identity().to_owned()).expect("FrozenTrial identity is SHA-256");
+
+    TaskQualificationRun {
+        case_identity,
+        fixture_digest,
+        snapshot_identity,
+        verdicts,
+        runs,
+    }
 }
 
 fn verdict_from_run(

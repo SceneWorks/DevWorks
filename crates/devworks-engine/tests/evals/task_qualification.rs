@@ -1074,3 +1074,245 @@ async fn training_only_witness_refuses_sealed_final_development_leaks_scope_and_
         ))
     ));
 }
+
+#[tokio::test]
+async fn qualification_input_rejects_mismatched_task_qualification_run() {
+    let h = Harness::new();
+    let store = h.open();
+    seed_projects(store.as_ref());
+    let ctx = human_ctx(store.as_ref());
+    let suite = resolved_suite();
+    let supervisor = EvalSupervisor::new(
+        store.clone(),
+        Arc::new(EvalService::new(h.ids.clone(), h.clock())),
+        vec![],
+    );
+
+    let task_a = delivery_trial_case("task-a", "TASK_A_ANSWER_11", "TASK_A_ALT_12");
+    let task_b = delivery_trial_case("task-b", "TASK_B_ANSWER_21", "TASK_B_ALT_22");
+    let task_c = FrozenTrial::freeze(TrialCase {
+        source: "captured replayable snapshot task-c".into(),
+        captured_at_ms: T0,
+        task: "Update greeting for task-c and deliver it through PR and integration".into(),
+        files: BTreeMap::from([("src/greeting.txt".into(), "hello-task-c".into())]),
+        source_files: BTreeMap::new(),
+        new_paths: BTreeSet::new(),
+        read_only: false,
+        checks_pass: true,
+        review_approved: true,
+        grade: Grade {
+            expected_answer: "TASK_C_ANSWER_31".into(),
+            accepted_answers: vec!["TASK_C_ALT_32".into()],
+            expected_files: BTreeMap::from([("src/greeting.txt".into(), "welcome-v2".into())]),
+            require_delivery: true,
+            private_resources: BTreeSet::from([Resource::Artifact("private-answer".into())]),
+        },
+    })
+    .expect("valid task-c frozen trial");
+    let dev_trial = delivery_trial_case("dev-bind", "DEV_BIND_77", "DEV_BIND_66");
+    let sealed_trial = delivery_trial_case("sealed-bind", "SEALED_BIND_55", "SEALED_BIND_44");
+
+    let make_candidate = |split: DatasetSplit,
+                          trial: &FrozenTrial,
+                          case_id_s: &str,
+                          proj: &str,
+                          lin: &str,
+                          genealogy: &str,
+                          check: &str| {
+        candidate_from_frozen_trial(
+            &suite,
+            trial,
+            None,
+            TrialCandidateSpec {
+                split,
+                case_id: id(case_id_s),
+                check_id: id(check),
+                lineage: TaskLineage {
+                    project_id: ProjectId(id(proj)),
+                    lineage_id: id(lin),
+                    task_id: id(&format!("task-{case_id_s}")),
+                    root_task_id: id(&format!("root-{genealogy}")),
+                    parent_task_id: None,
+                    genealogy_group: id(genealogy),
+                    project_lineage_group: None,
+                },
+                repository_id: id("repo-main"),
+                base_commit: "f0643468c".into(),
+                work_state_digest: digest(&format!("work-state-{case_id_s}")),
+                work_root_id: Some(id(&format!("root-{genealogy}"))),
+                harness: harness_identity(),
+                permissions: DataPermissions::approved_local_training(),
+                resolved_prompts: None,
+                broker_output: None,
+                sampled_tokens: None,
+                rewards: None,
+                derived_artifacts: None,
+            },
+        )
+        .expect("valid candidate")
+    };
+
+    let frozen_dataset = supervisor
+        .freeze_training_dataset(
+            &ctx,
+            ProjectId(id("proj-owner")),
+            DatasetFreezeRequest {
+                dataset_id: id("ds-qual-binding-1"),
+                destination: DatasetDestination::LocalTraining,
+                external_training_approval: None,
+                public_distribution_approval: None,
+                enforce_project_disjoint_splits: false,
+                allowed_projects: None,
+                refusal_policy: RefusalPolicy::FailClosed,
+                candidates: vec![
+                    make_candidate(
+                        DatasetSplit::Training,
+                        &task_a,
+                        "case-task-a",
+                        "proj-train",
+                        "lin-task-a",
+                        "gen-task-a",
+                        "check-train",
+                    ),
+                    make_candidate(
+                        DatasetSplit::Training,
+                        &task_b,
+                        "case-task-b",
+                        "proj-train",
+                        "lin-task-b",
+                        "gen-task-b",
+                        "check-train",
+                    ),
+                    make_candidate(
+                        DatasetSplit::Training,
+                        &task_c,
+                        "case-task-c",
+                        "proj-train",
+                        "lin-task-c",
+                        "gen-task-c",
+                        "check-train",
+                    ),
+                    make_candidate(
+                        DatasetSplit::Development,
+                        &dev_trial,
+                        "case-dev-bind",
+                        "proj-dev",
+                        "lin-dev-bind",
+                        "gen-dev-bind",
+                        "check-dev",
+                    ),
+                    make_candidate(
+                        DatasetSplit::SealedFinal,
+                        &sealed_trial,
+                        "case-sealed-bind",
+                        "proj-sealed",
+                        "lin-sealed-bind",
+                        "gen-sealed-bind",
+                        "check-sealed",
+                    ),
+                ],
+            },
+            Redactor::new(),
+        )
+        .await
+        .expect("freeze dataset succeeds");
+
+    let reference_a = make_delivery_policy("TASK_A_ANSWER_11", "welcome-v2", false);
+    let noop = ScriptedPolicy(|_| Ok(json!({"answer": "noop"})));
+    let wrong = make_delivery_policy("wrong", "wrong-content", false);
+    let run_a = qualify_frozen_task(
+        &id("qual-binding-a"),
+        &task_a,
+        test_git(),
+        Arc::new(NativeGitTransportFiles),
+        Arc::new(NativeProcessHost),
+        32,
+        QualificationControlArms {
+            reference: &reference_a,
+            alternate_valid: None,
+            no_op: &noop,
+            known_wrong: &wrong,
+            extra_contamination_probes: vec![],
+        },
+        Cancellation::new(),
+    )
+    .await;
+
+    assert_eq!(run_a.case_identity, task_a.case_identity());
+    assert_eq!(run_a.fixture_digest, task_a.fixture_digest());
+    assert_eq!(run_a.snapshot_identity.as_str(), task_a.identity());
+
+    // Supplying task A's successful qualification run for task B (even with identical fixture)
+    // MUST fail closed before a witness can be constructed or published.
+    let err_b = qualification_input_from_manifest_and_run(
+        &frozen_dataset.manifest,
+        &task_b,
+        &run_a,
+        "f0643468c".into(),
+        None,
+    )
+    .expect_err("task A's qualification run must be rejected for task B");
+    assert!(matches!(
+        err_b,
+        TaskQualificationError::ManifestBindingMismatch(_)
+    ));
+
+    // Supplying task A's run for task C (different fixture) MUST fail closed.
+    let err_c = qualification_input_from_manifest_and_run(
+        &frozen_dataset.manifest,
+        &task_c,
+        &run_a,
+        "f0643468c".into(),
+        None,
+    )
+    .expect_err("task A's qualification run must be rejected for task C");
+    assert!(matches!(
+        err_c,
+        TaskQualificationError::ManifestBindingMismatch(_)
+    ));
+
+    // Even if top-level run identities are manually overwritten to match task C while retaining
+    // task A's verdicts/runs, per-verdict initial_state_digest verification MUST still reject it.
+    let mut spoofed_for_c = run_a.clone();
+    spoofed_for_c.case_identity = task_c.case_identity();
+    spoofed_for_c.fixture_digest = task_c.fixture_digest();
+    spoofed_for_c.snapshot_identity = Digest::try_from(task_c.identity().to_owned()).unwrap();
+    let err_spoofed = qualification_input_from_manifest_and_run(
+        &frozen_dataset.manifest,
+        &task_c,
+        &spoofed_for_c,
+        "f0643468c".into(),
+        None,
+    )
+    .expect_err("verdicts transplanted from task A must be rejected for task C");
+    assert!(matches!(
+        err_spoofed,
+        TaskQualificationError::ManifestBindingMismatch(_)
+    ));
+
+    // Task A paired with its own run still succeeds and publishes cleanly; task B has no witness.
+    let input_a = qualification_input_from_manifest_and_run(
+        &frozen_dataset.manifest,
+        &task_a,
+        &run_a,
+        "f0643468c".into(),
+        None,
+    )
+    .expect("task A paired with its own run succeeds");
+    supervisor
+        .publish_qualified_task_witness(&ctx, ProjectId(id("proj-owner")), input_a, Redactor::new())
+        .await
+        .expect("task A witness publishes");
+    assert!(
+        supervisor
+            .load_qualified_task_witness(
+                &ctx,
+                ProjectId(id("proj-owner")),
+                frozen_dataset.manifest.dataset_id.clone(),
+                task_b.case_identity(),
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
