@@ -180,19 +180,21 @@ The button's credential-free account inspection performs GET
 `192.0.2.1` at a fixed unused port. The positive target is the controller's
 loopback HTTP metadata responder. The installed PID, exact executable
 device path and approved data-directory argument must match. The procedure
-observes a native WFP Block for the negative target and a native Permit plus
-actual responder hit for loopback before proceeding. An allowed non-loopback
+observes a native WFP Block for the negative target. It matches the native
+loopback Permit's source port to a successful HTTP request accepted during
+the same boot. An allowed non-loopback
 event or missing audit boundary fails the campaign. For each offline case use
 `egressWitness` after the last clean close to write that case's scope receipt
 from the observed interval. The capture proof checks attempt times and PIDs.
 
 For a campaign that restarts the desktop, include `restartProbeSteps` in
-`custody.json`. Open Settings and Provider connections, expand each existing
-synthetic probe row in turn, and press its **Test connection** button. The
-controller keeps the loopback responder on its original port across the
-campaign. Each new process needs a fresh responder hit and both WFP events
-within its own audit interval. The restart actions use the existing rows
-without editing the stored connections.
+`custody.json` using the sequence in `windows-controller.py`'s
+`restart_probe_steps`. It opens Settings and Provider connections, then
+expands each existing synthetic probe row in turn and presses **Test
+connection**. The responder keeps its original port across the campaign.
+Each new process needs its own WFP events and loopback HTTP request. The
+controller verifies fresh check results on the same two stored connection IDs
+and endpoints before proceeding.
 
 For the device case, use `verify` for Qwen 4 Q4 before the fault turn. Mark
 the attempt's start and use `disturbPositionTable` with `startedMark` while that

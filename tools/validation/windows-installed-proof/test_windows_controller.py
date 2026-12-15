@@ -497,21 +497,40 @@ class WindowsCampaignSafety(unittest.TestCase):
             self.assertFalse(allows(bad))
 
     def test_restart_probes_only_use_the_existing_synthetic_connections(self):
-        admits = controller["admits_connection_probe"]
-        disclosure = {"op": "ui", "action": "disclosure", "value": True,
-                      "selector": {"name": "Details of DW-472 loopback control", "type": "Button"}}
-        connection_test = {"op": "ui", "action": "invoke",
-                           "selector": {"name": "Test connection", "type": "Button"}}
-        create_connection = {**connection_test, "selector": {"name": "Add connection", "type": "Button"}}
+        validate = controller["require_restart_probes"]
+        probes = controller["restart_probe_steps"]()
+        single = [{"op": "launch"}, {"op": "close"}]
+        restart = [{"op": "launch"}, {"op": "restart"}, {"op": "close"}]
+        validate(single, None)
+        validate(restart, probes)
+        validate(restart, [{**step, "timeoutSeconds": 12} for step in probes])
+        for multiboot in (restart, single + single):
+            with self.assertRaisesRegex(ValueError, "requires restartProbeSteps"):
+                validate(multiboot, None)
+        create_connection = {**probes[4], "selector": {"name": "Add connection", "type": "Button"}}
         change_endpoint = {"op": "ui", "action": "set", "value": "$controlLoopback",
                            "selector": {"name": "New connection endpoint", "type": "Edit"}}
-        self.assertTrue(admits(disclosure, restart=True))
-        self.assertTrue(admits(connection_test, restart=True))
         for creation_step in (create_connection, change_endpoint):
-            self.assertTrue(admits(creation_step, restart=False))
-            self.assertFalse(admits(creation_step, restart=True))
-        self.assertFalse(admits({**disclosure, "selector": {"name": "Details of another connection",
-                                                            "type": "Button"}}, restart=True))
+            self.assertTrue(controller["admits_connection_probe"](creation_step))
+        other_test = {**probes[4], "selector": {**probes[4]["selector"], "ancestor": {"name": "Another row"}}}
+        for invalid in (probes[:-1], *[probes[:4] + [step] + probes[5:] for step in
+                                      (create_connection, change_endpoint, other_test)]):
+            with self.assertRaisesRegex(ValueError, "both exact existing"):
+                validate(restart, invalid)
+
+    def test_restart_proves_fresh_health_results_for_the_original_connection_ids(self):
+        loopback, blocked = controller["PROBE_ROWS"]
+        original = {loopback: ("loopback-id", "loopback-url", 100, 1),
+                    blocked: ("blocked-id", "blocked-url", 101, 0)}
+        fresh = {loopback: (*original[loopback][:2], 201, 1),
+                 blocked: (*original[blocked][:2], 203, 0)}
+        observed = controller["observed_probe_connections"]
+        self.assertTrue(observed(fresh, 200, original))
+        self.assertFalse(observed(original, 200, original))
+        self.assertFalse(observed({loopback: fresh[loopback]}, 200, original))
+        self.assertFalse(observed({**fresh, blocked: (*fresh[blocked][:3], 1)}, 200, original))
+        with self.assertRaisesRegex(ValueError, "original synthetic connection rows"):
+            observed({**fresh, blocked: ("replacement", *fresh[blocked][1:])}, 200, original)
 
     def test_attachment_choice_only_accepts_the_prepared_image_and_native_picker(self):
         allows = controller["is_attachment_picker_choice"]
@@ -533,22 +552,30 @@ class WindowsCampaignSafety(unittest.TestCase):
 
     def test_audit_demands_both_controls_and_no_non_loopback_permit(self):
         block = {"id": 5157, "address": self.safety["NEGATIVE_HOST"], "port": self.safety["NEGATIVE_PORT"]}
-        allow = {"id": 5156, "address": "127.0.0.1", "port": 45678}
+        allow = {"id": 5156, "address": "127.0.0.1", "port": 45678, "sourcePort": 50001, "record": 19, "atMs": 75}
+        matching_hit = ((50001, 76),)
         for controls in ([block], [allow], [{**block, "port": 2}, allow], [block, {**allow, "port": 1}]):
-            self.assertFalse(self.safety["verify_audit"](controls, 45678))
-        self.assertTrue(self.safety["verify_audit"]([block, allow], 45678))
+            self.assertIsNone(self.safety["verify_audit"](controls, 45678, matching_hit))
+        for hits in ((), ((50002, 76),), ((50001, 74),)):
+            self.assertIsNone(self.safety["verify_audit"]([block, allow], 45678, hits))
+        self.assertEqual(self.safety["verify_audit"]([block, allow], 45678, matching_hit), 19)
+        self.assertEqual(self.safety["verify_audit"]([block, allow], 45678, positive_record=19), 19)
+        self.assertIsNone(self.safety["verify_audit"]([block, allow], 45678, positive_record=20))
         with self.assertRaises(ValueError):
             self.safety["verify_audit"]([block, allow, {"id": 5156, "address": "203.0.113.2", "port": 443}], 45678)
 
     def test_positive_control_serves_only_local_synthetic_model_metadata(self):
-        with self.safety["control_responder"]() as (port, hit):
+        with self.safety["control_responder"]() as (port, fresh_hits):
             opener = build_opener(ProxyHandler({}))
             for _ in range(2):
-                hit.clear()
-                self.assertFalse(hit.is_set())
+                started = controller["epoch_ms"]()
+                self.assertEqual(fresh_hits(started), ())
                 with opener.open(f"http://127.0.0.1:{port}/v1/models", timeout=3) as response:
                     self.assertEqual(json.load(response)["data"][0]["id"], "dw472-egress-control")
-                self.assertTrue(hit.wait(timeout=3))
+                [hit] = controller["poll"](lambda: fresh_hits(started), 3, "expected the request peer")
+                self.assertGreater(hit[0], 0)
+                self.assertGreaterEqual(hit[1], started)
+                controller["poll"](lambda: controller["epoch_ms"]() > hit[1], 3, "expected a later boot")
 
     def test_position_table_selection_rejects_links_and_path_traversal(self):
         with tempfile.TemporaryDirectory() as temp:

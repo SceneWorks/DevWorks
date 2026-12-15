@@ -192,7 +192,8 @@ $events = @(
         foreach ($data in ([xml]$event.ToXml()).Event.EventData.Data) { $fields[$data.GetAttribute('Name')] = $data.InnerText }
         $at = [DateTimeOffset]::new($event.TimeCreated).ToUnixTimeMilliseconds()
         if ($at -lt $StartedMs -or $fields['Application'] -ine $device -or $fields['Direction'] -ne '%%14593') { continue }
-        @{id=$event.Id; atMs=$at; address=$fields['DestAddress']; port=[int]$fields['DestPort']; record=$event.RecordId}
+        @{id=$event.Id; atMs=$at; address=$fields['DestAddress']; port=[int]$fields['DestPort'];
+          sourcePort=[int]$fields['SourcePort']; record=$event.RecordId}
     }
 )
 @{addresses=$addresses; ruleName=$RuleName; events=$events; lastRecord=[long]$last} | ConvertTo-Json -Depth 4 -Compress

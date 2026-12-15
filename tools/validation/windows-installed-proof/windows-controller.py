@@ -30,7 +30,8 @@ MODEL_CHOICES = {
 }
 EFFORT_CHOICES = {"Default": "Provider default", "Low": "Low", "Medium": "Medium",
                   "High": "High", "XHigh": "Extra high"}
-PROBE_DISCLOSURES = {"Details of DW-472 blocked control", "Details of DW-472 loopback control"}
+PROBE_ROWS = ("DW-472 loopback control", "DW-472 blocked control")
+PROBE_DISCLOSURES = {f"Details of {row}" for row in PROBE_ROWS}
 PROBE_BUTTONS = {"Settings", "Provider connections settings", "Chat", "Edit", "Close editor", "New connection",
                  "Add connection", "Save connection", "Test connection", "Remove connection",
                  "Remove connection and models", "Cancel", "Add OpenAI-compatible endpoint",
@@ -53,19 +54,74 @@ def is_probe_disclosure(instruction):
             and selector["name"] in PROBE_DISCLOSURES and type(instruction.get("value")) is bool)
 
 
-def admits_connection_probe(instruction, restart):
+def admits_connection_probe(instruction):
     if instruction.get("op") != "ui":
         return False
     kind = instruction.get("action")
     selector = instruction.get("selector")
     name = selector.get("name") if isinstance(selector, dict) else None
     value = instruction.get("value")
-    buttons = {"Settings", "Provider connections settings", "Test connection"} if restart else PROBE_BUTTONS
     return (kind in {"wait", "inventory"}
             or is_probe_disclosure(instruction)
-            or (kind == "invoke" and isinstance(name, str) and name in buttons)
-            or (not restart and kind == "set" and isinstance(value, str) and value in
-                {"$controlBlocked", "$controlLoopback", "DW-472 blocked control", "DW-472 loopback control"}))
+            or (kind == "invoke" and isinstance(name, str) and name in PROBE_BUTTONS)
+            or (kind == "set" and isinstance(value, str) and value in
+                {"$controlBlocked", "$controlLoopback", *PROBE_ROWS}))
+
+
+def restart_probe_steps():
+    def disclosure(row, opened):
+        return {"op": "ui", "action": "disclosure", "value": opened,
+                "selector": {"name": f"Details of {row}", "type": "Button"}}
+
+    test = {"op": "ui", "action": "invoke",
+            "selector": {"name": "Test connection", "type": "Button", "includeOffscreen": True}}
+    loopback, blocked = PROBE_ROWS
+    return [
+        *({"op": "ui", "action": "invoke", "selector": {"name": label, "type": "Button"}}
+          for label in ("Settings", "Provider connections settings")),
+        disclosure(blocked, False), disclosure(loopback, True), test,
+        disclosure(loopback, False), disclosure(blocked, True), test,
+    ]
+
+
+def require_restart_probes(steps, probes):
+    boots = [step["op"] for step in steps if step["op"] in {"launch", "restart"}]
+    needs_restart = len(boots) > 1 or "restart" in boots
+    if probes is None:
+        require(not needs_restart, "a later boot requires restartProbeSteps")
+        return
+    require(isinstance(probes, list) and len(probes) == len(restart_probe_steps())
+            and all(isinstance(step, dict) and type(step.get("timeoutSeconds", 30)) is int
+                    and 1 <= step.get("timeoutSeconds", 30) <= 60
+                    and {key: val for key, val in step.items() if key != "timeoutSeconds"} == expected
+                    for step, expected in zip(probes, restart_probe_steps(), strict=True)),
+            "restart connection probes must test both exact existing Settings rows")
+
+
+def probe_connection_rows(profile, port):
+    database = profile / "workspace.sqlite"
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
+        rows = connection.execute("""
+            SELECT name, id, endpoint, checked_at, healthy
+            FROM router_connections WHERE name IN (?, ?) AND profile='CompatibleChat'
+        """, PROBE_ROWS).fetchall()
+    by_name = {row[0]: row[1:] for row in rows}
+    expected = dict(zip(PROBE_ROWS, (f"http://127.0.0.1:{port}/v1", SAFETY["NEGATIVE_URL"]), strict=True))
+    require(len(rows) == len(by_name) and all(name in expected and row[1] == expected[name]
+                                             for name, row in by_name.items()),
+            "the synthetic connection rows do not match their approved endpoints")
+    return by_name
+
+
+def observed_probe_connections(rows, started, original):
+    if original is not None:
+        require(all(name in original and row[:2] == original[name][:2] for name, row in rows.items()),
+                "restart did not reuse the original synthetic connection rows")
+    return len(rows) == len(PROBE_ROWS) and all(
+        rows[name][2] is not None and rows[name][2] >= started and rows[name][3] == int(index == 0)
+        and (original is None or rows[name][2] > original[name][2])
+        for index, name in enumerate(PROBE_ROWS)
+    )
 
 
 def is_tool_settings_disclosure(request):
@@ -573,17 +629,14 @@ def inside(args):
                 "egress custody did not approve this exact package, installed desktop and disposable profile")
         probes = custody["mixedProbeSteps" if args.prepared_plan else "offlineProbeSteps"]
         require(isinstance(probes, list) and 0 < len(probes) <= 40, "expected a bounded set of approved connection probes")
-        if "restartProbeSteps" in custody:
-            restart_probes = custody["restartProbeSteps"]
-            require(isinstance(restart_probes, list) and 0 < len(restart_probes) <= 40
-                    and all(isinstance(step, dict) and admits_connection_probe(step, restart=True)
-                            for step in restart_probes),
-                    "restart connection probes must reuse the exact existing Settings rows")
+        restart_probes = custody.get("restartProbeSteps")
         if "auditWitness" in custody:
             witness = runpy.run_path(str(HERE / "windows-witness.py"))["AuditWitness"]
             audit_witness = witness(custody["auditWitness"])
     steps = config["steps"]
     require(isinstance(steps, list) and 0 < len(steps) <= 1000, "expected a bounded, explicit desktop procedure")
+    if mode == "campaign":
+        require_restart_probes(steps, restart_probes)
     allowed_discovery = {"prepare", "launch", "close", "ui"}
     evidence = args.evidence.resolve()
     actions_dir = evidence / "uia"
@@ -620,6 +673,7 @@ def inside(args):
     egress_history = []
     restart_scope = ExitStack()
     restart_control = None
+    probe_connections = None
     probe_port = None
     probe_active = False
     disturbance = None
@@ -675,39 +729,55 @@ def inside(args):
         return result
 
     def run_connection_controls(record, started, number):
-        nonlocal probe_active, probe_port, restart_control
+        nonlocal probe_active, probe_port, restart_control, probe_connections
         identity = windows_egress("process", desktop_pid, started=started)
         require(identity["processId"] == desktop_pid and identity["creationMs"] >= started,
                 "the audit reader did not confirm the expected new desktop process")
-        restarting = restart_probes is not None and bool(egress_history)
+        restarting = bool(egress_history)
         if restart_probes is None:
             responder_scope = SAFETY["control_responder"]()
         else:
             if restart_control is None:
                 restart_control = restart_scope.enter_context(SAFETY["control_responder"]())
             responder_scope = nullcontext(restart_control)
-        with responder_scope as (port, hit):
-            if restarting:
-                hit.clear()
+        with responder_scope as (port, fresh_hits):
             probe_active = True
             probe_port = port
             try:
+                if restarting:
+                    require({name: row[:2] for name, row in probe_connection_rows(profile, port).items()} ==
+                            {name: row[:2] for name, row in probe_connections.items()},
+                            "restart did not reopen the original synthetic connection rows")
                 for index, instruction in enumerate(restart_probes if restarting else probes, 1):
-                    require(admits_connection_probe(instruction, restart=restarting),
+                    require(admits_connection_probe(instruction),
                             "connection probe cannot import, send or change arbitrary settings")
                     action(instruction, f"{number}-probe-{index}")
+
                 def observed():
                     data = windows_egress("audit", desktop_pid, record, started)
-                    return SAFETY["verify_audit"](data["events"], port) and hit.is_set()
-                poll(observed, 30, "the installed PID did not produce both blocked non-loopback and permitted loopback controls")
+                    return SAFETY["verify_audit"](data["events"], port, fresh_hits(started))
+
+                positive_record = poll(observed, 30, "the installed PID did not produce both blocked non-loopback and permitted loopback controls")
+                if restart_probes is not None:
+                    def observed_rows():
+                        rows = probe_connection_rows(profile, port)
+                        return rows if observed_probe_connections(rows, started, probe_connections) else None
+
+                    probe_connections = poll(observed_rows, 30, "both exact synthetic connection rows need a fresh checked result")
             finally:
                 probe_active = False
                 probe_port = None
-        return {"pid": desktop_pid, "record": record, "startedMs": started, "positivePort": port}
+        result = {"pid": desktop_pid, "record": record, "startedMs": started, "positivePort": port,
+                  "positiveRecord": positive_record}
+        if probe_connections is not None:
+            result["connections"] = {name: {"id": row[0], "checkedAtMs": row[2]}
+                                     for name, row in probe_connections.items()}
+        return result
 
     def close_egress():
         data = windows_egress("audit", active_egress["pid"], active_egress["record"], active_egress["startedMs"], final=True)
-        require(SAFETY["verify_audit"](data["events"], active_egress["positivePort"]),
+        require(SAFETY["verify_audit"](data["events"], active_egress["positivePort"],
+                                       positive_record=active_egress["positiveRecord"]),
                 "the final Windows audit did not retain both installed-process controls")
         result = {**active_egress, "endedMs": epoch_ms(), "lastRecord": data["lastRecord"],
                   "nonLoopbackAllowed": 0, "blockedProbe": True, "loopbackProbe": True}

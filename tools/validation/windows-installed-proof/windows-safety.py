@@ -1,4 +1,5 @@
 """Pure validation and the local control responder for the Windows native campaign."""
+from collections import deque
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from ipaddress import ip_address, ip_network
@@ -6,6 +7,7 @@ from pathlib import Path
 import re
 import stat
 import threading
+import time
 
 NEGATIVE_HOST = "192.0.2.1"  # TEST-NET-1; deliberately exercise non-loopback WFP blocking.
 NEGATIVE_PORT = 54432
@@ -51,19 +53,28 @@ def is_loopback(address):
     return (getattr(ip, "ipv4_mapped", None) or ip).is_loopback
 
 
-def verify_audit(events, positive_port):
+def verify_audit(events, positive_port, hits=(), positive_record=None):
     permitted = [event for event in events if event["id"] == 5156]
     check(not any(not is_loopback(event["address"]) for event in permitted),
           "Windows permitted non-loopback egress from the exact installed proof process")
-    allowed_loopback = any(event["address"] == "127.0.0.1" and event["port"] == positive_port for event in permitted)
+    allowed_loopback = next((event["record"] for event in permitted
+                             if event["address"] == "127.0.0.1" and event["port"] == positive_port
+                             and (event["record"] == positive_record or any(
+                                 event["sourcePort"] == source_port and event["atMs"] <= accepted_ms
+                                 for source_port, accepted_ms in hits))), None)
     blocked_control = any(event["id"] == 5157 and event["address"] == NEGATIVE_HOST
                           and event["port"] == NEGATIVE_PORT for event in events)
-    return allowed_loopback and blocked_control
+    return allowed_loopback if blocked_control else None
 
 
 @contextmanager
 def control_responder():
-    hit = threading.Event()
+    hits = deque(maxlen=64)
+    hit_lock = threading.Lock()
+
+    def fresh_hits(started):
+        with hit_lock:
+            return tuple(hit for hit in hits if hit[1] >= started)
 
     class Endpoint(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -74,7 +85,8 @@ def control_responder():
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-                hit.set()
+                with hit_lock:
+                    hits.append((self.client_address[1], self.server.accepted_ms))
             else:
                 self.send_error(404)
 
@@ -84,6 +96,7 @@ def control_responder():
     class BoundedServer(HTTPServer):
         def get_request(self):
             client, address = super().get_request()
+            self.accepted_ms = time.time_ns() // 1_000_000
             client.settimeout(2)
             return client, address
 
@@ -98,7 +111,7 @@ def control_responder():
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
         try:
-            yield server.server_port, hit
+            yield server.server_port, fresh_hits
         finally:
             stopped.set()
             thread.join(timeout=3)
