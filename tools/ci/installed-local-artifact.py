@@ -13,7 +13,7 @@ import tempfile
 import zipfile
 
 REPOSITORY = "SceneWorks/DevWorks"
-BRANCH = "feature/dw-f22"
+BRANCH = "main"
 WORKFLOW = ".github/workflows/windows-test-installer.yml"
 PACKAGES = {"cuda": "DevWorks-Test-windows-x64.msi", "mlx": "DevWorks-apple-silicon.zip"}
 RECEIPT = "package-receipt.json"
@@ -57,7 +57,7 @@ def select_artifact(repo, workflow, run, artifacts, platform, source, run_id):
             (int(run_id), workflow_id, WORKFLOW, source, BRANCH, "workflow_dispatch", "completed", "success")
             and repository["full_name"] == head_repository["full_name"] == repo
             and repository["id"] == head_repository["id"],
-            "expected the successful same-repository package workflow run on the exact feature source")
+            "expected a successful package workflow run from protected main on the exact source")
     attempt = decimal(run["run_attempt"])
     name = f"installed-local-proof-{platform}-{attempt}"
     matches = [artifact for artifact in artifacts if artifact["name"] == name]
@@ -79,8 +79,9 @@ def select_artifact(repo, workflow, run, artifacts, platform, source, run_id):
 
 def bind(args):
     require(args.repository == REPOSITORY and os.environ.get("GITHUB_REF") == f"refs/heads/{BRANCH}"
+            and os.environ.get("GITHUB_REF_PROTECTED") == "true"
             and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch",
-            "use the approved feature branch's manual dispatch")
+            "use a manual dispatch from protected main")
     run_id = decimal(args.run)
     source = digest(args.source, 40)
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()

@@ -87,7 +87,7 @@ jobs:
 
   bind_installed_package:
     if: >-
-      github.repository == 'SceneWorks/DevWorks' && github.ref == 'refs/heads/feature/dw-f22' &&
+      github.repository == 'SceneWorks/DevWorks' && github.ref == 'refs/heads/main' && github.ref_protected &&
       (inputs.target == 'local-cuda-discovery' || inputs.target == 'local-cuda-campaign' ||
        inputs.target == 'local-mlx-discovery' || inputs.target == 'local-mlx-campaign')
     name: Admit the exact native installer artifact
@@ -125,7 +125,9 @@ jobs:
     needs: bind_installed_package
     if: inputs.target == 'local-cuda-discovery' || inputs.target == 'local-cuda-campaign'
     name: Installed Windows CUDA desktop
-    runs-on: [self-hosted, Windows, X64, devworks-cuda, real-weights, devworks-cuda-interactive]
+    runs-on:
+      group: devworks-interactive-cuda
+      labels: [self-hosted, Windows, X64, devworks-cuda, real-weights, devworks-cuda-interactive]
     timeout-minutes: ${{ inputs.target == 'local-cuda-campaign' && 360 || 30 }}
     concurrency:
       group: devworks-installed-campaign-cuda
@@ -244,7 +246,9 @@ jobs:
     needs: bind_installed_package
     if: inputs.target == 'local-mlx-discovery' || inputs.target == 'local-mlx-campaign'
     name: Installed Apple Silicon desktop
-    runs-on: ${{ inputs.mlx_runner == 'cv-validation' && fromJSON('["self-hosted", "macOS", "ARM64", "rw-llm", "cv-validation"]') || fromJSON('["self-hosted", "macOS", "ARM64", "rw-llm"]') }}
+    runs-on:
+      group: devworks-installed-mlx
+      labels: ${{ inputs.mlx_runner == 'cv-validation' && fromJSON('["self-hosted", "macOS", "ARM64", "rw-llm", "cv-validation"]') || fromJSON('["self-hosted", "macOS", "ARM64", "rw-llm"]') }}
     timeout-minutes: ${{ inputs.target == 'local-mlx-campaign' && 360 || 30 }}
     concurrency:
       group: devworks-installed-campaign-mlx

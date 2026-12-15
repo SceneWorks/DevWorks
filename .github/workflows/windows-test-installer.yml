@@ -21,11 +21,11 @@ on:
         type: boolean
         default: false
       local_inference:
-        description: Embed the CUDA LLM runtime using the shared Windows x64 CUDA runners
+        description: Embed the CUDA LLM runtime using the restricted Windows x64 CUDA runner
         type: boolean
         default: false
       unsigned_cuda_qualification:
-        description: Qualify the DW-F22 branch's exact Windows x64 CUDA installer without signing
+        description: Qualify the exact protected-main Windows x64 CUDA installer without signing
         type: boolean
         default: false
       proof_target:
@@ -273,8 +273,7 @@ jobs:
     name: Match the requested revision to the approved source
     if: >-
       github.event_name == 'workflow_dispatch' && github.repository == 'SceneWorks/DevWorks' &&
-      ((github.ref == 'refs/heads/main' && !inputs.unsigned_cuda_qualification && inputs.proof_target == 'none') ||
-      (github.ref == 'refs/heads/feature/dw-f22' && (inputs.unsigned_cuda_qualification || inputs.proof_target != 'none')))
+      github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -309,21 +308,21 @@ jobs:
             exit 1
           fi
           if [[ "$PROOF_TARGET" == mlx ]]; then
-            if [[ "$GITHUB_REF" != refs/heads/feature/dw-f22 || "$SOURCE_SHA" != "$GITHUB_SHA" ||
+            if [[ "$SOURCE_SHA" != "$GITHUB_SHA" ||
                   "$MANAGED_RELEASE" != false || "$EMBED_UPDATE_KEY" != false ||
                   "$LOCAL_INFERENCE" != false || "$UNSIGNED_CUDA_QUALIFICATION" != false ]]; then
-              echo 'MLX package proof requires the exact DW-F22 branch head and no Windows release options.' >&2
+              echo 'MLX package proof requires the exact protected main head and no Windows release options.' >&2
               exit 1
             fi
-            branch=feature/dw-f22; schema=; incoming_mcp=false
+            branch=main; schema=; incoming_mcp=false
           elif [[ "$UNSIGNED_CUDA_QUALIFICATION" == true ]]; then
-            if [[ "$GITHUB_REF" != refs/heads/feature/dw-f22 || "$SOURCE_SHA" != "$GITHUB_SHA" ||
+            if [[ "$SOURCE_SHA" != "$GITHUB_SHA" ||
                   "$ARCHITECTURE" != x64 || "$LOCAL_INFERENCE" != true ||
                   "$MANAGED_RELEASE" != false || "$EMBED_UPDATE_KEY" != false ]]; then
-              echo 'Unsigned qualification requires the exact DW-F22 Windows x64 CUDA branch head and no release options.' >&2
+              echo 'Unsigned qualification requires the exact protected main head, Windows x64 CUDA and no release options.' >&2
               exit 1
             fi
-            branch=feature/dw-f22; schema=; incoming_mcp=false
+            branch=main; schema=; incoming_mcp=false
           elif [[ "$PROOF_TARGET" != none ]]; then
             echo 'CUDA package proof requires the local-inference and unsigned CUDA options.' >&2
             exit 1
@@ -377,9 +376,8 @@ jobs:
     needs: preflight
     if: inputs.proof_target != 'mlx'
     runs-on: >-
-      ${{ inputs.proof_target == 'cuda' &&
-          fromJSON('["self-hosted", "Windows", "X64", "devworks-cuda", "real-weights", "devworks-cuda-interactive"]') ||
-          inputs.local_inference && fromJSON('["self-hosted", "Windows", "X64", "devworks-cuda"]') ||
+      ${{ inputs.local_inference &&
+          fromJSON('{"group":"devworks-interactive-cuda","labels":["self-hosted","Windows","X64","devworks-cuda","real-weights","devworks-cuda-interactive"]}') ||
           (needs.preflight.outputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-2025') }}
     concurrency:
       group: ${{ inputs.proof_target == 'cuda' && 'devworks-installed-proof-cuda' || github.run_id }}
@@ -889,7 +887,9 @@ jobs:
     name: Prepare and verify the exact Apple Silicon installed proof package
     needs: preflight
     if: inputs.proof_target == 'mlx'
-    runs-on: ${{ fromJSON('["self-hosted", "macOS", "ARM64", "rw-llm"]') }}
+    runs-on:
+      group: devworks-installed-mlx
+      labels: [self-hosted, macOS, ARM64, rw-llm]
     concurrency:
       group: devworks-installed-proof-mlx
     timeout-minutes: 120
@@ -1158,7 +1158,10 @@ jobs:
   smoke:
     name: Verify signed Windows MSI, Start shortcut, PDF and uninstall
     needs: [preflight, build, sign]
-    runs-on: ${{ inputs.local_inference && fromJSON('["self-hosted", "Windows", "X64", "devworks-cuda"]') || (needs.preflight.outputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-2025') }}
+    runs-on: >-
+      ${{ inputs.local_inference &&
+          fromJSON('{"group":"devworks-interactive-cuda","labels":["self-hosted","Windows","X64","devworks-cuda","real-weights","devworks-cuda-interactive"]}') ||
+          (needs.preflight.outputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-2025') }}
     timeout-minutes: 20
     permissions:
       contents: read

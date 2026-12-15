@@ -1,11 +1,17 @@
 # Installed Windows CUDA qualification
 
 Run the registered **Native desktop accessibility qualification** workflow manually
-on `feature/dw-f22`. Select `local-cuda-discovery`, the completed
+on protected `main`. Select `local-cuda-discovery`, the completed
 `windows-test-installer.yml` run ID that published the native CUDA proof
-artifact, and that package's full source SHA. The controller can be newer
+artifact from `main`, and that package's full source SHA. The controller can be newer
 than the package when the package source is an ancestor. The existing
 `all`, `linux`, and `windows` targets retain their accessibility fixtures.
+
+GitHub schedules the installed job in the DevWorks-only
+`devworks-interactive-cuda` group. Its workflow allowlist must include
+`desktop-accessibility-qualification.yml@refs/heads/main` and
+`windows-test-installer.yml@refs/heads/main`. Keep the shared GPU group
+unavailable to DevWorks.
 
 Discovery admits the exact same-repository artifact by ID, SHA-256 and receipt.
 The native lease and unsigned per-user MSI procedure check the CUDA toolkit,

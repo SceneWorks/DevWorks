@@ -5,6 +5,7 @@ import runpy
 import stat
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import zipfile
 
 intake = runpy.run_path(Path(__file__).with_name("installed-local-artifact.py"))
@@ -33,13 +34,23 @@ class InstalledPackageIntake(unittest.TestCase):
         artifact = self.select(self.artifact)
         self.assertEqual(artifact["artifact_id"], "333")
         self.assertEqual(artifact["package_attempt"], "2")
-        for key, value in (("head_branch", "main"), ("head_sha", "f" * 40), ("event", "pull_request"),
+        for key, value in (("head_branch", "feature/dw-f22"), ("head_sha", "f" * 40), ("event", "pull_request"),
                            ("conclusion", "failure"), ("workflow_id", 999)):
             original = self.run[key]
             with self.subTest(key=key), self.assertRaises(ValueError):
                 self.run[key] = value
                 self.select(self.artifact)
             self.run[key] = original
+
+    def test_bind_rejects_mutable_refs_before_querying_artifacts(self):
+        args = SimpleNamespace(repository=REPO, run="222", source=SOURCE)
+        trusted = {"GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true",
+                   "GITHUB_EVENT_NAME": "workflow_dispatch"}
+        for change in ({"GITHUB_REF": "refs/heads/feature/dw-f22"}, {"GITHUB_REF_PROTECTED": "false"},
+                       {"GITHUB_EVENT_NAME": "pull_request"}):
+            with self.subTest(change=change), patch.dict(intake["os"].environ, {**trusted, **change}, clear=True):
+                with self.assertRaisesRegex(ValueError, "manual dispatch from protected main"):
+                    intake["bind"](args)
 
     def test_package_artifact_scope_digest_and_uniqueness(self):
         with self.assertRaises(ValueError):
