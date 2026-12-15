@@ -498,12 +498,30 @@ switch ($mode) {
         break
     }
     'check' {
-        if (!$element.Current.IsEnabled -or !$element.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+        if ($element.Current.ProcessId -ne $ProcessId -or $element.Current.IsOffscreen -or
+            !$element.Current.IsEnabled -or !$element.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
             throw 'The control must expose an enabled Toggle pattern.'
         }
+        $chatCheckbox = $data.selector.name -cin @('JSON reply', 'Thinking off')
+        if ($chatCheckbox -and ($data.selector.type -cne 'CheckBox' -or $data.value -isnot [bool])) {
+            throw 'Expected an exact Chat checkbox and an explicit Boolean state.'
+        }
         $state = if ($data.value -eq $true) { 'On' } else { 'Off' }
-        if ($pattern.Current.ToggleState.ToString() -ne $state) { $pattern.Toggle() }
-        if ($pattern.Current.ToggleState.ToString() -ne $state) { throw 'The requested checkbox state was not observed.' }
+        if ($pattern.Current.ToggleState.ToString() -ne $state) {
+            if ($chatCheckbox) {
+                # Chat reports the Toggle pattern but needs the ordinary focused key action.
+                FocusVerifiedControl $element
+                if ($pattern.Current.ToggleState.ToString() -ne $state) { SendVerifiedSpace $element }
+            } else {
+                $pattern.Toggle()
+            }
+        }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while ($pattern.Current.ToggleState.ToString() -ne $state) {
+            if ($clock.ElapsedMilliseconds -ge 2000) { throw 'The requested checkbox state was not observed.' }
+            Start-Sleep -Milliseconds 50
+        }
+        $receipt.checked = ($state -eq 'On')
         break
     }
     'close' {
