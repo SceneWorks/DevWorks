@@ -59,6 +59,14 @@ def is_tool_settings_disclosure(request):
             and request.get("selector") == {"name": "Built-in tools", "type": "Button"})
 
 
+def is_attachment_picker_choice(request, picker_request):
+    return (set(request) <= {"action", "picker", "preparedFile", "timeoutSeconds"}
+            and request.get("action") == "selectAttachment"
+            and request.get("preparedFile") == "authorized-red-square.png"
+            and picker_request.get("action") == "invoke"
+            and picker_request.get("selector") == {"name": "Attach images or files", "type": "Button"})
+
+
 def verified_model_selector(request, verified_models):
     case = request.get("case")
     require(set(request) <= {"action", "case", "timeoutSeconds"} and isinstance(case, str)
@@ -807,7 +815,8 @@ def inside(args):
         elif op == "ui":
             require(desktop_pid is not None, "no previously verified DevWorks window")
             request = {key: val for key, val in instruction.items() if key not in {"op", "tag"}}
-            require(request["action"] in {"invoke", "set", "check", "wait", "inventory", "checkFolderClosed", "selectFolder"}
+            require(request["action"] in {"invoke", "set", "check", "wait", "inventory",
+                                          "checkFolderClosed", "selectFolder", "selectAttachment"}
                     or (mode == "campaign" and not probe_active and
                         (request["action"] in {"selectModel", "selectEffort"} or is_tool_settings_disclosure(request)))
                     or (probe_active and is_probe_disclosure(instruction)),
@@ -831,6 +840,15 @@ def inside(args):
                         "selectFolder requires an active model import or repair picker")
                 request["value"] = selector_text(request)
                 del request["picker"], request["snapshotFolder"]
+            if request["action"] == "selectAttachment":
+                key = request.get("picker")
+                require(mode == "campaign" and isinstance(key, str) and set(picker_invocations) == {key},
+                        "selectAttachment requires one pending native attachment picker")
+                picker, picker_request, _ = picker_invocations[key]
+                require(picker.poll() in (None, 0) and is_attachment_picker_choice(request, read(picker_request)),
+                        "selectAttachment requires the exact native picker and prepared synthetic image")
+                request["value"] = selector_text(request)
+                del request["picker"], request["preparedFile"]
             if request["action"] == "set":
                 request["value"] = selector_text(request)
                 for key in ("preparedFile", "snapshotFolder"):
@@ -848,6 +866,11 @@ def inside(args):
                             and request["selector"].get("modelRow"),
                             "open one exact model import or repair picker at a time")
                     action({"op": "ui", "action": "checkFolderClosed"}, f"{number}-folder-closed")
+                if name == "Attach images or files" and request.get("pickerInvoke"):
+                    require(mode == "campaign" and not picker_invocations
+                            and request["selector"] == {"name": name, "type": "Button"},
+                            "open one exact native attachment picker at a time")
+                    action({"op": "ui", "action": "checkAttachmentClosed"}, f"{number}-attachment-closed")
                 if name == "Approve exact proposal":
                     require(mode == "campaign" and config.get("approveSyntheticLoopback") is True
                             and endpoint and LOOPBACK.fullmatch(endpoint)
