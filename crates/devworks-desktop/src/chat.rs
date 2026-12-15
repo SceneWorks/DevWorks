@@ -1878,7 +1878,9 @@ fn composer(
                 }
             });
             if surface == Surface::Sidebar {
-                render_send(ui, chat, actions);
+                // Measure one row of controls. A layout using all remaining height would
+                // increase the composer's height estimate and shrink the transcript each frame.
+                ui.horizontal(|ui| render_send(ui, chat, actions));
             }
         });
     ui.horizontal_wrapped(|ui| {
