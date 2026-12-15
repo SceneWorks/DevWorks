@@ -477,8 +477,8 @@ jobs:
     needs: test_scope
     if: ${{ !cancelled() && needs.test_scope.outputs.engine != 'false' }}
     runs-on: windows-latest
-    # A cold hosted build has taken 65 minutes before the complete suite starts.
-    timeout-minutes: 120
+    # Run 49637477827 spent 87 minutes building and reached two hours while tests were passing.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install toolchain from rust-toolchain.toml
