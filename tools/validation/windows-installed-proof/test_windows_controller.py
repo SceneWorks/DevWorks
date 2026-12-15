@@ -486,6 +486,16 @@ class WindowsCampaignSafety(unittest.TestCase):
                       {**step, "selector": {"name": "Details of another connection", "type": "Button"}}):
             self.assertFalse(allows(other))
 
+    def test_tool_disclosure_is_scoped_to_the_built_in_settings_group(self):
+        allows = controller["is_tool_settings_disclosure"]
+        step = {"action": "disclosure", "value": True, "selector": {"name": "Built-in tools", "type": "Button"}}
+        self.assertTrue(allows(step))
+        self.assertFalse(controller["is_probe_disclosure"]({"op": "ui", **step}))
+        for bad in ({**step, "value": "true"}, {**step, "value": False}, {**step, "pickerInvoke": "other"},
+                    {**step, "selector": {"name": "Reasoning", "type": "Button"}},
+                    {**step, "selector": {**step["selector"], "includeOffscreen": True}}):
+            self.assertFalse(allows(bad))
+
     def test_firewall_rule_must_cover_ipv4_and_ipv6_except_loopback(self):
         addresses = ["0.0.0.0-126.255.255.255", "128.0.0.0/1",
                      "::/128", "::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"]
