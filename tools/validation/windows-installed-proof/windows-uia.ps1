@@ -544,9 +544,11 @@ $pattern = $null
 switch ($mode) {
     'wait' { break }
     'reviewedApprove' {
+        $expected = @($data.reviewedSha256s)
         if ($data.selector.name -cne 'Approve exact proposal' -or $data.selector.type -cne 'Button' -or
             $data.heading -cnotmatch '^Proposal disclosure-[a-f0-9]{64} @ [1-9][0-9]*$' -or
-            $data.reviewedSha256 -cnotmatch '^[a-f0-9]{64}$' -or $data.traceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+            $expected.Count -notin 1,2 -or @($expected | Where-Object {$_ -cnotmatch '^[a-f0-9]{64}$'}).Count -or
+            $data.traceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
             [IO.Path]::GetFileName($data.traceFile) -cne 'mixed-responder.jsonl') {
             throw 'Expected the exact reviewed loopback proposal and fixture trace.'
         }
@@ -571,8 +573,8 @@ switch ($mode) {
             $matches = @($container.FindAll($T::Descendants, $textFilter) | Where-Object {
                 $text = $_.Current.Name
                 $text -and !$_.Current.IsOffscreen -and $_.Current.ProcessId -eq $ProcessId -and
-                    [BitConverter]::ToString($digest.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))).Replace('-', '').ToLowerInvariant() -ceq
-                    $data.reviewedSha256
+                    $expected -ccontains [BitConverter]::ToString($digest.ComputeHash(
+                        [Text.Encoding]::UTF8.GetBytes($text))).Replace('-', '').ToLowerInvariant()
             })
             if ($matches.Count -ne 1) { throw 'The exact reviewed binding is not visible in the selected detail.' }
             if ($element.Current.IsOffscreen) {
@@ -589,7 +591,7 @@ switch ($mode) {
             $sameBinding = [BitConverter]::ToString($digest.ComputeHash(
                 [Text.Encoding]::UTF8.GetBytes($matches[0].Current.Name))).Replace('-', '').ToLowerInvariant()
             if ($shownAgain.Count -ne 1 -or !$shownAgain[0].Equals($heading) -or
-                $sameBinding -cne $data.reviewedSha256 -or $element.Current.IsOffscreen -or !$element.Current.IsEnabled -or
+                $expected -cnotcontains $sameBinding -or $element.Current.IsOffscreen -or !$element.Current.IsEnabled -or
                 !$element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
                 throw 'The reviewed detail or its approval action changed before invocation.'
             }
@@ -599,7 +601,7 @@ switch ($mode) {
             if ($traceSha -cne $data.traceSha256) { throw 'The protected fixture recorded traffic before approval.' }
             $pattern.Invoke()
             $receipt.traceSha256 = $traceSha
-            $receipt.reviewedSha256 = $data.reviewedSha256
+            $receipt.reviewedSha256 = $sameBinding
         } finally { $digest.Dispose() }
         break
     }

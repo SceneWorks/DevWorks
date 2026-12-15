@@ -425,6 +425,10 @@ class WindowsCampaignSafety(unittest.TestCase):
             proposal = stage(reviewed)
             bound = find(*args)
             self.assertEqual((bound["approvalId"], bound["sessionId"], bound["ownerId"]), (proposal, "home", "reply"))
+            self.assertEqual(set(bound["reviewedSha256s"]), {
+                hashlib.sha256(json.dumps(reviewed, ensure_ascii=False, sort_keys=ordered, indent=2).encode()).hexdigest()
+                for ordered in (True, False)
+            })
             self.assertNotIn(endpoint, json.dumps(bound))
             database.execute("UPDATE usage_attempts SET session_id='other-conversation'")
             database.commit()

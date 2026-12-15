@@ -251,10 +251,11 @@ def pending_loopback_approval(profile, local_attempt, started, pid, prompt, endp
                 and len(local_pins) == 1 and local_pins[0]
                 and (local_pins[0]["model"], local_pins[0]["connection"]) == (local_model, local_connection),
                 "the pending disclosure differs from the exact conversation and verified destination")
-        pretty = json.dumps(reviewed, ensure_ascii=False, indent=2, sort_keys=True)
+        # The same reviewed value can be rendered in stored field order or sorted map order.
+        pretty = (json.dumps(reviewed, ensure_ascii=False, indent=2, sort_keys=sort) for sort in (False, True))
         return {"approvalId": proposal, "revision": revision, "ownerId": owner_id, "boot": boot,
                 "sessionId": session, "connectionId": connection, "modelId": model,
-                "reviewedSha256": hashlib.sha256(pretty.encode()).hexdigest()}
+                "reviewedSha256s": sorted({hashlib.sha256(body.encode()).hexdigest() for body in pretty})}
 
 
 def verified_effort_choice(request, verified_models, cases):
@@ -1358,10 +1359,10 @@ def inside(args):
             ui_receipt = action({"op": "ui", "action": "reviewedApprove",
                                  "selector": {"name": REVIEWED_APPROVE, "type": "Button"},
                                  "heading": f"Proposal {proposal} @ {reviewed['revision']}",
-                                 "reviewedSha256": reviewed["reviewedSha256"], "traceFile": str(trace_file),
+                                 "reviewedSha256s": reviewed["reviewedSha256s"], "traceFile": str(trace_file),
                                  "traceSha256": trace_sha}, number, reviewed_approval=reviewed)
-            require((ui_receipt.get("processId"), ui_receipt.get("reviewedSha256"), ui_receipt.get("traceSha256"))
-                    == (desktop_pid, reviewed["reviewedSha256"], trace_sha),
+            require(ui_receipt.get("processId") == desktop_pid and ui_receipt.get("traceSha256") == trace_sha
+                    and ui_receipt.get("reviewedSha256") in reviewed["reviewedSha256s"],
                     "the review did not confirm the exact installed detail and unchanged fixture trace")
             reviewed_loopback = {**reviewed, "pid": desktop_pid, "started": started,
                                  "promptTag": instruction["promptTag"], "localAttempt": owner_replies[name]}
