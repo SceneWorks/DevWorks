@@ -348,7 +348,7 @@ function Get-VerifiedFixturePoint($choice) {
         $choice.Current.IsOffscreen -or !$choice.Current.IsEnabled) {
         return
     }
-    $point = [System.Windows.Point]::new()
+    $point = [System.Windows.Point]::new(0.0, 0.0)
     if (!$choice.TryGetClickablePoint([ref]$point)) {
         $bounds = $choice.Current.BoundingRectangle
         if ($bounds.IsEmpty -or $bounds.Width -le 0 -or $bounds.Height -le 0) { return }
