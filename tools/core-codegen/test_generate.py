@@ -170,11 +170,12 @@ class SchemaRevisionRules(unittest.TestCase):
         for name in ('desktop.inspect', 'desktop.capture', 'desktop.request_control',
                      'desktop.input', 'desktop.release_control'):
             self.assertEqual(carried[name], {3})
-        self.assertEqual(carried['router.availability'], {2, 3})
-        self.assertEqual(carried['router.route'], {3})
-        self.assertEqual(carried['router.pin'], {3})
-        self.assertEqual(carried['router.connections'], {2, 3, 4})
-        self.assertEqual(carried['router.configure'], {2, 3, 4, 5})
+        # Revision 45 adds the embedded local endpoint and its protected route bindings.
+        self.assertEqual(carried['router.availability'], {2, 3, 45})
+        self.assertEqual(carried['router.route'], {3, 45})
+        self.assertEqual(carried['router.pin'], {3, 45})
+        self.assertEqual(carried['router.connections'], {2, 3, 4, 45})
+        self.assertEqual(carried['router.configure'], {2, 3, 4, 5, 45})
         self.assertEqual(carried['router.decision_models'], {4})
         self.assertEqual(carried['router.decide'], {4})
         # Knowledge projections expose independent challenges at revision 3 and the skills that name a
@@ -209,8 +210,8 @@ class SchemaRevisionRules(unittest.TestCase):
         self.assertNotIn('latest_family', generate.TYPES['RouteModel']['fields'])
         catalog = next(o for _, o in generate.operations() if o['operation'] == 'router.catalog')
         configure = next(o for _, o in generate.operations() if o['operation'] == 'router.configure')
-        self.assertEqual(generate.introduced_in(catalog), {2, 3, 4})
-        self.assertEqual(generate.introduced_in(configure), {2, 3, 4, 5})
+        self.assertEqual(generate.introduced_in(catalog), {2, 3, 4, 45})
+        self.assertEqual(generate.introduced_in(configure), {2, 3, 4, 5, 45})
 
     def test_approval_views_preserve_owner_records_and_new_operations_begin_at_three(self):
         view = generate.TYPES['ApprovalViewRecord']

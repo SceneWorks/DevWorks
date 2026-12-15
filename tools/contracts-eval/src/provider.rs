@@ -103,13 +103,29 @@ pub enum EndpointProfile {
     OpenRouterChat,
     CompatibleChat,
     Embedding,
+    EmbeddedLocal,
 }
+
+// The extension protocol exposes only the profiles available to package codecs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "EndpointProfile")]
+pub enum CodecEndpointProfile {
+    OpenAiResponses,
+    CodexSubscriptionResponses,
+    AnthropicMessages,
+    ClaudeSubscriptionMessages,
+    OpenRouterChat,
+    CompatibleChat,
+    Embedding,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct NativeBinding {
+#[schemars(rename = "NativeBinding")]
+pub struct NativeBinding<P = EndpointProfile> {
     pub connection_id: Id,
     pub account_revision: Revision,
-    pub endpoint_profile: EndpointProfile,
+    pub endpoint_profile: P,
     pub model_id: Id,
     pub context_epoch: Counter,
 }
@@ -967,7 +983,7 @@ pub enum CodecBody {
         tool_call: CompleteToolCall,
     },
     NativeContinuation {
-        binding: NativeBinding,
+        binding: NativeBinding<CodecEndpointProfile>,
         artifact: ArtifactRef,
     },
     #[schemars(extend("x-since" = 2))]
