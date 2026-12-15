@@ -536,6 +536,22 @@ class WindowsCampaignSafety(unittest.TestCase):
                     {**step, "selector": {**step["selector"], "includeOffscreen": True}}):
             self.assertFalse(allows(bad))
 
+    def test_live_reasoning_disclosure_requires_the_exact_open_and_running_observer(self):
+        allows = controller["is_live_reasoning_disclosure"]
+        step = {"action": "disclosure", "value": True, "selector": {"name": "Reasoning", "type": "Button"}}
+        process = Mock()
+        observers = {"visible": (process, Mock())}
+        process.poll.return_value = None
+        self.assertTrue(allows(step, observers))
+        for invalid in ({**step, "value": False}, {**step, "value": "true"},
+                        {**step, "selector": {"name": "Built-in tools", "type": "Button"}},
+                        {**step, "selector": {"name": "Reasoning", "type": "Text"}},
+                        {**step, "selector": {**step["selector"], "includeOffscreen": True}}):
+            self.assertFalse(allows(invalid, observers))
+        self.assertFalse(allows(step, {}))
+        process.poll.return_value = 0
+        self.assertFalse(allows(step, observers))
+
     def test_restart_probes_only_use_the_existing_synthetic_connections(self):
         validate = controller["require_restart_probes"]
         probes = controller["restart_probe_steps"]()

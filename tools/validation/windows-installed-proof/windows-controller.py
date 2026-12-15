@@ -127,10 +127,20 @@ def observed_probe_connections(rows, started, original):
     )
 
 
-def is_tool_settings_disclosure(request):
+def is_exact_open_disclosure(request, label):
     return (set(request) <= {"action", "selector", "value", "timeoutSeconds"}
             and request["action"] == "disclosure" and request.get("value") is True
-            and request.get("selector") == {"name": "Built-in tools", "type": "Button"})
+            and request.get("selector") == {"name": label, "type": "Button"})
+
+
+def is_tool_settings_disclosure(request):
+    return is_exact_open_disclosure(request, "Built-in tools")
+
+
+def is_live_reasoning_disclosure(request, observers):
+    return is_exact_open_disclosure(request, "Reasoning") and any(
+        process.poll() is None for process, _ in observers.values()
+    )
 
 
 def is_attachment_picker_choice(request, picker_request):
@@ -995,7 +1005,8 @@ def inside(args):
                                           "checkAttachmentClosed", "selectFolder", "selectAttachment"}
                     or (mode == "campaign" and not probe_active and
                         (request["action"] in {"selectModel", "selectLoopbackModel", "selectEffort"}
-                         or is_tool_settings_disclosure(request)))
+                         or is_tool_settings_disclosure(request)
+                         or is_live_reasoning_disclosure(request, observers)))
                     or (probe_active and is_probe_disclosure(instruction)),
                     "unsupported UI action")
             if request["action"] == "selectModel":
@@ -1092,6 +1103,9 @@ def inside(args):
                                 and result.get("selectedEffort") == request["selector"]["name"]
                                 and result.get("processId") == desktop_pid,
                                 "the exact window did not confirm its model and effort selection")
+                    elif is_exact_open_disclosure(request, "Reasoning"):
+                        require(result.get("expanded") is True and result.get("processId") == desktop_pid,
+                                "the exact live reasoning section did not confirm expansion")
                     write(actions_dir / f"{number}.json", result)
                 finally:
                     instruction_path.unlink()

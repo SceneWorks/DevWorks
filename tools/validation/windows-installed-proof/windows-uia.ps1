@@ -569,9 +569,10 @@ switch ($mode) {
         break
     }
     'disclosure' {
-        $names = @('Details of DW-472 loopback control', 'Details of DW-472 blocked control', 'Built-in tools')
+        $names = @('Details of DW-472 loopback control', 'Details of DW-472 blocked control', 'Built-in tools', 'Reasoning')
         if ($data.selector.name -cnotin $names -or $data.selector.type -cne 'Button' -or
             $data.value -isnot [bool] -or $element.Current.ProcessId -ne $ProcessId -or
+            ($data.selector.name -ceq 'Reasoning' -and !$data.value) -or
             $element.Current.IsOffscreen -or !$element.Current.IsEnabled -or
             !$element.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
             throw 'Expected an exact visible enabled disclosure and a Boolean state.'
