@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -98,6 +99,61 @@ class WindowsPreviewEvidence(unittest.TestCase):
 
     def witness(self, samples):
         return controller["native_preview_witnesses"](samples, self.attempt, self.case, "a" * 64, "b" * 64)
+
+    @unittest.skipUnless(os.name == "nt", "Windows UI Automation types")
+    def test_formatted_preview_uses_content_after_whitespace_rows(self):
+        script = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$ProcessId = 44
+$T = [Windows.Automation.TreeScope]
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:DW643_UIA_FIXTURE,[ref]$tokens,[ref]$errors)
+if ($errors.Count) { throw 'Unable to parse the installed UI Automation controller fixture.' }
+foreach ($name in @('GetFormattedAnswerLabels', 'GetPreviewTextHash')) {
+    $function = $ast.Find({param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
+    }, $true)
+    if (!$function) { throw 'Expected the controller preview function.' }
+    . ([ScriptBlock]::Create($function.Extent.Text))
+}
+
+function TextRow($index, $name, $type, $offscreen=$false) {
+    [pscustomobject]@{ Index=$index; Current=[pscustomobject]@{
+        Name=$name; ProcessId=44; IsOffscreen=$offscreen; ControlType=$type
+    } }
+}
+$text = [Windows.Automation.ControlType]::Text
+$walker = [pscustomobject]@{
+    Parent=TextRow -1 '' ([Windows.Automation.ControlType]::Pane)
+    Nodes=@(
+        (TextRow 0 'Streaming response' $text),
+        (TextRow 1 "`n" $text),
+        (TextRow 2 'First synthetic room' $text),
+        (TextRow 3 'Second synthetic room' $text $true),
+        (TextRow 4 'Message the workspace coordinator' ([Windows.Automation.ControlType]::Edit))
+    )
+}
+$walker | Add-Member ScriptMethod GetParent { param($row) $this.Parent }
+$walker | Add-Member ScriptMethod GetNextSibling { param($row) $this.Nodes[$row.Index + 1] }
+$digest = [Security.Cryptography.SHA256]::Create()
+try {
+    $answer = GetPreviewTextHash $walker.Nodes[0] $null $walker $digest
+    $expected = [BitConverter]::ToString($digest.ComputeHash(
+        [Text.Encoding]::UTF8.GetBytes("First synthetic room`nSecond synthetic room"))).Replace('-', '').ToLowerInvariant()
+    if ($answer -cne $expected) { throw 'The formatted answer must hash only its confirmed content.' }
+    $walker.Nodes[2].Current.Name = ' '
+    $walker.Nodes[3].Current.Name = "`n"
+    if (GetPreviewTextHash $walker.Nodes[0] $null $walker $digest) { throw 'An empty answer cannot count.' }
+    $walker.Nodes[0].Current.Name = 'Reasoning'
+    if (GetPreviewTextHash $walker.Nodes[0] $null $walker $digest) { throw 'Blank reasoning cannot count.' }
+} finally { $digest.Dispose() }
+"""
+        ui_script = Path(__file__).with_name("windows-uia.ps1")
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+                        base64.b64encode(script.encode("utf-16-le")).decode("ascii")],
+                       env={**os.environ, "DW643_UIA_FIXTURE": str(ui_script)}, check=True, timeout=20)
 
     def test_binds_separate_preview_states_to_the_whole_sample_interval(self):
         observes = [

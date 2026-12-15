@@ -538,7 +538,7 @@ function GetFormattedAnswerLabels($body, $walker) {
         $parent.Current.ControlType -ne [Windows.Automation.ControlType]::Pane) { return }
     $labels = @()
     $hasVisibleText = $false
-    # Formatted previews can begin with an unnamed Text node. The composer is
+    # Formatted previews can begin with a whitespace-only Text node. The composer is
     # the first control after the last transcript row in this exact pane.
     for ($index = 0; $index -lt 256 -and $body; $index++) {
         $current = $body.Current
@@ -550,7 +550,7 @@ function GetFormattedAnswerLabels($body, $walker) {
         }
         if ($current.ControlType -ne [Windows.Automation.ControlType]::Text -or
             $current.Name -cin @('Streaming response', 'Reasoning')) { return }
-        if ($current.Name) {
+        if (![string]::IsNullOrWhiteSpace($current.Name)) {
             $labels += $body
             if (!$current.IsOffscreen) { $hasVisibleText = $true }
         }
@@ -569,7 +569,7 @@ function GetPreviewTextHash($anchor, $nextAnchor, $walker, $digest) {
             if (!$following -or !$following.Equals($nextAnchor)) { return $null }
         }
         $textType = [Windows.Automation.ControlType]::Text
-        $formatted = $body.Current.ControlType -eq $textType -and !$body.Current.Name -and
+        $formatted = $body.Current.ControlType -eq $textType -and [string]::IsNullOrWhiteSpace($body.Current.Name) -and
             $anchor.Current.Name -ceq 'Streaming response'
         if ($body.Current.ControlType -eq $textType) {
             $labels = if ($formatted) {
@@ -584,7 +584,8 @@ function GetPreviewTextHash($anchor, $nextAnchor, $walker, $digest) {
             return $null
         }
         $text = @($labels | Where-Object {
-            $_.Current.ProcessId -eq $ProcessId -and ($formatted -or !$_.Current.IsOffscreen) -and $_.Current.Name -and
+            $_.Current.ProcessId -eq $ProcessId -and ($formatted -or !$_.Current.IsOffscreen) -and
+            ![string]::IsNullOrWhiteSpace($_.Current.Name) -and
             $_.Current.Name -cnotin @('Streaming response', 'Reasoning')
         } | ForEach-Object { $_.Current.Name })
         if ($text.Count -eq 0) { return $null }
