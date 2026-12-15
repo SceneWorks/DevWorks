@@ -247,12 +247,13 @@ def installed_snapshot_ready(profile, snapshot):
 
 
 def pending_loopback_approval(profile, local_attempt, started, pid, prompt, endpoint, fixture_started, digest_json,
-                              *, tool_capable=False):
+                              *, expected_tool_route=None):
     path = profile / "workspace.sqlite"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as database:
         database.execute("BEGIN")
-        route = loopback_route(database, endpoint, fixture_started, tool_capable=tool_capable)
-        require(route, "the fixture connection is no longer the current verified route")
+        route = loopback_route(database, endpoint, fixture_started, tool_capable=expected_tool_route is not None)
+        require(route and (expected_tool_route is None or route == expected_tool_route),
+                "the fixture connection is no longer the current verified route")
         model, connection = route
         local = database.execute("""
             SELECT u.session_id, u.catalog_model_id, u.connection_id,
@@ -906,7 +907,7 @@ def inside(args):
     endpoint = None
     fixture_started = None
     reviewed_loopback = None
-    loopback_alias_switches = set()
+    loopback_alias_switches = {}
     marks = {}
     owner_prompts = {}
     owner_replies = {}
@@ -1300,7 +1301,7 @@ def inside(args):
 
                             poll(pin_saved, 15, "the verified model selection did not change the exact local conversation's durable pin")
                             if tool_capable:
-                                loopback_alias_switches.add((desktop_pid, process_ids[-1]["startedMs"], attempt))
+                                loopback_alias_switches[(desktop_pid, process_ids[-1]["startedMs"], attempt)] = target
                     elif request["action"] == "selectEffort":
                         require(result.get("selectedModel") == request["modelLabel"]
                                 and result.get("selectedEffort") == request["selector"]["name"]
@@ -1450,7 +1451,7 @@ def inside(args):
             alias_switch = (desktop_pid, process_ids[-1]["startedMs"], owner_replies[name])
             inspect = lambda: pending_loopback_approval(
                 profile, owner_replies[name], started, desktop_pid, prompt, endpoint, fixture_started, digest_json,
-                tool_capable=alias_switch in loopback_alias_switches)
+                expected_tool_route=loopback_alias_switches.get(alias_switch))
             seconds = instruction.get("seconds", 45)
             require(type(seconds) is int and 1 <= seconds <= 180, "expect a bounded approval wait")
             reviewed = poll(inspect, seconds, "no unique pending disclosure for the marked synthetic turn")

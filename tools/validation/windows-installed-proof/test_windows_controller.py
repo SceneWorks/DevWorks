@@ -457,7 +457,7 @@ class WindowsCampaignSafety(unittest.TestCase):
             profile = Path(temporary)
             database.executescript("""
                 CREATE TABLE router_connections (id, name, profile, endpoint, enabled, healthy, discovered_at, discovered_json);
-                CREATE TABLE router_models (id, display_name, endpoint_profile, upstream_model_id, enabled, connection_id);
+                CREATE TABLE router_models (id, display_name, endpoint_profile, upstream_model_id, enabled, connection_id, tools);
                 CREATE TABLE operations (id, capability, created_at, payload_json);
                 CREATE TABLE operation_attempts (operation_id, observations_json);
                 CREATE TABLE transcript_chunks (session_id, entry_id, kind, payload_json);
@@ -482,7 +482,7 @@ class WindowsCampaignSafety(unittest.TestCase):
             database.execute("INSERT INTO router_connections VALUES ('connection','DW-F22 Synthetic Preview',"
                              "'CompatibleChat',?,1,1,101,'[{\"id\":\"scripted-stream-0\"}]')", (endpoint,))
             database.execute("INSERT INTO router_models VALUES (?,'scripted-stream-0','CompatibleChat',"
-                             "'scripted-stream-0',1,'connection')", (model_id,))
+                             "'scripted-stream-0',1,'connection',0)", (model_id,))
             provider = dict(connection="connection", profile="CompatibleChat", endpoint=endpoint, restoreEpoch=0)
             reviewed = dict(session="home", store="store", purpose="Conversation", restoreEpoch=0,
                             destination={"model": model_id, "provider": provider}, intent={"request": "marked-request"},
@@ -517,10 +517,19 @@ class WindowsCampaignSafety(unittest.TestCase):
                 for ordered in (True, False)
             })
             self.assertNotIn(endpoint, json.dumps(bound))
+            alias = "dw-f22-paced-preview"
+            database.execute("INSERT INTO router_models VALUES (?,'DW-F22 Synthetic Preview Tools',"
+                             "'CompatibleChat','scripted-stream-0',1,'connection',1)", (alias,))
+            proposal = stage({**reviewed, "destination": {"model": alias, "provider": provider}})
+            with self.assertRaisesRegex(ValueError, "exact conversation and verified destination"):
+                find(*args)
+            with self.assertRaisesRegex(ValueError, "no longer the current verified route"):
+                find(*args, expected_tool_route=(alias, "other-connection"))
+            self.assertEqual(find(*args, expected_tool_route=(alias, "connection"))["approvalId"], proposal)
             database.execute("UPDATE usage_attempts SET session_id='other-conversation'")
             database.commit()
             with self.assertRaisesRegex(ValueError, "changed conversations"):
-                find(*args)
+                find(*args, expected_tool_route=(alias, "connection"))
 
     def test_loopback_model_must_match_the_live_connection_and_unique_label(self):
         find = controller["verified_loopback_model"]
