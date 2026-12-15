@@ -404,6 +404,74 @@ fn query_results_are_published_under_the_negotiated_projection() {
     );
 }
 
+#[test]
+fn transcript_revision_45_exposes_embedded_continuations_without_changing_earlier_cursors() {
+    let h = Harness::new();
+    let handler = Queries::new(|_| {
+        let native = |profile, id, sequence| {
+            json!({
+                "entryId": id, "sequence": sequence,
+                "body": {
+                    "kind": "NativeItem",
+                    "binding": {"connectionId": "connection-a", "accountRevision": "1",
+                                "endpointProfile": profile, "modelId": "model-a", "contextEpoch": "0"},
+                    "artifact": {"artifactId": "artifact-a", "versionId": "version-a",
+                                 "sha256": DIGEST, "byteLength": "3", "mediaType": "application/json"},
+                }
+            })
+        };
+        Ok(QueryAnswer {
+            stamp: stamp(),
+            result: result(
+                "sessions.transcript",
+                json!({
+                    "protocol": "1.0-draft.1", "queryId": "q-1", "stamp": stamp(),
+                    "sessionId": "session-a", "entries": [
+                        native("EmbeddedLocal", "local-item", "4"),
+                        native("OpenAiResponses", "remote-item", "5"),
+                    ],
+                    "nextCursor": "cursor-after-both", "hasMore": true,
+                }),
+            ),
+        })
+    });
+    for revision in [1, 8, 45] {
+        let request = json!({"protocol": "1.0-draft.1", "schemaRevision": revision,
+            "queryId": "q-1", "sessionId": "session-a", "limit": 2});
+        let reply = h
+            .gateway()
+            .query(
+                &context("user-a"),
+                "sessions.transcript",
+                request.to_string().as_bytes(),
+                &handler,
+            )
+            .unwrap();
+        let DomainQueryReply::Result { result, .. } = reply else {
+            panic!("revision {revision} transcript produced {reply:?}");
+        };
+        let page = &serde_json::to_value(result).unwrap()["value"];
+        let ids: Vec<_> = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["entryId"].as_str().unwrap())
+            .collect();
+        let expected: &[_] = if revision == 45 {
+            &["local-item", "remote-item"]
+        } else {
+            &["remote-item"]
+        };
+        assert_eq!(ids, expected);
+        assert_eq!(
+            page["entries"].as_array().unwrap().last().unwrap()["sequence"],
+            "5"
+        );
+        assert_eq!(page["nextCursor"], "cursor-after-both");
+        assert_eq!(page["hasMore"], true);
+    }
+}
+
 /// SHA-256 of every revision-1 schema document as recorded before schema revisions 2 and 3 of
 /// the history, session and artifact operations were added.
 const RECORDED_REVISION_1: &[(&str, &str)] = &[
