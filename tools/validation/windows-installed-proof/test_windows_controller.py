@@ -422,6 +422,31 @@ class WindowsPositionedWork(unittest.TestCase):
 class WindowsCampaignSafety(unittest.TestCase):
     safety = controller["SAFETY"]
 
+    def test_snapshot_ready_wait_requires_the_exact_durable_enabled_pin(self):
+        ready = controller["installed_snapshot_ready"]
+        pin = {"identity": "official-model", "manifest_sha256": "a" * 64, "revision": "frozen-revision"}
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary)
+            with sqlite3.connect(profile / "workspace.sqlite") as db:
+                db.execute("CREATE TABLE local_snapshots(identity, state, enabled, publication, pin_json)")
+            self.assertIsNone(ready(profile, pin))
+            fields = json.dumps({"manifestSha256": pin["manifest_sha256"], "artifactRevision": pin["revision"]})
+            with sqlite3.connect(profile / "workspace.sqlite") as db:
+                db.execute("INSERT INTO local_snapshots VALUES (?,'missing',1,0,?)", (pin["identity"], fields))
+            self.assertIsNone(ready(profile, pin))
+            with sqlite3.connect(profile / "workspace.sqlite") as db:
+                db.execute("UPDATE local_snapshots SET state='ready',enabled=0,publication=1")
+            self.assertIsNone(ready(profile, pin))
+            with sqlite3.connect(profile / "workspace.sqlite") as db:
+                db.execute("UPDATE local_snapshots SET enabled=1")
+            self.assertEqual(ready(profile, pin), dict(snapshot=pin["identity"], state="ready", enabled=1,
+                                                       publication=1, manifestSha256=pin["manifest_sha256"],
+                                                       artifactRevision=pin["revision"]))
+            with self.assertRaisesRegex(ValueError, "differs from the frozen pin"):
+                ready(profile, {**pin, "revision": "different-revision"})
+            with self.assertRaisesRegex(ValueError, "differs from the frozen pin"):
+                ready(profile, {**pin, "manifest_sha256": "b" * 64})
+
     def test_pending_loopback_grant_binds_the_marked_owner_request_and_local_session(self):
         digest = runpy.run_path(Path(__file__).resolve().parents[1] / "installed_local_proof.py")["digest_json"]
         find = controller["pending_loopback_approval"]

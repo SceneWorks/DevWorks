@@ -209,6 +209,30 @@ def installed_conversation_pin(profile, local_attempt, pid):
         return pin
 
 
+def installed_snapshot_ready(profile, snapshot):
+    path = profile / "workspace.sqlite"
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as database:
+            row = database.execute("""
+                SELECT state, enabled, publication, json_extract(pin_json, '$.manifestSha256'),
+                       json_extract(pin_json, '$.artifactRevision')
+                FROM local_snapshots WHERE identity = ?
+            """, (snapshot["identity"],)).fetchone()
+    except sqlite3.OperationalError as error:
+        if "locked" in str(error):
+            return None
+        raise
+    if row is None:
+        return None
+    state, enabled, publication, manifest, revision = row
+    require((manifest, revision) == (snapshot["manifest_sha256"], snapshot["revision"]),
+            "the installed snapshot row differs from the frozen pin")
+    if state == "ready" and enabled == 1:
+        return {"snapshot": snapshot["identity"], "state": state, "enabled": enabled, "publication": publication,
+                "manifestSha256": manifest, "artifactRevision": revision}
+    return None
+
+
 def pending_loopback_approval(profile, local_attempt, started, pid, prompt, endpoint, fixture_started, digest_json):
     path = profile / "workspace.sqlite"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as database:
@@ -1307,8 +1331,17 @@ def inside(args):
         elif op == "verify":
             [case] = [item for item in read(plan)["cases"] if item["id"] == instruction["case"] and "snapshot" in item]
             target = output(instruction["file"])
+            snapshot = case["snapshot"]
+            if "waitReadySeconds" in instruction:
+                require(mode == "campaign" and desktop_pid and app_window() == desktop_pid,
+                        "snapshot readiness requires the verified installed desktop")
+                ready = poll(lambda: installed_snapshot_ready(profile, snapshot), instruction["waitReadySeconds"],
+                             "the frozen installed snapshot did not reach its durable enabled Ready state")
+                require(app_window() == desktop_pid, "the verified desktop exited while waiting for snapshot readiness")
+                write(output(instruction["file"] + ".ready"),
+                      {**ready, "processId": desktop_pid, "observedMs": epoch_ms(), "planSha256": sha256(plan)})
             local_tool("verify-snapshot", *bound_plan(), "--case", case["id"], "--snapshot",
-                       profile / "model-snapshots" / case["snapshot"]["identity"], "--output", target)
+                       profile / "model-snapshots" / snapshot["identity"], "--output", target)
             verified_models.add(case["id"])
             if case["id"] == "qwen4-q4" and mode == "campaign" and not args.prepared_plan and disturbance is None:
                 shard, size, digest = pinned_shard(case)
