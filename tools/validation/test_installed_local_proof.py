@@ -359,7 +359,7 @@ class InstalledLocalProofTest(unittest.TestCase):
                                                          "second-producer", "second-request")}
             second_binding = proof.digest_json(["native-tool-call-arguments", "second-call", args])
             second_producer = {**producer, "attempt_id": "second-producer", "request_id": "second-request",
-                               "finishedAtMs": 22, "toolCalls": [
+                               "created_at": 13, "finishedAtMs": 22, "state": "Settled", "toolCalls": [
                                    {**producer["toolCalls"][0], "call_seq": 8, "response_seq": 10,
                                     "native_call_id": "second-call", "bindingSha256": second_binding,
                                     "textResultSha256s": [second_raw_ref["sha256"]]},
@@ -379,9 +379,22 @@ class InstalledLocalProofTest(unittest.TestCase):
             continuation.update(created_at=23, toolResultDigests=[[binding, first_digest], [second_binding, second_digest]],
                                 coordinatorToolResults=[])
             proof.observe_coordinator_tool_results(connection, root, attempts, materials)
-            [second_witness] = continuation["coordinatorToolResults"]
-            self.assertEqual((second_witness["producerAttemptId"], second_witness["bindingSha256"], second_witness["textSha256"]),
-                             ("second-producer", second_binding, second_digest))
+            self.assertEqual({(entry["producerAttemptId"], entry["bindingSha256"], entry["textSha256"])
+                              for entry in continuation["coordinatorToolResults"]},
+                             {("producer", binding, first_digest), ("second-producer", second_binding, second_digest)})
+
+            # The exact prior window need not be exported in the stopped profile capture.
+            del attempts["second-producer"]
+            continuation["coordinatorToolResults"] = []
+            with patch.object(proof, "read_attempt", return_value=second_producer) as lookup:
+                proof.observe_coordinator_tool_results(connection, root, attempts, materials)
+                lookup.assert_called_once_with(connection, "second-producer")
+            self.assertEqual([entry["textSha256"] for entry in continuation["coordinatorToolResults"]], [first_digest])
+            for changes in ({"ownerReply": {"id": "another-reply"}}, {"session_id": "another-session"},
+                            {"created_at": 11}, {"finishedAtMs": 24}, {"state": "Dispatched"}):
+                with self.subTest(prior=changes), patch.object(proof, "read_attempt", return_value={**second_producer, **changes}):
+                    with self.assertRaisesRegex(ValueError, "predecessor is outside the exact owner reply"):
+                        proof.observe_coordinator_tool_results(connection, root, attempts, materials)
 
     def test_coordinator_purpose_requires_matching_admitted_work_lineage(self):
         database = sqlite3.connect(":memory:")
