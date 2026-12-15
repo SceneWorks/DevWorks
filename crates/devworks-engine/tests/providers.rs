@@ -7,6 +7,8 @@ mod build_trials;
 #[path = "providers/build_update_stage.rs"]
 mod build_update_stage;
 mod common;
+#[path = "providers/qualified_adapter.rs"]
+mod qualified_adapter;
 #[path = "providers/repository_analysis.rs"]
 mod repository_analysis;
 #[path = "providers/rubric.rs"]

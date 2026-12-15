@@ -34,14 +34,12 @@ fn binding<T: Serialize>(
     if let Some(page) = input.get_mut("page").and_then(Value::as_object_mut) {
         page.remove("cursor");
     }
+    let normalized =
+        serde_json::to_string(&crate::fingerprint::sorted_json(&input)).map_err(invalid)?;
     Ok(CursorBinding::new(
         ctx,
         op,
-        &[
-            &serde_json::to_string(&input).map_err(invalid)?,
-            &ctx.policy_revision().get().to_string(),
-            view,
-        ],
+        &[&normalized, &ctx.policy_revision().get().to_string(), view],
         revision,
     ))
 }

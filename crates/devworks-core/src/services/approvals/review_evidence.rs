@@ -34,7 +34,7 @@ pub(crate) fn document(preview: &OwnerPreview) -> Value {
 /// the private scope digest, preserve those exact JSON integers instead of rounding them.
 pub(crate) fn bytes(document: &Value) -> Vec<u8> {
     crate::jcs::canonicalize(document)
-        .unwrap_or_else(|_| document.to_string())
+        .unwrap_or_else(|_| crate::fingerprint::sorted_json(document).to_string())
         .into_bytes()
 }
 pub(crate) fn needed(preview: &OwnerPreview) -> bool {

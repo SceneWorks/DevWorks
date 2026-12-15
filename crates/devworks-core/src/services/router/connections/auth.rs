@@ -46,17 +46,17 @@ pub enum Credential {
 impl Credential {
     /// The stored form (JSON). Only the secret store ever receives it.
     pub fn to_secret(&self) -> Secret {
-        Secret::new(match self {
-            Self::ApiKey(k) => json!({"kind": "apiKey", "key": k.expose()}).to_string(),
+        let value = match self {
+            Self::ApiKey(k) => json!({"kind": "apiKey", "key": k.expose()}),
             Self::OAuth(t) => json!({
                 "kind": "oauth",
                 "access": t.access.expose(),
                 "refresh": t.refresh.expose(),
                 "expiresAtMs": t.expires_at_ms,
                 "account": t.account,
-            })
-            .to_string(),
-        })
+            }),
+        };
+        Secret::new(crate::fingerprint::sorted_json(&value).to_string())
     }
     pub fn parse(secret: &Secret) -> Option<Self> {
         let v: Value = serde_json::from_str(secret.expose()).ok()?;

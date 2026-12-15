@@ -3,6 +3,16 @@
 mod common;
 #[path = "evals/comparison.rs"]
 mod comparison;
+#[path = "evals/rollout_capture.rs"]
+mod rollout_capture;
+#[path = "evals/sealed_comparison.rs"]
+mod sealed_comparison;
+#[path = "evals/task_qualification.rs"]
+mod task_qualification;
+#[path = "evals/training_dataset.rs"]
+mod training_dataset;
+#[path = "evals/training_pilot.rs"]
+mod training_pilot;
 use common::*;
 use devworks_adapters::fs::NativeFilesystem;
 use devworks_adapters::fs::artifacts::NativeArtifactFiles;

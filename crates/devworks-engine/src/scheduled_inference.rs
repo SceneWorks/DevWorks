@@ -181,7 +181,7 @@ impl InferenceJobs for ScheduledInference {
         let task = handle.spawn(async move {
             let _own = OwnEntry { turns, key, turn };
             let operation = match report.handoff(&stop).await {
-                Handoff::Recorded(operation) => operation,
+                Handoff::Recorded(operation) => *operation,
                 Handoff::Stopped => {
                     if asked.load(Ordering::SeqCst) {
                         report.report(InferenceOutcome::Cancelled).await;

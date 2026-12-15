@@ -60,7 +60,8 @@ pub(super) fn binding<T: Serialize>(
     if let Some(v) = value.as_object_mut() {
         v.remove("cursor");
     }
-    let normalized = serde_json::to_string(&value).map_err(invalid)?;
+    let normalized =
+        serde_json::to_string(&crate::fingerprint::sorted_json(&value)).map_err(invalid)?;
     Ok(CursorBinding::new(ctx, op, &[&normalized], revision))
 }
 fn invalid(error: impl std::fmt::Display) -> StorageError {

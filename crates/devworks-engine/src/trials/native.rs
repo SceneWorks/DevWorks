@@ -1334,14 +1334,33 @@ impl NativeTrials {
             .and_then(|w| w.as_ref())
             .map(|w| w.environment.clone());
         let run = match opening {
-            Err(reason) => TrialRun {
-                repetition,
-                steps: vec![],
-                score: None,
-                passed: None,
-                unavailable: Some(reason.into()),
-                git_version: None,
-            },
+            Err(reason) => {
+                let is_cancelled = cancel.is_cancelled() || reason == "cancelled";
+                TrialRun {
+                    repetition,
+                    steps: vec![],
+                    score: None,
+                    passed: None,
+                    unavailable: Some(if is_cancelled {
+                        "cancelled".into()
+                    } else {
+                        reason.into()
+                    }),
+                    outcome: if is_cancelled {
+                        TrialOutcome::Cancelled {
+                            cancellation_stage: CancellationStage::DuringSetup,
+                            turns_completed: 0,
+                        }
+                    } else {
+                        TrialOutcome::InfrastructureFailure {
+                            infra_error_class: InfraErrorClass::WorkerProtocol,
+                            detail: reason.into(),
+                        }
+                    },
+                    git_version: None,
+                    base_commit: None,
+                }
+            }
             Ok(worker) => {
                 // Grant creation is a human-scoped accounting operation. Trial tools receive no
                 // store, project authority, provider connection, credential, or host filesystem.
@@ -1433,6 +1452,10 @@ impl NativeTrials {
                 receipt.score = None;
                 if receipt.unavailable.is_none() {
                     receipt.unavailable = Some("scripted build boundary".into());
+                    receipt.outcome = Some(TrialOutcome::InfrastructureFailure {
+                        infra_error_class: InfraErrorClass::SandboxSetup,
+                        detail: "scripted build boundary".into(),
+                    });
                 }
             }
         }
@@ -1566,7 +1589,9 @@ impl NativeTrials {
                 score: receipt.score,
                 passed: receipt.passed,
                 unavailable: receipt.unavailable.clone(),
-                git_version: None,
+                outcome: outcome_from_receipt(&receipt),
+                git_version: receipt.configuration.git_version.clone(),
+                base_commit: None,
             });
             receipts.push(receipt);
         }
@@ -1579,12 +1604,47 @@ impl NativeTrials {
             scored: summary.scored,
             unavailable: summary.unavailable,
             contaminated: summary.contaminated,
+            outcomes: summary.outcomes,
             pass_share: summary.pass_share,
             every_run_passed: summary.every_run_passed,
             detection_limit: summary.detection_limit,
         })
     }
 }
+
+fn outcome_from_receipt(receipt: &TrialReceipt) -> TrialOutcome {
+    if let Some(outcome) = &receipt.outcome {
+        return outcome.clone();
+    }
+    let turns = receipt.steps.len().min(u8::MAX as usize) as u8;
+    match receipt.unavailable.as_deref() {
+        Some("contaminated") => TrialOutcome::Contaminated {
+            contaminated_resources: vec![ContaminatedResourceEvidence {
+                category: ContaminationCategory::PrivateResource,
+                resource_kind: "artifact".into(),
+                resource_locator: "legacy-recorded-contamination".into(),
+            }],
+            turn: turns.max(1),
+        },
+        Some("cancelled") => TrialOutcome::Cancelled {
+            cancellation_stage: CancellationStage::DuringInference,
+            turns_completed: turns,
+        },
+        Some("budget_exhausted") => TrialOutcome::BudgetExhausted {
+            budget_turns_used: receipt.configuration.max_turns,
+            budget_limit: receipt.configuration.max_turns,
+        },
+        Some(detail) => TrialOutcome::InfrastructureFailure {
+            infra_error_class: InfraErrorClass::InferenceTransport,
+            detail: detail.to_owned(),
+        },
+        None => TrialOutcome::Completed {
+            turns_used: turns.max(1),
+            budget_limit: receipt.configuration.max_turns.max(1),
+        },
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTrialReport {
@@ -1595,6 +1655,7 @@ pub struct NativeTrialReport {
     pub scored: usize,
     pub unavailable: usize,
     pub contaminated: usize,
+    pub outcomes: TrialOutcomeCounts,
     pub pass_share: Option<f64>,
     pub every_run_passed: Option<bool>,
     pub detection_limit: String,
@@ -1825,6 +1886,14 @@ fn receipt(
         TrialSkillSubject::Present(instruction_id) => TrialSkillEvidence::Unread { instruction_id: instruction_id.clone() },
     });
     let unread = matches!(skill_evidence, Some(TrialSkillEvidence::Unread { .. }));
+    let outcome = if unread && run.unavailable.is_none() {
+        TrialOutcome::InfrastructureFailure {
+            infra_error_class: InfraErrorClass::ToolExecution,
+            detail: "the subject skill content was never read".into(),
+        }
+    } else {
+        run.outcome.clone()
+    };
     let c = case.private_snapshot();
     Ok(TrialReceipt {
         id,
@@ -1886,6 +1955,7 @@ fn receipt(
             .unavailable
             .clone()
             .or_else(|| unread.then(|| "the subject skill content was never read".into())),
+        outcome: Some(outcome),
         detection_limit: LIMITATION.into(),
         steps: run.steps.iter().map(|s| s.request_id.clone()).collect(),
     })
@@ -1921,5 +1991,212 @@ impl crate::Runtime {
         trials.instructions = self.instructions().cloned();
         trials.managed_assignments = self.managed_assignments().cloned();
         Some(trials)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_case() -> FrozenTrial {
+        FrozenTrial::freeze(TrialCase {
+            source: "native receipt roundtrip".into(),
+            captured_at_ms: 100,
+            task: "Fix greeting".into(),
+            files: BTreeMap::from([("src/greeting.txt".into(), "hello".into())]),
+            source_files: Default::default(),
+            new_paths: Default::default(),
+            read_only: false,
+            checks_pass: true,
+            review_approved: true,
+            grade: Grade {
+                expected_answer: "done".into(),
+                accepted_answers: vec![],
+                expected_files: BTreeMap::new(),
+                require_delivery: false,
+                private_resources: BTreeSet::new(),
+            },
+        })
+        .expect("valid trial case")
+    }
+
+    fn test_manifest(case: &FrozenTrial) -> Manifest {
+        Manifest {
+            owner: ActorId(Id::new("human-1").unwrap()),
+            project: ProjectId(Id::new("proj-1").unwrap()),
+            arm: TrialArm {
+                id: Id::new("arm-1").unwrap(),
+                subject: Id::new("subj-1").unwrap(),
+                revision: Revision::new(1).unwrap(),
+                subject_field: SubjectField::Instructions,
+                instructions: "solve the task".into(),
+                model: Id::new("model-1").unwrap(),
+                max_tokens: 1024,
+                temperature: Some(0.0),
+                check_id: Id::new("check-1").unwrap(),
+                measurement_binding: None,
+            },
+            snapshot: Digest::try_from(case.identity().to_owned()).unwrap(),
+            repetitions: 5,
+            chunks: 1,
+            instruction: None,
+            build: None,
+            build_preparation: None,
+            tier: None,
+            managed: None,
+            managed_trial: None,
+        }
+    }
+
+    #[test]
+    fn receipt_round_trip_preserves_distinct_outcomes_into_native_trial_report() {
+        let case = test_case();
+        let manifest = test_manifest(&case);
+
+        let inputs = [
+            (
+                1u16,
+                Some(1.0),
+                Some(true),
+                None,
+                TrialOutcome::Completed {
+                    turns_used: 3,
+                    budget_limit: MAX_TURNS,
+                },
+            ),
+            (
+                2u16,
+                Some(0.0),
+                Some(false),
+                None,
+                TrialOutcome::BudgetExhausted {
+                    budget_turns_used: MAX_TURNS,
+                    budget_limit: MAX_TURNS,
+                },
+            ),
+            (
+                3u16,
+                None,
+                None,
+                Some("cancelled".to_owned()),
+                TrialOutcome::Cancelled {
+                    cancellation_stage: CancellationStage::DuringSetup,
+                    turns_completed: 0,
+                },
+            ),
+            (
+                4u16,
+                None,
+                None,
+                Some("provider connection reset".to_owned()),
+                TrialOutcome::InfrastructureFailure {
+                    infra_error_class: InfraErrorClass::InferenceTransport,
+                    detail: "provider connection reset".into(),
+                },
+            ),
+            (
+                5u16,
+                None,
+                None,
+                Some("contaminated".to_owned()),
+                TrialOutcome::Contaminated {
+                    contaminated_resources: vec![ContaminatedResourceEvidence {
+                        category: ContaminationCategory::ProductionCredentials,
+                        resource_kind: "file".into(),
+                        resource_locator: "private/prod-credentials.json".into(),
+                    }],
+                    turn: 1,
+                },
+            ),
+        ];
+
+        let mut summary_runs = Vec::new();
+        let mut receipts = Vec::new();
+        for (rep, score, passed, unavailable, expected_outcome) in inputs {
+            let run = TrialRun {
+                repetition: rep,
+                steps: vec![],
+                score,
+                passed,
+                unavailable,
+                outcome: expected_outcome.clone(),
+                git_version: Some("git version 2.40.0".into()),
+                base_commit: Some("0000000000000000000000000000000000000000".into()),
+            };
+            let built = receipt(
+                &manifest,
+                &case,
+                &run,
+                Id::new(format!("run-{rep}")).unwrap(),
+            )
+            .unwrap();
+            // Round-trip through JSON to verify persistence fidelity.
+            let serialized = serde_json::to_value(&built).expect("serialize receipt");
+            let reloaded: TrialReceipt =
+                serde_json::from_value(serialized).expect("deserialize receipt");
+            assert_eq!(reloaded.outcome.as_ref(), Some(&expected_outcome));
+
+            let recovered_outcome = outcome_from_receipt(&reloaded);
+            assert_eq!(recovered_outcome, expected_outcome);
+
+            summary_runs.push(TrialRun {
+                repetition: rep,
+                steps: vec![],
+                score: reloaded.score,
+                passed: reloaded.passed,
+                unavailable: reloaded.unavailable.clone(),
+                outcome: recovered_outcome,
+                git_version: reloaded.configuration.git_version.clone(),
+                base_commit: None,
+            });
+            receipts.push(reloaded);
+        }
+
+        let summary = summarize(&case, summary_runs);
+        let report = NativeTrialReport {
+            source: summary.source,
+            captured_at_ms: summary.captured_at_ms,
+            snapshot_id: summary.snapshot_id,
+            receipts,
+            scored: summary.scored,
+            unavailable: summary.unavailable,
+            contaminated: summary.contaminated,
+            outcomes: summary.outcomes,
+            pass_share: summary.pass_share,
+            every_run_passed: summary.every_run_passed,
+            detection_limit: summary.detection_limit,
+        };
+        assert_eq!(
+            report.outcomes,
+            TrialOutcomeCounts {
+                completed: 1,
+                budget_exhausted: 1,
+                cancelled: 1,
+                infrastructure_failure: 1,
+                contaminated: 1,
+            }
+        );
+        assert_eq!(report.scored, 2);
+        assert_eq!(report.unavailable, 3);
+        assert_eq!(report.contaminated, 1);
+
+        // Legacy receipt without `outcome` field still deserializes and produces a valid
+        // Contaminated outcome with non-empty host-resolved evidence.
+        let mut legacy_json = serde_json::to_value(&report.receipts[4]).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("outcome");
+        let legacy: TrialReceipt =
+            serde_json::from_value(legacy_json).expect("legacy receipt deserializes");
+        assert!(legacy.outcome.is_none());
+        let fallback = outcome_from_receipt(&legacy);
+        match fallback {
+            TrialOutcome::Contaminated {
+                contaminated_resources,
+                turn,
+            } => {
+                assert!(!contaminated_resources.is_empty());
+                assert!(turn >= 1);
+            }
+            other => panic!("expected Contaminated fallback, got {other:?}"),
+        }
     }
 }

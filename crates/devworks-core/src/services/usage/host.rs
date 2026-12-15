@@ -59,6 +59,7 @@ pub enum InferenceFrame {
     Output(crate::providers::decode::DecodedFrame),
     ResponseHead(crate::providers::ProviderResponseHead),
     UsageDimensions(super::dimensions::ObservedDimensions),
+    SamplerObservation(crate::providers::sampler::SamplerTurnCapture),
     Terminal(AttemptEnd),
 }
 /// Trusted native result owner. The transport emits data only; this separate host sink stages
@@ -69,6 +70,15 @@ pub trait OwnedInferenceSink: Send {
         &mut self,
         _attempt: &StoredInferenceAttempt,
         _head: crate::providers::ProviderResponseHead,
+        _fence: &WriteFence,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn sampler_observation(
+        &mut self,
+        _attempt: &StoredInferenceAttempt,
+        _observation: crate::providers::sampler::SamplerTurnCapture,
         _fence: &WriteFence,
     ) -> Result<(), StorageError> {
         Ok(())
@@ -425,6 +435,16 @@ impl AttemptHost {
                     Ok(Some(InferenceFrame::ResponseHead(head))) => {
                         if let Some(sink) = sink.as_mut()
                             && let Err(error) = sink.response_head(&attempt, head, &self.fence)
+                        {
+                            failure = Some(error);
+                            cancellation.cancel();
+                            break;
+                        }
+                    }
+                    Ok(Some(InferenceFrame::SamplerObservation(observation))) => {
+                        if let Some(sink) = sink.as_mut()
+                            && let Err(error) =
+                                sink.sampler_observation(&attempt, observation, &self.fence)
                         {
                             failure = Some(error);
                             cancellation.cancel();
