@@ -45,8 +45,14 @@ Give the `set` action for **Message the workspace coordinator** a unique
 to wait for the exact local attempt that settles the owner reply. A normal
 reply can complete intermediate provider windows before its final settlement.
 After a clean close, a capture role can use `{"ownerReply":"q4-stream"}` in
-its `attempts` map. Use explicit attempt IDs or time bounds for roles such
-as the initial tool call or a rooted Work attempt.
+its `attempts` map. Add `"serialTool": true` to that role mapping to capture
+the one prior tool attempt in the marked owner reply's native session, boot,
+and route. Use the ordinary Work **Start** control after a phase mark, then
+`stopWork` with the mark as `startedMark`, exact `project` and `title`, model
+`case`, unique `name`, and receipt `file`. The controller presses **Stop** only
+while the exact rooted request is dispatched and waits for durable cancellation
+and device quiescence. After close, use `{"stoppedWork":"<name>"}` in the capture
+roles. Record late publications and tool effects from separate observations.
 
 Use `startObserve` before sending the preview prompt and `endObserve` after the
 owner reply settles. Expand **Reasoning** during the full model cases. After a

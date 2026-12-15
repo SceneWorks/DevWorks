@@ -245,6 +245,43 @@ function FocusVerifiedControl($element) {
 }
 
 $mode = [string]$data.action
+if ($mode -ceq 'positionWorkStop') {
+    if (!$data.workTitle -or !$data.readyFile -or !$data.commitFile) {
+        throw 'A positioned Work Stop needs its exact title and handoff markers.'
+    }
+    $title = FindTarget @{name=$data.workTitle; type='Text'}
+    $stop = FindTarget @{name='Stop'; type='Button'}
+    $walker = [Windows.Automation.TreeWalker]::RawViewWalker
+    $parents = @()
+    for ($ancestor = $walker.GetParent($title); $ancestor -and $parents.Count -lt 16; $ancestor = $walker.GetParent($ancestor)) {
+        if ($ancestor.Current.ProcessId -ne $ProcessId -or $ancestor.Current.ControlType -eq [Windows.Automation.ControlType]::Window) { break }
+        $parents += $ancestor
+    }
+    $sharedDetail = $null
+    for ($ancestor = $walker.GetParent($stop); $ancestor; $ancestor = $walker.GetParent($ancestor)) {
+        if ($ancestor.Current.ProcessId -ne $ProcessId -or $ancestor.Current.ControlType -eq [Windows.Automation.ControlType]::Window) { break }
+        if (@($parents | Where-Object { $_.Equals($ancestor) }).Count) { $sharedDetail = $ancestor; break }
+    }
+    $invoker = $null
+    if (!$sharedDetail -or !$stop.Current.IsEnabled -or
+        !$stop.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$invoker)) {
+        throw 'The exact Work title and enabled Stop did not resolve to one visible detail.'
+    }
+    New-Item -ItemType File -Path $data.readyFile -ErrorAction Stop | Out-Null
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    while (!(Test-Path -LiteralPath $data.commitFile -PathType Leaf) -and $wait.ElapsedMilliseconds -lt 3000) {
+        Start-Sleep -Milliseconds 40
+    }
+    if (!(Test-Path -LiteralPath $data.commitFile -PathType Leaf) -or $wait.ElapsedMilliseconds -ge 3000 -or
+        $title.Current.ProcessId -ne $ProcessId -or $stop.Current.ProcessId -ne $ProcessId -or
+        $title.Current.Name -cne $data.workTitle -or $stop.Current.Name -cne 'Stop' -or
+        $title.Current.IsOffscreen -or $stop.Current.IsOffscreen -or !$stop.Current.IsEnabled) {
+        throw 'The positioned Work Stop was not confirmed while its controls were still visible.'
+    }
+    $invoker.Invoke()
+    ConvertTo-Json -InputObject @{action=$mode; processId=$ProcessId} -Compress
+    exit 0
+}
 if ($mode -cin @('checkFolderClosed', 'selectFolder')) {
     if ($mode -ceq 'checkFolderClosed') {
         if (@(ModelFolderDialogs).Count) { throw 'Close the existing model folder dialog before opening another.' }
