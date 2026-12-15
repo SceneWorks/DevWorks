@@ -906,7 +906,7 @@ def inside(args):
     endpoint = None
     fixture_started = None
     reviewed_loopback = None
-    loopback_tool_capable = False
+    loopback_alias_switches = set()
     marks = {}
     owner_prompts = {}
     owner_replies = {}
@@ -1105,7 +1105,7 @@ def inside(args):
 
     def action(instruction, number, reviewed_approval=None):
         nonlocal desktop_pid, responder, endpoint, fixture_started, active_egress, audit_mark, disturbance, verified_shard, repaired_at
-        nonlocal reviewed_loopback, loopback_tool_capable
+        nonlocal reviewed_loopback
         op = instruction["op"]
         if mode == "campaign" and desktop_pid is not None and not probe_active:
             require(active_egress is not None, "the exact installed process did not pass egress admission")
@@ -1186,14 +1186,16 @@ def inside(args):
                         "selectLoopbackModel requires the live frozen synthetic loopback fixture")
                 tool_capable = request.pop("toolCapable", False)
                 require(type(tool_capable) is bool, "toolCapable must be a fixture selection flag")
+                calibration = request.pop("calibrateActivation", False)
+                require(type(calibration) is bool and not (calibration and "localReply" in request),
+                        "selection calibration requires a fresh, unpinned chat")
+                require(not tool_capable or calibration or "localReply" in request,
+                        "the tool-capable fixture requires a verified conversation switch or calibration")
                 request["selector"] = poll(
                     lambda: verified_loopback_model(profile, endpoint, fixture_started, tool_capable=tool_capable),
                     request.get("timeoutSeconds", 30), "the exact fixture model did not become selectable",
                 )
                 require(responder.poll() is None, "the approved loopback fixture exited before model selection")
-                calibration = request.pop("calibrateActivation", False)
-                require(type(calibration) is bool and not (calibration and "localReply" in request),
-                        "selection calibration requires a fresh, unpinned chat")
                 if calibration:
                     with closing(sqlite3.connect((profile / "workspace.sqlite").as_uri() + "?mode=ro",
                                                  uri=True, timeout=2)) as database:
@@ -1297,7 +1299,8 @@ def inside(args):
                                         and changed[2:] == (*target, "CompatibleChat"))
 
                             poll(pin_saved, 15, "the verified model selection did not change the exact local conversation's durable pin")
-                            loopback_tool_capable = tool_capable
+                            if tool_capable:
+                                loopback_alias_switches.add((desktop_pid, process_ids[-1]["startedMs"], attempt))
                     elif request["action"] == "selectEffort":
                         require(result.get("selectedModel") == request["modelLabel"]
                                 and result.get("selectedEffort") == request["selector"]["name"]
@@ -1444,9 +1447,10 @@ def inside(args):
                     "record the local owner reply and mark the remote turn in the same installed boot")
             prompt = owner_prompts[instruction["promptTag"]]
             digest_json = runpy.run_path(str(tools))["digest_json"]
+            alias_switch = (desktop_pid, process_ids[-1]["startedMs"], owner_replies[name])
             inspect = lambda: pending_loopback_approval(
                 profile, owner_replies[name], started, desktop_pid, prompt, endpoint, fixture_started, digest_json,
-                tool_capable=loopback_tool_capable)
+                tool_capable=alias_switch in loopback_alias_switches)
             seconds = instruction.get("seconds", 45)
             require(type(seconds) is int and 1 <= seconds <= 180, "expect a bounded approval wait")
             reviewed = poll(inspect, seconds, "no unique pending disclosure for the marked synthetic turn")
