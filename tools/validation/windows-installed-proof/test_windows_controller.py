@@ -159,6 +159,58 @@ class WindowsPreviewEvidence(unittest.TestCase):
 
 
 class WindowsPositionedWork(unittest.TestCase):
+    def test_completed_work_capacity_requires_exact_durable_local_attempt(self):
+        find = controller["completed_work_attempt"]
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary).resolve()
+            path = profile / "workspace.sqlite"
+            with sqlite3.connect(path) as database:
+                database.executescript("""
+                    CREATE TABLE projects (id TEXT, title TEXT);
+                    CREATE TABLE work_items (id TEXT, project_id TEXT, title TEXT, parent_feature_id TEXT);
+                    CREATE TABLE executions (id TEXT, root_id TEXT, boot_id TEXT, phase TEXT, purpose TEXT,
+                        outcome TEXT, created_at INTEGER);
+                    CREATE TABLE usage_attempts (attempt_id TEXT, execution_root_id TEXT, execution_id TEXT, created_at INTEGER);
+                    INSERT INTO projects VALUES ('project', 'Synthetic project'), ('other', 'Other project');
+                    INSERT INTO work_items VALUES ('root', 'project', 'Synthetic issue', NULL),
+                        ('foreign', 'other', 'Synthetic issue', NULL);
+                    INSERT INTO executions VALUES ('run', 'root', 'boot', 'Running', 'Implementation', NULL, 51),
+                        ('old', 'root', 'boot', 'Stopped', 'Implementation', 'Completed', 49),
+                        ('foreign-run', 'foreign', 'boot', 'Stopped', 'Implementation', 'Completed', 51);
+                    INSERT INTO usage_attempts VALUES ('exact', 'root', 'run', 52), ('stale', 'root', 'run', 49),
+                        ('foreign', 'foreign', 'foreign-run', 52);
+                """)
+            evidence = dict(attempt_id="exact", catalog_model_id="snap", endpoint_profile="EmbeddedLocal",
+                            boot="boot", processId=44, renderedPromptTokens=8192, effectiveOutputReservationTokens=8192,
+                            state="Settled", outcome="Completed", purpose="Conversation", coordinatorPurpose="Implementation",
+                            classification="LocalFree", priced_micro_usd=0, local_quiescent=1, unknown_tail=0,
+                            usageObservation="embedded-local-final", usage={"output_tokens": 9})
+            reader = Mock(return_value=evidence)
+            args = (profile, "Synthetic project", "Synthetic issue", "snap", 44, 50, 16384, reader)
+            self.assertIsNone(find(*args))
+            reader.assert_not_called()
+            with sqlite3.connect(path) as database:
+                database.execute("UPDATE executions SET phase='Stopped',outcome='Completed' WHERE id='run'")
+            self.assertEqual(find(*args), "exact")
+            self.assertEqual([invocation.args[1] for invocation in reader.call_args_list], ["exact"])
+            for changes, message in (
+                ({"processId": 45}, "unexpected route, boot or process"),
+                ({"endpoint_profile": "Remote"}, "unexpected route, boot or process"),
+                ({"boot": "old-boot"}, "unexpected route, boot or process"),
+                ({"local_quiescent": 0}, "lacks the required measured local capacity"),
+                ({"coordinatorPurpose": "Planning"}, "lacks the required measured local capacity"),
+                ({"renderedPromptTokens": 8191}, "lacks the required measured local capacity"),
+            ):
+                with self.subTest(changes=changes):
+                    reader.return_value = evidence | changes
+                    with self.assertRaisesRegex(ValueError, message):
+                        find(*args)
+            with sqlite3.connect(path) as database:
+                database.execute("INSERT INTO usage_attempts VALUES ('later', 'root', 'run', 53)")
+            reader.side_effect = (evidence, evidence | {"attempt_id": "later", "catalog_model_id": "other-snapshot"})
+            with self.assertRaisesRegex(ValueError, "unexpected route, boot or process"):
+                find(*args)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
