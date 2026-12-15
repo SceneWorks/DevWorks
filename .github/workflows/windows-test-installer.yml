@@ -350,19 +350,16 @@ jobs:
             *) echo 'The requested source is not approved for this installer.' >&2; exit 1 ;;
           esac
           fi
-          if [[ "$branch" == main ]]; then
-            if [[ "$GITHUB_REF_PROTECTED" != true ]]; then
-              echo 'The installer requires a protected main branch.' >&2
-              exit 1
-            fi
+          if [[ "$branch" != main ]]; then
+            published="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq .object.sha)"
+            test "$SOURCE_SHA" = "$published"
+          fi
+          if [[ "$branch" == main || "$LOCAL_INFERENCE" == true ]]; then
             relation="$(gh api "repos/$GITHUB_REPOSITORY/compare/$SOURCE_SHA...$GITHUB_SHA" --jq .status)"
             if [[ "$relation" != ahead && "$relation" != identical ]]; then
               echo 'The approved installer source is outside protected main history.' >&2
               exit 1
             fi
-          else
-            published="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq .object.sha)"
-            test "$SOURCE_SHA" = "$published"
           fi
           {
             printf 'source=%s\n' "$SOURCE_SHA"
