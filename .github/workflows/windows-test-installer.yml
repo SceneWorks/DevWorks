@@ -101,9 +101,22 @@ jobs:
           $nextRun = Get-CudaQualificationIdentity ([string]([decimal]$identity.runId + 1)) $identity.runAttempt
           $nextAttempt = Get-CudaQualificationIdentity $identity.runId ([string]([decimal]$identity.runAttempt + 1))
           $regularMsi = Join-Path $env:RUNNER_TEMP 'previous.msi'
-          $regularLayout = Get-TestInstallLayout
-          $regularCode = Confirm-TestInstallScope $regularMsi $regularLayout
-          $regularLauncher = Get-Sha256 (Join-Path $regularLayout.installed $regularLayout.launcher)
+          $previousRecipe = Join-Path $env:GITHUB_WORKSPACE 'previous/tools/ci/windows-test-installer.ps1'
+          $originalRecipe = New-Module -ScriptBlock {
+            param([string]$Recipe)
+            . $Recipe
+            Export-ModuleMember -Function @()
+          } -ArgumentList $previousRecipe
+          $regularLayout = & $originalRecipe { Get-TestInstallLayout }
+          $confirmOriginal = {
+            & $originalRecipe {
+              param($Installer, $Layout)
+              Confirm-TestInstallScope $Installer $Layout
+            } $regularMsi $regularLayout
+          }
+          $regularCode = & $confirmOriginal
+          $regularDesktop = Join-Path $regularLayout.installed 'devworks-desktop.exe'
+          $regularDesktopHash = Get-Sha256 $regularDesktop
           $regularProfile = Get-Sha256 (Join-Path $regularLayout.profile 'retain.txt')
           foreach ($key in @('name', 'productCode', 'upgradeCode', 'payloadComponent', 'shortcutComponent')) {
             if ($identity[$key] -eq $nextRun[$key] -or $identity[$key] -eq $nextAttempt[$key]) {
@@ -129,9 +142,13 @@ jobs:
           $rejected = $false
           try { Assert-CudaQualificationRun $receipt $nextAttempt } catch { $rejected = $true }
           if (-not $rejected) { throw 'Accepted a CUDA MSI receipt from a different attempt' }
-          $payload = Join-Path $env:RUNNER_TEMP 'previous-payload'
+          $payload = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'cuda-recipe-payload')
+          foreach ($name in $script:payloadNames.Where({ $_.EndsWith('.exe') })) {
+            Copy-Item -LiteralPath "$env:SystemRoot\System32\where.exe" -Destination (Join-Path $payload.FullName $name)
+          }
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'previous-payload/pdf-notices.zip') -Destination $payload.FullName
           $msi = Join-Path $env:RUNNER_TEMP 'cuda-recipe.msi'
-          $null = New-TestInstaller $env:GITHUB_WORKSPACE $payload $msi -CudaQualification $identity
+          $null = New-TestInstaller $env:GITHUB_WORKSPACE $payload.FullName $msi -CudaQualification $identity
           $layout = Get-TestInstallLayout -CudaQualification $identity
           Assert-CleanCudaQualification $identity $layout
           Invoke-TestMsi $msi '/i' (Join-Path $env:RUNNER_TEMP 'cuda-recipe-install.log')
@@ -140,12 +157,12 @@ jobs:
           $rejected = $false
           try { Assert-CleanCudaQualification $identity $layout } catch { $rejected = $true }
           if (-not $rejected) { throw 'Accepted existing state for the same CUDA qualification identity' }
-          $null = Confirm-TestInstallScope $regularMsi $regularLayout
+          $null = & $confirmOriginal
           Invoke-TestMsi $msi '/x' (Join-Path $env:RUNNER_TEMP 'cuda-recipe-uninstall.log')
           Assert-TestInstallRemoved $layout $code
           Assert-CleanCudaQualification $identity $layout
-          $null = Confirm-TestInstallScope $regularMsi $regularLayout
-          if ((Get-Sha256 (Join-Path $regularLayout.installed $regularLayout.launcher)) -cne $regularLauncher -or
+          $null = & $confirmOriginal
+          if ((Get-Sha256 $regularDesktop) -cne $regularDesktopHash -or
               (Get-Sha256 (Join-Path $regularLayout.profile 'retain.txt')) -cne $regularProfile) {
             throw 'CUDA MSI qualification changed the original Test MSI installation or profile'
           }
