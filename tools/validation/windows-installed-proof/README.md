@@ -36,8 +36,12 @@ For example, after opening **Settings → Models**:
 
 The controller verifies the visible folder dialog and its controls belong to
 the installed app before submitting the configured path. A completed picker
-confirms selection. Use the snapshot verifier to confirm the import. Use the
-ordinary modal selectors for attachment pickers.
+confirms selection. Use the snapshot verifier to confirm the import.
+
+For the synthetic attachment test, open **Attach images or files** with
+`pickerInvoke` and pass its key as `picker` to `selectAttachment`, with
+`preparedFile` set to `authorized-red-square.png`. Join that picker and wait
+for the exact attachment chip in the composer before sending.
 
 Give the `set` action for **Message the workspace coordinator** a unique
 `tag` such as `q4-stream-prompt`. Mark the start of the turn before sending. Use

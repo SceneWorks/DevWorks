@@ -99,48 +99,36 @@ function ModelFolderDialogs {
     }
 }
 
-function AssertModelFolderWindows($dialogHwnd, $editHwnd, $submitHwnd) {
+function AssertNativePickerWindows($dialogHwnd, $editHwnd, $submitHwnd, [string]$title) {
     foreach ($hwnd in @($dialogHwnd, $editHwnd, $submitHwnd)) {
         $ownerId = [uint32]0
-        $null = [DevWorksFolderPicker]::GetWindowThreadProcessId($hwnd, [ref]$ownerId)
-        if ($ownerId -ne $ProcessId) { throw 'The native folder controls left the verified process.' }
+        $null = [DevWorksNativePicker]::GetWindowThreadProcessId($hwnd, [ref]$ownerId)
+        if ($ownerId -ne $ProcessId) { throw 'The native picker controls left the verified process.' }
     }
-    if (![DevWorksFolderPicker]::IsChild($dialogHwnd, $editHwnd) -or
-        ![DevWorksFolderPicker]::IsChild($dialogHwnd, $submitHwnd)) {
-        throw 'The native folder controls left the verified dialog.'
+    if (![DevWorksNativePicker]::MatchesDialog($dialogHwnd, [uint32]$ProcessId, $title) -or
+        ![DevWorksNativePicker]::IsChild($dialogHwnd, $editHwnd) -or
+        ![DevWorksNativePicker]::IsChild($dialogHwnd, $submitHwnd)) {
+        throw 'The native picker controls left the verified dialog.'
     }
 }
 
-function SelectModelFolder($folder) {
-    if ($folder -isnot [string] -or $folder -notmatch '^[a-zA-Z]:[\\/]' -or
-        !(Test-Path -LiteralPath $folder -PathType Container)) {
-        throw 'Expected an existing absolute local model source directory.'
-    }
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    do {
-        $dialogs = @(ModelFolderDialogs)
-        if ($dialogs.Count -gt 1) { throw 'The native model folder picker is ambiguous.' }
-        if ($dialogs.Count -eq 1) { break }
-        Start-Sleep -Milliseconds 100
-    } while ($timer.Elapsed.TotalSeconds -lt $timeout)
-    if (!$dialogs.Count) { throw 'The exact native model folder picker was not visible.' }
-    $dialog = $dialogs[0]
-
-    # The Windows shell may expose these HWNDs as Pane elements without Value or Invoke patterns.
-    $children = @($dialog.FindAll($T::Descendants, [Windows.Automation.Condition]::TrueCondition) |
-        Where-Object { !$_.Current.IsOffscreen -and $_.Current.IsEnabled })
-    $edit = @($children | Where-Object { $_.Current.ClassName -ceq 'Edit' -and $_.Current.AutomationId -ceq '1152' })
-    $submit = @($children | Where-Object {
-        $_.Current.ClassName -ceq 'Button' -and $_.Current.AutomationId -ceq '1' -and
-        $_.Current.Name -ceq 'Select Folder'
-    })
-    if ($edit.Count -ne 1 -or $submit.Count -ne 1) { throw 'The native model folder controls are absent or ambiguous.' }
-
+function InitializeNativePicker {
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 
-public static class DevWorksFolderPicker {
+public static class DevWorksNativePicker {
+    private delegate bool WindowCallback(IntPtr window, IntPtr data);
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(WindowCallback callback, IntPtr data);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr window, StringBuilder text, int capacity);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr window, StringBuilder text, int capacity);
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)]
     public static extern IntPtr SetText(IntPtr window, uint message, UIntPtr wParam, string text,
                                        uint flags, uint timeout, out UIntPtr result);
@@ -155,29 +143,87 @@ public static class DevWorksFolderPicker {
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool IsWindow(IntPtr window);
+
+    public static bool MatchesDialog(IntPtr window, uint process, string title) {
+        uint owner;
+        var text = new StringBuilder(80);
+        var kind = new StringBuilder(80);
+        return GetWindowThreadProcessId(window, out owner) != 0 && owner == process && IsWindowVisible(window) &&
+            GetWindowText(window, text, text.Capacity) != 0 && text.ToString() == title &&
+            GetClassName(window, kind, kind.Capacity) != 0 && kind.ToString() == "#32770";
+    }
+
+    public static IntPtr[] VisibleDialogs(uint process, string title) {
+        var matches = new List<IntPtr>();
+        EnumWindows((window, unused) => {
+            if (MatchesDialog(window, process, title)) matches.Add(window);
+            return true;
+        }, IntPtr.Zero);
+        return matches.ToArray();
+    }
 }
 '@
+}
+
+function NativeAttachmentHandles {
+    $null = AppWindows
+    [DevWorksNativePicker]::VisibleDialogs([uint32]$ProcessId, 'Attach images or files')
+}
+
+function SelectNativePickerPath($path, [switch]$attachment) {
+    $kind = if ($attachment) { 'Leaf' } else { 'Container' }
+    if ($path -isnot [string] -or $path -notmatch '^[a-zA-Z]:[\\/]' -or
+        !(Test-Path -LiteralPath $path -PathType $kind) -or
+        ($attachment -and [IO.Path]::GetFileName($path) -cne 'authorized-red-square.png')) {
+        throw 'Expected the provisioned absolute local path for this native picker.'
+    }
+    InitializeNativePicker
+    $title = if ($attachment) { 'Attach images or files' } else { 'Choose a directory' }
+    $editId = if ($attachment) { '1148' } else { '1152' }
+    $buttonName = if ($attachment) { 'Open' } else { 'Select Folder' }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $dialogs = @(if ($attachment) {
+            # The parented file picker can be absent from the desktop UIA root's children.
+            NativeAttachmentHandles | ForEach-Object { $A::FromHandle($_) }
+        } else { ModelFolderDialogs })
+        if ($dialogs.Count -gt 1) { throw 'The native picker is ambiguous.' }
+        if ($dialogs.Count -eq 1) { break }
+        Start-Sleep -Milliseconds 100
+    } while ($timer.Elapsed.TotalSeconds -lt $timeout)
+    if (!$dialogs.Count) { throw 'The exact native picker was not visible.' }
+    $dialog = $dialogs[0]
+
+    # The shell exposes these HWNDs as Pane elements without Value or Invoke patterns.
+    $children = @($dialog.FindAll($T::Descendants, [Windows.Automation.Condition]::TrueCondition) |
+        Where-Object { !$_.Current.IsOffscreen -and $_.Current.IsEnabled })
+    $edit = @($children | Where-Object { $_.Current.ClassName -ceq 'Edit' -and $_.Current.AutomationId -ceq $editId })
+    $submit = @($children | Where-Object {
+        $_.Current.ClassName -ceq 'Button' -and $_.Current.AutomationId -ceq '1' -and
+        $_.Current.Name -ceq $buttonName
+    })
+    if ($edit.Count -ne 1 -or $submit.Count -ne 1) { throw 'The native picker controls are absent or ambiguous.' }
     $dialogHwnd = [IntPtr]$dialog.Current.NativeWindowHandle
     $editHwnd = [IntPtr]$edit[0].Current.NativeWindowHandle
     $submitHwnd = [IntPtr]$submit[0].Current.NativeWindowHandle
-    AssertModelFolderWindows $dialogHwnd $editHwnd $submitHwnd
+    AssertNativePickerWindows $dialogHwnd $editHwnd $submitHwnd $title
     $wmSetText = 0x000c
     $abortIfHung = 2
     $changed = [UIntPtr]::Zero
-    if ([DevWorksFolderPicker]::SetText($editHwnd, $wmSetText, [UIntPtr]::Zero, $folder,
+    if ([DevWorksNativePicker]::SetText($editHwnd, $wmSetText, [UIntPtr]::Zero, $path,
                                       $abortIfHung, 3000, [ref]$changed) -eq [IntPtr]::Zero -or
         $changed -eq [UIntPtr]::Zero) {
-        throw 'The verified model folder field rejected its value.'
+        throw 'The verified picker field rejected its path.'
     }
 
     $buttonClick = 0x00f5
-    AssertModelFolderWindows $dialogHwnd $editHwnd $submitHwnd
-    if (![DevWorksFolderPicker]::PostMessage($submitHwnd, $buttonClick, [UIntPtr]::Zero, [IntPtr]::Zero)) {
-        throw 'The verified model folder picker rejected selection.'
+    AssertNativePickerWindows $dialogHwnd $editHwnd $submitHwnd $title
+    if (![DevWorksNativePicker]::PostMessage($submitHwnd, $buttonClick, [UIntPtr]::Zero, [IntPtr]::Zero)) {
+        throw 'The verified picker rejected selection.'
     }
     $timer.Restart()
-    while ([DevWorksFolderPicker]::IsWindow($dialogHwnd)) {
-        if ($timer.Elapsed.TotalSeconds -ge $timeout) { throw 'The verified model folder picker did not close.' }
+    while ([DevWorksNativePicker]::IsWindow($dialogHwnd)) {
+        if ($timer.Elapsed.TotalSeconds -ge $timeout) { throw 'The verified picker did not close.' }
         Start-Sleep -Milliseconds 100
     }
 }
@@ -312,11 +358,14 @@ if ($mode -ceq 'positionWorkStop') {
     ConvertTo-Json -InputObject @{action=$mode; processId=$ProcessId} -Compress
     exit 0
 }
-if ($mode -cin @('checkFolderClosed', 'selectFolder')) {
+if ($mode -cin @('checkFolderClosed', 'checkAttachmentClosed', 'selectFolder', 'selectAttachment')) {
     if ($mode -ceq 'checkFolderClosed') {
         if (@(ModelFolderDialogs).Count) { throw 'Close the existing model folder dialog before opening another.' }
+    } elseif ($mode -ceq 'checkAttachmentClosed') {
+        InitializeNativePicker
+        if (@(NativeAttachmentHandles).Count) { throw 'Close the existing attachment dialog before opening another.' }
     } else {
-        SelectModelFolder $data.value
+        SelectNativePickerPath $data.value -attachment:($mode -ceq 'selectAttachment')
     }
     ConvertTo-Json -InputObject @{action=$mode; processId=$ProcessId;
         timeMs=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()} -Compress

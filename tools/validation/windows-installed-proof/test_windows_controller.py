@@ -496,6 +496,16 @@ class WindowsCampaignSafety(unittest.TestCase):
                     {**step, "selector": {**step["selector"], "includeOffscreen": True}}):
             self.assertFalse(allows(bad))
 
+    def test_attachment_choice_only_accepts_the_prepared_image_and_native_picker(self):
+        allows = controller["is_attachment_picker_choice"]
+        opened = {"action": "invoke", "selector": {"name": "Attach images or files", "type": "Button"}}
+        step = {"action": "selectAttachment", "picker": "image", "preparedFile": "authorized-red-square.png"}
+        self.assertTrue(allows(step, opened))
+        self.assertFalse(allows(step, {**opened, "selector": {"name": "Import folder", "type": "Button"}}))
+        for bad in ({**step, "value": "unapproved-image.png"}, {**step, "preparedFile": "../authorized-red-square.png"},
+                    {**step, "preparedFile": "other.png"}, {**step, "action": "selectFolder"}):
+            self.assertFalse(allows(bad, opened))
+
     def test_firewall_rule_must_cover_ipv4_and_ipv6_except_loopback(self):
         addresses = ["0.0.0.0-126.255.255.255", "128.0.0.0/1",
                      "::/128", "::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"]
