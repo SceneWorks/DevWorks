@@ -1,7 +1,7 @@
 //! Manually scoped backup and restore through the real native gateway and SQLite owners.
 mod common;
 use common::*;
-use devworks_adapters::storage::sqlite::MIGRATIONS;
+use devworks_adapters::storage::sqlite::migrated_fixture_at_version;
 use devworks_core::ports::mcp::{McpEndpoint, McpRemote, McpRemoteFault};
 use devworks_core::ports::secrets::{
     Secret, SecretError, SecretKey, SecretRef, SecretResolver, SecretStore, SecretUnavailable,
@@ -490,6 +490,7 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
 
     // Retain the captured project, artifacts and archive state at the canonical predecessor.
     // Restore must obtain separate approval to add the app update state.
+    let predecessor = migrated_fixture_at_version(81);
     let current_schema = metadata.checkpoint.schema_version;
     {
         let mut external = Connection::open(bundle.join("workspace.sqlite")).unwrap();
@@ -524,18 +525,26 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
             hosted_rows, 0,
             "the pre-update fixture has no hosted-agent data"
         );
-        // Reverse the later migrations in this sealed fixture. The eval migrations rebuilt
-        // instructions, so restore the shipped predecessor table and preserve every row.
-        let instructions_schema = MIGRATIONS
-            .iter()
-            .find(|m| m.version == 49)
-            .unwrap()
-            .sql
-            .split_once("CREATE TABLE instruction_revisions")
-            .unwrap()
-            .0;
+        let local_rows: i64 = tx
+            .query_row(
+                "SELECT (SELECT count(*) FROM local_snapshots)
+                      + (SELECT count(*) FROM protected_model_routes)
+                      + (SELECT count(*) FROM protected_route_dispatches)
+                      + (SELECT count(*) FROM protected_attempt_routes)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(local_rows, 0, "the predecessor fixture has no local routes");
         tx.execute_batch(
             "DROP VIEW unexpected_archive_view;
+             DROP TRIGGER protect_initial_local_pin;
+             DROP TRIGGER protect_replaced_local_pin;
+             DROP TABLE protected_attempt_routes;
+             DROP TABLE protected_route_dispatches;
+             DROP TABLE protected_model_routes;
+             DROP TABLE local_snapshots;
+             DROP INDEX assignment_session_parent;
              DROP TABLE hosted_agent_events;
              DROP TABLE hosted_agent_turns;
              DROP INDEX sessions_hosted_native_session;
@@ -551,16 +560,45 @@ fn native_backup_restore_keeps_snapshot_and_prior_profile_with_real_managed_byte
              DROP INDEX event_external_eval_candidates;
              DROP INDEX eval_runs_suite;
              DROP INDEX operations_suite_run_history;
-             CREATE TEMP TABLE archived_instructions AS SELECT * FROM instructions;
-             DROP TABLE instructions;",
+             DELETE FROM provider_connection_identities WHERE id IN (
+                 SELECT id FROM router_connections
+                 WHERE profile='EmbeddedLocal' AND state_reason='RegisteredLocalSnapshots'
+             );
+             DELETE FROM router_connections
+             WHERE profile='EmbeddedLocal' AND state_reason='RegisteredLocalSnapshots';",
         )
         .unwrap();
-        tx.execute_batch(instructions_schema).unwrap();
-        tx.execute_batch(
-            "INSERT INTO instructions SELECT * FROM archived_instructions;
-             DROP TABLE archived_instructions;",
-        )
-        .unwrap();
+        // Later migrations rebuilt these tables. Use the shipped definitions and keep their rows.
+        let mut definitions = predecessor
+            .prepare(
+                "SELECT sql FROM sqlite_schema WHERE tbl_name=?1 AND sql IS NOT NULL
+                 ORDER BY type != 'table', name",
+            )
+            .unwrap();
+        for table in [
+            "instructions",
+            "router_connections",
+            "router_models",
+            "router_pins",
+        ] {
+            tx.execute_batch(&format!(
+                "CREATE TEMP TABLE archived_rows AS SELECT * FROM {table};
+                 DROP TABLE {table};"
+            ))
+            .unwrap();
+            let mut schema = definitions
+                .query_map([table], |row| row.get::<_, String>(0))
+                .unwrap();
+            tx.execute_batch(&schema.next().unwrap().unwrap()).unwrap();
+            tx.execute_batch(&format!(
+                "INSERT INTO {table} SELECT * FROM archived_rows;
+                 DROP TABLE archived_rows;"
+            ))
+            .unwrap();
+            for definition in schema {
+                tx.execute_batch(&definition.unwrap()).unwrap();
+            }
+        }
         assert_eq!(
             metadata.checkpoint.migrations.last().unwrap().version,
             current_schema

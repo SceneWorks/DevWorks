@@ -16,6 +16,27 @@ fn digest(s: &str) -> Digest {
 fn each_case_arm_and_repetition_reopens_its_own_private_application_store() {
     let h = Harness::new();
     let parent = h.open();
+    let baseline = read(&*parent, |s| s.router().connections(None, 2));
+    let [embedded] = baseline.as_slice() else {
+        panic!("expected exactly one built-in connection");
+    };
+    assert_eq!(embedded.id, id("embedded-local"));
+    assert_eq!(embedded.profile, "EmbeddedLocal");
+    assert!(embedded.credential_ref.is_none());
+    let mut parent_connection = embedded.clone();
+    parent_connection.id = id("parent-connection");
+    parent_connection.name = "Parent provider".into();
+    parent_connection.profile = "CompatibleChat".into();
+    parent_connection.endpoint = "https://parent-provider.example.invalid/v1".into();
+    parent_connection.local_free = false;
+    parent_connection.state_reason = None;
+    parent_connection.credential_ref = Some(id("parent-credential"));
+    parent_connection.credential_revision = 1;
+    parent_connection.credential_epoch = Some(parent.info().restore_epoch);
+    write(&*parent, move |tx| {
+        tx.router().put_connection(&parent_connection, None)
+    })
+    .unwrap();
     let factory = SqliteManagedProfiles::new(h.root.clone(), h.clock(), h.ids.clone());
     let mut keys = BTreeSet::new();
     let mut stores = BTreeSet::new();
@@ -51,7 +72,10 @@ fn each_case_arm_and_repetition_reopens_its_own_private_application_store() {
                     identical_assignment.get_or_insert_with(|| local.clone()),
                     &local
                 );
-                assert!(read(&**child, |s| s.router().connections(None, 1)).is_empty());
+                assert_eq!(
+                    read(&**child, |s| s.router().connections(None, 2)),
+                    baseline
+                );
                 assert_eq!(read(&**child, |s| s.router().tier_cursor("Low")), 0);
                 if case == "first" && arm == Arm::Candidate && repetition == 2 {
                     write(&**child, |tx| tx.router().advance_tier_cursor("Low", 0)).unwrap();
