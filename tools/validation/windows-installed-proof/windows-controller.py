@@ -149,20 +149,28 @@ def verified_model_selector(request, verified_models):
     return {"name": MODEL_CHOICES[case], "type": "Button"}
 
 
-def verified_loopback_model(profile, endpoint):
+def verified_loopback_model(profile, endpoint, fixture_started):
     database = profile / "workspace.sqlite"
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
         rows = connection.execute("""
-            SELECT m.endpoint_profile, m.upstream_model_id, c.name, c.profile, c.endpoint, c.enabled, c.healthy
+            SELECT m.endpoint_profile, m.upstream_model_id, c.name, c.profile, c.endpoint, c.enabled,
+                   m.enabled, m.id, c.id, c.healthy, c.discovered_at, c.discovered_json
             FROM router_models m LEFT JOIN router_connections c ON m.connection_id = c.id
-            WHERE m.display_name = ? AND m.enabled = 1
+            WHERE m.display_name = ?
         """, (FIXTURE_MODEL,)).fetchall()
     if not rows:
         return None
-    require(len(rows) == 1 and rows[0][:6] ==
-            ("CompatibleChat", FIXTURE_MODEL, FIXTURE_CONNECTION, "CompatibleChat", endpoint, 1),
+    require(len(rows) == 1 and rows[0][:7] ==
+            ("CompatibleChat", FIXTURE_MODEL, FIXTURE_CONNECTION, "CompatibleChat", endpoint, 1, 1),
             "the visible synthetic model must belong to the exact approved loopback connection")
-    return {"name": FIXTURE_MODEL, "type": "Button"} if rows[0][6] == 1 else None
+    model_id, connection_id, healthy, discovered_at, discovered_json = rows[0][7:]
+    identity = json.dumps(["CompatibleChat", connection_id, FIXTURE_MODEL], separators=(",", ":")).encode()
+    canonical = "drmodel_" + hashlib.sha256(identity).hexdigest()[:40]
+    require(model_id == canonical, "the synthetic fixture needs the canonical discovered catalog row")
+    if (healthy != 1 or discovered_at is None or discovered_at < fixture_started
+            or not any(model.get("id") == FIXTURE_MODEL for model in json.loads(discovered_json or "[]"))):
+        return None
+    return {"name": FIXTURE_MODEL, "type": "Button"}
 
 
 def verified_effort_choice(request, verified_models, cases):
@@ -727,6 +735,7 @@ def inside(args):
     desktop_pid = None
     responder = None
     endpoint = None
+    fixture_started = None
     marks = {}
     owner_prompts = {}
     owner_replies = {}
@@ -923,7 +932,7 @@ def inside(args):
         return failure
 
     def action(instruction, number):
-        nonlocal desktop_pid, responder, endpoint, active_egress, audit_mark, disturbance, verified_shard, repaired_at
+        nonlocal desktop_pid, responder, endpoint, fixture_started, active_egress, audit_mark, disturbance, verified_shard, repaired_at
         op = instruction["op"]
         if mode == "campaign" and desktop_pid is not None and not probe_active:
             require(active_egress is not None, "the exact installed process did not pass egress admission")
@@ -994,10 +1003,12 @@ def inside(args):
                 del request["case"]
             elif request["action"] == "selectLoopbackModel":
                 require(set(request) <= {"action", "timeoutSeconds"} and endpoint and LOOPBACK.fullmatch(endpoint)
-                        and responder is not None and responder.poll() is None,
+                        and fixture_started is not None and responder is not None and responder.poll() is None,
                         "selectLoopbackModel requires the live frozen synthetic loopback fixture")
-                request["selector"] = poll(lambda: verified_loopback_model(profile, endpoint),
-                                           request.get("timeoutSeconds", 30), "the exact fixture model did not become selectable")
+                request["selector"] = poll(
+                    lambda: verified_loopback_model(profile, endpoint, fixture_started),
+                    request.get("timeoutSeconds", 30), "the exact fixture model did not become selectable",
+                )
                 require(responder.poll() is None, "the approved loopback fixture exited before model selection")
                 request["action"] = "selectModel"
                 request["syntheticLoopback"] = True
@@ -1380,9 +1391,10 @@ def inside(args):
                 "--stop", str(output("fixture.stop")), "--trace", str(output("mixed-responder.jsonl")),
             ], cwd=args.checkout)
             destination_hash = hashlib.sha256(endpoint.encode("ascii")).hexdigest()
-            poll(lambda: any(row.get("event") == "start" and row.get("endpointSha256") == destination_hash
-                             for row in trace_rows(output("mixed-responder.jsonl"))),
-                 20, "protected loopback fixture did not start at the exact reviewed endpoint")
+            start = poll(lambda: next((row for row in trace_rows(output("mixed-responder.jsonl"))
+                                       if row.get("event") == "start" and row.get("endpointSha256") == destination_hash), None),
+                         20, "protected loopback fixture did not start at the exact reviewed endpoint")
+            fixture_started = start["unixNs"] // 1_000_000
         elif op == "stopFixture":
             require(responder is not None and responder.poll() is None, "fixture is not live")
             output("fixture.stop").touch(exist_ok=False)

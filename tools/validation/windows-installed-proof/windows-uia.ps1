@@ -537,6 +537,9 @@ switch ($mode) {
         if (!$combo.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
             throw 'The exact model picker did not expose its selected value.'
         }
+        if ($data.syntheticLoopback -eq $true -and $pattern.Current.Value -ceq $name) {
+            throw 'The synthetic selection must activate a new value in the verified picker.'
+        }
         SelectVerifiedComboChoice $combo $pattern $data.selector $name
         $receipt.selectedModel = $name
         break

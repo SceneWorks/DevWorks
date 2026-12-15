@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -368,31 +369,41 @@ class WindowsCampaignSafety(unittest.TestCase):
     def test_loopback_model_must_match_the_live_connection_and_unique_label(self):
         find = controller["verified_loopback_model"]
         endpoint = "http://127.0.0.1:48567/v1"
+        model_id = "drmodel_" + hashlib.sha256(b'["CompatibleChat","connection","scripted-stream-0"]').hexdigest()[:40]
         with tempfile.TemporaryDirectory() as temporary, closing(
                 sqlite3.connect(Path(temporary) / "workspace.sqlite")) as database:
             profile = Path(temporary)
             database.executescript("""
-                CREATE TABLE router_connections (id, name, profile, endpoint, enabled, healthy);
-                CREATE TABLE router_models (display_name, endpoint_profile, upstream_model_id, enabled, connection_id);
+                CREATE TABLE router_connections (id, name, profile, endpoint, enabled, healthy, discovered_at, discovered_json);
+                CREATE TABLE router_models (id, display_name, endpoint_profile, upstream_model_id, enabled, connection_id);
             """)
             database.execute("INSERT INTO router_connections VALUES ('connection','DW-F22 Synthetic Preview',"
-                             "'CompatibleChat',?,1,NULL)", (endpoint,))
+                             "'CompatibleChat',?,1,NULL,NULL,NULL)", (endpoint,))
             database.commit()
-            self.assertIsNone(find(profile, endpoint))
-            database.execute("INSERT INTO router_models VALUES ('scripted-stream-0','CompatibleChat',"
-                             "'scripted-stream-0',1,'connection')")
+            self.assertIsNone(find(profile, endpoint, 100))
+            database.execute("INSERT INTO router_models VALUES (?,'scripted-stream-0','CompatibleChat',"
+                             "'scripted-stream-0',1,'connection')", (model_id,))
             database.commit()
-            self.assertIsNone(find(profile, endpoint))
-            database.execute("UPDATE router_connections SET healthy=1")
+            self.assertIsNone(find(profile, endpoint, 100))
+            database.execute("UPDATE router_connections SET healthy=1,discovered_at=99,discovered_json=?",
+                             ('[{"id":"scripted-stream-0"}]',))
             database.commit()
-            self.assertEqual(find(profile, endpoint), {"name": "scripted-stream-0", "type": "Button"})
+            self.assertIsNone(find(profile, endpoint, 100))
+            database.execute("UPDATE router_connections SET discovered_at=101")
+            database.commit()
+            self.assertEqual(find(profile, endpoint, 100), {"name": "scripted-stream-0", "type": "Button"})
             with self.assertRaisesRegex(ValueError, "exact approved loopback connection"):
-                find(profile, "http://127.0.0.1:49152/v1")
-            database.execute("INSERT INTO router_models VALUES ('scripted-stream-0','OpenAiResponses',"
-                             "'another-model',1,NULL)")
+                find(profile, "http://127.0.0.1:49152/v1", 100)
+            database.execute("UPDATE router_models SET id='manually-configured'")
+            database.commit()
+            with self.assertRaisesRegex(ValueError, "canonical discovered catalog row"):
+                find(profile, endpoint, 100)
+            database.execute("UPDATE router_models SET id=?", (model_id,))
+            database.execute("INSERT INTO router_models VALUES ('duplicate','scripted-stream-0','OpenAiResponses',"
+                             "'another-model',0,NULL)")
             database.commit()
             with self.assertRaisesRegex(ValueError, "exact approved loopback connection"):
-                find(profile, endpoint)
+                find(profile, endpoint, 100)
 
     def test_observer_stop_requires_a_clean_exit(self):
         process = Mock()
