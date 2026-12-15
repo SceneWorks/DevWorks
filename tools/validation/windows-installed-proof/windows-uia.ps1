@@ -343,28 +343,37 @@ function SendVerifiedSpace($element) {
     }
 }
 
-function SendVerifiedFixtureChoice($choice) {
-    InitializeVerifiedWindowInput
-    $app = Get-Process -Id $ProcessId
-    if ($app.Path -ine $Desktop -or $app.SessionId -ne (Get-Process -Id $PID).SessionId -or
-        $choice.Current.Name -cne 'scripted-stream-0' -or $choice.Current.ProcessId -ne $ProcessId -or
+function Get-VerifiedFixturePoint($choice) {
+    if ($choice.Current.Name -cne 'scripted-stream-0' -or $choice.Current.ProcessId -ne $ProcessId -or
         $choice.Current.IsOffscreen -or !$choice.Current.IsEnabled) {
-        throw 'Expected the visible fixture model in the exact installed window.'
+        return
     }
-    $point = $choice.GetClickablePoint()
+    $point = [System.Windows.Point]::new()
+    if (!$choice.TryGetClickablePoint([ref]$point)) {
+        $bounds = $choice.Current.BoundingRectangle
+        if ($bounds.IsEmpty -or $bounds.Width -le 0 -or $bounds.Height -le 0) { return }
+        $point = [System.Windows.Point]::new($bounds.Left + $bounds.Width / 2, $bounds.Top + $bounds.Height / 2)
+    }
     $point = [System.Windows.Point]::new([Math]::Round($point.X), [Math]::Round($point.Y))
     $hit = $A::FromPoint($point)
     $walker = [Windows.Automation.TreeWalker]::RawViewWalker
     for ($depth = 0; $hit -and $depth -lt 6 -and $hit.Current.ProcessId -eq $ProcessId; $depth++) {
-        if ($hit.Equals($choice)) {
-            $dpi = [DevWorksVerifiedWindowInput]::PostClick($app.MainWindowHandle, [uint32]$ProcessId,
-                    [int]$point.X, [int]$point.Y)
-            if ($dpi) { return $dpi }
-            break
-        }
+        if ($hit.Equals($choice)) { return $point }
         $hit = $walker.GetParent($hit)
     }
-    throw 'The exact fixture model did not own its native clickable point.'
+}
+
+function SendVerifiedFixtureChoice($choice) {
+    InitializeVerifiedWindowInput
+    $app = Get-Process -Id $ProcessId
+    $point = Get-VerifiedFixturePoint $choice
+    if (!$point -or $app.Path -ine $Desktop -or $app.SessionId -ne (Get-Process -Id $PID).SessionId) {
+        throw 'The exact fixture model did not own its native clickable point.'
+    }
+    $dpi = [DevWorksVerifiedWindowInput]::PostClick($app.MainWindowHandle, [uint32]$ProcessId,
+            [int]$point.X, [int]$point.Y)
+    if (!$dpi) { throw 'The fixture model point did not resolve to the verified native app.' }
+    $dpi
 }
 
 function FocusVerifiedControl($element, [switch]$allowOffscreen) {
@@ -440,14 +449,15 @@ function Assert-VisibleConversationMarker($combo, [string]$markerSha) {
     if ($found.Count -ne 1) { throw 'The current conversation lacks its unique visible local owner marker.' }
 }
 
-function SelectVerifiedComboChoice($combo, $pattern, $selector, [string]$value, [string]$conversationMarker) {
-    $clickFixture = [bool]$conversationMarker
-    if ($clickFixture) { Assert-VisibleConversationMarker $combo $conversationMarker }
+function SelectVerifiedComboChoice($combo, $pattern, $selector, [string]$value,
+                                   [string]$conversationMarker, [switch]$clickFixture) {
+    if ($conversationMarker) { Assert-VisibleConversationMarker $combo $conversationMarker }
     if ($pattern.Current.Value -ceq $value) {
         if ($clickFixture) { throw 'The fixture model changed before the verified pointer action.' }
         return
     }
     $openChoices = @(foreach ($window in @(AppWindows)) { Elements $selector $window })
+    if ($clickFixture) { $openChoices = @($openChoices | Where-Object { Get-VerifiedFixturePoint $_ }) }
     if (!$openChoices.Count) {
         $comboDisclosure = $null
         if ($clickFixture -and
@@ -461,12 +471,23 @@ function SelectVerifiedComboChoice($combo, $pattern, $selector, [string]$value, 
             SendVerifiedSpace $combo
         }
     }
-    $choice = FindTarget $selector
     if ($clickFixture) {
-        Assert-VisibleConversationMarker $combo $conversationMarker
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $visible = @(foreach ($window in @(AppWindows)) {
+                Elements $selector $window | Where-Object { Get-VerifiedFixturePoint $_ }
+            })
+            if ($visible.Count -gt 1) { throw 'More than one visible fixture point belongs to the exact app.' }
+            if ($visible.Count -eq 1) { break }
+            Start-Sleep -Milliseconds 100
+        } while ($timer.Elapsed.TotalSeconds -lt $timeout)
+        if ($visible.Count -ne 1) { throw 'The exact fixture row did not expose a verified physical point.' }
+        if ($conversationMarker) { Assert-VisibleConversationMarker $combo $conversationMarker }
+        $choice = $visible[0]
         $pointerDpi = SendVerifiedFixtureChoice $choice
     } else {
         # Popup controls can expose ExpandCollapse for a leaf. Use the ordinary focused key action.
+        $choice = FindTarget $selector
         FocusVerifiedControl $choice
         SendVerifiedSpace $choice
     }
@@ -762,11 +783,13 @@ switch ($mode) {
         if ($data.syntheticLoopback -eq $true -and $pattern.Current.Value -ceq $name) {
             throw 'The synthetic selection must activate a new value in the verified picker.'
         }
-        $clickFixture = $data.syntheticLoopback -eq $true -and $data.confirmPinnedSwitch -eq $true
-        if ($clickFixture -ne [bool]$data.conversationMarkerSha256) {
-            throw 'Only the exact pinned fixture selection may use a conversation marker.'
+        $pinnedFixture = $data.syntheticLoopback -eq $true -and $data.confirmPinnedSwitch -eq $true
+        $calibration = $data.syntheticLoopback -eq $true -and $data.calibrateFixturePointer -eq $true
+        if ($pinnedFixture -ne [bool]$data.conversationMarkerSha256 -or ($pinnedFixture -and $calibration)) {
+            throw 'Expected an exact marked pinned fixture or an isolated pointer calibration.'
         }
-        $pointerDpi = SelectVerifiedComboChoice $combo $pattern $data.selector $name -conversationMarker $data.conversationMarkerSha256
+        $clickFixture = $pinnedFixture -or $calibration
+        $pointerDpi = SelectVerifiedComboChoice $combo $pattern $data.selector $name -conversationMarker $data.conversationMarkerSha256 -clickFixture:$clickFixture
         $receipt.selectedModel = $name
         $receipt.selectionInput = if ($clickFixture) { 'pointer' } else { 'keyboard' }
         if ($clickFixture) { $receipt.pointerDpi = $pointerDpi }
