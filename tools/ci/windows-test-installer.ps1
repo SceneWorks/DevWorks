@@ -403,7 +403,8 @@ function Get-CudaQualificationMutexName([string]$UserSid, [guid]$ProductCode) {
     "Global\DevWorks-CudaQualification-$UserSid-$($ProductCode.ToString('N'))"
 }
 
-function Remove-CudaQualificationInstall([string]$Installer, [hashtable]$Identity, [hashtable]$Layout, [string]$Log) {
+function Remove-CudaQualificationInstall([string]$Installer, [hashtable]$Identity, [hashtable]$Layout,
+                                        [string]$Log, [switch]$ProfileOwnedByProcedure) {
     try {
         $desktop = Join-Path $Layout.installed 'devworks-desktop.exe'
         $launcher = Join-Path $Layout.installed $Layout.launcher
@@ -417,11 +418,11 @@ function Remove-CudaQualificationInstall([string]$Installer, [hashtable]$Identit
             Invoke-TestMsi $Installer '/x' $Log
         }
     } finally {
-        if (Test-Path -LiteralPath $Layout.profile) {
+        if (!$ProfileOwnedByProcedure -and (Test-Path -LiteralPath $Layout.profile)) {
             Remove-Item -LiteralPath $Layout.profile -Recurse -Force
         }
     }
-    Assert-CleanCudaQualification $Identity $Layout
+    if (!$ProfileOwnedByProcedure) { Assert-CleanCudaQualification $Identity $Layout }
 }
 
 function Invoke-TestMsi([string]$Installer, [string]$Action, [string]$Log, [int]$ExpectedExitCode = 0, [string[]]$Properties = @()) {

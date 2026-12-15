@@ -409,9 +409,10 @@ def use_cuda(args):
             "PATH": os.pathsep.join((str(cuda_bin), os.environ.get("PATH", ""))),
         }
         write_json(evidence / "selected-cuda-device.json", device)
+        storage = ["-ProfileStorageWork", args.profile_storage_work.resolve(strict=True)] if args.profile_storage_work else []
         subprocess.run([
             "pwsh.exe", "-NoProfile", "-File", Path(__file__).with_name("with-installed-cuda-proof.ps1"),
-            "-PackageReceipt", proof, "-Procedure", args.procedure.resolve(strict=True), "-Evidence", evidence,
+            "-PackageReceipt", proof, "-Procedure", args.procedure.resolve(strict=True), "-Evidence", evidence, *storage,
         ], env=environment, check=True)
 
 
@@ -435,6 +436,7 @@ def main():
     for name in ("package-receipt", "inference-checkout", "procedure", "evidence"):
         cuda.add_argument("--" + name, type=Path, required=True)
     cuda.add_argument("--required-free-mib", type=int, required=True)
+    cuda.add_argument("--profile-storage-work", type=Path)
     args = parser.parse_args()
     if args.action == "schema":
         write_json(args.output, latest_migration())

@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$PackageReceipt,
     [Parameter(Mandatory)][string]$Procedure,
-    [Parameter(Mandatory)][string]$Evidence
+    [Parameter(Mandatory)][string]$Evidence,
+    [string]$ProfileStorageWork
 )
 
 . (Join-Path $PSScriptRoot 'windows-test-installer.ps1')
@@ -17,7 +18,9 @@ if ($env:DEVWORKS_PROOF_CUDA_GPU -cnotmatch '\AGPU-[0-9A-Fa-f-]{36}\z' -or
 $receiptPath = (Resolve-Path -LiteralPath $PackageReceipt).Path
 $procedurePath = (Resolve-Path -LiteralPath $Procedure).Path
 $evidencePath = (Resolve-Path -LiteralPath $Evidence).Path
-$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+$candidate = git rev-parse --show-toplevel
+if ($LASTEXITCODE -ne 0) { throw 'Run from the exact DevWorks package checkout' }
+$root = (Resolve-Path -LiteralPath $candidate).Path
 python.exe -I (Join-Path $root 'tools/validation/installed_local_proof.py') preflight --package-receipt $receiptPath
 if ($LASTEXITCODE -ne 0) { throw 'The prepared CUDA package receipt failed preflight' }
 $receipt = Get-Content -LiteralPath $receiptPath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
@@ -59,6 +62,7 @@ try {
     if (-not $ownsMutex) { throw 'This Windows user is already qualifying the same CUDA MSI' }
     Assert-CleanCudaQualification $identity $layout
     $proofFailure = $null
+    $storage = $null
     try {
         Invoke-TestMsi $msi '/i' (Join-Path $evidencePath 'install.log')
         $null = Confirm-TestInstallScope $msi $layout
@@ -70,6 +74,12 @@ try {
         Invoke-TestDesktopRelease $desktop $releasePath (Join-Path $evidencePath 'execution-release.stderr')
         if ((Get-Sha256 $releasePath) -cne $receipt.releaseEvidence.sha256) {
             throw 'The installed CUDA runtime does not report the prepared release evidence on this host'
+        }
+        if ($ProfileStorageWork) {
+            . (Join-Path $PSScriptRoot '../validation/windows-installed-proof/windows-profile-storage.ps1')
+            $storage = Enter-QualificationProfileStorage $layout.profile $ProfileStorageWork
+            $storage | ConvertTo-Json -Compress |
+                Set-Content -LiteralPath (Join-Path $ProfileStorageWork 'installed-profile-scope.json') -Encoding utf8
         }
         $arguments = @{
             Desktop = $desktop
@@ -85,7 +95,31 @@ try {
         throw
     } finally {
         try {
-            Remove-CudaQualificationInstall $msi $identity $layout (Join-Path $evidencePath 'uninstall.log')
+            try {
+                Remove-CudaQualificationInstall $msi $identity $layout (Join-Path $evidencePath 'uninstall.log') `
+                    -ProfileOwnedByProcedure:([bool]$ProfileStorageWork)
+            } finally {
+                if ($storage) {
+                    $paths = @($desktop, (Join-Path $layout.installed $layout.launcher))
+                    if (Get-Process -Name 'devworks-desktop', 'devworks-test-launcher' -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Path -in $paths }) {
+                        throw 'The exact CUDA installation still has an active process.'
+                    }
+                    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+                        try {
+                            Exit-QualificationProfileStorage $storage
+                            break
+                        } catch {
+                            if ($attempt -eq 2) { throw }
+                            Start-Sleep -Milliseconds 250
+                        } finally {
+                            $storage | ConvertTo-Json -Compress | Set-Content -LiteralPath (
+                                Join-Path $ProfileStorageWork 'installed-profile-scope.json') -Encoding utf8
+                        }
+                    }
+                }
+            }
+            if ($ProfileStorageWork) { Assert-CleanCudaQualification $identity $layout }
         } catch {
             if (-not $proofFailure) { throw }
             Write-Warning "CUDA installer cleanup also failed: $_"

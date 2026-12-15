@@ -912,7 +912,7 @@ def inside(args):
             result = audit_witness.request(kind, arguments)
         else:
             call = [*powershell, "-File", HERE / "windows-egress.ps1", "-Mode", kind, "-Desktop", args.desktop,
-                    "-Profile", profile, "-DesktopSha", receipt["desktop"]["sha256"], "-RuleName", custody["firewallRule"]]
+                    "-Profile", args.profile, "-DesktopSha", receipt["desktop"]["sha256"], "-RuleName", custody["firewallRule"]]
             if pid is not None:
                 call.extend(["-AppPid", pid])
             if record is not None:

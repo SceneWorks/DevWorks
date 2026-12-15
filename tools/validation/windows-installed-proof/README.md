@@ -136,14 +136,14 @@ model run as part of ordinary CI or installer preparation.
 ## Windows campaign custody and controls
 
 When the Windows local application data drive cannot hold an official
-snapshot, the installed qualification phase can use
-`windows-profile-storage.ps1`. Call `Enter-QualificationProfileStorage` after
-the installer verifies its layout and before starting the controller. Pass the
-installed product's disposable profile path and the campaign's private work
-directory under `DEV_HOST_ROOT`. The Start shortcut keeps its original
-profile argument and the controller measures the resolved storage. Call
-`Exit-QualificationProfileStorage` after the exact app closes and evidence is
-captured. It removes the temporary junction and its owned data directory.
+snapshot, add `--profile-storage-work` to the installed CUDA package
+qualification command and pass the campaign's private work directory under
+`DEV_HOST_ROOT`. After the MSI layout passes verification, the installer
+wrapper assigns the disposable profile its own directory there. The Start
+shortcut retains its profile argument and the controller measures the
+resolved storage. The wrapper closes the exact app and uninstalls the MSI,
+then removes its junction and data. It keeps the scope in the private work
+directory if cleanup needs to be retried.
 
 Discovery includes a boolean-only readiness receipt for the interactive desktop,
 Base Filtering Engine, Windows Firewall, active profile coverage, WFP success and

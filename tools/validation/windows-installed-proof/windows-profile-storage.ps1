@@ -31,9 +31,10 @@ function Enter-QualificationProfileStorage([string]$Profile, [string]$PrivateWor
         [IO.Path]::GetPathRoot($profilePath) -ieq $drive.Name) {
         throw 'Expected scoped work on the existing local NTFS DevHost drive.'
     }
-    for ($ancestor = $work; $ancestor -ine $root; $ancestor = [IO.Path]::GetDirectoryName($ancestor)) {
+    for ($ancestor = $work; $ancestor; $ancestor = [IO.Path]::GetDirectoryName($ancestor)) {
         $null = Get-OrdinaryQualificationDirectory $ancestor
     }
+    $available = $drive.AvailableFreeSpace
     $targetName = 'installed-cuda-profile-' + [Guid]::NewGuid().ToString('N')
     $target = (New-Item -ItemType Directory -Path $work -Name $targetName -ErrorAction Stop).FullName
     try {
@@ -48,14 +49,20 @@ function Enter-QualificationProfileStorage([string]$Profile, [string]$PrivateWor
         [IO.Directory]::Delete($target)
         throw
     }
-    @{profile=$profilePath; target=$target; freeBytes=$drive.AvailableFreeSpace}
+    @{profile=$profilePath; target=$target; freeBytes=$available; unlinked=$false}
 }
 
 function Exit-QualificationProfileStorage($Scope) {
-    if (!(Test-QualificationProfileJunction $Scope.profile $Scope.target)) {
-        throw 'The qualification junction changed before cleanup.'
+    if (!$Scope.unlinked) {
+        if (!(Test-QualificationProfileJunction $Scope.profile $Scope.target)) {
+            throw 'The qualification junction changed before cleanup.'
+        }
+        $null = Get-OrdinaryQualificationDirectory $Scope.target
+        [IO.Directory]::Delete($Scope.profile)
+        $Scope.unlinked = $true
     }
-    $null = Get-OrdinaryQualificationDirectory $Scope.target
-    [IO.Directory]::Delete($Scope.profile)
-    [IO.Directory]::Delete($Scope.target, $true)
+    if (Get-Item -LiteralPath $Scope.target -Force -ErrorAction SilentlyContinue) {
+        $null = Get-OrdinaryQualificationDirectory $Scope.target
+        [IO.Directory]::Delete($Scope.target, $true)
+    }
 }
