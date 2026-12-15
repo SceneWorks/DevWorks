@@ -872,6 +872,7 @@ def inside(args):
     owner_prompts = {}
     owner_replies = {}
     owner_reply_starts = {}
+    owner_reply_prompt_tags = {}
     owner_faults = {}
     stopped_work = {}
     completed_work = {}
@@ -1152,7 +1153,13 @@ def inside(args):
                     attempt = owner_replies[name]
                     original_pin = installed_conversation_pin(profile, attempt, desktop_pid)
                     require(original_pin[4] == "EmbeddedLocal", "the marked conversation must retain its local route before switching")
+                    prompt = owner_prompts[owner_reply_prompt_tags[name]]
+                    with closing(sqlite3.connect((profile / "workspace.sqlite").as_uri() + "?mode=ro",
+                                                 uri=True, timeout=2)) as database:
+                        owner = marked_owner(database, 0, prompt)
+                    require(owner and owner[1] == original_pin[0], "the local owner marker does not uniquely identify this conversation")
                     request["confirmPinnedSwitch"] = True
+                    request["conversationMarkerSha256"] = hashlib.sha256(prompt.encode()).hexdigest()
                 request["action"] = "selectModel"
                 request["syntheticLoopback"] = True
             elif request["action"] == "selectEffort":
@@ -1222,7 +1229,9 @@ def inside(args):
                         require(result.get("selectedModel") == request["selector"]["name"]
                                 and result.get("processId") == desktop_pid, "the exact window did not confirm its model selection")
                         if original_pin is not None:
-                            require(result.get("selectionInput") == "pointer", "the exact fixture choice did not confirm pointer activation")
+                            dpi = result.get("pointerDpi")
+                            require(result.get("selectionInput") == "pointer" and type(dpi) is int and dpi > 0,
+                                    "the exact fixture choice did not confirm pointer activation")
                             with closing(sqlite3.connect((profile / "workspace.sqlite").as_uri() + "?mode=ro",
                                                          uri=True, timeout=2)) as database:
                                 target = loopback_route(database, endpoint, fixture_started)
@@ -1454,6 +1463,7 @@ def inside(args):
             if fault_code is None:
                 owner_replies[name] = attempt
                 owner_reply_starts[name] = started
+                owner_reply_prompt_tags[name] = instruction["promptTag"]
                 if approval is not None:
                     reviewed_loopback["remoteAttempt"] = attempt
             else:
