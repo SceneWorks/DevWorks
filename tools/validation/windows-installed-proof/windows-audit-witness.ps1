@@ -39,6 +39,13 @@ public static class DwAuditExchange {
         public IntPtr Descriptor;
         public int InheritHandle;
     }
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    struct RenameInfo {
+        public uint Flags;
+        public IntPtr RootDirectory;
+        public uint FileNameLength;
+        public char FileName;
+    }
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,
         uint disposition, uint flags, IntPtr template);
@@ -48,8 +55,8 @@ public static class DwAuditExchange {
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInfo info);
     [DllImport("kernel32.dll")] static extern uint GetFileType(SafeFileHandle file);
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-    static extern bool MoveFileExW(string existing, string replacement, uint flags);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle file, int kind, byte[] info, uint size);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool CreateDirectoryW(string path, ref SecurityAttributes security);
 
@@ -107,13 +114,29 @@ public static class DwAuditExchange {
                 Length = Marshal.SizeOf(typeof(SecurityAttributes)),
                 Descriptor = buffer.AddrOfPinnedObject()
             };
-            using (var file = CreateFileW(pending, 0x40000000, 0, ref security, 1, 0x80, IntPtr.Zero)) {
+            const uint GenericWriteAndDelete = 0x40010000;
+            using (var file = CreateFileW(pending, GenericWriteAndDelete, 0, ref security, 1, 0x80, IntPtr.Zero)) {
                 if (file.IsInvalid) throw new Win32Exception();
-                using (var output = new FileStream(file, FileAccess.Write)) output.Write(bytes, 0, bytes.Length);
+                using (var output = new FileStream(file, FileAccess.Write)) {
+                    output.Write(bytes, 0, bytes.Length);
+                    output.Flush();
+                    ReplaceResponse(file, response);
+                }
             }
         } finally { buffer.Free(); }
+    }
+    static void ReplaceResponse(SafeFileHandle pending, string response) {
+        const int FileRenameInfoEx = 22;
+        const uint ReplaceIfExists = 1, PosixSemantics = 2;
+        byte[] name = Encoding.Unicode.GetBytes(response);
+        int nameOffset = Marshal.OffsetOf(typeof(RenameInfo), "FileName").ToInt32();
+        int lengthOffset = Marshal.OffsetOf(typeof(RenameInfo), "FileNameLength").ToInt32();
+        byte[] info = new byte[nameOffset + name.Length + 2];
+        Buffer.BlockCopy(BitConverter.GetBytes(ReplaceIfExists | PosixSemantics), 0, info, 0, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(name.Length), 0, info, lengthOffset, 4);
+        Buffer.BlockCopy(name, 0, info, nameOffset, name.Length);
         for (int attempt = 0; attempt != 50; ++attempt) {
-            if (MoveFileExW(pending, response, 1)) return;
+            if (SetFileInformationByHandle(pending, FileRenameInfoEx, info, (uint)info.Length)) return;
             int error = Marshal.GetLastWin32Error();
             // A temporary open during the atomic replacement can surface as
             // ACCESS_DENIED as well as SHARING_VIOLATION or LOCK_VIOLATION.

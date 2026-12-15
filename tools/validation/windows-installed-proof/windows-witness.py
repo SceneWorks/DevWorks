@@ -18,22 +18,20 @@ def open_windows_response(path):
     import _winapi
     import msvcrt
 
-    # The reader keeps its immutable file handle while the protected writer
-    # replaces the directory entry with the next response.
-    handle = _winapi.CreateFile(
-        str(path), _winapi.GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0,
-        _winapi.OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, 0,
-    )
-    try:
-        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-    except OSError:
-        _winapi.CloseHandle(handle)
-        raise
-    try:
-        return os.fdopen(descriptor, "rb")
-    except OSError:
-        os.close(descriptor)
-        raise
+    def open_shared(filename, flags):
+        # Keep the immutable response open while the protected writer publishes
+        # the next response at the same path.
+        handle = _winapi.CreateFile(
+            filename, _winapi.GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0,
+            _winapi.OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, 0,
+        )
+        try:
+            return msvcrt.open_osfhandle(handle, flags)
+        except BaseException:
+            _winapi.CloseHandle(handle)
+            raise
+
+    return open(path, "rb", opener=open_shared)
 
 
 def open_response(path):

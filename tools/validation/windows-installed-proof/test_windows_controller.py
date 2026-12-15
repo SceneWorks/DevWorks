@@ -731,13 +731,28 @@ class WindowsAuditWitness(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "requires native Windows file sharing")
     def test_open_response_allows_atomic_replacement_on_windows(self):
         open_response = runpy.run_path(Path(__file__).with_name("windows-witness.py"))["open_windows_response"]
+        publisher = Path(__file__).with_name("windows-audit-witness.ps1").resolve()
+        publish = r"""
+            $ErrorActionPreference='Stop'
+            $env:TEMP=$env:DW_TEST_AUDIT_ROOT
+            $env:TMP=$env:DW_TEST_AUDIT_ROOT
+            $source=Get-Content -LiteralPath $env:DW_TEST_AUDIT_PUBLISHER -Raw
+            $embedded=[regex]::Match($source, "(?s)Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@")
+            if(!$embedded.Success){throw 'Protected response publisher is absent'}
+            Add-Type -TypeDefinition $embedded.Groups[1].Value
+            $response=Join-Path $env:DW_TEST_AUDIT_ROOT 'response.json'
+            $pending=Join-Path $env:DW_TEST_AUDIT_ROOT 'pending.json'
+            $descriptor=(Get-Acl -LiteralPath $response).GetSecurityDescriptorBinaryForm()
+            [DwAuditExchange]::PublishResponse($pending,$response,[Text.Encoding]::UTF8.GetBytes('replacement'),$descriptor)
+        """
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            response, pending = root / "response.json", root / "pending.json"
+            response = root / "response.json"
             response.write_bytes(b"original")
-            pending.write_bytes(b"replacement")
+            env = dict(os.environ, DW_TEST_AUDIT_ROOT=str(root), DW_TEST_AUDIT_PUBLISHER=str(publisher))
             with open_response(response) as original:
-                pending.replace(response)
+                subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", publish],
+                               env=env, check=True, timeout=15)
                 with open_response(response) as replacement:
                     self.assertEqual(replacement.read(), b"replacement")
                 self.assertEqual(original.read(), b"original")
