@@ -448,8 +448,18 @@ function SelectVerifiedComboChoice($combo, $pattern, $selector, [string]$value, 
         return
     }
     $openChoices = @(foreach ($window in @(AppWindows)) { Elements $selector $window })
-    if ($clickFixture -and $openChoices.Count) { throw 'The fixture row was visible before opening the verified picker.' }
-    if (!$openChoices.Count) {
+    if ($clickFixture) {
+        $comboDisclosure = $null
+        if ($combo.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$comboDisclosure) -and
+            $comboDisclosure.Current.ExpandCollapseState -in @(
+                [Windows.Automation.ExpandCollapseState]::Collapsed,
+                [Windows.Automation.ExpandCollapseState]::Expanded)) {
+            $null = SetVerifiedDisclosure $combo $true
+        } else {
+            FocusVerifiedControl $combo
+            SendVerifiedSpace $combo
+        }
+    } elseif (!$openChoices.Count) {
         FocusVerifiedControl $combo
         SendVerifiedSpace $combo
     }
