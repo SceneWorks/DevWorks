@@ -3434,7 +3434,9 @@ pub fn reject_parent_dir_components(path: &Path, field: &str) -> Result<(), Trai
             reason: "artifact path must not be empty".into(),
         });
     }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if path.components().any(|c| {
+        matches!(c, Component::ParentDir) || matches!(c, Component::Normal(p) if p == "..")
+    }) {
         return Err(TrainingPilotError::InvalidField {
             field: field.to_owned(),
             reason: format!(

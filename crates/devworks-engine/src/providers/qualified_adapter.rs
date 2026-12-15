@@ -227,7 +227,9 @@ fn reject_unsafe_path_and_ancestor_symlinks(
             "{label} cannot be empty"
         )));
     }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if path.components().any(|c| {
+        matches!(c, Component::ParentDir) || matches!(c, Component::Normal(p) if p == "..")
+    }) {
         return Err(QualifiedAdapterError::IntegrityViolation(format!(
             "{label} cannot contain parent-directory traversal (`..`)"
         )));

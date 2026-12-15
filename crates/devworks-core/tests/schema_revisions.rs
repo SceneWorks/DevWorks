@@ -718,10 +718,11 @@ fn revision_1_documents_are_byte_identical_to_the_recorded_ones_but_the_document
             continue;
         }
         // Only the documented exceptions may differ, and nothing else.
-        let normalized =
-            serde_json::to_string_pretty(&without_exceptions(serde_json::from_str(&text).unwrap()))
-                .unwrap()
-                + "\n";
+        let normalized = serde_json::to_string_pretty(&devworks_core::fingerprint::sorted_json(
+            &without_exceptions(serde_json::from_str(&text).unwrap()),
+        ))
+        .unwrap()
+            + "\n";
         assert_eq!(
             devworks_core::fingerprint::sha256_hex(normalized.as_bytes()),
             *recorded,
