@@ -690,6 +690,18 @@ mod revision {
     fn strip(v: &mut Value, revision: u32) {
         match v {
             Value::Object(m) => {
+                if let Some(Value::Object(variants)) = m.remove("x-enum-since") {
+                    let values = m
+                        .get_mut("enum")
+                        .and_then(Value::as_array_mut)
+                        .expect("revisioned string enum");
+                    values.retain(|value| {
+                        !value
+                            .as_str()
+                            .and_then(|name| variants.get(name))
+                            .is_some_and(|variant| later(variant, revision))
+                    });
+                }
                 let mut gone = Vec::new();
                 if let Some(Value::Object(props)) = m.get_mut("properties") {
                     gone = props

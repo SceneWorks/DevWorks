@@ -95,6 +95,7 @@ pub struct SchemaRef {
     pub sha256: Digest,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("x-enum-since" = {"EmbeddedLocal": {"x-since": 45}}))]
 pub enum EndpointProfile {
     OpenAiResponses,
     CodexSubscriptionResponses,

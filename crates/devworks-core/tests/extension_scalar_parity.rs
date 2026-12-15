@@ -1,7 +1,8 @@
 //! `devworks-extension-protocol` mirrors sixteen of core's wire scalars and references instead of
 //! depending on core. This test feeds one corpus of valid and invalid JSON values to both copies
 //! of each mirrored type and requires the same decision, the same normalized output and the same
-//! JSON Schema, so a change to one copy fails here until the other copy matches.
+//! JSON Schema for the extension-facing values. Built-in inference has an additional
+//! endpoint profile that package codecs cannot use.
 use devworks_core::protocol::{self as core, provider as core_provider};
 use devworks_extension_protocol::scalars as ext;
 use schemars::{JsonSchema, schema_for};
@@ -36,10 +37,26 @@ fn same_validated<C, E>(
     C: DeserializeOwned + Serialize + JsonSchema,
     E: DeserializeOwned + Serialize + JsonSchema,
 {
+    let mut core_schema = serde_json::to_value(schema_for!(C)).unwrap();
+    let builtin_profile = match name {
+        "EndpointProfile" => Some(&mut core_schema),
+        "NativeBinding" => Some(core_schema.pointer_mut("/$defs/EndpointProfile").unwrap()),
+        _ => None,
+    };
+    if let Some(profile) = builtin_profile {
+        assert_eq!(
+            profile.as_object_mut().unwrap().remove("x-enum-since"),
+            Some(json!({"EmbeddedLocal": {"x-since": 45}}))
+        );
+        assert_eq!(
+            profile["enum"].as_array_mut().unwrap().pop(),
+            Some(json!("EmbeddedLocal"))
+        );
+    }
     assert_eq!(
-        serde_json::to_value(schema_for!(C)).unwrap(),
+        core_schema,
         serde_json::to_value(schema_for!(E)).unwrap(),
-        "{name}: core and extension-protocol schemas differ"
+        "{name}: core and extension-protocol schemas differ on shared values"
     );
     let (mut accepted, mut rejected) = (0, 0);
     for value in corpus {
@@ -250,6 +267,19 @@ fn enums_accept_and_reject_the_same_values() {
     .into();
     profiles.extend([json!("openAiResponses"), json!(""), json!(0)]);
     same::<core_provider::EndpointProfile, ext::EndpointProfile>("EndpointProfile", &profiles);
+    let embedded = json!("EmbeddedLocal");
+    assert_eq!(
+        decode::<core_provider::EndpointProfile>(&embedded, |_| Ok(())),
+        Some(embedded.clone())
+    );
+    assert_eq!(decode::<ext::EndpointProfile>(&embedded, |_| Ok(())), None);
+    let binding = json!({"connectionId": "connection-a", "accountRevision": "1",
+        "endpointProfile": embedded, "modelId": "model-a", "contextEpoch": "0"});
+    assert_eq!(
+        decode::<core_provider::NativeBinding>(&binding, |_| Ok(())),
+        Some(binding.clone())
+    );
+    assert_eq!(decode::<ext::NativeBinding>(&binding, |_| Ok(())), None);
     let mut outcomes: Vec<Value> = [
         "Completed",
         "ToolCallsReady",

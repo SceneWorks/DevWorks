@@ -76,8 +76,7 @@
         "ClaudeSubscriptionMessages",
         "OpenRouterChat",
         "CompatibleChat",
-        "Embedding",
-        "EmbeddedLocal"
+        "Embedding"
       ],
       "type": "string"
     },
