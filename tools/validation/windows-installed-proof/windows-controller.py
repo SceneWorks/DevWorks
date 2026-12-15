@@ -296,6 +296,18 @@ def settled_local_reply(profile, started, snapshot, pid, prompt):
                   AND json_extract(b.summary_json, '$.outcome') = 'Completed'
                   AND json_extract(u.pricing_snapshot_json, '$.host_process.pid') = ?
             """, (intents[0][0], started, snapshot, pid)).fetchall()
+            if not observed:
+                unavailable = database.execute("""
+                    SELECT 1 FROM operations o
+                    JOIN operation_attempts a ON a.operation_id = o.id
+                    JOIN json_each(a.observations_json) AS entry
+                    WHERE o.id = ? AND o.state = 'ObservedComplete'
+                      AND a.state = 'ObservedComplete' AND entry.type = 'object'
+                      AND (json_extract(entry.value, '$.replySettlement.kind') = 'WorkspaceReplyUnavailable'
+                           OR json_extract(entry.value, '$.reconciliation.evidence.kind') = 'WorkspaceReplyUnavailable')
+                    LIMIT 1
+                """, (intents[0][0],)).fetchone()
+                require(unavailable is None, "the marked owner reply settled unavailable")
     except sqlite3.OperationalError as fault:
         if "locked" in str(fault):
             return None

@@ -567,7 +567,8 @@ switch ($mode) {
         break
     }
     'check' {
-        $toolCheckbox = $data.selector.name -ceq 'ui.current_screen' -and $data.selector.type -ceq 'CheckBox'
+        $toolCheckbox = $data.selector.name -cin @('ui.current_screen', 'router.route') -and
+            $data.selector.type -ceq 'CheckBox'
         $allowOffscreen = $toolCheckbox -and $data.selector.includeOffscreen -is [bool] -and $data.selector.includeOffscreen
         if ($element.Current.ProcessId -ne $ProcessId -or (!$allowOffscreen -and $element.Current.IsOffscreen) -or
             !$element.Current.IsEnabled -or !$element.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
