@@ -130,14 +130,22 @@ def observed_probe_connections(rows, started, original):
     )
 
 
-def is_exact_open_disclosure(request, label):
+def is_exact_open_disclosure(request, label, *, include_offscreen=False):
+    selector = {"name": label, "type": "Button"}
+    if include_offscreen:
+        selector["includeOffscreen"] = True
     return (set(request) <= {"action", "selector", "value", "timeoutSeconds"}
             and request["action"] == "disclosure" and request.get("value") is True
-            and request.get("selector") == {"name": label, "type": "Button"})
+            and request.get("selector") == selector)
 
 
 def is_tool_settings_disclosure(request):
     return is_exact_open_disclosure(request, "Built-in tools")
+
+
+def is_fixture_model_disclosure(request, responder):
+    return (is_exact_open_disclosure(request, "Add a model by hand", include_offscreen=True)
+            and responder is not None and responder.poll() is None)
 
 
 def live_reasoning_observer(request, observers, desktop_pid):
@@ -1166,6 +1174,7 @@ def inside(args):
             require(desktop_pid is not None, "no previously verified DevWorks window")
             request = {key: val for key, val in instruction.items() if key not in {"op", "tag"}}
             reasoning_observer = live_reasoning_observer(request, observers, desktop_pid)
+            fixture_model_disclosure = is_fixture_model_disclosure(request, responder)
             original_pin = None
             require(request["action"] in {"invoke", "set", "check", "wait", "inventory", "checkFolderClosed",
                                           "checkAttachmentClosed", "selectFolder", "selectAttachment"}
@@ -1174,6 +1183,7 @@ def inside(args):
                         (request["action"] in {"selectModel", "selectLoopbackModel", "selectEffort"}
                          or (request["action"] == "selectFixtureOption" and responder and responder.poll() is None)
                          or is_tool_settings_disclosure(request)
+                         or fixture_model_disclosure
                          or reasoning_observer is not None))
                     or (probe_active and is_probe_disclosure(instruction)),
                     "unsupported UI action")
@@ -1309,6 +1319,10 @@ def inside(args):
                                 "the exact window did not confirm its model and effort selection")
                     elif reasoning_observer is not None:
                         require_reasoning_expansion(result, desktop_pid, reasoning_observer)
+                    elif fixture_model_disclosure:
+                        require(result.get("expanded") is True and result.get("processId") == desktop_pid
+                                and responder.poll() is None,
+                                "the manual model form did not open with its original fixture")
                     write(actions_dir / f"{number}.json", result)
                     return result
                 except (subprocess.CalledProcessError, ValueError):

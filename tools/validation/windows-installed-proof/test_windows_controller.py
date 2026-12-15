@@ -720,6 +720,21 @@ class WindowsCampaignSafety(unittest.TestCase):
                     {**step, "selector": {**step["selector"], "includeOffscreen": True}}):
             self.assertFalse(allows(bad))
 
+    def test_manual_model_disclosure_requires_its_live_fixture(self):
+        allows = controller["is_fixture_model_disclosure"]
+        step = {"action": "disclosure", "value": True, "selector": {
+            "name": "Add a model by hand", "type": "Button", "includeOffscreen": True}}
+        fixture = Mock()
+        fixture.poll.return_value = None
+        self.assertTrue(allows(step, fixture))
+        self.assertFalse(allows(step, None))
+        for invalid in ({**step, "value": False}, {**step, "pickerInvoke": "other"},
+                        {**step, "selector": {**step["selector"], "includeOffscreen": False}},
+                        {**step, "selector": {**step["selector"], "name": "Reasoning"}}):
+            self.assertFalse(allows(invalid, fixture))
+        fixture.poll.return_value = 0
+        self.assertFalse(allows(step, fixture))
+
     def test_live_reasoning_disclosure_requires_the_exact_open_and_running_observer(self):
         find = controller["live_reasoning_observer"]
         verify = controller["require_reasoning_expansion"]

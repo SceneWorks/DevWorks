@@ -302,12 +302,12 @@ function FocusVerifiedControl($element, [switch]$allowOffscreen) {
     throw 'The exact enabled control did not acquire keyboard focus.'
 }
 
-function SetVerifiedDisclosure($element, [bool]$expanded) {
+function SetVerifiedDisclosure($element, [bool]$expanded, [switch]$allowOffscreen) {
     $pattern = $null
-    if ($element.Current.ProcessId -ne $ProcessId -or $element.Current.IsOffscreen -or
+    if ($element.Current.ProcessId -ne $ProcessId -or (!$allowOffscreen -and $element.Current.IsOffscreen) -or
         !$element.Current.IsEnabled -or
         !$element.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
-        throw 'Expected an exact visible enabled disclosure.'
+        throw 'Expected an exact enabled disclosure within its allowed scope.'
     }
     $open = [Windows.Automation.ExpandCollapseState]::Expanded
     $closed = [Windows.Automation.ExpandCollapseState]::Collapsed
@@ -321,7 +321,7 @@ function SetVerifiedDisclosure($element, [bool]$expanded) {
         if (!(WaitDisclosure $pattern $desired 800)) {
             # A pinned older app can report native expansion without consuming it.
             # Space is the ordinary keyboard activation for the exact focused button.
-            FocusVerifiedControl $element
+            FocusVerifiedControl $element -allowOffscreen:$allowOffscreen
             $state = $pattern.Current.ExpandCollapseState
             if ($state -notin $open, $closed) { throw 'The exact disclosure lost its stable state.' }
             if ($state -ne $desired) {
@@ -755,12 +755,15 @@ switch ($mode) {
         break
     }
     'disclosure' {
-        $names = @('Details of DW-472 loopback control', 'Details of DW-472 blocked control', 'Built-in tools', 'Reasoning')
+        $names = @('Details of DW-472 loopback control', 'Details of DW-472 blocked control', 'Built-in tools',
+            'Reasoning', 'Add a model by hand')
+        $manualModel = $data.selector.name -ceq 'Add a model by hand'
         if ($data.selector.name -cnotin $names -or $data.selector.type -cne 'Button' -or
-            $data.value -isnot [bool] -or ($data.selector.name -ceq 'Reasoning' -and !$data.value)) {
+            $data.value -isnot [bool] -or (($manualModel -or $data.selector.name -ceq 'Reasoning') -and !$data.value)) {
             throw 'Expected an allowed disclosure and a Boolean state.'
         }
-        $receipt.activation = SetVerifiedDisclosure $element $data.value
+        $allowOffscreen = $manualModel -and $data.selector.includeOffscreen -is [bool] -and $data.selector.includeOffscreen
+        $receipt.activation = SetVerifiedDisclosure $element $data.value -allowOffscreen:$allowOffscreen
         $receipt.expanded = $data.value
         break
     }
