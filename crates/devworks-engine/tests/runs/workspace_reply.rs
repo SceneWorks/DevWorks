@@ -1233,25 +1233,27 @@ fn a_structured_home_reply_requires_direct_owner_input_and_the_exact_schema() {
             )
             .unwrap()
         ));
-        let requests = wire.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2, "tool and continuation only");
-        assert_eq!(*wire.deadlines.lock().unwrap(), [120_000, 120_000]);
-        for request in requests.iter() {
-            assert_eq!(
-                request["response_format"]["json_schema"]["schema"],
-                devworks_core::providers::chat_reply::document()
+        {
+            let requests = wire.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2, "tool and continuation only");
+            assert_eq!(*wire.deadlines.lock().unwrap(), [120_000, 120_000]);
+            for request in requests.iter() {
+                assert_eq!(
+                    request["response_format"]["json_schema"]["schema"],
+                    devworks_core::providers::chat_reply::document()
+                );
+            }
+            assert!(
+                requests[1]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|message| {
+                        message["role"] == "tool"
+                            && message["tool_call_id"] == "current-screen-native"
+                    })
             );
         }
-        assert!(
-            requests[1]["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|message| {
-                    message["role"] == "tool" && message["tool_call_id"] == "current-screen-native"
-                })
-        );
-        drop(requests);
         app.shutdown().await;
     });
 }
