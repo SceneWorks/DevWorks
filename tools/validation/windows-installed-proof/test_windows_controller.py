@@ -158,6 +158,89 @@ class WindowsPreviewEvidence(unittest.TestCase):
                 exclusive(profile, self.attempt)
 
 
+class WindowsPositionedWork(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.profile = Path(temporary.name).resolve()
+        self.database = sqlite3.connect(self.profile / "workspace.sqlite")
+        self.addCleanup(self.database.close)
+        self.database.executescript("""
+            CREATE TABLE projects (id TEXT, name TEXT);
+            CREATE TABLE work_items (id TEXT, title TEXT, project_id TEXT, parent_feature_id TEXT);
+            CREATE TABLE operations (id TEXT, capability TEXT, root_id TEXT, created_at INTEGER);
+            CREATE TABLE operation_attempts (id TEXT, boot_id TEXT);
+            CREATE TABLE usage_attempts (attempt_id TEXT, created_at INTEGER, session_id TEXT,
+                catalog_model_id TEXT, endpoint_profile TEXT, connection_id TEXT, purpose TEXT,
+                state TEXT, role TEXT, execution_root_id TEXT, pricing_snapshot_json TEXT);
+            CREATE TABLE usage_attempt_balances (attempt_id TEXT, local_quiescent INTEGER,
+                unknown_tail INTEGER, summary_json TEXT);
+            INSERT INTO projects VALUES ('project','Installed qualification');
+            INSERT INTO work_items VALUES ('target','Synthetic Stop','project',NULL),
+                ('other','Different card','project',NULL);
+        """)
+
+    def add_attempt(self, identifier, *, created=110, session="selected", model="official", boot="exact-boot",
+                    state="Dispatched", role="IssueCoordinator", root="target", outcome=None, finished=None,
+                    pid=433, epoch=1):
+        self.database.execute("INSERT INTO operation_attempts VALUES (?,?)", (identifier, boot))
+        self.database.execute("INSERT INTO usage_attempts VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
+            identifier, created, session, model, "EmbeddedLocal", "embedded-local", "Conversation", state,
+            role, root, json.dumps({"host_process": {"pid": pid}, "context_epoch": epoch}),
+        ))
+        if outcome is not None:
+            self.database.execute("INSERT INTO usage_attempt_balances VALUES (?,?,?,?)", (
+                identifier, 1, 0, json.dumps({"outcome": outcome, "finished_at_ms": finished}),
+            ))
+        self.database.commit()
+
+    def test_serial_tool_uses_only_the_bounded_local_owner_session_and_epoch(self):
+        self.add_attempt("owner", created=200, state="Settled", role="WorkspaceCoordinator", root=None)
+        for name, options in (
+            ("early", {"created": 90}), ("other-session", {"session": "separate"}),
+            ("other-model", {"model": "different"}), ("other-boot", {"boot": "historical"}),
+            ("other-epoch", {"epoch": 2}), ("actual-tool", {}),
+        ):
+            self.add_attempt(name, state="Settled", role="WorkspaceCoordinator", root=None,
+                             outcome="ToolCallsReady", finished=180, **options)
+        tool = controller["serial_tool_attempt"]
+        self.assertEqual(tool(self.profile, "owner", 100), "actual-tool")
+        self.add_attempt("ambiguous", state="Settled", role="WorkspaceCoordinator", root=None,
+                         outcome="ToolCallsReady", finished=190)
+        with self.assertRaisesRegex(ValueError, "one serial native tool attempt"):
+            tool(self.profile, "owner", 100)
+
+    def work(self, **options):
+        return controller["work_stop_state"](self.profile, "Installed qualification", "Synthetic Stop",
+                                             "official", 433, 100, **options)
+
+    def test_work_stop_position_and_durable_release_match_one_root(self):
+        self.add_attempt("not-started", state="CancelledBeforeDispatch")
+        self.add_attempt("different-card", root="other")
+        self.assertIsNone(self.work())
+        self.add_attempt("positioned")
+        attempt = self.work()
+        self.assertEqual(attempt, {"attemptId": "positioned", "workRoot": "target"})
+        self.assertIsNone(self.work(attempt=attempt, pressed=125))
+        self.database.execute("UPDATE usage_attempts SET state = 'Settled' WHERE attempt_id = 'positioned'")
+        self.database.execute("INSERT INTO usage_attempt_balances VALUES (?,?,?,?)", (
+            "positioned", 1, 0, json.dumps({"outcome": "Cancelled", "finished_at_ms": 190}),
+        ))
+        self.database.execute("INSERT INTO operations VALUES ('exact-stop','runs.stop','target',130)")
+        self.database.commit()
+        stopped = self.work(attempt=attempt, pressed=125)
+        self.assertEqual(stopped["stopOperationId"], "exact-stop")
+        self.assertTrue(stopped["localQuiescent"])
+
+    def test_rejects_a_stale_or_competing_dispatched_attempt(self):
+        self.add_attempt("stale", created=90)
+        with self.assertRaisesRegex(ValueError, "expected native route"):
+            self.work()
+        self.add_attempt("current")
+        with self.assertRaisesRegex(ValueError, "multiple dispatched requests"):
+            self.work()
+
+
 class WindowsCampaignSafety(unittest.TestCase):
     safety = controller["SAFETY"]
 

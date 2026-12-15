@@ -286,6 +286,81 @@ def settled_local_reply(profile, started, snapshot, pid, prompt):
     return observed[0][0] if observed else None
 
 
+def serial_tool_attempt(profile, final_id, started):
+    path = profile / "workspace.sqlite"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as database:
+        matches = database.execute("""
+            SELECT earlier.attempt_id
+            FROM usage_attempts final JOIN operation_attempts final_op ON final_op.id = final.attempt_id
+            JOIN usage_attempts earlier ON earlier.session_id = final.session_id
+            JOIN operation_attempts earlier_op ON earlier_op.id = earlier.attempt_id
+            JOIN usage_attempt_balances balance ON balance.attempt_id = earlier.attempt_id
+            WHERE final.attempt_id = ? AND final.created_at >= ? AND final.endpoint_profile = 'EmbeddedLocal'
+                AND earlier.created_at >= ? AND earlier.created_at < final.created_at
+                AND earlier_op.boot_id = final_op.boot_id AND earlier.catalog_model_id = final.catalog_model_id
+                AND earlier.connection_id = final.connection_id AND earlier.endpoint_profile = final.endpoint_profile
+                AND json_extract(earlier.pricing_snapshot_json, '$.context_epoch')
+                    IS json_extract(final.pricing_snapshot_json, '$.context_epoch')
+                AND earlier.purpose = 'Conversation' AND earlier.state = 'Settled' AND balance.local_quiescent = 1
+                AND json_extract(balance.summary_json, '$.outcome') = 'ToolCallsReady'
+                AND json_extract(balance.summary_json, '$.finished_at_ms') <= final.created_at
+        """, (final_id, started, started)).fetchall()
+    require(len(matches) == 1, "the final owner reply does not identify one serial native tool attempt")
+    return matches[0][0]
+
+
+def work_stop_state(profile, project_name, title, snapshot, pid, started, *, attempt=None, pressed=None):
+    path = profile / "workspace.sqlite"
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as database:
+            database.execute("BEGIN")
+            roots = database.execute("""
+                SELECT w.id FROM work_items w JOIN projects p ON p.id = w.project_id
+                WHERE p.name = ? AND w.title = ? AND w.parent_feature_id IS NULL
+            """, (project_name, title)).fetchall()
+            require(len(roots) == 1, "Work Stop requires a unique synthetic root in the exact project")
+            root, = roots[0]
+            if attempt is None:
+                running = database.execute("""
+                    SELECT attempt_id, catalog_model_id, endpoint_profile, role, purpose, created_at,
+                           json_extract(pricing_snapshot_json, '$.host_process.pid')
+                    FROM usage_attempts WHERE execution_root_id = ? AND state = 'Dispatched'
+                """, (root,)).fetchall()
+                require(len(running) <= 1, "multiple dispatched requests belong to the selected Work root")
+                if not running:
+                    return None
+                attempt_id, model, endpoint, role, purpose, created, process = running[0]
+                require((model, endpoint, purpose, process) == (snapshot, "EmbeddedLocal", "Conversation", pid)
+                        and role in {"IssueCoordinator", "FeatureCoordinator"} and created >= started,
+                        "the dispatched Work request differs from the expected native route")
+                return {"attemptId": attempt_id, "workRoot": root}
+            require(attempt["workRoot"] == root, "the Work root changed after the positioned Stop")
+            settled = database.execute("""
+                SELECT a.state, b.local_quiescent, b.unknown_tail,
+                       json_extract(b.summary_json, '$.outcome'), json_extract(b.summary_json, '$.finished_at_ms')
+                FROM usage_attempts a JOIN usage_attempt_balances b USING(attempt_id)
+                WHERE a.attempt_id = ? AND a.execution_root_id = ?
+            """, (attempt["attemptId"], root)).fetchone()
+            if settled is None or settled[0] != "Settled" or settled[1] != 1:
+                return None
+            _, _, unknown_tail, outcome, finished = settled
+            require(outcome == "Cancelled" and unknown_tail == 0 and type(finished) is int and finished >= pressed,
+                    "the exact Work request did not settle as a positioned cancellation")
+            stops = database.execute("""
+                SELECT id FROM operations WHERE capability = 'runs.stop' AND root_id = ?
+                    AND created_at BETWEEN ? AND ?
+            """, (root, pressed, finished)).fetchall()
+            if not stops:
+                return None
+            require(len(stops) == 1, "multiple Stop operations match the selected cancellation")
+            return {**attempt, "stopOperationId": stops[0][0], "pressedMs": pressed, "finishedMs": finished,
+                    "outcome": outcome, "localQuiescent": True}
+    except sqlite3.OperationalError as error:
+        if "locked" in str(error):
+            return None
+        raise
+
+
 def discovery_config(source):
     host = Path(os.environ["DEV_HOST_ROOT"])
     volume = host / "weights"
@@ -367,6 +442,8 @@ def inside(args):
     marks = {}
     owner_prompts = {}
     owner_replies = {}
+    owner_reply_starts = {}
+    stopped_work = {}
     process_ids = []
     observers = {}
     observer_failures = {}
@@ -777,6 +854,32 @@ def inside(args):
                            instruction.get("seconds", 1800), "the marked local owner reply did not settle")
             require(app_window() == desktop_pid, "the verified desktop exited while waiting for its owner reply")
             owner_replies[name] = attempt
+            owner_reply_starts[name] = started
+        elif op == "stopWork":
+            require(mode == "campaign" and desktop_pid and app_window() == desktop_pid,
+                    "Work Stop requires the verified installed desktop")
+            name, project, title = (instruction[key] for key in ("name", "project", "title"))
+            require(all(isinstance(value, str) and 1 <= len(value) <= 128 for value in (name, project, title))
+                    and name not in stopped_work, "use a unique name and the exact synthetic Work detail")
+            case_id = instruction["case"]
+            require(case_id in verified_models, "Work Stop requires an already verified installed model")
+            [case] = [row for row in read(plan)["cases"] if row["id"] == case_id]
+            started = marks[instruction["startedMark"]]
+            require(started >= process_ids[-1]["startedMs"], "mark Work Start in the current installed boot")
+            action({"op": "ui", "action": "wait", "timeoutSeconds": 8,
+                    "selector": {"name": title, "type": "Text"}}, f"{number}-work-title")
+            arguments = (profile, project, title, case["snapshot"]["identity"], desktop_pid, started)
+            selected = poll(lambda: work_stop_state(*arguments), instruction.get("seconds", 180),
+                            "the exact rooted native Work request did not dispatch")
+            require(app_window() == desktop_pid and work_stop_state(*arguments) == selected,
+                    "the selected Work request changed before Stop")
+            pressed = epoch_ms()
+            action({"op": "ui", "action": "invoke", "timeoutSeconds": 8,
+                    "selector": {"name": "Stop", "type": "Button"}}, f"{number}-work-stop")
+            stopped_work[name] = poll(lambda: work_stop_state(*arguments, attempt=selected, pressed=pressed),
+                                      instruction.get("releaseSeconds", 180),
+                                      "the exact stopped Work request did not cancel and become quiescent")
+            write(output(instruction["file"]), stopped_work[name])
         elif op == "capture":
             require(desktop_pid is None and not app_window(), "capture requires the stopped profile")
             attempts = instruction["attempts"]
@@ -785,10 +888,18 @@ def inside(args):
                 observed = inventory(profile, marks)
                 for role, bounds in attempts.items():
                     if isinstance(bounds, dict):
-                        require(set(bounds) == {"ownerReply"}, "expected an observed owner reply capture key")
-                        attempt = owner_replies[bounds["ownerReply"]]
+                        if set(bounds) == {"stoppedWork"}:
+                            attempt = stopped_work[bounds["stoppedWork"]]["attemptId"]
+                        else:
+                            require(set(bounds) == {"ownerReply"} or
+                                    (set(bounds) == {"ownerReply", "serialTool"} and bounds["serialTool"] is True),
+                                    "expected the observed owner reply, its serial tool, or positioned Work Stop")
+                            owner = bounds["ownerReply"]
+                            attempt = owner_replies[owner]
+                            if bounds.get("serialTool"):
+                                attempt = serial_tool_attempt(profile, attempt, owner_reply_starts[owner])
                         require(any(row["attempt_id"] == attempt for row in observed["attempts"]),
-                                "the owner reply attempt is missing from the stopped profile")
+                                "the marked attempt is missing from the stopped profile")
                         roles[role] = attempt
                         continue
                     start, end = (marks[key] for key in bounds)
