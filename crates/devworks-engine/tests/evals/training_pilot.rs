@@ -3332,3 +3332,103 @@ fn dw476_layer_qualified_lora_target_rejects_other_layer_backend_mutation() {
         ));
     });
 }
+
+#[test]
+fn dw476_training_probe_rejects_duplicate_episode_and_attempt_ids_across_groups_and_bundles() {
+    use devworks_core::services::evals::training_pilot::probe_and_build_grpo_batch;
+
+    let policy = qwen4_policy("qwen4-35b-a3b-pol-v1");
+    let cfg = qwen4_config("pilot-dup-train-ids");
+
+    let base_eps: Vec<RolloutEpisode> = [(0, 0.0), (1, 1.0), (2, 0.0), (3, 1.0)]
+        .into_iter()
+        .map(|(r, s)| {
+            make_episode(
+                "grp-dup-a",
+                r,
+                "task-dup-1",
+                &policy,
+                s,
+                EpisodeOutcomeKind::Completed,
+                true,
+            )
+        })
+        .collect();
+
+    // 1. Cross-group duplicate episode_id inside a single bundle (cloning episodes and changing
+    // only group_id) MUST fail closed instead of admitting both groups.
+    let mut cloned_ep_id = base_eps.clone();
+    for ep in &mut cloned_ep_id {
+        ep.group_id = "grp-dup-b".into();
+    }
+    let mut cross_group_ep_eps = base_eps.clone();
+    cross_group_ep_eps.extend(cloned_ep_id);
+    let cross_group_ep_bundle = seal_bundle(
+        DatasetSplit::Training,
+        dref("dw476-train-ds"),
+        cross_group_ep_eps,
+    );
+    let err_ep =
+        probe_and_build_grpo_batch(&cfg, &[cross_group_ep_bundle], &policy, &Redactor::new())
+            .expect_err("duplicate episode_id across groups MUST be rejected");
+    assert!(matches!(err_ep, TrainingPilotError::IntegrityViolation(_)));
+
+    // 2. Cross-group duplicate episode attempt_id (distinct episode_id, same attempt_id) MUST fail closed.
+    let mut cloned_att_id = base_eps.clone();
+    for (idx, ep) in cloned_att_id.iter_mut().enumerate() {
+        ep.group_id = "grp-dup-b".into();
+        ep.episode_id = format!("ep-grp-b-{idx}");
+    }
+    let mut cross_group_att_eps = base_eps.clone();
+    cross_group_att_eps.extend(cloned_att_id);
+    let cross_group_att_bundle = seal_bundle(
+        DatasetSplit::Training,
+        dref("dw476-train-ds"),
+        cross_group_att_eps,
+    );
+    let err_att =
+        probe_and_build_grpo_batch(&cfg, &[cross_group_att_bundle], &policy, &Redactor::new())
+            .expect_err("duplicate episode attempt_id across groups MUST be rejected");
+    assert!(matches!(err_att, TrainingPilotError::IntegrityViolation(_)));
+
+    // 3. Cross-group duplicate turn attempt_id (distinct episode_id and episode attempt_id) MUST fail closed.
+    let mut cloned_turn_att = base_eps.clone();
+    for (idx, ep) in cloned_turn_att.iter_mut().enumerate() {
+        ep.group_id = "grp-dup-b".into();
+        ep.episode_id = format!("ep-grp-c-{idx}");
+        ep.attempt_id = format!("att-grp-c-{idx}");
+    }
+    let mut cross_group_turn_eps = base_eps.clone();
+    cross_group_turn_eps.extend(cloned_turn_att);
+    let cross_group_turn_bundle = seal_bundle(
+        DatasetSplit::Training,
+        dref("dw476-train-ds"),
+        cross_group_turn_eps,
+    );
+    let err_turn =
+        probe_and_build_grpo_batch(&cfg, &[cross_group_turn_bundle], &policy, &Redactor::new())
+            .expect_err("duplicate turn attempt_id across groups MUST be rejected");
+    assert!(matches!(
+        err_turn,
+        TrainingPilotError::IntegrityViolation(_)
+    ));
+
+    // 4. Cross-bundle duplicate episode_id across two separately sealed training bundles MUST fail closed.
+    let bundle_a = seal_bundle(
+        DatasetSplit::Training,
+        dref("dw476-train-ds"),
+        base_eps.clone(),
+    );
+    let mut bundle_b_eps = base_eps;
+    for ep in &mut bundle_b_eps {
+        ep.group_id = "grp-dup-bundle-b".into();
+    }
+    let bundle_b = seal_bundle(DatasetSplit::Training, dref("dw476-train-ds"), bundle_b_eps);
+    let err_cross_bundle =
+        probe_and_build_grpo_batch(&cfg, &[bundle_a, bundle_b], &policy, &Redactor::new())
+            .expect_err("duplicate episode_id across supplied training bundles MUST be rejected");
+    assert!(matches!(
+        err_cross_bundle,
+        TrainingPilotError::IntegrityViolation(_)
+    ));
+}

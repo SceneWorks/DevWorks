@@ -1949,6 +1949,7 @@ pub fn probe_and_build_grpo_batch(
     let job_identity_digest = config.job_identity_digest()?;
     let mut bundle_fixture_digests = Vec::with_capacity(bundles.len());
     let mut grouped_episodes: BTreeMap<String, Vec<(&RolloutEpisode, bool)>> = BTreeMap::new();
+    let mut seen_identities = super::rollout_capture::RolloutIdentityTracker::default();
 
     for bundle in bundles {
         if bundle.schema_version != ROLLOUT_INTERCHANGE_SCHEMA_VERSION {
@@ -1981,6 +1982,13 @@ pub fn probe_and_build_grpo_batch(
         let fixture_ok = bundle.verify_fixture_digest().is_ok();
         bundle_fixture_digests.push(bundle.fixture_digest.clone());
         for episode in &bundle.episodes {
+            seen_identities
+                .record_episode_and_turn_identities(episode)
+                .map_err(|err| {
+                    TrainingPilotError::IntegrityViolation(format!(
+                        "training rollout bundle identity validation failed: {err}"
+                    ))
+                })?;
             let gid = if episode.group_id.trim().is_empty() {
                 "<missing_group_id>".to_owned()
             } else {
@@ -4790,7 +4798,7 @@ fn absolutize_path(path: &Path) -> Result<PathBuf, TrainingPilotError> {
     if path.is_absolute() {
         Ok(path.to_path_buf())
     } else {
-        let cwd = std::env::current_dir().map_err(|e| TrainingPilotError::Io {
+        let cwd = fs::canonicalize(Path::new(".")).map_err(|e| TrainingPilotError::Io {
             path: ".".into(),
             reason: e.to_string(),
         })?;

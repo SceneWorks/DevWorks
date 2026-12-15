@@ -1497,6 +1497,8 @@ def probe_and_build_batch(
 
     grouped: dict[str, list[tuple[dict[str, Any], bool]]] = {}
     fixture_digests: list[str] = []
+    seen_bundle_episode_ids: set[str] = set()
+    seen_bundle_attempt_ids: set[str] = set()
     for bundle in bundles:
         if not isinstance(bundle, dict):
             raise PilotError("invalid_field", "rollout bundle must be a JSON object")
@@ -1523,6 +1525,37 @@ def probe_and_build_batch(
         for ep in episodes:
             if not isinstance(ep, dict):
                 raise PilotError("invalid_field", "rollout episode must be an object")
+            eid_raw = ep.get("episode_id")
+            if isinstance(eid_raw, str) and eid_raw.strip():
+                eid_norm = eid_raw.strip()
+                if eid_norm in seen_bundle_episode_ids:
+                    raise PilotError(
+                        "integrity_violation",
+                        f"duplicate training episode_id `{eid_norm}` across supplied rollout bundles/groups",
+                    )
+                seen_bundle_episode_ids.add(eid_norm)
+            aid_raw = ep.get("attempt_id")
+            if isinstance(aid_raw, str) and aid_raw.strip():
+                aid_norm = aid_raw.strip()
+                if aid_norm in seen_bundle_attempt_ids:
+                    raise PilotError(
+                        "integrity_violation",
+                        f"duplicate training attempt_id `{aid_norm}` across supplied rollout bundles/groups",
+                    )
+                seen_bundle_attempt_ids.add(aid_norm)
+            turns_raw = ep.get("turns")
+            if isinstance(turns_raw, list):
+                for turn in turns_raw:
+                    if isinstance(turn, dict):
+                        t_aid_raw = turn.get("attempt_id")
+                        if isinstance(t_aid_raw, str) and t_aid_raw.strip():
+                            t_aid_norm = t_aid_raw.strip()
+                            if t_aid_norm in seen_bundle_attempt_ids:
+                                raise PilotError(
+                                    "integrity_violation",
+                                    f"duplicate training turn attempt_id `{t_aid_norm}` across supplied rollout bundles/groups",
+                                )
+                            seen_bundle_attempt_ids.add(t_aid_norm)
             gid_raw = ep.get("group_id")
             gid = gid_raw.strip() if isinstance(gid_raw, str) and gid_raw.strip() else "<missing_group_id>"
             grouped.setdefault(gid, []).append((ep, fixture_ok))

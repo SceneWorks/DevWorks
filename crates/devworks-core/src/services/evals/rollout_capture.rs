@@ -905,22 +905,101 @@ fn validate_rollout_bundle_contents(
         return Err(RolloutCaptureError::EmptyEpisodes);
     }
 
-    let mut seen_episode_ids = BTreeSet::new();
-    let mut seen_attempt_ids = BTreeSet::new();
-    let mut seen_group_retries = BTreeSet::new();
+    let mut identities = RolloutIdentityTracker::default();
     let mut group_identities: BTreeMap<&str, (&TaskIdentity, &PolicyIdentity)> = BTreeMap::new();
 
     for episode in &bundle.episodes {
-        validate_episode(
-            episode,
-            &mut seen_episode_ids,
-            &mut seen_attempt_ids,
-            &mut seen_group_retries,
-            &mut group_identities,
-        )?;
+        validate_episode(episode, &mut identities, &mut group_identities)?;
     }
 
     Ok(())
+}
+
+/// Shared bundle-wide and cross-bundle uniqueness tracker for rollout episode, attempt, and
+/// per-group retry identities. Reused by both [`validate_rollout_bundle`] and
+/// [`super::training_pilot::probe_and_build_grpo_batch`] so duplicate trajectories cannot enter
+/// multiple groups or optimizer steps.
+#[derive(Debug, Default)]
+pub(crate) struct RolloutIdentityTracker<'a> {
+    seen_episode_ids: BTreeSet<&'a str>,
+    seen_attempt_ids: BTreeSet<&'a str>,
+    seen_group_retries: BTreeSet<(&'a str, u32)>,
+}
+
+impl<'a> RolloutIdentityTracker<'a> {
+    pub(crate) fn record_episode_strict(
+        &mut self,
+        episode: &'a RolloutEpisode,
+    ) -> Result<(), RolloutCaptureError> {
+        require_non_empty(&episode.episode_id, "episode.episode_id")?;
+        require_non_empty(&episode.attempt_id, "episode.attempt_id")?;
+        require_non_empty(&episode.group_id, "episode.group_id")?;
+        self.record_episode_id(episode.episode_id.as_str())?;
+        self.record_attempt_id(episode.attempt_id.as_str())?;
+        self.record_group_retry(episode.group_id.as_str(), episode.retry_index)?;
+        Ok(())
+    }
+
+    /// Enforce unique non-empty `episode_id`, `episode.attempt_id`, and `turn.attempt_id` across
+    /// all groups and supplied bundles without overriding per-group missing-identity diagnostics.
+    pub(crate) fn record_episode_and_turn_identities(
+        &mut self,
+        episode: &'a RolloutEpisode,
+    ) -> Result<(), RolloutCaptureError> {
+        let eid = episode.episode_id.trim();
+        if !eid.is_empty() {
+            self.record_episode_id(eid)?;
+        }
+        let aid = episode.attempt_id.trim();
+        if !aid.is_empty() {
+            self.record_attempt_id(aid)?;
+        }
+        for turn in &episode.turns {
+            let t_aid = turn.attempt_id.trim();
+            if !t_aid.is_empty() {
+                self.record_attempt_id(t_aid)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_episode_id(
+        &mut self,
+        episode_id: &'a str,
+    ) -> Result<(), RolloutCaptureError> {
+        if !self.seen_episode_ids.insert(episode_id) {
+            return Err(RolloutCaptureError::DuplicateEpisodeId(
+                episode_id.to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_attempt_id(
+        &mut self,
+        attempt_id: &'a str,
+    ) -> Result<(), RolloutCaptureError> {
+        if !self.seen_attempt_ids.insert(attempt_id) {
+            return Err(RolloutCaptureError::DuplicateAttemptId(
+                attempt_id.to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_group_retry(
+        &mut self,
+        group_id: &'a str,
+        retry_index: u32,
+    ) -> Result<(), RolloutCaptureError> {
+        if !self.seen_group_retries.insert((group_id, retry_index)) {
+            return Err(RolloutCaptureError::DuplicateGroupRetry {
+                group_id: group_id.to_owned(),
+                retry_index,
+            });
+        }
+        Ok(())
+    }
 }
 
 fn validate_permissions(permissions: &DataPermissionBinding) -> Result<(), RolloutCaptureError> {
@@ -955,31 +1034,10 @@ fn validate_permissions(permissions: &DataPermissionBinding) -> Result<(), Rollo
 
 fn validate_episode<'a>(
     episode: &'a RolloutEpisode,
-    seen_episode_ids: &mut BTreeSet<&'a str>,
-    seen_attempt_ids: &mut BTreeSet<&'a str>,
-    seen_group_retries: &mut BTreeSet<(&'a str, u32)>,
+    identities: &mut RolloutIdentityTracker<'a>,
     group_identities: &mut BTreeMap<&'a str, (&'a TaskIdentity, &'a PolicyIdentity)>,
 ) -> Result<(), RolloutCaptureError> {
-    require_non_empty(&episode.episode_id, "episode.episode_id")?;
-    require_non_empty(&episode.attempt_id, "episode.attempt_id")?;
-    require_non_empty(&episode.group_id, "episode.group_id")?;
-
-    if !seen_episode_ids.insert(episode.episode_id.as_str()) {
-        return Err(RolloutCaptureError::DuplicateEpisodeId(
-            episode.episode_id.clone(),
-        ));
-    }
-    if !seen_attempt_ids.insert(episode.attempt_id.as_str()) {
-        return Err(RolloutCaptureError::DuplicateAttemptId(
-            episode.attempt_id.clone(),
-        ));
-    }
-    if !seen_group_retries.insert((episode.group_id.as_str(), episode.retry_index)) {
-        return Err(RolloutCaptureError::DuplicateGroupRetry {
-            group_id: episode.group_id.clone(),
-            retry_index: episode.retry_index,
-        });
-    }
+    identities.record_episode_strict(episode)?;
 
     validate_task_identity(&episode.task)?;
     validate_policy_identity(&episode.policy)?;
@@ -1051,11 +1109,7 @@ fn validate_episode<'a>(
             other => other,
         })?;
 
-        if !seen_attempt_ids.insert(turn.attempt_id.as_str()) {
-            return Err(RolloutCaptureError::DuplicateAttemptId(
-                turn.attempt_id.clone(),
-            ));
-        }
+        identities.record_attempt_id(turn.attempt_id.as_str())?;
     }
     Ok(())
 }

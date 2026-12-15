@@ -1331,6 +1331,60 @@ if __name__ == "__main__":
         self.assertNotIn(secret_token, err_obj.message)
         self.assertIn("[REDACTED]", err_obj.message)
 
+    def test_rejects_duplicate_training_identities_across_groups_and_bundles(self) -> None:
+        cfg = json.loads(QWEN38_CFG.read_text(encoding="utf-8"))
+        base_bundle = make_pinned_qwen38_train_bundle(cfg)
+        # Sanity: unmodified recorded fixture is accepted cleanly.
+        probe_ok, batch_ok = pilot.probe_and_build_batch(cfg, [base_bundle])
+        self.assertEqual(probe_ok["counts"]["usable"], 1)
+        self.assertEqual(batch_ok["total_groups"], 1)
+
+        # 1. Cross-group duplicate episode_id within a single bundle (exact Codex repro:
+        # clone recorded episodes, change only `group_id`, recompute `fixture_digest`).
+        cross_ep_bundle = copy.deepcopy(base_bundle)
+        cloned_eps = copy.deepcopy(base_bundle["episodes"])
+        for ep in cloned_eps:
+            ep["group_id"] = ep["group_id"] + "-clone"
+        cross_ep_bundle["episodes"].extend(cloned_eps)
+        cross_ep_bundle["fixture_digest"] = pilot.compute_bundle_fixture_digest(cross_ep_bundle)
+        with self.assertRaises(pilot.PilotError) as ctx:
+            pilot.probe_and_build_batch(cfg, [cross_ep_bundle])
+        self.assertEqual(ctx.exception.code, "integrity_violation")
+
+        # 2. Cross-group duplicate episode attempt_id (unique episode_id, shared attempt_id).
+        cross_att_bundle = copy.deepcopy(base_bundle)
+        cloned_att = copy.deepcopy(base_bundle["episodes"])
+        for idx, ep in enumerate(cloned_att):
+            ep["group_id"] = ep["group_id"] + "-clone-att"
+            ep["episode_id"] = f"{ep['episode_id']}-unique-{idx}"
+        cross_att_bundle["episodes"].extend(cloned_att)
+        cross_att_bundle["fixture_digest"] = pilot.compute_bundle_fixture_digest(cross_att_bundle)
+        with self.assertRaises(pilot.PilotError) as ctx:
+            pilot.probe_and_build_batch(cfg, [cross_att_bundle])
+        self.assertEqual(ctx.exception.code, "integrity_violation")
+
+        # 3. Cross-group duplicate turn attempt_id (unique episode_id & episode attempt_id).
+        cross_turn_bundle = copy.deepcopy(base_bundle)
+        cloned_turn = copy.deepcopy(base_bundle["episodes"])
+        for idx, ep in enumerate(cloned_turn):
+            ep["group_id"] = ep["group_id"] + "-clone-turn"
+            ep["episode_id"] = f"{ep['episode_id']}-unique-turn-{idx}"
+            ep["attempt_id"] = f"{ep['attempt_id']}-unique-turn-{idx}"
+        cross_turn_bundle["episodes"].extend(cloned_turn)
+        cross_turn_bundle["fixture_digest"] = pilot.compute_bundle_fixture_digest(cross_turn_bundle)
+        with self.assertRaises(pilot.PilotError) as ctx:
+            pilot.probe_and_build_batch(cfg, [cross_turn_bundle])
+        self.assertEqual(ctx.exception.code, "integrity_violation")
+
+        # 4. Cross-bundle duplicate episode_id across two separately supplied training bundles.
+        second_bundle = copy.deepcopy(base_bundle)
+        for ep in second_bundle["episodes"]:
+            ep["group_id"] = ep["group_id"] + "-bundle2"
+        second_bundle["fixture_digest"] = pilot.compute_bundle_fixture_digest(second_bundle)
+        with self.assertRaises(pilot.PilotError) as ctx:
+            pilot.probe_and_build_batch(cfg, [base_bundle, second_bundle])
+        self.assertEqual(ctx.exception.code, "integrity_violation")
+
 
 if __name__ == "__main__":
     unittest.main()
