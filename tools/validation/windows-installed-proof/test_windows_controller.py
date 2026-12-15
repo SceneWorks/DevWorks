@@ -166,27 +166,36 @@ class WindowsPositionedWork(unittest.TestCase):
         self.database = sqlite3.connect(self.profile / "workspace.sqlite")
         self.addCleanup(self.database.close)
         self.database.executescript("""
-            CREATE TABLE projects (id TEXT, name TEXT);
+                    CREATE TABLE projects (id TEXT, title TEXT);
             CREATE TABLE work_items (id TEXT, title TEXT, project_id TEXT, parent_feature_id TEXT);
-            CREATE TABLE operations (id TEXT, capability TEXT, root_id TEXT, created_at INTEGER);
-            CREATE TABLE operation_attempts (id TEXT, boot_id TEXT);
+            CREATE TABLE operations (id TEXT, capability TEXT, root_id TEXT, created_at INTEGER,
+                state TEXT, payload_json TEXT);
+            CREATE TABLE operation_attempts (id TEXT, boot_id TEXT, operation_id TEXT,
+                state TEXT, observations_json TEXT);
             CREATE TABLE usage_attempts (attempt_id TEXT, created_at INTEGER, session_id TEXT,
                 catalog_model_id TEXT, endpoint_profile TEXT, connection_id TEXT, purpose TEXT,
-                state TEXT, role TEXT, execution_root_id TEXT, pricing_snapshot_json TEXT);
+                state TEXT, role TEXT, execution_root_id TEXT, pricing_snapshot_json TEXT, execution_id TEXT, request_id TEXT);
             CREATE TABLE usage_attempt_balances (attempt_id TEXT, local_quiescent INTEGER,
                 unknown_tail INTEGER, summary_json TEXT);
+            CREATE TABLE executions (id TEXT, root_id TEXT, phase TEXT, outcome TEXT, stop_cause TEXT,
+                stop_requested_at INTEGER, stop_acknowledged_at INTEGER, stopped_at INTEGER);
             INSERT INTO projects VALUES ('project','Installed qualification');
             INSERT INTO work_items VALUES ('target','Synthetic Stop','project',NULL),
                 ('other','Different card','project',NULL);
+            INSERT INTO executions VALUES ('selected-execution','target','Running',NULL,NULL,NULL,NULL,NULL),
+                ('other-execution','other','Running',NULL,NULL,NULL,NULL,NULL);
+            INSERT INTO operations (id,capability,state,payload_json)
+                VALUES ('workspace-owner','workspace.reply','ObservedComplete','{}');
         """)
 
     def add_attempt(self, identifier, *, created=110, session="selected", model="official", boot="exact-boot",
                     state="Dispatched", role="IssueCoordinator", root="target", outcome=None, finished=None,
                     pid=433, epoch=1):
-        self.database.execute("INSERT INTO operation_attempts VALUES (?,?)", (identifier, boot))
-        self.database.execute("INSERT INTO usage_attempts VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
+        self.database.execute("INSERT INTO operation_attempts VALUES (?,?,NULL,NULL,'[]')", (identifier, boot))
+        execution = {"target": "selected-execution", "other": "other-execution"}.get(root)
+        self.database.execute("INSERT INTO usage_attempts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (
             identifier, created, session, model, "EmbeddedLocal", "embedded-local", "Conversation", state,
-            role, root, json.dumps({"host_process": {"pid": pid}, "context_epoch": epoch}),
+            role, root, json.dumps({"host_process": {"pid": pid}, "context_epoch": epoch}), execution, f"request-{identifier}",
         ))
         if outcome is not None:
             self.database.execute("INSERT INTO usage_attempt_balances VALUES (?,?,?,?)", (
@@ -194,19 +203,30 @@ class WindowsPositionedWork(unittest.TestCase):
             ))
         self.database.commit()
 
+    def owner_dispatches(self, *related):
+        entries = [{"requestId": f"request-{name}"} for name in related]
+        entries.append({"replySettlement": {"kind": "WorkspaceReplyCompleted", "attemptId": "owner"}})
+        self.database.execute("DELETE FROM operation_attempts WHERE id='workspace-owner-attempt'")
+        self.database.execute("INSERT INTO operation_attempts VALUES (?,?,?,?,?)", (
+            "workspace-owner-attempt", "exact-boot", "workspace-owner", "ObservedComplete", json.dumps(entries),
+        ))
+        self.database.commit()
+
     def test_serial_tool_uses_only_the_bounded_local_owner_session_and_epoch(self):
         self.add_attempt("owner", created=200, state="Settled", role="WorkspaceCoordinator", root=None)
         for name, options in (
             ("early", {"created": 90}), ("other-session", {"session": "separate"}),
             ("other-model", {"model": "different"}), ("other-boot", {"boot": "historical"}),
-            ("other-epoch", {"epoch": 2}), ("actual-tool", {}),
+            ("other-epoch", {"epoch": 2}), ("previous-owner-unrelated", {}), ("actual-tool", {}),
         ):
             self.add_attempt(name, state="Settled", role="WorkspaceCoordinator", root=None,
                              outcome="ToolCallsReady", finished=180, **options)
         tool = controller["serial_tool_attempt"]
+        self.owner_dispatches("early", "other-session", "other-model", "other-boot", "other-epoch", "actual-tool")
         self.assertEqual(tool(self.profile, "owner", 100), "actual-tool")
         self.add_attempt("ambiguous", state="Settled", role="WorkspaceCoordinator", root=None,
                          outcome="ToolCallsReady", finished=190)
+        self.owner_dispatches("actual-tool", "ambiguous")
         with self.assertRaisesRegex(ValueError, "one serial native tool attempt"):
             tool(self.profile, "owner", 100)
 
@@ -220,13 +240,27 @@ class WindowsPositionedWork(unittest.TestCase):
         self.assertIsNone(self.work())
         self.add_attempt("positioned")
         attempt = self.work()
-        self.assertEqual(attempt, {"attemptId": "positioned", "workRoot": "target"})
+        self.assertEqual(attempt, {"attemptId": "positioned", "workRoot": "target", "executionId": "selected-execution"})
         self.assertIsNone(self.work(attempt=attempt, pressed=125))
         self.database.execute("UPDATE usage_attempts SET state = 'Settled' WHERE attempt_id = 'positioned'")
         self.database.execute("INSERT INTO usage_attempt_balances VALUES (?,?,?,?)", (
             "positioned", 1, 0, json.dumps({"outcome": "Cancelled", "finished_at_ms": 190}),
         ))
-        self.database.execute("INSERT INTO operations VALUES ('exact-stop','runs.stop','target',130)")
+        self.database.execute("""
+            UPDATE executions SET phase='Stopped',outcome='Cancelled',stop_cause='Stop',
+                stop_requested_at=130,stop_acknowledged_at=190,stopped_at=190 WHERE id='selected-execution'
+        """)
+        self.database.execute("INSERT INTO operations VALUES (?,?,?,?,?,?)", (
+            "unconfirmed-stop", "runs.stop", "target", 130, "IntentRecorded", '{"cause":"Stop","executionId":"selected-execution"}',
+        ))
+        self.database.execute("INSERT INTO operations VALUES (?,?,?,?,?,?)", (
+            "archive", "runs.stop", "target", 130, "ObservedComplete", '{"cause":"Archive","executionId":"selected-execution"}',
+        ))
+        self.database.commit()
+        self.assertIsNone(self.work(attempt=attempt, pressed=125))
+        self.database.execute("INSERT INTO operations VALUES (?,?,?,?,?,?)", (
+            "exact-stop", "runs.stop", "target", 130, "ObservedComplete", '{"cause":"Stop","executionId":"selected-execution"}',
+        ))
         self.database.commit()
         stopped = self.work(attempt=attempt, pressed=125)
         self.assertEqual(stopped["stopOperationId"], "exact-stop")
@@ -239,6 +273,41 @@ class WindowsPositionedWork(unittest.TestCase):
         self.add_attempt("current")
         with self.assertRaisesRegex(ValueError, "multiple dispatched requests"):
             self.work()
+
+    def test_handoff_never_commits_after_the_rooted_attempt_changes(self):
+        ready = self.profile / "ready"
+        commit = self.profile / "commit"
+        invocation = self.profile / "invocation.json"
+        ready.touch()
+        process = Mock()
+        process.poll.return_value = None
+        position = controller["commit_positioned_work_stop"]
+        with self.assertRaisesRegex(ValueError, "request changed before Stop"):
+            position(process, ready, commit, lambda: False, 433, invocation)
+        self.assertFalse(commit.exists())
+        self.assertFalse(invocation.exists())
+        process.terminate.assert_called_once()
+
+    def test_handoff_records_the_native_invocation_before_accepting_confirmation(self):
+        ready = self.profile / "ready"
+        commit = self.profile / "commit"
+        invocation = self.profile / "invocation.json"
+        ready.touch()
+        process = Mock()
+        process.poll.side_effect = (None, 0)
+        process.returncode = 0
+        position = controller["commit_positioned_work_stop"]
+
+        def invoked(timeout):
+            self.assertEqual(timeout, 12)
+            self.assertTrue(commit.is_file())
+            self.assertEqual(json.loads(invocation.read_text()), {"processId": 433, "requestedMs": 155})
+            return '{"action":"positionWorkStop","processId":433}', None
+
+        process.communicate.side_effect = invoked
+        with patch.dict(position.__globals__, {"epoch_ms": lambda: 155}):
+            self.assertEqual(position(process, ready, commit, lambda: True, 433, invocation), 155)
+        process.terminate.assert_not_called()
 
 
 class WindowsCampaignSafety(unittest.TestCase):
