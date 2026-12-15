@@ -815,8 +815,8 @@ def inside(args):
         elif op == "ui":
             require(desktop_pid is not None, "no previously verified DevWorks window")
             request = {key: val for key, val in instruction.items() if key not in {"op", "tag"}}
-            require(request["action"] in {"invoke", "set", "check", "wait", "inventory",
-                                          "checkFolderClosed", "selectFolder", "selectAttachment"}
+            require(request["action"] in {"invoke", "set", "check", "wait", "inventory", "checkFolderClosed",
+                                          "checkAttachmentClosed", "selectFolder", "selectAttachment"}
                     or (mode == "campaign" and not probe_active and
                         (request["action"] in {"selectModel", "selectEffort"} or is_tool_settings_disclosure(request)))
                     or (probe_active and is_probe_disclosure(instruction)),
