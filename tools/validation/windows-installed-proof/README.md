@@ -202,7 +202,13 @@ same installed model shows **Streaming response**. The controller confirms
 one live native dispatched attempt and renames just the approved, verified,
 non-reparse, single-link shard within the disposable profile. The native fault
 must settle, and a normal close and `capture` must show the same registration
-as Missing. Restart the same profile, use **Repair by import** with the
+as Missing. Use `awaitOwnerFault` with the marked turn, exact model and
+`fault: "LocalSnapshotUnreadable"` before closing. Capture the observed
+attempt with `{"ownerFault": "<observation name>"}`. The same wait can
+observe `LocalMemoryUnavailable` on a verified model through a normal
+owner request.
+
+Restart the same profile, use **Repair by import** with the
 original independently staged source and wait for Ready. `recordRepair`
 takes `missingProfile`, `verifiedFile`, and `unreadableWitness` and checks
 all restored bytes through the existing verifier. Complete a fresh turn,

@@ -38,6 +38,7 @@ PROBE_BUTTONS = {"Settings", "Provider connections settings", "Chat", "Edit", "C
                  "OpenAI-compatible endpoint"} | PROBE_DISCLOSURES
 MIGRATIONS = "crates/devworks-adapters/src/storage/sqlite/migrations"
 LOOPBACK = re.compile(r"http://127\.0\.0\.1:[1-9]\d{0,4}/v1\Z")
+LOCAL_OWNER_FAULTS = {"LocalSnapshotUnreadable", "LocalMemoryUnavailable"}
 
 
 def require(ok, message):
@@ -327,7 +328,55 @@ def native_preview_witnesses(samples, attempt, case, plan_sha, desktop_sha):
     return witnesses
 
 
-def settled_local_reply(profile, started, snapshot, pid, prompt):
+def failed_owner_turn(database, owner_id, started, snapshot, pid, code, expected_attempt):
+    # WorkspaceReplyUnavailable has no provider attempt ID. Bind it to the
+    # final request recorded by the same durable owner attempt.
+    matches = database.execute("""
+        WITH settled_owner AS (
+            SELECT json_extract(o.payload_json, '$.sessionId') AS session_id, a.boot_id, a.state, a.observations_json
+            FROM operations o JOIN operation_attempts a ON a.operation_id = o.id
+            WHERE o.id = ? AND o.state = 'ObservedComplete'
+            ORDER BY a.attempt_no DESC LIMIT 1
+        ), final_request AS (
+            SELECT a.session_id, a.boot_id, json_extract(entry.value, '$.requestId') AS request_id
+            FROM settled_owner a JOIN json_each(a.observations_json) AS entry
+            WHERE a.state = 'ObservedComplete' AND entry.type = 'object'
+              AND json_type(entry.value, '$.requestId') = 'text'
+              AND EXISTS (
+                  SELECT 1 FROM json_each(a.observations_json) AS settlement
+                  WHERE settlement.type = 'object'
+                    AND (json_extract(settlement.value, '$.replySettlement.kind') = 'WorkspaceReplyUnavailable'
+                         OR json_extract(settlement.value, '$.reconciliation.evidence.kind') = 'WorkspaceReplyUnavailable')
+              )
+            ORDER BY CAST(entry.key AS INTEGER) DESC LIMIT 1
+        )
+        SELECT DISTINCT u.attempt_id
+        FROM final_request r
+        JOIN usage_attempts u ON u.request_id = r.request_id AND u.session_id = r.session_id
+        JOIN usage_attempt_balances b USING(attempt_id)
+        JOIN events e ON e.aggregate_id = u.attempt_id AND e.aggregate_kind = 'provider_result'
+        WHERE u.created_at >= ? AND u.catalog_model_id = ? AND u.endpoint_profile = 'EmbeddedLocal'
+          AND u.purpose = 'Conversation' AND u.state = 'Settled' AND b.local_quiescent = 1 AND b.unknown_tail = 0
+          AND json_extract(u.pricing_snapshot_json, '$.host_process.pid') = ?
+          AND json_extract(u.pricing_snapshot_json, '$.admitted_boot_id') = r.boot_id
+          AND json_extract(b.summary_json, '$.outcome') = 'Failed'
+          AND e.kind = 'ProviderResultRecorded'
+          AND json_extract(e.payload_json, '$.attemptId') = u.attempt_id
+          AND EXISTS (
+              SELECT 1 FROM json_each(e.payload_json, '$.faults') AS fault
+              WHERE fault.type = 'text' AND substr(fault.value, -length(?)) = ?
+          )
+    """, (owner_id, started, snapshot, pid, ":" + code, ":" + code)).fetchall()
+    require(len(matches) <= 1, "multiple provider failures matched the same marked native owner turn")
+    if not matches:
+        return None
+    attempt = matches[0][0]
+    require(expected_attempt is None or attempt == expected_attempt,
+            "the named local fault came from a different attempt than the positioned disturbance")
+    return attempt
+
+
+def settled_local_reply(profile, started, snapshot, pid, prompt, fault_code=None, expected_attempt=None):
     path = profile / "workspace.sqlite"
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as database:
@@ -351,6 +400,8 @@ def settled_local_reply(profile, started, snapshot, pid, prompt):
             require(len(intents) <= 1, "multiple owner operations match the marked synthetic prompt")
             if not intents:
                 return None
+            if fault_code is not None:
+                return failed_owner_turn(database, intents[0][0], started, snapshot, pid, fault_code, expected_attempt)
             observed = database.execute("""
                 WITH owner_replies AS (
                     SELECT json_extract(o.payload_json, '$.sessionId') AS session_id,
@@ -662,6 +713,7 @@ def inside(args):
     owner_prompts = {}
     owner_replies = {}
     owner_reply_starts = {}
+    owner_faults = {}
     stopped_work = {}
     completed_work = {}
     process_ids = []
@@ -1106,21 +1158,41 @@ def inside(args):
         elif op == "inventory":
             require(desktop_pid is None and not app_window(), "inventory requires the stopped profile")
             write(output(instruction["file"]), inventory(profile, marks))
-        elif op == "awaitOwnerReply":
+        elif op in {"awaitOwnerReply", "awaitOwnerFault"}:
             require(mode == "campaign" and desktop_pid and app_window() == desktop_pid,
                     "wait for an owner reply in the verified installed desktop")
             name = instruction["name"]
             started = marks[instruction["startedMark"]]
-            require(isinstance(name, str) and name and name not in owner_replies and started >= process_ids[-1]["startedMs"],
+            require(isinstance(name, str) and name and name not in owner_replies and name not in owner_faults
+                    and started >= process_ids[-1]["startedMs"],
                     "record one owner reply after a mark in the current installed boot")
             [case] = [entry for entry in read(plan)["cases"] if entry["id"] == instruction["case"] and "snapshot" in entry]
             prompt = owner_prompts[instruction["promptTag"]]
             require(prompt.strip(), "the tagged owner prompt must contain synthetic text")
-            attempt = poll(lambda: settled_local_reply(profile, started, case["snapshot"]["identity"], desktop_pid, prompt),
-                           instruction.get("seconds", 1800), "the marked local owner reply did not settle")
+            snapshot = case["snapshot"]["identity"]
+            fault_code = None
+            expected_attempt = None
+            if op == "awaitOwnerFault":
+                fault_code = instruction.get("fault")
+                require(isinstance(fault_code, str) and fault_code in LOCAL_OWNER_FAULTS,
+                        "expected a supported native owner fault")
+                if fault_code == "LocalSnapshotUnreadable":
+                    require(disturbance and disturbance["pid"] == desktop_pid and disturbance["snapshot"] == snapshot
+                            and disturbance["generationStartedMs"] >= started,
+                            "the snapshot failure requires the current positioned disturbance")
+                    expected_attempt = disturbance["attemptId"]
+                else:
+                    require(case["id"] in verified_models, "the memory refusal requires a verified model")
+            attempt = poll(
+                lambda: settled_local_reply(profile, started, snapshot, desktop_pid, prompt, fault_code, expected_attempt),
+                instruction.get("seconds", 1800), "the marked local owner turn did not settle as expected",
+            )
             require(app_window() == desktop_pid, "the verified desktop exited while waiting for its owner reply")
-            owner_replies[name] = attempt
-            owner_reply_starts[name] = started
+            if fault_code is None:
+                owner_replies[name] = attempt
+                owner_reply_starts[name] = started
+            else:
+                owner_faults[name] = attempt
         elif op == "awaitWorkCompletion":
             require(mode == "campaign" and desktop_pid and app_window() == desktop_pid,
                     "Work capacity requires the verified installed desktop")
@@ -1194,10 +1266,12 @@ def inside(args):
                             attempt = stopped_work[bounds["stoppedWork"]]["attemptId"]
                         elif set(bounds) == {"completedWork"}:
                             attempt = completed_work[bounds["completedWork"]]
+                        elif set(bounds) == {"ownerFault"}:
+                            attempt = owner_faults[bounds["ownerFault"]]
                         else:
                             require(set(bounds) == {"ownerReply"} or
                                     (set(bounds) == {"ownerReply", "serialTool"} and bounds["serialTool"] is True),
-                                    "expected the observed owner reply, its serial tool, or positioned Work Stop")
+                                    "expected an observed owner turn, its serial tool, or positioned Work Stop")
                             owner = bounds["ownerReply"]
                             attempt = owner_replies[owner]
                             if bounds.get("serialTool"):

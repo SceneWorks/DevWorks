@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from types import SimpleNamespace
 from urllib.request import ProxyHandler, build_opener
 from unittest.mock import Mock, call, patch
@@ -600,6 +600,72 @@ class WindowsCampaignSafety(unittest.TestCase):
 
 
 class WindowsOwnerReply(unittest.TestCase):
+    def test_named_fault_binds_to_final_owner_request_and_provider_boot(self):
+        missing = "LocalSnapshotUnreadable"
+        with tempfile.TemporaryDirectory() as temporary, closing(
+                sqlite3.connect(Path(temporary) / "workspace.sqlite")) as database:
+            profile = Path(temporary)
+            database.executescript("""
+                CREATE TABLE operations (id, capability, state, created_at, payload_json);
+                CREATE TABLE operation_attempts (operation_id, attempt_no, boot_id, state, observations_json);
+                CREATE TABLE transcript_chunks (session_id, entry_id, kind, payload_json);
+                CREATE TABLE usage_attempts
+                    (attempt_id, request_id, session_id, catalog_model_id, endpoint_profile,
+                     purpose, state, created_at, pricing_snapshot_json);
+                CREATE TABLE usage_attempt_balances (attempt_id, local_quiescent, unknown_tail, summary_json);
+                CREATE TABLE events (aggregate_id, aggregate_kind, kind, payload_json);
+                INSERT INTO operations VALUES
+                    ('reply','workspace.reply','ObservedComplete',100,'{"sessionId":"home","userEntryId":"message"}');
+                INSERT INTO transcript_chunks VALUES
+                    ('home','message','UserMessage','{"content":[{"kind":"Text","text":"Synthetic prompt."}]}');
+            """)
+            unavailable = {"kind": "WorkspaceReplyUnavailable", "detail": "Private failure detail"}
+            observations = [{"requestId": "previous"}, {"requestId": "current"},
+                            {"replySettlement": unavailable}]
+            database.execute("INSERT INTO operation_attempts VALUES ('reply',1,'boot-a','ObservedComplete',?)",
+                             (json.dumps(observations),))
+
+            def add_failure(attempt, request, *, pid=44, boot="boot-a", fault=missing, quiescent=1, outcome="Failed"):
+                pricing = json.dumps({"host_process": {"pid": pid}, "admitted_boot_id": boot})
+                database.execute("INSERT INTO usage_attempts VALUES (?,?,'home','snap','EmbeddedLocal',"
+                                 "'Conversation','Settled',105,?)", (attempt, request, pricing))
+                database.execute("INSERT INTO usage_attempt_balances VALUES (?,?,0,?)",
+                                 (attempt, quiescent, json.dumps({"outcome": outcome})))
+                database.execute("INSERT INTO events VALUES (?,'provider_result','ProviderResultRecorded',?)",
+                                 (attempt, json.dumps({"attemptId": attempt, "faults": [f"ContextLimit:{fault}"]})))
+
+            add_failure("earlier", "previous")
+            add_failure("old-boot", "current", boot="older")
+            add_failure("other-process", "current", pid=45)
+            add_failure("wrong-fault", "current", fault="LocalGenerationFailed")
+            add_failure("unsettled-device", "current", quiescent=0)
+            add_failure("different-outcome", "current", outcome="Cancelled")
+            database.commit()
+            observe = controller["settled_local_reply"]
+
+            def observed(code=missing, expected=None, snapshot="snap", prompt="Synthetic prompt."):
+                return observe(profile, 100, snapshot, 44, prompt, code, expected)
+
+            self.assertIsNone(observed())
+            add_failure("positioned", "current")
+            database.commit()
+            self.assertEqual(observed(expected="positioned"), "positioned")
+            self.assertIsNone(observed(code="LocalMemoryUnavailable"))
+            self.assertIsNone(observed(snapshot="other-model"))
+            self.assertIsNone(observed(prompt="Another prompt."))
+            with self.assertRaisesRegex(ValueError, "different attempt than the positioned disturbance"):
+                observed(expected="earlier")
+            add_failure("competing", "current")
+            database.commit()
+            with self.assertRaisesRegex(ValueError, "multiple provider failures"):
+                observed()
+
+            database.execute("INSERT INTO operation_attempts VALUES ('reply',2,'boot-a','ObservedComplete',?)",
+                             (json.dumps([{"requestId": "newer"}, {"replySettlement": {
+                                 "kind": "WorkspaceReplyCompleted", "attemptId": "newer-success"}}]),))
+            database.commit()
+            self.assertIsNone(observed())
+
     def test_final_owner_attempt_ignores_an_intermediate_window(self):
         with tempfile.TemporaryDirectory() as temporary:
             profile = Path(temporary)
