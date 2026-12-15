@@ -53,6 +53,12 @@ def is_probe_disclosure(instruction):
             and selector["name"] in PROBE_DISCLOSURES and type(instruction.get("value")) is bool)
 
 
+def is_tool_settings_disclosure(request):
+    return (set(request) <= {"action", "selector", "value", "timeoutSeconds"}
+            and request["action"] == "disclosure" and request.get("value") is True
+            and request.get("selector") == {"name": "Built-in tools", "type": "Button"})
+
+
 def verified_model_selector(request, verified_models):
     case = request.get("case")
     require(set(request) <= {"action", "case", "timeoutSeconds"} and isinstance(case, str)
@@ -790,7 +796,8 @@ def inside(args):
             require(desktop_pid is not None, "no previously verified DevWorks window")
             request = {key: val for key, val in instruction.items() if key not in {"op", "tag"}}
             require(request["action"] in {"invoke", "set", "check", "wait", "inventory", "checkFolderClosed", "selectFolder"}
-                    or (mode == "campaign" and not probe_active and request["action"] in {"selectModel", "selectEffort"})
+                    or (mode == "campaign" and not probe_active and
+                        (request["action"] in {"selectModel", "selectEffort"} or is_tool_settings_disclosure(request)))
                     or (probe_active and is_probe_disclosure(instruction)),
                     "unsupported UI action")
             if request["action"] == "selectModel":

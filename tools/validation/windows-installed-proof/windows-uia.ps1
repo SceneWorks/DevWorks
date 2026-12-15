@@ -191,6 +191,15 @@ function WaitDisclosure($pattern, $state, [int]$milliseconds) {
     return $false
 }
 
+function WaitCheckbox($pattern, [string]$state, [int]$milliseconds) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($pattern.Current.ToggleState.ToString() -eq $state) { return $true }
+        Start-Sleep -Milliseconds 50
+    } while ($clock.ElapsedMilliseconds -lt $milliseconds)
+    return $false
+}
+
 function SendVerifiedSpace($element) {
     if (!('DevWorksVerifiedWindowInput' -as [type])) {
         Add-Type -TypeDefinition @'
@@ -231,15 +240,16 @@ public static class DevWorksVerifiedWindowInput {
     }
 }
 
-function FocusVerifiedControl($element) {
-    if ($element.Current.ProcessId -ne $ProcessId -or $element.Current.IsOffscreen -or !$element.Current.IsEnabled) {
-        throw 'Expected a visible enabled control in the verified desktop.'
+function FocusVerifiedControl($element, [switch]$allowOffscreen) {
+    if ($element.Current.ProcessId -ne $ProcessId -or (!$allowOffscreen -and $element.Current.IsOffscreen) -or
+        !$element.Current.IsEnabled) {
+        throw 'Expected an enabled control within the allowed scope of the verified desktop.'
     }
     $element.SetFocus()
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         $focused = $A::FocusedElement
-        if ($focused -and $focused.Equals($element) -and !$element.Current.IsOffscreen -and
+        if ($focused -and $focused.Equals($element) -and ($allowOffscreen -or !$element.Current.IsOffscreen) -and
             $element.Current.IsEnabled -and $element.Current.ProcessId -eq $ProcessId) { return }
         Start-Sleep -Milliseconds 50
     } while ($clock.ElapsedMilliseconds -lt 1000)
@@ -502,18 +512,18 @@ switch ($mode) {
         break
     }
     'disclosure' {
-        $names = @('Details of DW-472 loopback control', 'Details of DW-472 blocked control')
+        $names = @('Details of DW-472 loopback control', 'Details of DW-472 blocked control', 'Built-in tools')
         if ($data.selector.name -cnotin $names -or $data.selector.type -cne 'Button' -or
             $data.value -isnot [bool] -or $element.Current.ProcessId -ne $ProcessId -or
             $element.Current.IsOffscreen -or !$element.Current.IsEnabled -or
             !$element.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
-            throw 'Expected an exact visible, enabled connection disclosure and a Boolean state.'
+            throw 'Expected an exact visible enabled disclosure and a Boolean state.'
         }
         $open = [Windows.Automation.ExpandCollapseState]::Expanded
         $closed = [Windows.Automation.ExpandCollapseState]::Collapsed
         $desired = if ($data.value) { $open } else { $closed }
         $state = $pattern.Current.ExpandCollapseState
-        if ($state -notin $open, $closed) { throw 'The exact connection disclosure has no stable state.' }
+        if ($state -notin $open, $closed) { throw 'The exact disclosure has no stable state.' }
         $receipt.activation = 'already'
         if ($state -ne $desired) {
             if ($data.value) { $pattern.Expand() } else { $pattern.Collapse() }
@@ -523,13 +533,13 @@ switch ($mode) {
                 # Space is the ordinary keyboard activation for the exact focused button.
                 FocusVerifiedControl $element
                 $state = $pattern.Current.ExpandCollapseState
-                if ($state -notin $open, $closed) { throw 'The exact connection disclosure lost its stable state.' }
+                if ($state -notin $open, $closed) { throw 'The exact disclosure lost its stable state.' }
                 if ($state -ne $desired) {
                     SendVerifiedSpace $element
                     $receipt.activation = 'keyboard'
                 }
                 if (!(WaitDisclosure $pattern $desired 2000)) {
-                    throw 'The requested connection disclosure state was not observed.'
+                    throw 'The requested disclosure state was not observed.'
                 }
             }
         }
@@ -557,13 +567,15 @@ switch ($mode) {
         break
     }
     'check' {
-        if ($element.Current.ProcessId -ne $ProcessId -or $element.Current.IsOffscreen -or
+        $toolCheckbox = $data.selector.name -ceq 'ui.current_screen' -and $data.selector.type -ceq 'CheckBox'
+        $allowOffscreen = $toolCheckbox -and $data.selector.includeOffscreen -is [bool] -and $data.selector.includeOffscreen
+        if ($element.Current.ProcessId -ne $ProcessId -or (!$allowOffscreen -and $element.Current.IsOffscreen) -or
             !$element.Current.IsEnabled -or !$element.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
             throw 'The control must expose an enabled Toggle pattern.'
         }
         $chatCheckbox = $data.selector.name -cin @('JSON reply', 'Thinking off')
-        if ($chatCheckbox -and ($data.selector.type -cne 'CheckBox' -or $data.value -isnot [bool])) {
-            throw 'Expected an exact Chat checkbox and an explicit Boolean state.'
+        if (($chatCheckbox -or $toolCheckbox) -and ($data.selector.type -cne 'CheckBox' -or $data.value -isnot [bool])) {
+            throw 'Expected an exact checkbox and an explicit Boolean state.'
         }
         $state = if ($data.value -eq $true) { 'On' } else { 'Off' }
         if ($pattern.Current.ToggleState.ToString() -ne $state) {
@@ -573,13 +585,13 @@ switch ($mode) {
                 if ($pattern.Current.ToggleState.ToString() -ne $state) { SendVerifiedSpace $element }
             } else {
                 $pattern.Toggle()
+                if ($toolCheckbox -and !(WaitCheckbox $pattern $state 500)) {
+                    FocusVerifiedControl $element -allowOffscreen:$allowOffscreen
+                    if ($pattern.Current.ToggleState.ToString() -ne $state) { SendVerifiedSpace $element }
+                }
             }
         }
-        $clock = [Diagnostics.Stopwatch]::StartNew()
-        while ($pattern.Current.ToggleState.ToString() -ne $state) {
-            if ($clock.ElapsedMilliseconds -ge 2000) { throw 'The requested checkbox state was not observed.' }
-            Start-Sleep -Milliseconds 50
-        }
+        if (!(WaitCheckbox $pattern $state 2000)) { throw 'The requested checkbox state was not observed.' }
         $receipt.checked = ($state -eq 'On')
         break
     }
