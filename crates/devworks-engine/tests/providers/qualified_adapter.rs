@@ -2094,12 +2094,8 @@ fn ac3_eviction_reload_restart_tamper_refusal_and_clean_cancellation() {
 #[test]
 fn fs_verifier_rejects_symlinks_parent_traversal_stray_files_oversized_config_and_streams_weights()
 {
-    let root = std::fs::canonicalize(
-        devworks_test_support::TempRoot::new("dw478-fs")
-            .created()
-            .path(),
-    )
-    .unwrap();
+    let temp = devworks_test_support::TempRoot::new("dw478-fs").created();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
     let work_dir = root.join("clean");
     let peft_dir = work_dir.join("peft");
     std::fs::create_dir_all(&peft_dir).unwrap();
@@ -2132,22 +2128,43 @@ fn fs_verifier_rejects_symlinks_parent_traversal_stray_files_oversized_config_an
     );
 
     // 2. Parent-directory traversal (`..`) rejected on both base_config_path and peft_dir.
+    // Append `..` via raw OsString segments rather than `Path::join("..")` because on Windows
+    // Rust lexically collapses `..` when pushing onto `\\?\` verbatim paths returned by
+    // `std::fs::canonicalize`.
+    let append_raw_segment = |base: &std::path::Path, segment: &str| -> std::path::PathBuf {
+        let mut raw = base.as_os_str().to_os_string();
+        raw.push(std::path::MAIN_SEPARATOR_STR);
+        raw.push(segment);
+        std::path::PathBuf::from(raw)
+    };
+    let parent_base_path = append_raw_segment(&append_raw_segment(&peft_dir, ".."), "config.json");
     let err_parent_base = FsAdapterArtifactVerifier::measure_paths(&InstalledAdapterPaths {
-        base_config_path: peft_dir.join("..").join("config.json"),
+        base_config_path: parent_base_path.clone(),
         peft_dir: peft_dir.clone(),
     });
-    assert!(matches!(
-        err_parent_base,
-        Err(QualifiedAdapterError::IntegrityViolation(_))
-    ));
+    assert!(
+        matches!(
+            err_parent_base,
+            Err(QualifiedAdapterError::IntegrityViolation(_))
+        ),
+        "expected IntegrityViolation for {:?}, got {:?}",
+        parent_base_path,
+        err_parent_base
+    );
+    let parent_peft_path = append_raw_segment(&append_raw_segment(&peft_dir, ".."), "peft");
     let err_parent_peft = FsAdapterArtifactVerifier::measure_paths(&InstalledAdapterPaths {
         base_config_path: base_cfg_path.clone(),
-        peft_dir: work_dir.join("peft").join("..").join("peft"),
+        peft_dir: parent_peft_path.clone(),
     });
-    assert!(matches!(
-        err_parent_peft,
-        Err(QualifiedAdapterError::IntegrityViolation(_))
-    ));
+    assert!(
+        matches!(
+            err_parent_peft,
+            Err(QualifiedAdapterError::IntegrityViolation(_))
+        ),
+        "expected IntegrityViolation for {:?}, got {:?}",
+        parent_peft_path,
+        err_parent_peft
+    );
 
     // 3. Stray file in PEFT directory rejected.
     let stray = peft_dir.join("README.md");
