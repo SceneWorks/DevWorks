@@ -448,9 +448,10 @@ function SelectVerifiedComboChoice($combo, $pattern, $selector, [string]$value, 
         return
     }
     $openChoices = @(foreach ($window in @(AppWindows)) { Elements $selector $window })
-    if ($clickFixture) {
+    if (!$openChoices.Count) {
         $comboDisclosure = $null
-        if ($combo.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$comboDisclosure) -and
+        if ($clickFixture -and
+            $combo.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$comboDisclosure) -and
             $comboDisclosure.Current.ExpandCollapseState -in @(
                 [Windows.Automation.ExpandCollapseState]::Collapsed,
                 [Windows.Automation.ExpandCollapseState]::Expanded)) {
@@ -459,9 +460,6 @@ function SelectVerifiedComboChoice($combo, $pattern, $selector, [string]$value, 
             FocusVerifiedControl $combo
             SendVerifiedSpace $combo
         }
-    } elseif (!$openChoices.Count) {
-        FocusVerifiedControl $combo
-        SendVerifiedSpace $combo
     }
     $choice = FindTarget $selector
     if ($clickFixture) {
