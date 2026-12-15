@@ -40,6 +40,8 @@ MIGRATIONS = "crates/devworks-adapters/src/storage/sqlite/migrations"
 LOOPBACK = re.compile(r"http://127\.0\.0\.1:[1-9]\d{0,4}/v1\Z")
 FIXTURE_CONNECTION = "DW-F22 Synthetic Preview"
 FIXTURE_MODEL = "scripted-stream-0"
+FIXTURE_TOOL_ID = "dw-f22-paced-preview"
+FIXTURE_TOOL_MODEL = "DW-F22 Synthetic Preview Tools"
 REVIEWED_APPROVE = "Approve exact proposal"
 LOCAL_OWNER_FAULTS = {"LocalSnapshotUnreadable", "LocalMemoryUnavailable"}
 
@@ -167,7 +169,7 @@ def verified_model_selector(request, verified_models):
     return {"name": MODEL_CHOICES[case], "type": "Button"}
 
 
-def loopback_route(database, endpoint, fixture_started):
+def loopback_route(database, endpoint, fixture_started, *, tool_capable=False):
     rows = database.execute("""
         SELECT m.endpoint_profile, m.upstream_model_id, c.name, c.profile, c.endpoint, c.enabled,
                m.enabled, m.id, c.id, c.healthy, c.discovered_at, c.discovered_json
@@ -186,14 +188,25 @@ def loopback_route(database, endpoint, fixture_started):
     if (healthy != 1 or discovered_at is None or discovered_at < fixture_started
             or not any(model.get("id") == FIXTURE_MODEL for model in json.loads(discovered_json or "[]"))):
         return None
+    if tool_capable:
+        alias = database.execute("""
+            SELECT id, display_name, endpoint_profile, upstream_model_id, connection_id, enabled, tools
+            FROM router_models WHERE id = ? OR display_name = ?
+        """, (FIXTURE_TOOL_ID, FIXTURE_TOOL_MODEL)).fetchall()
+        if not alias:
+            return None
+        require(alias == [(FIXTURE_TOOL_ID, FIXTURE_TOOL_MODEL, "CompatibleChat", FIXTURE_MODEL, connection_id, 1, 1)],
+                "the fixture alias must offer Tools through the exact verified loopback connection")
+        return FIXTURE_TOOL_ID, connection_id
     return model_id, connection_id
 
 
-def verified_loopback_model(profile, endpoint, fixture_started):
+def verified_loopback_model(profile, endpoint, fixture_started, *, tool_capable=False):
     database = profile / "workspace.sqlite"
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
-        if loopback_route(connection, endpoint, fixture_started):
-            return {"name": FIXTURE_MODEL, "type": "Button"}
+        connection.execute("BEGIN")
+        if loopback_route(connection, endpoint, fixture_started, tool_capable=tool_capable):
+            return {"name": FIXTURE_TOOL_MODEL if tool_capable else FIXTURE_MODEL, "type": "Button"}
 
 
 def installed_conversation_pin(profile, local_attempt, pid):
@@ -233,11 +246,12 @@ def installed_snapshot_ready(profile, snapshot):
     return None
 
 
-def pending_loopback_approval(profile, local_attempt, started, pid, prompt, endpoint, fixture_started, digest_json):
+def pending_loopback_approval(profile, local_attempt, started, pid, prompt, endpoint, fixture_started, digest_json,
+                              *, tool_capable=False):
     path = profile / "workspace.sqlite"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as database:
         database.execute("BEGIN")
-        route = loopback_route(database, endpoint, fixture_started)
+        route = loopback_route(database, endpoint, fixture_started, tool_capable=tool_capable)
         require(route, "the fixture connection is no longer the current verified route")
         model, connection = route
         local = database.execute("""
@@ -892,6 +906,7 @@ def inside(args):
     endpoint = None
     fixture_started = None
     reviewed_loopback = None
+    loopback_tool_capable = False
     marks = {}
     owner_prompts = {}
     owner_replies = {}
@@ -1090,7 +1105,7 @@ def inside(args):
 
     def action(instruction, number, reviewed_approval=None):
         nonlocal desktop_pid, responder, endpoint, fixture_started, active_egress, audit_mark, disturbance, verified_shard, repaired_at
-        nonlocal reviewed_loopback
+        nonlocal reviewed_loopback, loopback_tool_capable
         op = instruction["op"]
         if mode == "campaign" and desktop_pid is not None and not probe_active:
             require(active_egress is not None, "the exact installed process did not pass egress admission")
@@ -1156,6 +1171,7 @@ def inside(args):
                     or (request["action"] == "reviewedApprove" and reviewed_approval is not None)
                     or (mode == "campaign" and not probe_active and
                         (request["action"] in {"selectModel", "selectLoopbackModel", "selectEffort"}
+                         or (request["action"] == "selectFixtureOption" and responder and responder.poll() is None)
                          or is_tool_settings_disclosure(request)
                          or reasoning_observer is not None))
                     or (probe_active and is_probe_disclosure(instruction)),
@@ -1164,11 +1180,14 @@ def inside(args):
                 request["selector"] = verified_model_selector(request, verified_models)
                 del request["case"]
             elif request["action"] == "selectLoopbackModel":
-                require(set(request) <= {"action", "timeoutSeconds", "localReply", "calibrateActivation"} and endpoint and LOOPBACK.fullmatch(endpoint)
+                require(set(request) <= {"action", "timeoutSeconds", "localReply", "calibrateActivation", "toolCapable"}
+                        and endpoint and LOOPBACK.fullmatch(endpoint)
                         and fixture_started is not None and responder is not None and responder.poll() is None,
                         "selectLoopbackModel requires the live frozen synthetic loopback fixture")
+                tool_capable = request.pop("toolCapable", False)
+                require(type(tool_capable) is bool, "toolCapable must be a fixture selection flag")
                 request["selector"] = poll(
-                    lambda: verified_loopback_model(profile, endpoint, fixture_started),
+                    lambda: verified_loopback_model(profile, endpoint, fixture_started, tool_capable=tool_capable),
                     request.get("timeoutSeconds", 30), "the exact fixture model did not become selectable",
                 )
                 require(responder.poll() is None, "the approved loopback fixture exited before model selection")
@@ -1269,7 +1288,8 @@ def inside(args):
                         if original_pin is not None:
                             with closing(sqlite3.connect((profile / "workspace.sqlite").as_uri() + "?mode=ro",
                                                          uri=True, timeout=2)) as database:
-                                target = loopback_route(database, endpoint, fixture_started)
+                                database.execute("BEGIN")
+                                target = loopback_route(database, endpoint, fixture_started, tool_capable=tool_capable)
                             require(target, "the selected loopback model no longer matches its verified connection")
                             def pin_saved():
                                 changed = installed_conversation_pin(profile, attempt, desktop_pid)
@@ -1277,6 +1297,7 @@ def inside(args):
                                         and changed[2:] == (*target, "CompatibleChat"))
 
                             poll(pin_saved, 15, "the verified model selection did not change the exact local conversation's durable pin")
+                            loopback_tool_capable = tool_capable
                     elif request["action"] == "selectEffort":
                         require(result.get("selectedModel") == request["modelLabel"]
                                 and result.get("selectedEffort") == request["selector"]["name"]
@@ -1424,7 +1445,8 @@ def inside(args):
             prompt = owner_prompts[instruction["promptTag"]]
             digest_json = runpy.run_path(str(tools))["digest_json"]
             inspect = lambda: pending_loopback_approval(
-                profile, owner_replies[name], started, desktop_pid, prompt, endpoint, fixture_started, digest_json)
+                profile, owner_replies[name], started, desktop_pid, prompt, endpoint, fixture_started, digest_json,
+                tool_capable=loopback_tool_capable)
             seconds = instruction.get("seconds", 45)
             require(type(seconds) is int and 1 <= seconds <= 180, "expect a bounded approval wait")
             reviewed = poll(inspect, seconds, "no unique pending disclosure for the marked synthetic turn")

@@ -531,14 +531,15 @@ class WindowsCampaignSafety(unittest.TestCase):
             profile = Path(temporary)
             database.executescript("""
                 CREATE TABLE router_connections (id, name, profile, endpoint, enabled, healthy, discovered_at, discovered_json);
-                CREATE TABLE router_models (id, display_name, endpoint_profile, upstream_model_id, enabled, connection_id);
+                CREATE TABLE router_models (id, display_name, endpoint_profile, upstream_model_id, enabled, connection_id,
+                    tools DEFAULT 0);
             """)
             database.execute("INSERT INTO router_connections VALUES ('connection','DW-F22 Synthetic Preview',"
                              "'CompatibleChat',?,1,NULL,NULL,NULL)", (endpoint,))
             database.commit()
             self.assertIsNone(find(profile, endpoint, 100))
             database.execute("INSERT INTO router_models VALUES (?,'scripted-stream-0','CompatibleChat',"
-                             "'scripted-stream-0',1,'connection')", (model_id,))
+                             "'scripted-stream-0',1,'connection',0)", (model_id,))
             database.commit()
             self.assertIsNone(find(profile, endpoint, 100))
             database.execute("UPDATE router_connections SET healthy=1,discovered_at=99,discovered_json=?",
@@ -556,10 +557,28 @@ class WindowsCampaignSafety(unittest.TestCase):
                 find(profile, endpoint, 100)
             database.execute("UPDATE router_models SET id=?", (model_id,))
             database.execute("INSERT INTO router_models VALUES ('duplicate','scripted-stream-0','OpenAiResponses',"
-                             "'another-model',0,NULL)")
+                             "'another-model',0,NULL,0)")
             database.commit()
             with self.assertRaisesRegex(ValueError, "exact approved loopback connection"):
                 find(profile, endpoint, 100)
+            database.execute("DELETE FROM router_models WHERE id='duplicate'")
+            database.commit()
+            self.assertIsNone(find(profile, endpoint, 100, tool_capable=True))
+            database.execute("INSERT INTO router_models VALUES ('dw-f22-paced-preview','DW-F22 Synthetic Preview Tools',"
+                             "'CompatibleChat','scripted-stream-0',1,'connection',1)")
+            database.commit()
+            self.assertEqual(find(profile, endpoint, 100, tool_capable=True),
+                             {"name": "DW-F22 Synthetic Preview Tools", "type": "Button"})
+            for field, valid, invalid in (("tools", 1, 0), ("connection_id", "connection", "other"), ("enabled", 1, 0),
+                                          ("upstream_model_id", "scripted-stream-0", "other-model"),
+                                          ("display_name", "DW-F22 Synthetic Preview Tools", "Other label")):
+                with self.subTest(field=field):
+                    database.execute(f"UPDATE router_models SET {field}=? WHERE id='dw-f22-paced-preview'", (invalid,))
+                    database.commit()
+                    with self.assertRaisesRegex(ValueError, "must offer Tools through the exact verified loopback connection"):
+                        find(profile, endpoint, 100, tool_capable=True)
+                    database.execute(f"UPDATE router_models SET {field}=? WHERE id='dw-f22-paced-preview'", (valid,))
+                    database.commit()
 
     def test_observer_stop_requires_a_clean_exit(self):
         process = Mock()

@@ -379,7 +379,7 @@ function SelectVerifiedComboChoice($combo, $pattern, $selector, [string]$value,
     if ($activateFixture) {
         if ($conversationMarker) { Assert-VisibleConversationMarker $window $conversationMarker }
         $choiceWindow = Get-InstalledControlWindow $choice
-        if (!$choiceWindow -or !$choiceWindow.Equals($window) -or $choice.Current.Name -cne 'scripted-stream-0' -or
+        if (!$choiceWindow -or !$choiceWindow.Equals($window) -or $choice.Current.Name -cne $value -or
             $choice.Current.ProcessId -ne $ProcessId -or $choice.Current.IsOffscreen -or !$choice.Current.IsEnabled) {
             throw 'The fixture item is outside the verified conversation picker.'
         }
@@ -681,7 +681,7 @@ switch ($mode) {
     'selectModel' {
         $name = $data.selector.name
         $valid = if ($data.syntheticLoopback -is [bool] -and $data.syntheticLoopback -eq $true) {
-            $name -ceq 'scripted-stream-0'
+            $name -cin @('scripted-stream-0', 'DW-F22 Synthetic Preview Tools')
         } else {
             $name -cin $modelChoices
         }
@@ -704,6 +704,30 @@ switch ($mode) {
         $selection = SelectVerifiedComboChoice $combo $pattern $data.selector $name -conversationMarker $data.conversationMarkerSha256 -activateFixture:$activateFixture
         $receipt.selectedModel = $name
         $receipt.selectionInput = if ($activateFixture) { $selection } else { 'keyboard' }
+        break
+    }
+    'selectFixtureOption' {
+        $options = @{
+            'New model profile' = 'OpenAI-compatible endpoint'
+            'New model connection' = 'DW-F22 Synthetic Preview'
+        }
+        $label = [string]$data.selector.name
+        $option = $options[$label]
+        if (!$option -or $data.selector.type -cne 'ComboBox') {
+            throw 'Expected a verified fixture configuration picker.'
+        }
+        $window = Get-InstalledControlWindow $element
+        if (!$window) { throw 'The fixture configuration picker needs its exact installed app window.' }
+        FocusVerifiedControl $element -allowOffscreen
+        SendVerifiedSpace $element
+        $choice = FindTarget @{name=$option; type='Button'}
+        $choiceWindow = Get-InstalledControlWindow $choice
+        if (!$choiceWindow -or !$choiceWindow.Equals($window)) {
+            throw 'The fixture configuration option is outside its installed app window.'
+        }
+        FocusVerifiedControl $choice
+        SendVerifiedSpace $choice
+        $receipt.requestedOption = $option
         break
     }
     'selectEffort' {
