@@ -336,7 +336,7 @@ function SetVerifiedDisclosure($element, [bool]$expanded) {
     $activation
 }
 
-function SelectVerifiedComboChoice($combo, $pattern, $selector, [string]$value) {
+function SelectVerifiedComboChoice($combo, $pattern, $selector, [string]$value, [int]$confirmMilliseconds = 2000) {
     if ($pattern.Current.Value -ceq $value) { return }
     $openChoices = @(foreach ($window in @(AppWindows)) { Elements $selector $window })
     if (!$openChoices.Count) {
@@ -349,7 +349,7 @@ function SelectVerifiedComboChoice($combo, $pattern, $selector, [string]$value) 
     SendVerifiedSpace $choice
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ($pattern.Current.Value -cne $value) {
-        if ($clock.ElapsedMilliseconds -ge 2000) { throw 'The exact combo did not confirm its requested value.' }
+        if ($clock.ElapsedMilliseconds -ge $confirmMilliseconds) { throw 'The exact combo did not confirm its requested value.' }
         Start-Sleep -Milliseconds 50
     }
 }
@@ -636,7 +636,11 @@ switch ($mode) {
         if ($data.syntheticLoopback -eq $true -and $pattern.Current.Value -ceq $name) {
             throw 'The synthetic selection must activate a new value in the verified picker.'
         }
-        SelectVerifiedComboChoice $combo $pattern $data.selector $name
+        $selectionWait = 2000
+        if ($data.syntheticLoopback -eq $true -and $data.confirmPinnedSwitch -eq $true) {
+            $selectionWait = 15000
+        }
+        SelectVerifiedComboChoice $combo $pattern $data.selector $name $selectionWait
         $receipt.selectedModel = $name
         break
     }

@@ -383,6 +383,7 @@ class WindowsCampaignSafety(unittest.TestCase):
                 CREATE TABLE usage_attempts
                     (attempt_id, session_id, catalog_model_id, connection_id, endpoint_profile, state, pricing_snapshot_json);
                 CREATE TABLE usage_attempt_balances (attempt_id, local_quiescent, summary_json);
+                CREATE TABLE router_pins (session_id, revision, model_id, connection_id, endpoint_profile);
                 CREATE TABLE store_meta (singleton, store_id, restore_epoch);
                 CREATE TABLE decision_approvals
                     (id, revision, restore_epoch, content_digest, scope_digest, payload_json,
@@ -391,6 +392,7 @@ class WindowsCampaignSafety(unittest.TestCase):
                 INSERT INTO usage_attempts VALUES ('local','home','snap','local-connection','EmbeddedLocal','Settled',
                     '{"host_process":{"pid":44},"admitted_boot_id":"boot"}');
                 INSERT INTO usage_attempt_balances VALUES ('local',1,'{"outcome":"Completed","finished_at_ms":105}');
+                INSERT INTO router_pins VALUES ('home',1,'snap','local-connection','EmbeddedLocal');
                 INSERT INTO operations VALUES ('reply','workspace.reply',110,'{"sessionId":"home","userEntryId":"owner-entry"}');
                 INSERT INTO transcript_chunks VALUES ('home','owner-entry','UserMessage',
                     '{"content":[{"kind":"Text","text":"Synthetic request."}]}');
@@ -424,6 +426,10 @@ class WindowsCampaignSafety(unittest.TestCase):
                 find(*args)
             proposal = stage(reviewed)
             bound = find(*args)
+            pin = controller["installed_conversation_pin"]
+            self.assertEqual(pin(profile, "local", 44), ("home", 1, "snap", "local-connection", "EmbeddedLocal"))
+            with self.assertRaisesRegex(ValueError, "lacks its installed conversation pin"):
+                pin(profile, "local", 45)
             self.assertEqual((bound["approvalId"], bound["sessionId"], bound["ownerId"]), (proposal, "home", "reply"))
             self.assertEqual(set(bound["reviewedSha256s"]), {
                 hashlib.sha256(json.dumps(reviewed, ensure_ascii=False, sort_keys=ordered, indent=2).encode()).hexdigest()

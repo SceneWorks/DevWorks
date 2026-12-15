@@ -196,6 +196,19 @@ def verified_loopback_model(profile, endpoint, fixture_started):
             return {"name": FIXTURE_MODEL, "type": "Button"}
 
 
+def installed_conversation_pin(profile, local_attempt, pid):
+    path = profile / "workspace.sqlite"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as database:
+        pin = database.execute("""
+            SELECT p.session_id, p.revision, p.model_id, p.connection_id, p.endpoint_profile
+            FROM usage_attempts u JOIN router_pins p ON p.session_id = u.session_id
+            WHERE u.attempt_id = ? AND u.endpoint_profile = 'EmbeddedLocal' AND u.state = 'Settled'
+              AND json_extract(u.pricing_snapshot_json, '$.host_process.pid') = ?
+        """, (local_attempt, pid)).fetchone()
+        require(pin is not None, "the marked local owner reply lacks its installed conversation pin")
+        return pin
+
+
 def pending_loopback_approval(profile, local_attempt, started, pid, prompt, endpoint, fixture_started, digest_json):
     path = profile / "workspace.sqlite"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as database:
@@ -1112,6 +1125,7 @@ def inside(args):
             require(desktop_pid is not None, "no previously verified DevWorks window")
             request = {key: val for key, val in instruction.items() if key not in {"op", "tag"}}
             reasoning_observer = live_reasoning_observer(request, observers, desktop_pid)
+            original_pin = None
             require(request["action"] in {"invoke", "set", "check", "wait", "inventory", "checkFolderClosed",
                                           "checkAttachmentClosed", "selectFolder", "selectAttachment"}
                     or (request["action"] == "reviewedApprove" and reviewed_approval is not None)
@@ -1125,7 +1139,7 @@ def inside(args):
                 request["selector"] = verified_model_selector(request, verified_models)
                 del request["case"]
             elif request["action"] == "selectLoopbackModel":
-                require(set(request) <= {"action", "timeoutSeconds"} and endpoint and LOOPBACK.fullmatch(endpoint)
+                require(set(request) <= {"action", "timeoutSeconds", "localReply"} and endpoint and LOOPBACK.fullmatch(endpoint)
                         and fixture_started is not None and responder is not None and responder.poll() is None,
                         "selectLoopbackModel requires the live frozen synthetic loopback fixture")
                 request["selector"] = poll(
@@ -1133,6 +1147,12 @@ def inside(args):
                     request.get("timeoutSeconds", 30), "the exact fixture model did not become selectable",
                 )
                 require(responder.poll() is None, "the approved loopback fixture exited before model selection")
+                if "localReply" in request:
+                    name = request.pop("localReply")
+                    attempt = owner_replies[name]
+                    original_pin = installed_conversation_pin(profile, attempt, desktop_pid)
+                    require(original_pin[4] == "EmbeddedLocal", "the marked conversation must retain its local route before switching")
+                    request["confirmPinnedSwitch"] = True
                 request["action"] = "selectModel"
                 request["syntheticLoopback"] = True
             elif request["action"] == "selectEffort":
@@ -1201,6 +1221,17 @@ def inside(args):
                     if request["action"] == "selectModel":
                         require(result.get("selectedModel") == request["selector"]["name"]
                                 and result.get("processId") == desktop_pid, "the exact window did not confirm its model selection")
+                        if original_pin is not None:
+                            with closing(sqlite3.connect((profile / "workspace.sqlite").as_uri() + "?mode=ro",
+                                                         uri=True, timeout=2)) as database:
+                                target = loopback_route(database, endpoint, fixture_started)
+                            require(target, "the selected loopback model no longer matches its verified connection")
+                            def pin_saved():
+                                changed = installed_conversation_pin(profile, attempt, desktop_pid)
+                                return (changed[0] == original_pin[0] and changed[1] > original_pin[1]
+                                        and changed[2:] == (*target, "CompatibleChat"))
+
+                            poll(pin_saved, 15, "the verified model selection did not change the exact local conversation's durable pin")
                     elif request["action"] == "selectEffort":
                         require(result.get("selectedModel") == request["modelLabel"]
                                 and result.get("selectedEffort") == request["selector"]["name"]
@@ -1210,6 +1241,17 @@ def inside(args):
                         require_reasoning_expansion(result, desktop_pid, reasoning_observer)
                     write(actions_dir / f"{number}.json", result)
                     return result
+                except (subprocess.CalledProcessError, ValueError):
+                    if original_pin is not None:
+                        changed = installed_conversation_pin(profile, attempt, desktop_pid)
+                        write(actions_dir / f"{number}-pin-state.json", {
+                            "sessionUnchanged": changed[0] == original_pin[0],
+                            "revisionBefore": original_pin[1], "revisionAfter": changed[1],
+                            "previouslyLocal": original_pin[4] == "EmbeddedLocal",
+                            "stillLocal": changed[4] == "EmbeddedLocal",
+                            "compatibleChat": changed[4] == "CompatibleChat",
+                        })
+                    raise
                 finally:
                     instruction_path.unlink()
         elif op == "joinPicker":
