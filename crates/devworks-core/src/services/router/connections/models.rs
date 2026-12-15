@@ -14,6 +14,13 @@ pub(super) fn configure_model(
     }
     let profile_name = wire(&model.endpoint_profile);
     let current = tx.router().route_model(&model.id)?;
+    if super::super::qualified_adapter::is_qualified_adapter_upstream(&model.upstream_model_id.0)
+        || current.as_ref().is_some_and(|m| {
+            super::super::qualified_adapter::is_qualified_adapter_upstream(&m.upstream_model_id)
+        })
+    {
+        return Err(invalid("qualified_adapter_route"));
+    }
     if is_retired_claude_subscription(&profile_name)
         || current
             .as_ref()
@@ -219,6 +226,11 @@ pub(super) fn configure_tier(
                 && prior_members.is_none_or(|members| !members.contains(id))
             {
                 return Err(refuse_retired(Some(id)));
+            }
+            if super::super::qualified_adapter::is_qualified_adapter_upstream(
+                &model.upstream_model_id,
+            ) {
+                return Err(invalid("qualified_adapter_opt_in_only"));
             }
         }
     }

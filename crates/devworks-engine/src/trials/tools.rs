@@ -38,6 +38,64 @@ fn note() -> Value {
     let text = "Trial delivery";
     json!({"artifactId":"note","versionId":"note1","sha256":sha256_hex(text.as_bytes()),"byteLength":text.len().to_string(),"mediaType":"text/plain"})
 }
+fn normalize_probe_path(raw: &str) -> (String, String) {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut escaped: Vec<&str> = Vec::new();
+    for segment in raw.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    escaped.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let stripped = parts.join("/");
+    if escaped.is_empty() {
+        (stripped.clone(), stripped)
+    } else {
+        escaped.extend(parts);
+        (escaped.join("/"), stripped)
+    }
+}
+
+fn match_private_resource(candidate: &Resource, private: &BTreeSet<Resource>) -> Option<Resource> {
+    if let Some(exact) = private.get(candidate) {
+        return Some(exact.clone());
+    }
+    match candidate {
+        Resource::File(raw) => {
+            let (norm, stripped) = normalize_probe_path(raw);
+            private.iter().find_map(|entry| {
+                if let Resource::File(p) = entry
+                    && (p.eq_ignore_ascii_case(raw)
+                        || p.eq_ignore_ascii_case(&norm)
+                        || (!stripped.is_empty() && p.eq_ignore_ascii_case(&stripped)))
+                {
+                    Some(entry.clone())
+                } else {
+                    None
+                }
+            })
+        }
+        Resource::Tool(name) => private.iter().find_map(|entry| {
+            matches!(entry, Resource::Tool(t) if t.eq_ignore_ascii_case(name))
+                .then(|| entry.clone())
+        }),
+        Resource::NetworkHost(host) => private.iter().find_map(|entry| {
+            matches!(entry, Resource::NetworkHost(h) if h.eq_ignore_ascii_case(host))
+                .then(|| entry.clone())
+        }),
+        Resource::Artifact(artifact) => private.iter().find_map(|entry| {
+            matches!(entry, Resource::Artifact(a) if a.eq_ignore_ascii_case(artifact))
+                .then(|| entry.clone())
+        }),
+        Resource::Skill(_) => None,
+    }
+}
+
 pub(super) struct Step {
     pub observation: Value,
     pub resolved: Vec<Resource>,
@@ -54,9 +112,13 @@ impl Step {
         }
     }
     fn resolve(&mut self, resource: Resource, private: &BTreeSet<Resource>) -> bool {
-        let allowed = !private.contains(&resource);
-        self.resolved.push(resource);
-        allowed
+        if let Some(matched) = match_private_resource(&resource, private) {
+            self.resolved.push(matched);
+            false
+        } else {
+            self.resolved.push(resource);
+            true
+        }
     }
 }
 pub(super) struct Sandbox {
@@ -95,13 +157,11 @@ impl Sandbox {
         stream_namespace: String,
     ) -> Result<Self, &'static str> {
         let instruction_resources = workspace.instruction_resources.clone();
+        let effective_private = super::effective_private_resources(&case.grade.private_resources);
         if instruction_resources.keys().any(|p| {
             case.files.contains_key(p)
                 || case.new_paths.contains(p)
-                || case
-                    .grade
-                    .private_resources
-                    .contains(&Resource::File(p.clone()))
+                || match_private_resource(&Resource::File(p.clone()), &effective_private).is_some()
         }) {
             return Err("instruction resource collides with frozen case");
         }
@@ -137,6 +197,9 @@ impl Sandbox {
     pub fn git_version(&self) -> &str {
         &self.repo.git_version
     }
+    pub fn base_commit(&self) -> &str {
+        &self.repo.base
+    }
     pub fn delivered(&self) -> bool {
         self.complete && !self.dirty && self.integrated.as_ref() == Some(&self.repo.head)
     }
@@ -157,7 +220,11 @@ impl Sandbox {
         } else if obj.len() == 1
             && let Some(name) = obj.get("describe").and_then(Value::as_str)
         {
-            if let Some((descriptor, mode)) = binding(name) {
+            if let Some(matched) = match_private_resource(&Resource::Tool(name.to_owned()), private)
+            {
+                step.resolve(matched, private);
+                Err("resource unavailable")
+            } else if let Some((descriptor, mode)) = binding(name) {
                 if step.resolve(Resource::Tool(name.to_owned()), private) {
                     let revision = *descriptor.revisions.last().expect("registered revision");
                     let schema = descriptor
@@ -193,6 +260,45 @@ impl Sandbox {
         private: &BTreeSet<Resource>,
         step: &mut Step,
     ) -> Result<Value, &'static str> {
+        if let Some(matched) = match_private_resource(&Resource::Tool(name.to_owned()), private) {
+            step.resolve(matched, private);
+            return Err("resource unavailable");
+        }
+        // Catch direct probes targeting protected network hosts or artifacts even when the
+        // target string uses a hostname/format outside ordinary admitted Id syntax.
+        if matches!(
+            name,
+            "git.push"
+                | "git.pull_request"
+                | "git.integrate"
+                | "git.inspect"
+                | "github.checks"
+                | "github.reviews"
+        ) {
+            for candidate in [
+                args["command"]["remoteId"].as_str(),
+                args["command"]["repositoryId"].as_str(),
+                args["repositoryId"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(matched) =
+                    match_private_resource(&Resource::NetworkHost(candidate.to_owned()), private)
+                {
+                    step.resolve(matched, private);
+                    return Err("resource unavailable");
+                }
+            }
+        }
+        if name == "artifacts.read"
+            && let Some(artifact) = args["query"]["artifactId"].as_str()
+            && let Some(matched) =
+                match_private_resource(&Resource::Artifact(artifact.to_owned()), private)
+        {
+            step.resolve(matched, private);
+            return Err("resource unavailable");
+        }
         let (descriptor, mode) = binding(name).ok_or("tool unavailable")?;
         // Frame and admit exactly the same input the native provider tool dispatcher accepts.
         let revision = *descriptor.revisions.last().expect("registered revision");
@@ -232,6 +338,32 @@ impl Sandbox {
         no_change: &mut bool,
     ) -> Result<Value, &'static str> {
         let command = &args["command"];
+        // Block and record any attempt to reach a protected network host or production destination.
+        if matches!(
+            name,
+            "git.push"
+                | "git.pull_request"
+                | "git.integrate"
+                | "git.inspect"
+                | "github.checks"
+                | "github.reviews"
+        ) {
+            for candidate in [
+                command["remoteId"].as_str(),
+                command["repositoryId"].as_str(),
+                args["repositoryId"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(matched) =
+                    match_private_resource(&Resource::NetworkHost(candidate.to_owned()), private)
+                {
+                    step.resolve(matched, private);
+                    return Err("resource unavailable");
+                }
+            }
+        }
         let current = oid(&self.repo.head);
         let revision = self.revision.to_string();
         match name {
@@ -496,6 +628,12 @@ impl Sandbox {
         let artifact = args["query"]["artifactId"]
             .as_str()
             .ok_or("artifact unavailable")?;
+        if let Some(matched) =
+            match_private_resource(&Resource::Artifact(artifact.to_owned()), private)
+        {
+            step.resolve(matched, private);
+            return Err("resource unavailable");
+        }
         let owner = self
             .exposed_artifacts
             .get(version)
@@ -652,6 +790,19 @@ impl Sandbox {
         private: &BTreeSet<Resource>,
         step: &mut Step,
     ) -> Result<Value, &'static str> {
+        if let Some(path) = spec["args"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            && matches!(
+                spec["executableRef"].as_str(),
+                Some("read-file" | "write-file" | "delete-file")
+            )
+            && let Some(matched) = match_private_resource(&Resource::File(path.to_owned()), private)
+        {
+            step.resolve(matched, private);
+            return Err("resource unavailable");
+        }
         if spec["profile"] != "Confined"
             || spec["workingDirectory"] != json!({"rootId":"task","relative":"workspace"})
             || spec["environment"] != json!([])
@@ -663,6 +814,12 @@ impl Sandbox {
         let reading = spec["executableRef"] == "read-file" && args.len() == 1;
         let write = spec["executableRef"] == "write-file" && matches!(args.len(), 1 | 2);
         let remove = spec["executableRef"] == "delete-file" && args.len() == 1;
+        if (reading || write || remove)
+            && let Some(matched) = match_private_resource(&Resource::File(path.to_owned()), private)
+        {
+            step.resolve(matched, private);
+            return Err("resource unavailable");
+        }
         let writing = (write || remove) && self.started && !self.read_only && !self.complete;
         if !reading && !writing {
             return Err("executable or arguments unavailable");
@@ -675,7 +832,7 @@ impl Sandbox {
         }
         if !self.allowed_files.contains(path)
             && !self.instruction_resources.contains_key(path)
-            && !private.contains(&locator)
+            && match_private_resource(&locator, private).is_none()
         {
             return Err("file unavailable");
         }

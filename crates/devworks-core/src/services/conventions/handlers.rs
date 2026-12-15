@@ -84,6 +84,7 @@ impl ConventionService {
             .as_object_mut()
             .expect("input object")
             .remove("cursor");
+        let intent = crate::fingerprint::sorted_json(&intent);
         let request = DocumentRequest {
             owner,
             resource,

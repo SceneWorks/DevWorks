@@ -4,9 +4,14 @@
 pub mod adoption;
 pub mod failures;
 mod monitor;
+pub mod rollout_capture;
 pub mod rubric;
 pub mod runs;
 mod scope;
+pub mod sealed_comparison;
+pub mod task_qualification;
+pub mod training_dataset;
+pub mod training_pilot;
 use crate::store;
 use crate::workers::Ticker;
 use devworks_core::context::InvocationContext;

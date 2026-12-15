@@ -504,20 +504,16 @@ fn bundle(spec: &Spec) -> (Vec<u8>, String) {
     // input can be verified against it.
     let input_doc = json!({"type": "object", "properties": {"text": {"type": "string"}},
         "additionalProperties": false});
+    let input_doc_bytes = devworks_core::jcs::canonicalize(&input_doc)
+        .unwrap()
+        .into_bytes();
     let input_ref = schema(
         &format!("{}/input", spec.package),
-        &sha256_hex(
-            devworks_core::jcs::canonicalize(&input_doc)
-                .unwrap()
-                .as_bytes(),
-        ),
+        &sha256_hex(&input_doc_bytes),
     );
     let ids = spec.ids();
     if !ids.is_empty() {
-        files.push((
-            "schemas/input.json".into(),
-            input_doc.to_string().into_bytes(),
-        ));
+        files.push(("schemas/input.json".into(), input_doc_bytes));
     }
     let mut assets: Vec<Value> = config_doc
         .iter()

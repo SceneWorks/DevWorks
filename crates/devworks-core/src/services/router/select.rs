@@ -104,6 +104,8 @@ pub enum Block {
     ConnectionDisabled,
     /// Connected, but the last discovery does not list the model.
     NotDiscovered,
+    /// A qualified local adapter route failed qualification, integrity, revocation, or LocalFree checks.
+    QualifiedAdapterUnavailable(&'static str),
     /// Cooling until this UTC ms.
     Cooling(i64),
 }
@@ -124,6 +126,7 @@ impl Block {
             Self::ConnectionUnavailable => "ConnectionUnavailable",
             Self::ConnectionDisabled => "ConnectionDisabled",
             Self::NotDiscovered => "NotDiscovered",
+            Self::QualifiedAdapterUnavailable(code) => code,
             Self::Cooling(_) => "Cooling",
         }
     }
@@ -140,6 +143,7 @@ impl Block {
                 | Self::ContextUnknown
                 | Self::ContextTooSmall
                 | Self::NotAllowed
+                | Self::QualifiedAdapterUnavailable(_)
         )
     }
     pub fn is_credentials(&self) -> bool {
@@ -166,6 +170,16 @@ impl Assessed {
         match self.blocks.as_slice() {
             [Block::Cooling(until)] => Some(*until),
             _ => None,
+        }
+    }
+    /// Marks a qualified adapter route ineligible with its exact structured block code.
+    pub fn apply_adapter_block(&mut self, block: Option<&'static str>) {
+        if let Some(code) = block {
+            self.connection = None;
+            let b = Block::QualifiedAdapterUnavailable(code);
+            if !self.blocks.contains(&b) {
+                self.blocks.push(b);
+            }
         }
     }
 }
@@ -215,6 +229,20 @@ fn capability_blocks(model: &StoredRouteModel, need: &Need) -> Vec<Block> {
 pub fn lists(profile: &str, discovered: &BTreeSet<String>, upstream: &str) -> bool {
     if profile == OPEN_ROUTER_PROFILE {
         return is_open_router_auto(upstream) || discovered.contains(upstream);
+    }
+    if super::qualified_adapter::is_qualified_adapter_upstream(upstream) {
+        if discovered
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(upstream))
+        {
+            return true;
+        }
+        if let Some(base_repo) = super::qualified_adapter::parse_upstream_base_repo(upstream) {
+            return discovered
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(base_repo));
+        }
+        return false;
     }
     discovered
         .iter()

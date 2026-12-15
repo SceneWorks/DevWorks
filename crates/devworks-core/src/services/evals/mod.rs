@@ -14,13 +14,18 @@ pub mod monitor;
 pub mod production;
 pub mod production_tools;
 pub mod records;
+pub mod rollout_capture;
 pub(crate) mod router_rollback;
 pub mod rubric;
 pub mod runs;
+pub mod sealed_comparison;
 pub mod skill_delivery;
 mod suite_results;
 mod suite_run_evidence;
 mod suite_run_history;
+pub mod task_qualification;
+pub mod training_dataset;
+pub mod training_pilot;
 pub(crate) mod treatment;
 pub mod trial;
 

@@ -135,9 +135,13 @@ impl NativeTrials {
         if !result.isolation_verified {
             result.score = None;
             result.passed = None;
-            result
-                .unavailable
-                .get_or_insert_with(|| "managed trial evidence unavailable".into());
+            if result.unavailable.is_none() {
+                result.unavailable = Some("managed trial evidence unavailable".into());
+                result.outcome = Some(TrialOutcome::InfrastructureFailure {
+                    infra_error_class: InfraErrorClass::SandboxSetup,
+                    detail: "managed trial evidence unavailable".into(),
+                });
+            }
         }
         self.persist_repetition(ctx, result, observed.run, Some(profile), None)
             .await

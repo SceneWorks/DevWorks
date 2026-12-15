@@ -98,7 +98,11 @@ fn try_build(
             revise(&mut frame, revision);
         }
     }
-    Some(frame.to_string().into_bytes())
+    Some(
+        devworks_core::fingerprint::sorted_json(&frame)
+            .to_string()
+            .into_bytes(),
+    )
 }
 
 fn revise(frame: &mut serde_json::Value, revision: u32) {
@@ -130,7 +134,9 @@ pub fn with_request_key(
         return Vec::new();
     };
     frame["requestKey"] = json!(key);
-    frame.to_string().into_bytes()
+    devworks_core::fingerprint::sorted_json(&frame)
+        .to_string()
+        .into_bytes()
 }
 
 /// The protocol every specialized request names.
