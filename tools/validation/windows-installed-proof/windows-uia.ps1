@@ -38,6 +38,8 @@ function Elements($selector, $window) {
 }
 
 $modelRows = @('Qwen4-35B-A3B Q4', 'Qwen4-35B-A3B Q8', 'Qwen4-35B-A3B BF16', 'Qwen3.8-27B BF16')
+$modelChoices = @('Qwen/Qwen4-35B-A3B Q4 (candle)', 'Qwen/Qwen4-35B-A3B Q8 (candle)',
+                  'Qwen/Qwen4-35B-A3B BF16 (candle)', 'Qwen/Qwen3.8-27B BF16 (candle)')
 $middleDot = [char]0x00b7
 $modelStatuses = @('Not installed', 'Ready', 'Files missing', 'Files invalid', 'Disabled',
     "Disabled $middleDot Files missing", "Disabled $middleDot Files invalid")
@@ -244,6 +246,24 @@ function FocusVerifiedControl($element) {
     throw 'The exact enabled control did not acquire keyboard focus.'
 }
 
+function SelectVerifiedComboChoice($combo, $pattern, $selector, [string]$value) {
+    if ($pattern.Current.Value -ceq $value) { return }
+    $openChoices = @(foreach ($window in @(AppWindows)) { Elements $selector $window })
+    if (!$openChoices.Count) {
+        FocusVerifiedControl $combo
+        SendVerifiedSpace $combo
+    }
+    # Popup controls can expose ExpandCollapse for a leaf. Use the ordinary focused key action.
+    $choice = FindTarget $selector
+    FocusVerifiedControl $choice
+    SendVerifiedSpace $choice
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($pattern.Current.Value -cne $value) {
+        if ($clock.ElapsedMilliseconds -ge 2000) { throw 'The exact combo did not confirm its requested value.' }
+        Start-Sleep -Milliseconds 50
+    }
+}
+
 $mode = [string]$data.action
 if ($mode -ceq 'positionWorkStop') {
     if (!$data.workTitle -or !$data.readyFile -or !$data.commitFile) {
@@ -389,7 +409,7 @@ if ($mode -eq 'inventory') {
     ConvertTo-Json -InputObject @{action='inventory'; processId=$ProcessId; controls=$result} -Depth 5 -Compress
     exit 0
 }
-$element = if ($mode -cne 'selectModel') { FindTarget $data.selector }
+$element = if ($mode -cnotin @('selectModel', 'selectEffort')) { FindTarget $data.selector }
 $receipt = @{action=$mode; processId=$ProcessId}
 if ($data.selector.modelRow) {
     $receipt.modelRow = $data.selector.modelRow
@@ -414,32 +434,39 @@ switch ($mode) {
     }
     'selectModel' {
         $name = $data.selector.name
-        $choices = @('Qwen/Qwen4-35B-A3B Q4 (candle)', 'Qwen/Qwen4-35B-A3B Q8 (candle)',
-                     'Qwen/Qwen4-35B-A3B BF16 (candle)', 'Qwen/Qwen3.8-27B BF16 (candle)')
-        if ($name -cnotin $choices -or $data.selector.type -cne 'Button') {
+        if ($name -cnotin $modelChoices -or $data.selector.type -cne 'Button') {
             throw 'Expected an exact official CUDA model choice.'
         }
         $combo = FindTarget @{name='Model or tier'; type='ComboBox'}
         if (!$combo.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
             throw 'The exact model picker did not expose its selected value.'
         }
-        if ($pattern.Current.Value -cne $name) {
-            $openChoices = @(foreach ($window in @(AppWindows)) { Elements $data.selector $window })
-            if (!$openChoices.Count) {
-                FocusVerifiedControl $combo
-                SendVerifiedSpace $combo
-            }
-            # Popup controls can expose ExpandCollapse for a leaf. Use the ordinary focused key action.
-            $element = FindTarget $data.selector
-            FocusVerifiedControl $element
-            SendVerifiedSpace $element
-            $clock = [Diagnostics.Stopwatch]::StartNew()
-            while ($pattern.Current.Value -cne $name) {
-                if ($clock.ElapsedMilliseconds -ge 2000) { throw 'The model picker did not confirm the requested model.' }
-                Start-Sleep -Milliseconds 50
-            }
-        }
+        SelectVerifiedComboChoice $combo $pattern $data.selector $name
         $receipt.selectedModel = $name
+        break
+    }
+    'selectEffort' {
+        $name = $data.selector.name
+        $efforts = @('Provider default', 'Low', 'Medium', 'High', 'Extra high')
+        if ($data.modelLabel -cnotin $modelChoices -or $name -cnotin $efforts -or $data.selector.type -cne 'Button') {
+            throw 'Expected an exact official CUDA model and effort choice.'
+        }
+        $modelCombo = FindTarget @{name='Model or tier'; type='ComboBox'}
+        $modelPattern = $null
+        if (!$modelCombo.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$modelPattern) -or
+            $modelPattern.Current.Value -cne $data.modelLabel) {
+            throw 'The exact effort picker requires its verified model to be selected.'
+        }
+        $combo = FindTarget @{name='Effort'; type='ComboBox'}
+        if (!$combo.Current.IsEnabled -or !$combo.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+            throw 'The exact effort picker did not expose an enabled selected value.'
+        }
+        SelectVerifiedComboChoice $combo $pattern $data.selector "Effort: $name"
+        if ($modelPattern.Current.Value -cne $data.modelLabel) {
+            throw 'The selected model changed while choosing the exact effort.'
+        }
+        $receipt.selectedModel = $data.modelLabel
+        $receipt.selectedEffort = $name
         break
     }
     'disclosure' {

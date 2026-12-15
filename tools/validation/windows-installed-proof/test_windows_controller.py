@@ -399,6 +399,26 @@ class WindowsCampaignSafety(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "verified official model"):
             select(step, {"qwen4-q8"})
 
+    def test_effort_requires_the_verified_model_and_its_declared_choice(self):
+        select = controller["verified_effort_choice"]
+        cases = [{"id": "qwen4-q4", "requiredEfforts": ["Default", "Low", "High", "XHigh"]},
+                 {"id": "qwen4-q8", "requiredEfforts": ["High"]}]
+        step = {"action": "selectEffort", "case": "qwen4-q4", "effort": "XHigh"}
+        self.assertEqual(select(step, {"qwen4-q4"}, cases), {
+            "selector": {"name": "Extra high", "type": "Button"},
+            "modelLabel": "Qwen/Qwen4-35B-A3B Q4 (candle)",
+        })
+        self.assertEqual(select({**step, "case": "qwen4-q8", "effort": "High"}, {"qwen4-q8"}, cases), {
+            "selector": {"name": "High", "type": "Button"},
+            "modelLabel": "Qwen/Qwen4-35B-A3B Q8 (candle)",
+        })
+        for bad in ({**step, "case": "qwen4-q8"}, {**step, "effort": "Medium"},
+                    {**step, "effort": []}, {**step, "selector": {"name": "other"}}):
+            with self.assertRaisesRegex(ValueError, "declared effort"):
+                select(bad, {"qwen4-q4", "qwen4-q8"}, cases)
+        with self.assertRaisesRegex(ValueError, "verified official model"):
+            select(step, {"qwen4-q8"}, cases)
+
     def test_connection_controls_can_open_only_the_two_synthetic_rows(self):
         row_controls = {name for name in controller["PROBE_BUTTONS"] if name.startswith("Details of ")}
         self.assertEqual(row_controls, {"Details of DW-472 blocked control", "Details of DW-472 loopback control"})

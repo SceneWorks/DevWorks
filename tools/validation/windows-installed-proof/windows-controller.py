@@ -28,6 +28,8 @@ MODEL_CHOICES = {
     "qwen4-bf16": "Qwen/Qwen4-35B-A3B BF16 (candle)",
     "qwen38-bf16": "Qwen/Qwen3.8-27B BF16 (candle)",
 }
+EFFORT_CHOICES = {"Default": "Provider default", "Low": "Low", "Medium": "Medium",
+                  "High": "High", "XHigh": "Extra high"}
 PROBE_DISCLOSURES = {"Details of DW-472 blocked control", "Details of DW-472 loopback control"}
 PROBE_BUTTONS = {"Settings", "Provider connections settings", "Chat", "Edit", "Close editor", "New connection",
                  "Add connection", "Save connection", "Test connection", "Remove connection",
@@ -57,6 +59,16 @@ def verified_model_selector(request, verified_models):
             and case in MODEL_CHOICES and case in verified_models,
             "selectModel requires one exact verified official model")
     return {"name": MODEL_CHOICES[case], "type": "Button"}
+
+
+def verified_effort_choice(request, verified_models, cases):
+    case, effort = request.get("case"), request.get("effort")
+    require(set(request) <= {"action", "case", "effort", "timeoutSeconds"}
+            and isinstance(case, str) and case in MODEL_CHOICES and case in verified_models
+            and isinstance(effort, str) and effort in EFFORT_CHOICES
+            and any(row["id"] == case and effort in row.get("requiredEfforts", ()) for row in cases),
+            "selectEffort requires a declared effort of the exact verified official model")
+    return {"selector": {"name": EFFORT_CHOICES[effort], "type": "Button"}, "modelLabel": MODEL_CHOICES[case]}
 
 
 def read(path):
@@ -726,12 +738,15 @@ def inside(args):
             require(desktop_pid is not None, "no previously verified DevWorks window")
             request = {key: val for key, val in instruction.items() if key not in {"op", "tag"}}
             require(request["action"] in {"invoke", "set", "check", "wait", "inventory", "checkFolderClosed", "selectFolder"}
-                    or (mode == "campaign" and not probe_active and request["action"] == "selectModel")
+                    or (mode == "campaign" and not probe_active and request["action"] in {"selectModel", "selectEffort"})
                     or (probe_active and is_probe_disclosure(instruction)),
                     "unsupported UI action")
             if request["action"] == "selectModel":
                 request["selector"] = verified_model_selector(request, verified_models)
                 del request["case"]
+            elif request["action"] == "selectEffort":
+                request.update(verified_effort_choice(request, verified_models, read(plan)["cases"]))
+                del request["case"], request["effort"]
             if request["action"] == "selectFolder":
                 key = request.get("picker")
                 require(mode == "campaign" and set(request) <= {"action", "picker", "snapshotFolder", "timeoutSeconds"}
@@ -790,6 +805,11 @@ def inside(args):
                     if request["action"] == "selectModel":
                         require(result.get("selectedModel") == request["selector"]["name"]
                                 and result.get("processId") == desktop_pid, "the exact window did not confirm its model selection")
+                    elif request["action"] == "selectEffort":
+                        require(result.get("selectedModel") == request["modelLabel"]
+                                and result.get("selectedEffort") == request["selector"]["name"]
+                                and result.get("processId") == desktop_pid,
+                                "the exact window did not confirm its model and effort selection")
                     write(actions_dir / f"{number}.json", result)
                 finally:
                     instruction_path.unlink()
