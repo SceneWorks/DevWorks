@@ -5099,6 +5099,14 @@
               "queryReplySchema": "domain-query-reply.r8.schema.json",
               "commandReplySchema": null,
               "completionSchema": null
+            },
+            {
+              "revision": 45,
+              "inputSchema": "session-query-request.schema.json",
+              "resultSchema": "operation-result.r45.schema.json",
+              "queryReplySchema": "domain-query-reply.r45.schema.json",
+              "commandReplySchema": null,
+              "completionSchema": null
             }
           ],
           "authority": "Existing host authority contract",

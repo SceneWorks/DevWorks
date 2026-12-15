@@ -94,7 +94,10 @@ pub struct SchemaRef {
     pub revision: Revision,
     pub sha256: Digest,
 }
+const EMBEDDED_LOCAL_SCHEMA_REVISION: u32 = 45;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("x-enum-since" = {"EmbeddedLocal": {"x-since": EMBEDDED_LOCAL_SCHEMA_REVISION}}))]
 pub enum EndpointProfile {
     OpenAiResponses,
     CodexSubscriptionResponses,
@@ -129,6 +132,19 @@ pub struct NativeBinding<P = EndpointProfile> {
     pub model_id: Id,
     pub context_epoch: Counter,
 }
+impl NativeBinding {
+    pub fn check_endpoint_revision(&self, revision: u32) -> Result<(), String> {
+        if revision < EMBEDDED_LOCAL_SCHEMA_REVISION
+            && self.endpoint_profile == EndpointProfile::EmbeddedLocal
+        {
+            return Err(format!(
+                "the EmbeddedLocal endpoint requires schema revision {EMBEDDED_LOCAL_SCHEMA_REVISION}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub enum InferencePurpose {
     Conversation,
@@ -551,6 +567,15 @@ pub struct TranscriptBatch {
     pub entries: Vec<TranscriptEntry>,
 }
 impl TranscriptBatch {
+    pub fn check_endpoint_revision(&self, revision: u32) -> Result<(), String> {
+        for entry in &self.entries {
+            if let TranscriptBody::NativeItem { binding, .. } = &entry.body {
+                binding.check_endpoint_revision(revision)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         let mut expected = self.expected_next_sequence.0.parse::<i64>().unwrap();
         let mut ids = HashSet::new();
@@ -778,6 +803,14 @@ impl StreamModel {
     }
 }
 
+fn embedded_local_entry(entry: &TranscriptEntry) -> bool {
+    matches!(
+        &entry.body,
+        TranscriptBody::NativeItem { binding, .. }
+            if binding.endpoint_profile == EndpointProfile::EmbeddedLocal
+    )
+}
+
 /// Schema revision that introduced the dispatch fence and the accepted-operation outcome.
 pub const TRANSCRIPT_FENCE_REVISION: u32 = 8;
 /// A transcript read at a revision before [`TRANSCRIPT_FENCE_REVISION`] gets the shape that
@@ -785,9 +818,13 @@ pub const TRANSCRIPT_FENCE_REVISION: u32 = 8;
 /// call's response records what happened), and an `OperationAccepted` outcome reads as
 /// `OutcomeUnknown` for the same operation. That is the one earlier outcome that claims neither
 /// success nor failure: the operation was accepted and its result is not known yet. A tool
-/// response is never left out, so every recorded call keeps its response.
+/// response is never left out, so every recorded call keeps its response. Before revision 45,
+/// omit embedded local continuation references without changing entry sequences or the cursor.
 impl crate::domain_support::Revisioned for TranscriptPage {
     fn retain_revision(&mut self, revision: u32) {
+        if revision < EMBEDDED_LOCAL_SCHEMA_REVISION {
+            self.entries.retain(|entry| !embedded_local_entry(entry));
+        }
         if revision >= TRANSCRIPT_FENCE_REVISION {
             return;
         }
@@ -804,6 +841,13 @@ impl crate::domain_support::Revisioned for TranscriptPage {
         }
     }
     fn check_revision(&self, revision: u32) -> Result<(), String> {
+        if revision < EMBEDDED_LOCAL_SCHEMA_REVISION
+            && self.entries.iter().any(embedded_local_entry)
+        {
+            return Err(format!(
+                "embedded local transcript entries require schema revision {EMBEDDED_LOCAL_SCHEMA_REVISION}"
+            ));
+        }
         let later = self.entries.iter().any(|e| {
             matches!(
                 &e.body,

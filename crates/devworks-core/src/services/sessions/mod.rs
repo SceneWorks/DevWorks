@@ -1029,18 +1029,22 @@ impl SessionService {
             // Provider-native continuation items are restricted transport material: only the
             // session's creator, its agent and the host receive their references. Everyone
             // else gets the transcript without them (a sequence gap, never altered content).
-            if e.kind == "NativeItem" {
-                if !owner {
-                    continue;
-                }
+            let native_item = e.kind == "NativeItem";
+            if native_item && !owner {
+                continue;
+            }
+            let body: TranscriptBody = serde_json::from_value(e.body.clone())
+                .map_err(|_| StorageError::IncompatibleSchema("stored transcript entry".into()))?;
+            if !body.supports_endpoint_revision(query.shape_revision().0) {
+                continue;
+            }
+            if native_item {
                 native.push(e.sequence);
             }
             entries.push(TranscriptEntry {
                 entry_id: e.entry_id.clone(),
                 sequence: rev(e.sequence),
-                body: serde_json::from_value(e.body.clone()).map_err(|_| {
-                    StorageError::IncompatibleSchema("stored transcript entry".into())
-                })?,
+                body,
             });
         }
         if !native.is_empty() {

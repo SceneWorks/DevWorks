@@ -235,6 +235,15 @@ fn request(case: &Fixture) -> Result<(), String> {
     outcomes.remove(0).map(|_| ())
 }
 
+fn binding_at_revision(binding: &NativeBinding, revision: u32) -> Result<(), String> {
+    if !binding.endpoint_profile.supports_revision(revision) {
+        return Err(format!(
+            "endpoint profile requires a later revision than {revision}"
+        ));
+    }
+    Ok(())
+}
+
 fn check(case: &Fixture) -> Result<(), String> {
     let raw = case.raw.as_str();
     let (entry, revision) = entry_revision(&case.entry);
@@ -294,13 +303,33 @@ fn check(case: &Fixture) -> Result<(), String> {
         "query-reply" => dto::<QueryReply>(raw, |v| s(v.validate())),
         "event" => dto::<Event>(raw, |v| s(v.validate())),
         "inference-request" => dto::<InferenceRequest>(raw, |v| s(v.validate())),
-        "provider-event" => dto::<ProviderEvent>(raw, |v| s(v.validate())),
-        "transcript-batch" => dto::<TranscriptBatch>(raw, |v| s(v.validate())),
-        "transcript-page" => dto::<TranscriptPage>(raw, |v| s(v.validate())),
+        "provider-event" => dto::<ProviderEvent>(raw, |v| {
+            binding_at_revision(&v.binding, revision)?;
+            s(v.validate())
+        }),
+        "transcript-batch" => dto::<TranscriptBatch>(raw, |v| {
+            for entry in &v.entries {
+                if let TranscriptBody::NativeItem { binding, .. } = &entry.body {
+                    binding_at_revision(binding, revision)?;
+                }
+            }
+            s(v.validate())
+        }),
+        "transcript-page" => dto::<TranscriptPage>(raw, |v| {
+            at_revision(v, revision)?;
+            s(v.validate())
+        }),
         "inference-spec" => dto::<InferenceSpec>(raw, |v| s(v.validate())),
-        "attempt-envelope" => dto::<AttemptEnvelope>(raw, |v| s(v.validate())),
-        "route-decision" => dto::<RouteDecision>(raw, ok),
-        "capability-snapshot" => dto::<CapabilitySnapshot>(raw, ok),
+        "attempt-envelope" => dto::<AttemptEnvelope>(raw, |v| {
+            binding_at_revision(&v.route.binding, revision)?;
+            s(v.validate())
+        }),
+        "route-decision" => {
+            dto::<RouteDecision>(raw, |v| binding_at_revision(&v.binding, revision))
+        }
+        "capability-snapshot" => {
+            dto::<CapabilitySnapshot>(raw, |v| binding_at_revision(&v.binding, revision))
+        }
         "session-command-reply" => dto::<SessionCommandReply>(raw, |v| {
             s(v.validate_revision(revision))?;
             s(validate_domain_reply(v))
@@ -376,7 +405,7 @@ fn data_delivery_fixtures_match_recorded_outcomes() {
 #[test]
 fn provider_and_package_fixtures_match_recorded_outcomes() {
     // 66 package/codec cases are asserted by devworks-extension-protocol's tests.
-    assert_eq!(run("provider-package-fixtures.json", 121), 55);
+    assert_eq!(run("provider-package-fixtures.json", 134), 68);
 }
 
 /// Every (operation, mode, schema revision) binding is admitted for at least one recorded message.
@@ -495,7 +524,8 @@ fn every_catalog_input_has_a_positive_recorded_fixture_admitted_natively() {
     // DW-578 adds skills.draft at revision 44.
     // DW-471 adds seven router bindings at revision 45.
     // DW-589 adds sessions.append_message at revision 46.
-    assert_eq!(admitted.len(), 898);
+    // Revision 45 also exposes embedded local continuation references in sessions.transcript.
+    assert_eq!(admitted.len(), 899);
 }
 
 #[test]
