@@ -93,7 +93,8 @@ public static class DwAuditExchange {
         using (var file = CreateFileW(path, 0x80000000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero)) {
             if (file.IsInvalid) {
                 var error = Marshal.GetLastWin32Error();
-                if (error == 2) return null;
+                // The bounded polling loop can retry an unpublished or still-open request.
+                if (error == 2 || error == 32) return null;
                 throw new Win32Exception(error);
             }
             var info = Inspect(file, false);

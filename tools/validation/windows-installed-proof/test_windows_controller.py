@@ -979,6 +979,44 @@ class WindowsOwnerReply(unittest.TestCase):
 
 class WindowsAuditWitness(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "requires native Windows file sharing")
+    def test_exclusive_request_is_pending_until_publisher_closes_on_windows(self):
+        witness = Path(__file__).with_name("windows-audit-witness.ps1").resolve()
+        check_request = r"""
+            $ErrorActionPreference='Stop'
+            $env:TEMP=$env:DW_TEST_AUDIT_ROOT
+            $env:TMP=$env:DW_TEST_AUDIT_ROOT
+            $source=Get-Content -LiteralPath $env:DW_TEST_AUDIT_WITNESS -Raw
+            $embedded=[regex]::Match($source, "(?s)Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@")
+            if(!$embedded.Success){throw 'Protected audit exchange is absent'}
+            Add-Type -TypeDefinition $embedded.Groups[1].Value
+            $request=Join-Path $env:DW_TEST_AUDIT_ROOT 'request.json'
+            $payload='{"kind":"health","sequence":1}'
+            $bytes=[Text.Encoding]::UTF8.GetBytes($payload)
+            $writer=[IO.File]::Open($request,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+            try {
+                $writer.Write($bytes,0,$bytes.Length)
+                $writer.Flush()
+                if($null -ne [DwAuditExchange]::ReadRequest($request)){throw 'An exclusive writer must leave the request pending'}
+            } finally {
+                $writer.Dispose()
+            }
+            if([DwAuditExchange]::ReadRequest($request) -cne $payload){throw 'The closed request must be readable in full'}
+            [IO.File]::WriteAllBytes($request,[byte[]]@())
+            try {
+                [void][DwAuditExchange]::ReadRequest($request)
+                throw 'The closed empty request was accepted'
+            } catch {
+                if($_.Exception.InnerException -isnot [IO.IOException]){throw}
+            }
+            exit 0
+        """
+        with tempfile.TemporaryDirectory() as temporary:
+            env = dict(os.environ, DW_TEST_AUDIT_ROOT=temporary, DW_TEST_AUDIT_WITNESS=str(witness))
+            encoded = base64.b64encode(check_request.encode("utf-16-le")).decode("ascii")
+            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                           env=env, check=True, timeout=15)
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows file sharing")
     def test_open_response_allows_atomic_replacement_on_windows(self):
         open_response = runpy.run_path(Path(__file__).with_name("windows-witness.py"))["open_windows_response"]
         publisher = Path(__file__).with_name("windows-audit-witness.ps1").resolve()
