@@ -2,7 +2,7 @@
 """Drive a disposable Windows installed qualification profile through ordinary UI Automation."""
 import _thread
 import argparse
-from contextlib import closing
+from contextlib import ExitStack, closing, nullcontext
 import hashlib
 import json
 import os
@@ -51,6 +51,21 @@ def is_probe_disclosure(instruction):
             and isinstance(selector, dict) and set(selector) == {"name", "type"}
             and isinstance(selector["name"], str) and selector["type"] == "Button"
             and selector["name"] in PROBE_DISCLOSURES and type(instruction.get("value")) is bool)
+
+
+def admits_connection_probe(instruction, restart):
+    if instruction.get("op") != "ui":
+        return False
+    kind = instruction.get("action")
+    selector = instruction.get("selector")
+    name = selector.get("name") if isinstance(selector, dict) else None
+    value = instruction.get("value")
+    buttons = {"Settings", "Provider connections settings", "Test connection"} if restart else PROBE_BUTTONS
+    return (kind in {"wait", "inventory"}
+            or is_probe_disclosure(instruction)
+            or (kind == "invoke" and isinstance(name, str) and name in buttons)
+            or (not restart and kind == "set" and isinstance(value, str) and value in
+                {"$controlBlocked", "$controlLoopback", "DW-472 blocked control", "DW-472 loopback control"}))
 
 
 def is_tool_settings_disclosure(request):
@@ -541,6 +556,7 @@ def inside(args):
     mode = config["mode"]
     custody = None
     audit_witness = None
+    restart_probes = None
     if mode == "campaign":
         require(all(gates(args.checkout).values()) and all(
             subprocess.run(["git", "merge-base", "--is-ancestor", revision, source], cwd=args.checkout).returncode == 0
@@ -557,6 +573,12 @@ def inside(args):
                 "egress custody did not approve this exact package, installed desktop and disposable profile")
         probes = custody["mixedProbeSteps" if args.prepared_plan else "offlineProbeSteps"]
         require(isinstance(probes, list) and 0 < len(probes) <= 40, "expected a bounded set of approved connection probes")
+        if "restartProbeSteps" in custody:
+            restart_probes = custody["restartProbeSteps"]
+            require(isinstance(restart_probes, list) and 0 < len(restart_probes) <= 40
+                    and all(isinstance(step, dict) and admits_connection_probe(step, restart=True)
+                            for step in restart_probes),
+                    "restart connection probes must reuse the exact existing Settings rows")
         if "auditWitness" in custody:
             witness = runpy.run_path(str(HERE / "windows-witness.py"))["AuditWitness"]
             audit_witness = witness(custody["auditWitness"])
@@ -596,6 +618,8 @@ def inside(args):
     active_egress = None
     audit_mark = None
     egress_history = []
+    restart_scope = ExitStack()
+    restart_control = None
     probe_port = None
     probe_active = False
     disturbance = None
@@ -651,22 +675,25 @@ def inside(args):
         return result
 
     def run_connection_controls(record, started, number):
-        nonlocal probe_active, probe_port
+        nonlocal probe_active, probe_port, restart_control
         identity = windows_egress("process", desktop_pid, started=started)
         require(identity["processId"] == desktop_pid and identity["creationMs"] >= started,
                 "the audit reader did not confirm the expected new desktop process")
-        with SAFETY["control_responder"]() as (port, hit):
+        restarting = restart_probes is not None and bool(egress_history)
+        if restart_probes is None:
+            responder_scope = SAFETY["control_responder"]()
+        else:
+            if restart_control is None:
+                restart_control = restart_scope.enter_context(SAFETY["control_responder"]())
+            responder_scope = nullcontext(restart_control)
+        with responder_scope as (port, hit):
+            if restarting:
+                hit.clear()
             probe_active = True
             probe_port = port
             try:
-                for index, instruction in enumerate(probes, 1):
-                    require(instruction["op"] == "ui", "connection probes use ordinary native UI controls only")
-                    kind = instruction["action"]
-                    require(kind in {"wait", "inventory"}
-                            or is_probe_disclosure(instruction)
-                            or (kind == "invoke" and instruction["selector"]["name"] in PROBE_BUTTONS)
-                            or (kind == "set" and instruction["value"] in
-                                {"$controlBlocked", "$controlLoopback", "DW-472 blocked control", "DW-472 loopback control"}),
+                for index, instruction in enumerate(restart_probes if restarting else probes, 1):
+                    require(admits_connection_probe(instruction, restart=restarting),
                             "connection probe cannot import, send or change arbitrary settings")
                     action(instruction, f"{number}-probe-{index}")
                 def observed():
@@ -1206,14 +1233,15 @@ def inside(args):
     empty_profile = None
     index = 0
     try:
-        if mode == "discovery":
-            record_discovery_readiness()
-        for index, instruction in enumerate(steps, 1):
-            action(instruction, index)
-        require(desktop_pid is None and not picker_invocations, "join native pickers and close the installed desktop normally")
-        for name in tuple(observers):
-            failure = close_observer(name)
-            require(failure is None, failure)
+        with restart_scope:
+            if mode == "discovery":
+                record_discovery_readiness()
+            for index, instruction in enumerate(steps, 1):
+                action(instruction, index)
+            require(desktop_pid is None and not picker_invocations, "join native pickers and close the installed desktop normally")
+            for name in tuple(observers):
+                failure = close_observer(name)
+                require(failure is None, failure)
         if mode == "discovery":
             package = runpy.run_path(str(args.checkout / "tools/ci/installed-local-package.py"))
             package["validate_profile"](profile, read(plan)["migrations"])

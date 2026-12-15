@@ -165,12 +165,12 @@ firewall rule if the controller or SSH session ends. Stop the witness and
 remove its exchange directory after the test. Ordinary discovery uses
 neither the exchange directory nor the operator witness.
 
-Each new desktop boot uses normal **Settings → Provider connections → Add
+The first desktop boot uses normal **Settings → Provider connections → Add
 OpenAI-compatible endpoint**, then **New connection name**, **New connection
 endpoint**, **Add connection**, and the exact row's **Test connection**.
 Use the two synthetic names `DW-472 blocked control` and `DW-472 loopback control`.
 Use `$controlBlocked` and `$controlLoopback` as the exact text values for
-the two endpoints. On restart, use the existing disposable probe rows.
+the two endpoints.
 After adding a connection, use the `disclosure` action on its exact `Details of …`
 button. Set `value` to `true` before **Test connection** and `false` before opening
 the other row. The driver checks the resulting native state. An older installed
@@ -185,6 +185,14 @@ actual responder hit for loopback before proceeding. An allowed non-loopback
 event or missing audit boundary fails the campaign. For each offline case use
 `egressWitness` after the last clean close to write that case's scope receipt
 from the observed interval. The capture proof checks attempt times and PIDs.
+
+For a campaign that restarts the desktop, include `restartProbeSteps` in
+`custody.json`. Open Settings and Provider connections, expand each existing
+synthetic probe row in turn, and press its **Test connection** button. The
+controller keeps the loopback responder on its original port across the
+campaign. Each new process needs a fresh responder hit and both WFP events
+within its own audit interval. The restart actions use the existing rows
+without editing the stored connections.
 
 For the device case, use `verify` for Qwen 4 Q4 before the fault turn. Mark
 the attempt's start and use `disturbPositionTable` with `startedMark` while that

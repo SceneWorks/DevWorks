@@ -496,6 +496,23 @@ class WindowsCampaignSafety(unittest.TestCase):
                     {**step, "selector": {**step["selector"], "includeOffscreen": True}}):
             self.assertFalse(allows(bad))
 
+    def test_restart_probes_only_use_the_existing_synthetic_connections(self):
+        admits = controller["admits_connection_probe"]
+        disclosure = {"op": "ui", "action": "disclosure", "value": True,
+                      "selector": {"name": "Details of DW-472 loopback control", "type": "Button"}}
+        connection_test = {"op": "ui", "action": "invoke",
+                           "selector": {"name": "Test connection", "type": "Button"}}
+        create_connection = {**connection_test, "selector": {"name": "Add connection", "type": "Button"}}
+        change_endpoint = {"op": "ui", "action": "set", "value": "$controlLoopback",
+                           "selector": {"name": "New connection endpoint", "type": "Edit"}}
+        self.assertTrue(admits(disclosure, restart=True))
+        self.assertTrue(admits(connection_test, restart=True))
+        for creation_step in (create_connection, change_endpoint):
+            self.assertTrue(admits(creation_step, restart=False))
+            self.assertFalse(admits(creation_step, restart=True))
+        self.assertFalse(admits({**disclosure, "selector": {"name": "Details of another connection",
+                                                            "type": "Button"}}, restart=True))
+
     def test_attachment_choice_only_accepts_the_prepared_image_and_native_picker(self):
         allows = controller["is_attachment_picker_choice"]
         opened = {"action": "invoke", "selector": {"name": "Attach images or files", "type": "Button"}}
@@ -526,9 +543,12 @@ class WindowsCampaignSafety(unittest.TestCase):
     def test_positive_control_serves_only_local_synthetic_model_metadata(self):
         with self.safety["control_responder"]() as (port, hit):
             opener = build_opener(ProxyHandler({}))
-            with opener.open(f"http://127.0.0.1:{port}/v1/models", timeout=3) as response:
-                self.assertEqual(json.load(response)["data"][0]["id"], "dw472-egress-control")
-            self.assertTrue(hit.wait(timeout=3))
+            for _ in range(2):
+                hit.clear()
+                self.assertFalse(hit.is_set())
+                with opener.open(f"http://127.0.0.1:{port}/v1/models", timeout=3) as response:
+                    self.assertEqual(json.load(response)["data"][0]["id"], "dw472-egress-control")
+                self.assertTrue(hit.wait(timeout=3))
 
     def test_position_table_selection_rejects_links_and_path_traversal(self):
         with tempfile.TemporaryDirectory() as temp:
