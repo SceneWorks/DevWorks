@@ -1740,6 +1740,68 @@ fn composer(
                 })
                 .inner_rect
                 .height();
+            // Anchor the sidebar Send controls at the left of their own row so the wrapped
+            // route selections cannot push the buttons past the edge of the window.
+            let send_layout = match surface {
+                Surface::Home => Layout::right_to_left(Align::Center),
+                Surface::Sidebar => Layout::left_to_right(Align::Center),
+            };
+            let render_send = |ui: &mut Ui, chat: &Chat, actions: &mut Vec<ChatAction>| {
+                ui.with_layout(send_layout, |ui| {
+                    let draft = chat.draft();
+                    let ready = draft.is_some_and(|d| !d.is_empty() && !d.busy());
+                    let why = if online.is_err() {
+                        "The runtime is offline."
+                    } else if let Some(reason) = input_block {
+                        reason
+                    } else if chat.sending.is_some() {
+                        "Saving the previous message…"
+                    } else if let Some(guidance) = chat.route_replacement_guidance(&chat.draft_key()) {
+                        guidance
+                    } else if !route_ready {
+                        "Choose a confirmed route before sending."
+                    } else if !thinking_matches {
+                        "Select the original embedded model or clear Thinking off."
+                    } else if draft.is_some_and(Draft::busy) {
+                        "Waiting for attachments to be stored."
+                    } else {
+                        "Write a message or attach a file first."
+                    };
+                    let send = ui
+                        .add_enabled(send_enabled && ready, egui::Button::new("Send"))
+                        .on_disabled_hover_text(why)
+                        .widget_info_labeled(SEND_LABEL);
+                    if send.clicked() {
+                        actions.push(ChatAction::Send);
+                    }
+                    if let Some(steer) = steer.as_ref()
+                        && ui
+                            .add_enabled(
+                                online.is_ok()
+                                    && draft.is_some_and(|draft| {
+                                        !draft.text.trim().is_empty()
+                                            && draft.text.len() <= devworks_engine::hosted_agent::MAX_STEERING_BYTES
+                                            && draft.attachments.is_empty()
+                                    }),
+                                egui::Button::new("Send now"),
+                            )
+                            .on_hover_text("Steers the running reply or sends a follow-up in this chat if it has finished.")
+                            .on_disabled_hover_text(
+                                "Write a text instruction of up to 8 KiB to steer the active reply.",
+                            )
+                            .clicked()
+                    {
+                        actions.push(ChatAction::SteerHosted(steer.clone()));
+                    }
+                    if let Some(stop) = stop.as_ref()
+                        && ui
+                            .add_enabled(online.is_ok(), egui::Button::new("Stop reply"))
+                            .clicked()
+                    {
+                        actions.push(ChatAction::StopHosted(stop.clone()));
+                    }
+                });
+            };
             ui.horizontal_wrapped(|ui| {
                 if let Some(state) = chat
                     .selected
@@ -1811,61 +1873,13 @@ fn composer(
                         actions,
                     );
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let draft = chat.draft();
-                    let ready = draft.is_some_and(|d| !d.is_empty() && !d.busy());
-                    let why = if online.is_err() {
-                        "The runtime is offline."
-                    } else if let Some(reason) = input_block {
-                        reason
-                    } else if chat.sending.is_some() {
-                        "Saving the previous message…"
-                    } else if let Some(guidance) = chat.route_replacement_guidance(&chat.draft_key()) {
-                        guidance
-                    } else if !route_ready {
-                        "Choose a confirmed route before sending."
-                    } else if !thinking_matches {
-                        "Select the original embedded model or clear Thinking off."
-                    } else if draft.is_some_and(Draft::busy) {
-                        "Waiting for attachments to be stored."
-                    } else {
-                        "Write a message or attach a file first."
-                    };
-                    let send = ui
-                        .add_enabled(send_enabled && ready, egui::Button::new("Send"))
-                        .on_disabled_hover_text(why)
-                        .widget_info_labeled(SEND_LABEL);
-                    if send.clicked() {
-                        actions.push(ChatAction::Send);
-                    }
-                    if let Some(steer) = steer
-                        && ui
-                            .add_enabled(
-                                online.is_ok()
-                                    && draft.is_some_and(|draft| {
-                                        !draft.text.trim().is_empty()
-                                            && draft.text.len() <= devworks_engine::hosted_agent::MAX_STEERING_BYTES
-                                            && draft.attachments.is_empty()
-                                    }),
-                                egui::Button::new("Send now"),
-                            )
-                            .on_hover_text("Steers the running reply or sends a follow-up in this chat if it has finished.")
-                            .on_disabled_hover_text(
-                                "Write a text instruction of up to 8 KiB to steer the active reply.",
-                            )
-                            .clicked()
-                    {
-                        actions.push(ChatAction::SteerHosted(steer));
-                    }
-                    if let Some(stop) = stop
-                        && ui
-                            .add_enabled(online.is_ok(), egui::Button::new("Stop reply"))
-                            .clicked()
-                    {
-                        actions.push(ChatAction::StopHosted(stop));
-                    }
-                });
+                if surface == Surface::Home {
+                    render_send(ui, chat, actions);
+                }
             });
+            if surface == Surface::Sidebar {
+                render_send(ui, chat, actions);
+            }
         });
     ui.horizontal_wrapped(|ui| {
         if !managed {
