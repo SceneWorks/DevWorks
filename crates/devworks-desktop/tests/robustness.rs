@@ -1596,10 +1596,16 @@ fn every_route_keeps_its_essential_controls_on_the_minimum_window_at_the_largest
                     in_content(close),
                     "@{scale} {r:?} sidebar: close at {close:?}"
                 );
+                // The sidebar can repeat the screen title (for example, "All projects").
+                // The heading we want belongs to the screen to the left of the sidebar.
+                let sidebar_left = h
+                    .get_by_role_and_label(Role::Label, "Workspace coordinator")
+                    .rect()
+                    .left();
                 let heading = h
                     .query_all_by_label(title)
                     .map(|n| n.rect())
-                    .find(|rect| rect.left() > theme::NAV)
+                    .find(|rect| rect.left() > theme::NAV && rect.left() < sidebar_left)
                     .unwrap_or_else(|| panic!("@{scale} {r:?}: heading beside the sidebar"));
                 assert!(
                     in_content(heading),
