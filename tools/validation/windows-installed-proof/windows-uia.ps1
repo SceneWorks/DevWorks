@@ -246,93 +246,36 @@ function WaitCheckbox($pattern, [string]$state, [int]$milliseconds) {
     return $false
 }
 
-function InitializeVerifiedWindowInput {
+function SendVerifiedSpace($element) {
     if (!('DevWorksVerifiedWindowInput' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
 public static class DevWorksVerifiedWindowInput {
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Point { public int X; public int Y; }
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Rect { public int Left; public int Top; public int Right; public int Bottom; }
-
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
     [DllImport("user32.dll")]
     private static extern uint MapVirtualKeyW(uint code, uint mapType);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern bool PostMessage(IntPtr window, uint message, UIntPtr key, IntPtr state);
-    [DllImport("user32.dll")]
-    private static extern IntPtr WindowFromPoint(Point point);
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetAncestor(IntPtr window, uint flags);
-    [DllImport("user32.dll")]
-    private static extern bool ScreenToClient(IntPtr window, ref Point point);
-    [DllImport("user32.dll")]
-    private static extern bool ClientToScreen(IntPtr window, ref Point point);
-    [DllImport("user32.dll")]
-    private static extern bool GetClientRect(IntPtr window, out Rect rect);
-    [DllImport("user32.dll")]
-    private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
-    [DllImport("user32.dll")]
-    private static extern uint GetDpiForWindow(IntPtr window);
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetWindowDpiAwarenessContext(IntPtr window);
-    [DllImport("user32.dll")]
-    private static extern int GetAwarenessFromDpiAwarenessContext(IntPtr context);
 
-    private static bool PostVerifiedMessage(IntPtr window, uint processId, uint message, uint wParam, uint state) {
+    private static bool PostKey(IntPtr window, uint processId, uint message, uint key, uint state) {
         uint owner;
         return GetWindowThreadProcessId(window, out owner) != 0 && owner == processId &&
-            PostMessage(window, message, new UIntPtr(wParam), new IntPtr(unchecked((int)state)));
+            PostMessage(window, message, new UIntPtr(key), new IntPtr(unchecked((int)state)));
     }
 
     public static bool PostSpace(IntPtr window, uint processId) {
         const uint space = 0x20;
         uint scan = MapVirtualKeyW(space, 0);
         uint state = 1 | (scan << 16);
-        return scan != 0 && PostVerifiedMessage(window, processId, 0x0100, space, state) &&
-            PostVerifiedMessage(window, processId, 0x0101, space, state | 0xc0000000);
-    }
-
-    public static uint PostClick(IntPtr mainWindow, uint processId, int x, int y) {
-        if (mainWindow == IntPtr.Zero) return 0;
-        // UI Automation exposes physical screen pixels. Use per-monitor v2 for the hit test and conversion.
-        IntPtr prior = SetThreadDpiAwarenessContext(new IntPtr(-4));
-        if (prior == IntPtr.Zero) return 0;
-        try {
-            var point = new Point { X = x, Y = y };
-            IntPtr target = WindowFromPoint(point);
-            uint owner;
-            Rect bounds;
-            if (target == IntPtr.Zero || GetAncestor(target, 2) != mainWindow ||
-                GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(target)) != 2 ||
-                GetWindowThreadProcessId(target, out owner) == 0 || owner != processId ||
-                !ScreenToClient(target, ref point) || !GetClientRect(target, out bounds) ||
-                point.X < 0 || point.X >= bounds.Right || point.X > short.MaxValue ||
-                point.Y < 0 || point.Y >= bounds.Bottom || point.Y > short.MaxValue) {
-                return 0;
-            }
-            Point screen = point;
-            if (!ClientToScreen(target, ref screen) || screen.X != x || screen.Y != y) return 0;
-            uint dpi = GetDpiForWindow(target);
-            uint coordinates = (uint)(point.X | (point.Y << 16));
-            return dpi != 0 && PostVerifiedMessage(target, processId, 0x0200, 0, coordinates) &&
-                PostVerifiedMessage(target, processId, 0x0201, 1, coordinates) &&
-                PostVerifiedMessage(target, processId, 0x0202, 0, coordinates) ? dpi : 0;
-        } finally {
-            SetThreadDpiAwarenessContext(prior);
-        }
+        return scan != 0 && PostKey(window, processId, 0x0100, space, state) &&
+            PostKey(window, processId, 0x0101, space, state | 0xc0000000);
     }
 }
 '@
     }
-}
-
-function SendVerifiedSpace($element) {
-    InitializeVerifiedWindowInput
     $app = Get-Process -Id $ProcessId
     $window = $app.MainWindowHandle
     $focused = $A::FocusedElement
@@ -341,39 +284,6 @@ function SendVerifiedSpace($element) {
         ![DevWorksVerifiedWindowInput]::PostSpace($window, [uint32]$ProcessId)) {
         throw 'The verified desktop window did not accept the selection key.'
     }
-}
-
-function Get-VerifiedFixturePoint($choice) {
-    if ($choice.Current.Name -cne 'scripted-stream-0' -or $choice.Current.ProcessId -ne $ProcessId -or
-        $choice.Current.IsOffscreen -or !$choice.Current.IsEnabled) {
-        return
-    }
-    $point = [System.Windows.Point]::new(0.0, 0.0)
-    if (!$choice.TryGetClickablePoint([ref]$point)) {
-        $bounds = $choice.Current.BoundingRectangle
-        if ($bounds.IsEmpty -or $bounds.Width -le 0 -or $bounds.Height -le 0) { return }
-        $point = [System.Windows.Point]::new($bounds.Left + $bounds.Width / 2, $bounds.Top + $bounds.Height / 2)
-    }
-    $point = [System.Windows.Point]::new([Math]::Round($point.X), [Math]::Round($point.Y))
-    $hit = $A::FromPoint($point)
-    $walker = [Windows.Automation.TreeWalker]::RawViewWalker
-    for ($depth = 0; $hit -and $depth -lt 6 -and $hit.Current.ProcessId -eq $ProcessId; $depth++) {
-        if ($hit.Equals($choice)) { return $point }
-        $hit = $walker.GetParent($hit)
-    }
-}
-
-function SendVerifiedFixtureChoice($choice) {
-    InitializeVerifiedWindowInput
-    $app = Get-Process -Id $ProcessId
-    $point = Get-VerifiedFixturePoint $choice
-    if (!$point -or $app.Path -ine $Desktop -or $app.SessionId -ne (Get-Process -Id $PID).SessionId) {
-        throw 'The exact fixture model did not own its native clickable point.'
-    }
-    $dpi = [DevWorksVerifiedWindowInput]::PostClick($app.MainWindowHandle, [uint32]$ProcessId,
-            [int]$point.X, [int]$point.Y)
-    if (!$dpi) { throw 'The fixture model point did not resolve to the verified native app.' }
-    $dpi
 }
 
 function FocusVerifiedControl($element, [switch]$allowOffscreen) {
@@ -426,16 +336,16 @@ function SetVerifiedDisclosure($element, [bool]$expanded) {
     $activation
 }
 
-function Assert-VisibleConversationMarker($combo, [string]$markerSha) {
-    if ($markerSha -cnotmatch '^[a-f0-9]{64}$') { throw 'Expected the marked local conversation.' }
+function Get-InstalledControlWindow($element) {
     $walker = [Windows.Automation.TreeWalker]::RawViewWalker
-    $window = $combo
-    while ($window -and $window.Current.ControlType -ne [Windows.Automation.ControlType]::Window) {
-        $window = $walker.GetParent($window)
+    while ($element -and $element.Current.ControlType -ne [Windows.Automation.ControlType]::Window) {
+        $element = $walker.GetParent($element)
     }
-    if (!$window -or $window.Current.ProcessId -ne $ProcessId) {
-        throw 'The current model picker lacks its installed conversation window.'
-    }
+    if ($element -and $element.Current.ProcessId -eq $ProcessId) { $element }
+}
+
+function Assert-VisibleConversationMarker($window, [string]$markerSha) {
+    if (!$window -or $markerSha -cnotmatch '^[a-f0-9]{64}$') { throw 'Expected the marked local conversation.' }
     $text = [Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, [Windows.Automation.ControlType]::Text)
     $digest = [Security.Cryptography.SHA256]::Create()
     try {
@@ -450,54 +360,56 @@ function Assert-VisibleConversationMarker($combo, [string]$markerSha) {
 }
 
 function SelectVerifiedComboChoice($combo, $pattern, $selector, [string]$value,
-                                   [string]$conversationMarker, [switch]$clickFixture) {
-    if ($conversationMarker) { Assert-VisibleConversationMarker $combo $conversationMarker }
+                                   [string]$conversationMarker, [switch]$activateFixture) {
+    if ($activateFixture) {
+        $window = Get-InstalledControlWindow $combo
+        if (!$window) { throw 'The model picker lacks its exact installed app window.' }
+    }
+    if ($conversationMarker) { Assert-VisibleConversationMarker $window $conversationMarker }
     if ($pattern.Current.Value -ceq $value) {
-        if ($clickFixture) { throw 'The fixture model changed before the verified pointer action.' }
+        if ($activateFixture) { throw 'The fixture model changed before the verified selection action.' }
         return
     }
-    $openChoices = @(foreach ($window in @(AppWindows)) { Elements $selector $window })
-    if ($clickFixture) { $openChoices = @($openChoices | Where-Object { Get-VerifiedFixturePoint $_ }) }
+    $openChoices = @(foreach ($appWindow in @(AppWindows)) { Elements $selector $appWindow })
     if (!$openChoices.Count) {
-        $comboDisclosure = $null
-        if ($clickFixture -and
-            $combo.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$comboDisclosure) -and
-            $comboDisclosure.Current.ExpandCollapseState -in @(
-                [Windows.Automation.ExpandCollapseState]::Collapsed,
-                [Windows.Automation.ExpandCollapseState]::Expanded)) {
-            $null = SetVerifiedDisclosure $combo $true
-        } else {
-            FocusVerifiedControl $combo
-            SendVerifiedSpace $combo
-        }
+        FocusVerifiedControl $combo
+        SendVerifiedSpace $combo
     }
-    if ($clickFixture) {
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        do {
-            $visible = @(foreach ($window in @(AppWindows)) {
-                Elements $selector $window | Where-Object { Get-VerifiedFixturePoint $_ }
-            })
-            if ($visible.Count -gt 1) { throw 'More than one visible fixture point belongs to the exact app.' }
-            if ($visible.Count -eq 1) { break }
-            Start-Sleep -Milliseconds 100
-        } while ($timer.Elapsed.TotalSeconds -lt $timeout)
-        if ($visible.Count -ne 1) { throw 'The exact fixture row did not expose a verified physical point.' }
-        if ($conversationMarker) { Assert-VisibleConversationMarker $combo $conversationMarker }
-        $choice = $visible[0]
-        $pointerDpi = SendVerifiedFixtureChoice $choice
+    $choice = FindTarget $selector
+    if ($activateFixture) {
+        if ($conversationMarker) { Assert-VisibleConversationMarker $window $conversationMarker }
+        $choiceWindow = Get-InstalledControlWindow $choice
+        if (!$choiceWindow -or !$choiceWindow.Equals($window) -or $choice.Current.Name -cne 'scripted-stream-0' -or
+            $choice.Current.ProcessId -ne $ProcessId -or $choice.Current.IsOffscreen -or !$choice.Current.IsEnabled) {
+            throw 'The fixture item is outside the verified conversation picker.'
+        }
+        $action = $null
+        if ($choice.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$action)) {
+            if ($action.Current.ToggleState -ne [Windows.Automation.ToggleState]::Off) {
+                throw 'The fixture model row is not an available unselected choice.'
+            }
+            $action.Toggle()
+            $selectionInput = 'toggle'
+        } elseif ($choice.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$action)) {
+            $action.Invoke()
+            $selectionInput = 'invoke'
+        } elseif ($choice.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$action)) {
+            $action.Select()
+            $selectionInput = 'select'
+        } else {
+            throw 'The visible fixture item has no supported native selection pattern.'
+        }
     } else {
-        # Popup controls can expose ExpandCollapse for a leaf. Use the ordinary focused key action.
-        $choice = FindTarget $selector
         FocusVerifiedControl $choice
         SendVerifiedSpace $choice
     }
-    $confirmMilliseconds = if ($clickFixture) { 15000 } else { 2000 }
+    $confirmMilliseconds = if ($activateFixture) { 15000 } else { 2000 }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ($pattern.Current.Value -cne $value) {
         if ($clock.ElapsedMilliseconds -ge $confirmMilliseconds) { throw 'The exact combo did not confirm its requested value.' }
         Start-Sleep -Milliseconds 50
     }
-    if ($clickFixture) { $pointerDpi }
+    if ($activateFixture) { $selectionInput }
 }
 
 $mode = [string]$data.action
@@ -784,15 +696,14 @@ switch ($mode) {
             throw 'The synthetic selection must activate a new value in the verified picker.'
         }
         $pinnedFixture = $data.syntheticLoopback -eq $true -and $data.confirmPinnedSwitch -eq $true
-        $calibration = $data.syntheticLoopback -eq $true -and $data.calibrateFixturePointer -eq $true
+        $calibration = $data.syntheticLoopback -eq $true -and $data.calibrateFixtureActivation -eq $true
         if ($pinnedFixture -ne [bool]$data.conversationMarkerSha256 -or ($pinnedFixture -and $calibration)) {
-            throw 'Expected an exact marked pinned fixture or an isolated pointer calibration.'
+            throw 'Expected an exact marked pinned fixture or an isolated selection calibration.'
         }
-        $clickFixture = $pinnedFixture -or $calibration
-        $pointerDpi = SelectVerifiedComboChoice $combo $pattern $data.selector $name -conversationMarker $data.conversationMarkerSha256 -clickFixture:$clickFixture
+        $activateFixture = $pinnedFixture -or $calibration
+        $selection = SelectVerifiedComboChoice $combo $pattern $data.selector $name -conversationMarker $data.conversationMarkerSha256 -activateFixture:$activateFixture
         $receipt.selectedModel = $name
-        $receipt.selectionInput = if ($clickFixture) { 'pointer' } else { 'keyboard' }
-        if ($clickFixture) { $receipt.pointerDpi = $pointerDpi }
+        $receipt.selectionInput = if ($activateFixture) { $selection } else { 'keyboard' }
         break
     }
     'selectEffort' {

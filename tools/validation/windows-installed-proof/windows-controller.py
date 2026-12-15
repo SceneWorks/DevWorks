@@ -1164,7 +1164,7 @@ def inside(args):
                 request["selector"] = verified_model_selector(request, verified_models)
                 del request["case"]
             elif request["action"] == "selectLoopbackModel":
-                require(set(request) <= {"action", "timeoutSeconds", "localReply", "calibratePointer"} and endpoint and LOOPBACK.fullmatch(endpoint)
+                require(set(request) <= {"action", "timeoutSeconds", "localReply", "calibrateActivation"} and endpoint and LOOPBACK.fullmatch(endpoint)
                         and fixture_started is not None and responder is not None and responder.poll() is None,
                         "selectLoopbackModel requires the live frozen synthetic loopback fixture")
                 request["selector"] = poll(
@@ -1172,17 +1172,17 @@ def inside(args):
                     request.get("timeoutSeconds", 30), "the exact fixture model did not become selectable",
                 )
                 require(responder.poll() is None, "the approved loopback fixture exited before model selection")
-                calibration = request.pop("calibratePointer", False)
+                calibration = request.pop("calibrateActivation", False)
                 require(type(calibration) is bool and not (calibration and "localReply" in request),
-                        "pointer calibration requires a fresh, unpinned chat")
+                        "selection calibration requires a fresh, unpinned chat")
                 if calibration:
                     with closing(sqlite3.connect((profile / "workspace.sqlite").as_uri() + "?mode=ro",
                                                  uri=True, timeout=2)) as database:
                         require(database.execute("""
                             SELECT 1 FROM transcript_chunks WHERE kind = 'UserMessage'
                             UNION ALL SELECT 1 FROM usage_attempts LIMIT 1
-                        """).fetchone() is None, "pointer calibration cannot run in a used conversation profile")
-                    request["calibrateFixturePointer"] = True
+                        """).fetchone() is None, "selection calibration cannot run in a used conversation profile")
+                    request["calibrateFixtureActivation"] = True
                 if "localReply" in request:
                     name = request.pop("localReply")
                     attempt = owner_replies[name]
@@ -1263,10 +1263,9 @@ def inside(args):
                     if request["action"] == "selectModel":
                         require(result.get("selectedModel") == request["selector"]["name"]
                                 and result.get("processId") == desktop_pid, "the exact window did not confirm its model selection")
-                        if original_pin is not None or request.get("calibrateFixturePointer"):
-                            dpi = result.get("pointerDpi")
-                            require(result.get("selectionInput") == "pointer" and type(dpi) is int and dpi > 0,
-                                    "the exact fixture choice did not confirm pointer activation")
+                        if original_pin is not None or request.get("calibrateFixtureActivation"):
+                            require(result.get("selectionInput") in {"toggle", "invoke", "select"},
+                                    "the exact fixture choice did not confirm its accessible selection")
                         if original_pin is not None:
                             with closing(sqlite3.connect((profile / "workspace.sqlite").as_uri() + "?mode=ro",
                                                          uri=True, timeout=2)) as database:
