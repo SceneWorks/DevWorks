@@ -389,7 +389,7 @@ class WindowsCampaignSafety(unittest.TestCase):
                      operation_kind, state, target_id, created_at);
                 INSERT INTO store_meta VALUES (1,'store',0);
                 INSERT INTO usage_attempts VALUES ('local','home','snap','local-connection','EmbeddedLocal','Settled',
-                    '{"host_process":{"pid":44}}');
+                    '{"host_process":{"pid":44},"admitted_boot_id":"boot"}');
                 INSERT INTO usage_attempt_balances VALUES ('local',1,'{"outcome":"Completed","finished_at_ms":105}');
                 INSERT INTO operations VALUES ('reply','workspace.reply',110,'{"sessionId":"home","userEntryId":"owner-entry"}');
                 INSERT INTO transcript_chunks VALUES ('home','owner-entry','UserMessage',
@@ -811,6 +811,8 @@ class WindowsOwnerReply(unittest.TestCase):
                     CREATE TABLE usage_attempt_balances (attempt_id, local_quiescent, summary_json);
                     CREATE TABLE decision_approvals (id, state, target_id, decided_at);
                     CREATE TABLE protected_route_dispatches (approval_id);
+                    CREATE TABLE store_meta (singleton, store_id, restore_epoch);
+                    INSERT INTO store_meta VALUES (1,'store',0);
                     INSERT INTO operations VALUES
                         ('reply','workspace.reply','Dispatching',50,'{"sessionId":"home","userEntryId":"intended"}'),
                         ('watcher','workspace.reply','ObservedComplete',52,'{"sessionId":"home","userEntryId":"watch","watcherSource":"watch"}'),
@@ -839,7 +841,8 @@ class WindowsOwnerReply(unittest.TestCase):
             self.assertIsNone(find(profile, 51, "snap", 44, prompt))
             self.assertIsNone(find(profile, 50, "other-snap", 44, prompt))
             self.assertIsNone(find(profile, 50, "snap", 45, prompt))
-            approval = dict(ownerId="reply", sessionId="home", modelId="remote", connectionId="fixture", approvalId="approval")
+            approval = dict(ownerId="reply", sessionId="home", modelId="remote", connectionId="fixture",
+                            approvalId="approval", boot="expected-boot")
             with sqlite3.connect(path) as database:
                 database.execute("UPDATE usage_attempts SET endpoint_profile='CompatibleChat', catalog_model_id='remote',"
                                  "connection_id='fixture' WHERE attempt_id='final'")
@@ -847,7 +850,17 @@ class WindowsOwnerReply(unittest.TestCase):
             self.assertIsNone(find(profile, 50, None, 44, prompt, approval=approval))
             with sqlite3.connect(path) as database:
                 database.execute("INSERT INTO protected_route_dispatches VALUES ('approval')")
-            self.assertEqual(find(profile, 50, None, 44, prompt, approval=approval), "final")
+            read_disclosure = Mock(side_effect=ValueError("attempt lacks the matching final disclosure dispatch fence"))
+            proof = dict(read_attempt=Mock(return_value={"boot": "expected-boot"}),
+                         mixed_reply_attempts=Mock(), read_disclosure=read_disclosure)
+            with self.assertRaisesRegex(ValueError, "dispatch fence"):
+                find(profile, 50, None, 44, prompt, approval=approval, mixed_proof=proof)
+            read_disclosure.side_effect = None
+            read_disclosure.return_value = {"remoteAttemptIds": ["final"]}
+            self.assertEqual(find(profile, 50, None, 44, prompt, approval=approval, mixed_proof=proof), "final")
+            proof["read_attempt"].return_value = {"boot": "old-boot"}
+            with self.assertRaisesRegex(ValueError, "must end in this installed boot"):
+                find(profile, 50, None, 44, prompt, approval=approval, mixed_proof=proof)
             with self.assertRaisesRegex(ValueError, "not owned by the approved synthetic turn"):
                 find(profile, 50, None, 44, prompt, approval={**approval, "sessionId": "other"})
             with sqlite3.connect(path) as database:

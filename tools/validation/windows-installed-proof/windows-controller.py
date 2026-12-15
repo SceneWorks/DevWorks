@@ -204,15 +204,17 @@ def pending_loopback_approval(profile, local_attempt, started, pid, prompt, endp
         require(route, "the fixture connection is no longer the current verified route")
         model, connection = route
         local = database.execute("""
-            SELECT u.session_id, u.catalog_model_id, u.connection_id FROM usage_attempts u
+            SELECT u.session_id, u.catalog_model_id, u.connection_id,
+                   json_extract(u.pricing_snapshot_json, '$.admitted_boot_id')
+            FROM usage_attempts u
             JOIN usage_attempt_balances b USING (attempt_id)
             WHERE u.attempt_id = ? AND u.endpoint_profile = 'EmbeddedLocal' AND u.state = 'Settled'
               AND b.local_quiescent = 1 AND json_extract(u.pricing_snapshot_json, '$.host_process.pid') = ?
               AND json_extract(b.summary_json, '$.outcome') = 'Completed'
               AND json_extract(b.summary_json, '$.finished_at_ms') <= ?
         """, (local_attempt, pid, started)).fetchone()
-        require(local is not None, "the mixed approval needs the prior local reply in this installed boot")
-        session, local_model, local_connection = local
+        require(local is not None and local[3], "the mixed approval needs the prior local reply in this installed boot")
+        session, local_model, local_connection, boot = local
         owner = marked_owner(database, started, prompt)
         if owner is None:
             return None
@@ -250,7 +252,7 @@ def pending_loopback_approval(profile, local_attempt, started, pid, prompt, endp
                 and (local_pins[0]["model"], local_pins[0]["connection"]) == (local_model, local_connection),
                 "the pending disclosure differs from the exact conversation and verified destination")
         pretty = json.dumps(reviewed, ensure_ascii=False, indent=2, sort_keys=True)
-        return {"approvalId": proposal, "revision": revision, "ownerId": owner_id,
+        return {"approvalId": proposal, "revision": revision, "ownerId": owner_id, "boot": boot,
                 "sessionId": session, "connectionId": connection, "modelId": model,
                 "reviewedSha256": hashlib.sha256(pretty.encode()).hexdigest()}
 
@@ -504,10 +506,12 @@ def marked_owner(database, started, prompt):
     return intents[0] if intents else None
 
 
-def settled_owner_reply(profile, started, snapshot, pid, prompt, fault_code=None, expected_attempt=None, *, approval=None):
+def settled_owner_reply(profile, started, snapshot, pid, prompt, fault_code=None, expected_attempt=None,
+                        *, approval=None, mixed_proof=None):
     path = profile / "workspace.sqlite"
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as database:
+            database.row_factory = sqlite3.Row
             database.execute("BEGIN")
             owner = marked_owner(database, started, prompt)
             if owner is None:
@@ -564,12 +568,25 @@ def settled_owner_reply(profile, started, snapshot, pid, prompt, fault_code=None
                     LIMIT 1
                 """, (owner_id,)).fetchone()
                 require(unavailable is None, "the marked owner reply settled unavailable")
+            require(len(observed) <= 1, "multiple owner replies matched the marked turn")
+            if not observed:
+                return None
+            attempt = observed[0][0]
+            if approval is not None:
+                require(mixed_proof is not None, "the remote reply needs the canonical protected route verifier")
+                final = mixed_proof["read_attempt"](database, attempt)
+                windows = {attempt: final}
+                mixed_proof["mixed_reply_attempts"](database, windows)
+                store = database.execute("SELECT store_id, restore_epoch FROM store_meta WHERE singleton = 1").fetchone()
+                disclosure = mixed_proof["read_disclosure"](database, approval["approvalId"], windows, store)
+                require(disclosure["remoteAttemptIds"][-1] == attempt
+                        and {row["boot"] for row in windows.values()} == {approval["boot"]},
+                        "the exact protected owner reply must end in this installed boot")
+            return attempt
     except sqlite3.OperationalError as fault:
         if "locked" in str(fault):
             return None
         raise
-    require(len(observed) <= 1, "multiple owner replies matched the marked turn")
-    return observed[0][0] if observed else None
 
 
 def serial_tool_attempt(profile, final_id, started):
@@ -1322,26 +1339,32 @@ def inside(args):
 
             click("Approvals", "approvals")
             click(f"Inspect proposal {proposal}", "inspect")
-            click("Reviewed binding and evidence", "binding")
-            action({"op": "ui", "action": "set", "selector": {"name": "Decision rationale", "type": "Edit"},
+            action({"op": "ui", "action": "set",
+                    "selector": {"name": "Decision rationale", "type": "Edit", "includeOffscreen": True},
                     "value": "Approve the exact synthetic DW-F22 context transfer to the disposable loopback fixture."},
                    f"{number}-rationale")
             require(responder.poll() is None and inspect() == reviewed, "the pending disclosure or fixture changed")
-            trace_line = (evidence / "mixed-responder.jsonl").read_text(encoding="utf-8").splitlines(keepends=True)
-            require(len(trace_line) == 1 and trace_line[0].endswith("\n"), "the responder observed traffic before approval")
-            trace = json.loads(trace_line[0])
+            trace_file = evidence / "mixed-responder.jsonl"
+            trace_bytes = trace_file.read_bytes()
+            require(trace_bytes.count(b"\n") == 1 and trace_bytes.endswith(b"\n"),
+                    "the responder observed traffic before approval")
+            trace = json.loads(trace_bytes)
             require(responder.poll() is None
                     and trace["event"] == "start" and trace["protectedRouting"] is True
                     and trace["endpointSha256"] == hashlib.sha256(endpoint.encode("ascii")).hexdigest()
                     and trace["manifestSha256"] == config["loopback"]["manifestSha256"],
                     "the responder differs from the exact protected fixture")
+            trace_sha = hashlib.sha256(trace_bytes).hexdigest()
             ui_receipt = action({"op": "ui", "action": "reviewedApprove",
                                  "selector": {"name": REVIEWED_APPROVE, "type": "Button"},
                                  "heading": f"Proposal {proposal} @ {reviewed['revision']}",
-                                 "reviewedSha256": reviewed["reviewedSha256"]}, number, reviewed_approval=reviewed)
-            require((ui_receipt.get("processId"), ui_receipt.get("reviewedSha256"))
-                    == (desktop_pid, reviewed["reviewedSha256"]), "the review did not confirm the exact installed detail")
-            reviewed_loopback = {**reviewed, "pid": desktop_pid, "started": started, "promptTag": instruction["promptTag"]}
+                                 "reviewedSha256": reviewed["reviewedSha256"], "traceFile": str(trace_file),
+                                 "traceSha256": trace_sha}, number, reviewed_approval=reviewed)
+            require((ui_receipt.get("processId"), ui_receipt.get("reviewedSha256"), ui_receipt.get("traceSha256"))
+                    == (desktop_pid, reviewed["reviewedSha256"], trace_sha),
+                    "the review did not confirm the exact installed detail and unchanged fixture trace")
+            reviewed_loopback = {**reviewed, "pid": desktop_pid, "started": started,
+                                 "promptTag": instruction["promptTag"], "localAttempt": owner_replies[name]}
         elif op in {"awaitOwnerReply", "awaitOwnerFault", "awaitLoopbackReply"}:
             require(mode == "campaign" and desktop_pid and app_window() == desktop_pid,
                     "wait for an owner reply in the verified installed desktop")
@@ -1353,6 +1376,7 @@ def inside(args):
             prompt = owner_prompts[instruction["promptTag"]]
             require(prompt.strip(), "the tagged owner prompt must contain synthetic text")
             approval = None
+            mixed_proof = None
             snapshot = None
             if op == "awaitLoopbackReply":
                 approval = reviewed_loopback
@@ -1360,6 +1384,7 @@ def inside(args):
                         == (desktop_pid, started, instruction["promptTag"])
                         and responder and responder.poll() is None,
                         "wait for the approved synthetic reply in the same installed boot")
+                mixed_proof = runpy.run_path(str(tools))
             else:
                 [case] = [entry for entry in read(plan)["cases"] if entry["id"] == instruction["case"] and "snapshot" in entry]
                 snapshot = case["snapshot"]["identity"]
@@ -1378,13 +1403,15 @@ def inside(args):
                     require(case["id"] in verified_models, "the memory refusal requires a verified model")
             attempt = poll(
                 lambda: settled_owner_reply(profile, started, snapshot, desktop_pid, prompt, fault_code, expected_attempt,
-                                            approval=approval),
+                                            approval=approval, mixed_proof=mixed_proof),
                 instruction.get("seconds", 1800), "the marked owner turn did not settle as expected",
             )
             require(app_window() == desktop_pid, "the verified desktop exited while waiting for its owner reply")
             if fault_code is None:
                 owner_replies[name] = attempt
                 owner_reply_starts[name] = started
+                if approval is not None:
+                    reviewed_loopback["remoteAttempt"] = attempt
             else:
                 owner_faults[name] = attempt
         elif op == "awaitWorkCompletion":
@@ -1483,7 +1510,10 @@ def inside(args):
                 roles = {attempt: attempt for attempt in attempts}
             inputs = [item for attempt in attempts for item in ("--attempt", attempt)]
             if instruction.get("approval") == "unique-approved-loopback":
-                require(reviewed_loopback, "the exact synthetic approval must be witnessed before capture")
+                require(reviewed_loopback and reviewed_loopback.get("remoteAttempt")
+                        and roles.get("local") == reviewed_loopback["localAttempt"]
+                        and roles.get("remote") == reviewed_loopback.get("remoteAttempt"),
+                        "capture the exact local and remote replies witnessed for this synthetic approval")
                 inputs.extend(["--approval-id", reviewed_loopback["approvalId"]])
             elif instruction.get("approval"):
                 inputs.extend(["--approval-id", instruction["approval"]])

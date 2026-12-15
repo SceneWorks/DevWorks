@@ -302,6 +302,40 @@ function FocusVerifiedControl($element, [switch]$allowOffscreen) {
     throw 'The exact enabled control did not acquire keyboard focus.'
 }
 
+function SetVerifiedDisclosure($element, [bool]$expanded) {
+    $pattern = $null
+    if ($element.Current.ProcessId -ne $ProcessId -or $element.Current.IsOffscreen -or
+        !$element.Current.IsEnabled -or
+        !$element.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
+        throw 'Expected an exact visible enabled disclosure.'
+    }
+    $open = [Windows.Automation.ExpandCollapseState]::Expanded
+    $closed = [Windows.Automation.ExpandCollapseState]::Collapsed
+    $desired = if ($expanded) { $open } else { $closed }
+    $state = $pattern.Current.ExpandCollapseState
+    if ($state -notin $open, $closed) { throw 'The exact disclosure has no stable state.' }
+    $activation = 'already'
+    if ($state -ne $desired) {
+        if ($expanded) { $pattern.Expand() } else { $pattern.Collapse() }
+        $activation = 'native'
+        if (!(WaitDisclosure $pattern $desired 800)) {
+            # A pinned older app can report native expansion without consuming it.
+            # Space is the ordinary keyboard activation for the exact focused button.
+            FocusVerifiedControl $element
+            $state = $pattern.Current.ExpandCollapseState
+            if ($state -notin $open, $closed) { throw 'The exact disclosure lost its stable state.' }
+            if ($state -ne $desired) {
+                SendVerifiedSpace $element
+                $activation = 'keyboard'
+            }
+            if (!(WaitDisclosure $pattern $desired 2000)) {
+                throw 'The requested disclosure state was not observed.'
+            }
+        }
+    }
+    $activation
+}
+
 function SelectVerifiedComboChoice($combo, $pattern, $selector, [string]$value) {
     if ($pattern.Current.Value -ceq $value) { return }
     $openChoices = @(foreach ($window in @(AppWindows)) { Elements $selector $window })
@@ -500,7 +534,7 @@ if ($mode -eq 'inventory') {
     ConvertTo-Json -InputObject @{action='inventory'; processId=$ProcessId; controls=$result} -Depth 5 -Compress
     exit 0
 }
-$element = if ($mode -cnotin @('selectModel', 'selectEffort')) { FindTarget $data.selector }
+$element = if ($mode -cnotin @('selectModel', 'selectEffort', 'reviewedApprove')) { FindTarget $data.selector }
 $receipt = @{action=$mode; processId=$ProcessId}
 if ($data.selector.modelRow) {
     $receipt.modelRow = $data.selector.modelRow
@@ -512,17 +546,17 @@ switch ($mode) {
     'reviewedApprove' {
         if ($data.selector.name -cne 'Approve exact proposal' -or $data.selector.type -cne 'Button' -or
             $data.heading -cnotmatch '^Proposal disclosure-[a-f0-9]{64} @ [1-9][0-9]*$' -or
-            $data.reviewedSha256 -cnotmatch '^[a-f0-9]{64}$' -or $element.Current.IsOffscreen) {
-            throw 'Expected the exact reviewed loopback proposal and visible approval action.'
+            $data.reviewedSha256 -cnotmatch '^[a-f0-9]{64}$' -or $data.traceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+            [IO.Path]::GetFileName($data.traceFile) -cne 'mixed-responder.jsonl') {
+            throw 'Expected the exact reviewed loopback proposal and fixture trace.'
         }
-        $heading = FindTarget @{name=$data.heading; type='Text'; includeOffscreen=$true}
+        $heading = FindTarget @{name=$data.heading; type='Text'}
+        $fold = FindTarget @{name='Reviewed binding and evidence'; type='Button'}
+        $receipt.activation = SetVerifiedDisclosure $fold $true
         $walker = [Windows.Automation.TreeWalker]::RawViewWalker
-        if (!$walker.GetParent($heading) -or $heading.Current.ProcessId -ne $ProcessId) {
-            throw 'The reviewed proposal does not belong to the installed process.'
-        }
-        $container = $element
-        while ($container -and !$heading.Equals($container) -and
-               $container.Current.ControlType -ne [Windows.Automation.ControlType]::Window) {
+        $element = FindTarget @{name='Approve exact proposal'; type='Button'; includeOffscreen=$true}
+        $container = $walker.GetParent($element)
+        while ($container -and $container.Current.ControlType -ne [Windows.Automation.ControlType]::Window) {
             $headings = @(Elements @{name=$data.heading; type='Text'; includeOffscreen=$true} $container)
             if ($headings.Count -eq 1 -and $headings[0].Equals($heading)) { break }
             $container = $walker.GetParent($container)
@@ -536,17 +570,37 @@ switch ($mode) {
         try {
             $matches = @($container.FindAll($T::Descendants, $textFilter) | Where-Object {
                 $text = $_.Current.Name
-                $text -and $_.Current.ProcessId -eq $ProcessId -and
+                $text -and !$_.Current.IsOffscreen -and $_.Current.ProcessId -eq $ProcessId -and
                     [BitConverter]::ToString($digest.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))).Replace('-', '').ToLowerInvariant() -ceq
                     $data.reviewedSha256
             })
+            if ($matches.Count -ne 1) { throw 'The exact reviewed binding is not visible in the selected detail.' }
+            if ($element.Current.IsOffscreen) {
+                $scroll = $null
+                if ($element.TryGetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern, [ref]$scroll)) {
+                    $scroll.ScrollIntoView()
+                } else {
+                    FocusVerifiedControl $element -allowOffscreen
+                }
+                $visible = FindTarget $data.selector
+                if (!$visible.Equals($element)) { throw 'The visible approval changed after review.' }
+            }
+            $shownAgain = @(Elements @{name=$data.heading; type='Text'; includeOffscreen=$true} $container)
+            $sameBinding = [BitConverter]::ToString($digest.ComputeHash(
+                [Text.Encoding]::UTF8.GetBytes($matches[0].Current.Name))).Replace('-', '').ToLowerInvariant()
+            if ($shownAgain.Count -ne 1 -or !$shownAgain[0].Equals($heading) -or
+                $sameBinding -cne $data.reviewedSha256 -or $element.Current.IsOffscreen -or !$element.Current.IsEnabled -or
+                !$element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+                throw 'The reviewed detail or its approval action changed before invocation.'
+            }
+            $file = [IO.File]::Open($data.traceFile, 'Open', 'Read', 'ReadWrite')
+            try { $traceSha = [BitConverter]::ToString($digest.ComputeHash($file)).Replace('-', '').ToLowerInvariant() }
+            finally { $file.Dispose() }
+            if ($traceSha -cne $data.traceSha256) { throw 'The protected fixture recorded traffic before approval.' }
+            $pattern.Invoke()
+            $receipt.traceSha256 = $traceSha
+            $receipt.reviewedSha256 = $data.reviewedSha256
         } finally { $digest.Dispose() }
-        if ($matches.Count -ne 1 -or !$element.Current.IsEnabled -or
-            !$element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-            throw 'The exact reviewed binding and enabled approval were not visible in one detail.'
-        }
-        $pattern.Invoke()
-        $receipt.reviewedSha256 = $data.reviewedSha256
         break
     }
     'invoke' {
@@ -611,36 +665,10 @@ switch ($mode) {
     'disclosure' {
         $names = @('Details of DW-472 loopback control', 'Details of DW-472 blocked control', 'Built-in tools', 'Reasoning')
         if ($data.selector.name -cnotin $names -or $data.selector.type -cne 'Button' -or
-            $data.value -isnot [bool] -or $element.Current.ProcessId -ne $ProcessId -or
-            ($data.selector.name -ceq 'Reasoning' -and !$data.value) -or
-            $element.Current.IsOffscreen -or !$element.Current.IsEnabled -or
-            !$element.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
-            throw 'Expected an exact visible enabled disclosure and a Boolean state.'
+            $data.value -isnot [bool] -or ($data.selector.name -ceq 'Reasoning' -and !$data.value)) {
+            throw 'Expected an allowed disclosure and a Boolean state.'
         }
-        $open = [Windows.Automation.ExpandCollapseState]::Expanded
-        $closed = [Windows.Automation.ExpandCollapseState]::Collapsed
-        $desired = if ($data.value) { $open } else { $closed }
-        $state = $pattern.Current.ExpandCollapseState
-        if ($state -notin $open, $closed) { throw 'The exact disclosure has no stable state.' }
-        $receipt.activation = 'already'
-        if ($state -ne $desired) {
-            if ($data.value) { $pattern.Expand() } else { $pattern.Collapse() }
-            $receipt.activation = 'native'
-            if (!(WaitDisclosure $pattern $desired 800)) {
-                # A pinned older app can report native expansion without consuming it.
-                # Space is the ordinary keyboard activation for the exact focused button.
-                FocusVerifiedControl $element
-                $state = $pattern.Current.ExpandCollapseState
-                if ($state -notin $open, $closed) { throw 'The exact disclosure lost its stable state.' }
-                if ($state -ne $desired) {
-                    SendVerifiedSpace $element
-                    $receipt.activation = 'keyboard'
-                }
-                if (!(WaitDisclosure $pattern $desired 2000)) {
-                    throw 'The requested disclosure state was not observed.'
-                }
-            }
-        }
+        $receipt.activation = SetVerifiedDisclosure $element $data.value
         $receipt.expanded = $data.value
         break
     }
