@@ -340,17 +340,68 @@ def serial_tool_attempt(profile, final_id, started):
     return matches[0][0]
 
 
+def synthetic_work_root(database, project_name, title):
+    roots = database.execute("""
+        SELECT w.id FROM work_items w JOIN projects p ON p.id = w.project_id
+        WHERE p.title = ? AND w.title = ? AND w.parent_feature_id IS NULL
+    """, (project_name, title)).fetchall()
+    require(len(roots) == 1, "Work qualification requires a unique synthetic root in the exact project")
+    return roots[0][0]
+
+
+def completed_work_attempt(profile, project, title, snapshot, pid, started, minimum, read_attempt):
+    path = profile / "workspace.sqlite"
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as database:
+            database.row_factory = sqlite3.Row
+            database.execute("BEGIN")
+            root = synthetic_work_root(database, project, title)
+            executions = database.execute("""
+                SELECT id, boot_id, phase, purpose, outcome FROM executions
+                WHERE root_id = ? AND created_at >= ?
+            """, (root, started)).fetchall()
+            require(len(executions) <= 1, "multiple Work executions began after the capacity mark")
+            if not executions or executions[0]["phase"] != "Stopped":
+                return None
+            execution = executions[0]
+            require((execution["purpose"], execution["outcome"]) == ("Implementation", "Completed"),
+                    "the exact capacity execution did not complete Implementation")
+            candidates = database.execute("""
+                SELECT attempt_id FROM usage_attempts
+                WHERE execution_root_id = ? AND execution_id = ? AND created_at >= ?
+                ORDER BY created_at, attempt_id
+            """, (root, execution["id"], started)).fetchall()
+            qualified = None
+            for candidate in candidates:
+                attempt = read_attempt(database, candidate["attempt_id"])
+                require((attempt["catalog_model_id"], attempt["endpoint_profile"], attempt["boot"], attempt["processId"])
+                        == (snapshot, "EmbeddedLocal", execution["boot_id"], pid),
+                        "the capacity execution used an unexpected route, boot or process")
+                rendered = attempt.get("renderedPromptTokens")
+                reserve = attempt["effectiveOutputReservationTokens"]
+                output_tokens = attempt["usage"]["output_tokens"]
+                if (qualified is None and attempt["state"] == "Settled" and attempt["outcome"] == "Completed"
+                        and attempt.get("coordinatorPurpose") == "Implementation" and attempt["purpose"] == "Conversation"
+                        and attempt["classification"] == "LocalFree" and attempt["priced_micro_usd"] == 0
+                        and attempt["local_quiescent"] == 1 and attempt["unknown_tail"] == 0
+                        and attempt["usageObservation"] == "embedded-local-final"
+                        and type(rendered) is int and rendered > 0 and type(reserve) is int and reserve > 0
+                        and type(output_tokens) is int and output_tokens > 0 and rendered + reserve >= minimum):
+                    qualified = attempt["attempt_id"]
+            require(qualified is not None, "the completed Work execution lacks the required measured local capacity")
+            return qualified
+    except sqlite3.OperationalError as error:
+        if "locked" in str(error):
+            return None
+        raise
+
+
 def work_stop_state(profile, project_name, title, snapshot, pid, started, *, attempt=None, pressed=None):
     path = profile / "workspace.sqlite"
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as database:
             database.execute("BEGIN")
-            roots = database.execute("""
-                SELECT w.id FROM work_items w JOIN projects p ON p.id = w.project_id
-                WHERE p.title = ? AND w.title = ? AND w.parent_feature_id IS NULL
-            """, (project_name, title)).fetchall()
-            require(len(roots) == 1, "Work Stop requires a unique synthetic root in the exact project")
-            root, = roots[0]
+            root = synthetic_work_root(database, project_name, title)
             if attempt is None:
                 running = database.execute("""
                     SELECT a.attempt_id, a.catalog_model_id, a.endpoint_profile, a.role, a.purpose, a.created_at,
@@ -511,6 +562,7 @@ def inside(args):
     owner_replies = {}
     owner_reply_starts = {}
     stopped_work = {}
+    completed_work = {}
     process_ids = []
     observers = {}
     observer_failures = {}
@@ -930,6 +982,26 @@ def inside(args):
             require(app_window() == desktop_pid, "the verified desktop exited while waiting for its owner reply")
             owner_replies[name] = attempt
             owner_reply_starts[name] = started
+        elif op == "awaitWorkCompletion":
+            require(mode == "campaign" and desktop_pid and app_window() == desktop_pid,
+                    "Work capacity requires the verified installed desktop")
+            name, project, title = (instruction[key] for key in ("name", "project", "title"))
+            require(all(isinstance(value, str) and 1 <= len(value) <= 128 for value in (name, project, title))
+                    and name not in completed_work, "use a unique name and the exact synthetic Work detail")
+            specification = read(plan)
+            case_id = instruction["case"]
+            require(case_id in verified_models, "Work capacity requires an already verified installed model")
+            [case] = [row for row in specification["cases"] if row["id"] == case_id and row["scope"] == "full"]
+            started = marks[instruction["startedMark"]]
+            require(started >= process_ids[-1]["startedMs"], "mark Work Start in the current installed boot")
+            seconds = instruction.get("seconds", 900)
+            require(type(seconds) is int and 1 <= seconds <= 21600, "expected a bounded Work capacity interval")
+            read_attempt = runpy.run_path(str(tools))["read_attempt"]
+            arguments = (profile, project, title, case["snapshot"]["identity"], desktop_pid, started,
+                         specification["minimumRenderedPlusReservedTokens"], read_attempt)
+            completed_work[name] = poll(lambda: completed_work_attempt(*arguments), seconds,
+                                        "the exact rooted native Work execution did not complete")
+            require(app_window() == desktop_pid, "the verified desktop exited while waiting for Work capacity")
         elif op == "stopWork":
             require(mode == "campaign" and desktop_pid and app_window() == desktop_pid,
                     "Work Stop requires the verified installed desktop")
@@ -981,6 +1053,8 @@ def inside(args):
                     if isinstance(bounds, dict):
                         if set(bounds) == {"stoppedWork"}:
                             attempt = stopped_work[bounds["stoppedWork"]]["attemptId"]
+                        elif set(bounds) == {"completedWork"}:
+                            attempt = completed_work[bounds["completedWork"]]
                         else:
                             require(set(bounds) == {"ownerReply"} or
                                     (set(bounds) == {"ownerReply", "serialTool"} and bounds["serialTool"] is True),

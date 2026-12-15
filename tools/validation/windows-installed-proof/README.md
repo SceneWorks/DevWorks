@@ -54,6 +54,14 @@ while the exact rooted request is dispatched and waits for durable cancellation
 and device quiescence. After close, use `{"stoppedWork":"<name>"}` in the capture
 roles. Record late publications and tool effects from separate observations.
 
+For capacity, set the synthetic Work description from the prepared
+`coordinator-input.txt`, then mark the ordinary **Start** action. Use
+`awaitWorkCompletion` with the same `project`, `title`, `case`, `startedMark`
+and unique `name`. The controller waits for the exact Work execution to
+complete and selects a physically quiescent local attempt at the plan's
+minimum measured prompt plus reserved response tokens. After clean close,
+use `{"completedWork":"<name>"}` in the capacity capture role.
+
 Use `startObserve` before sending the preview prompt and `endObserve` after the
 owner reply settles. Expand **Reasoning** during the full model cases. After a
 clean close and `capture`, use `previewWitness` with the observer name, profile
