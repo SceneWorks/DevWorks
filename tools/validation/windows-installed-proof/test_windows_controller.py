@@ -366,6 +366,71 @@ class WindowsPositionedWork(unittest.TestCase):
 class WindowsCampaignSafety(unittest.TestCase):
     safety = controller["SAFETY"]
 
+    def test_pending_loopback_grant_binds_the_marked_owner_request_and_local_session(self):
+        digest = runpy.run_path(Path(__file__).resolve().parents[1] / "installed_local_proof.py")["digest_json"]
+        find = controller["pending_loopback_approval"]
+        endpoint = "http://127.0.0.1:48567/v1"
+        model_id = "drmodel_" + hashlib.sha256(b'["CompatibleChat","connection","scripted-stream-0"]').hexdigest()[:40]
+        with tempfile.TemporaryDirectory() as temporary, closing(
+                sqlite3.connect(Path(temporary) / "workspace.sqlite")) as database:
+            profile = Path(temporary)
+            database.executescript("""
+                CREATE TABLE router_connections (id, name, profile, endpoint, enabled, healthy, discovered_at, discovered_json);
+                CREATE TABLE router_models (id, display_name, endpoint_profile, upstream_model_id, enabled, connection_id);
+                CREATE TABLE operations (id, capability, created_at, payload_json);
+                CREATE TABLE operation_attempts (operation_id, observations_json);
+                CREATE TABLE transcript_chunks (session_id, entry_id, kind, payload_json);
+                CREATE TABLE usage_attempts
+                    (attempt_id, session_id, catalog_model_id, connection_id, endpoint_profile, state, pricing_snapshot_json);
+                CREATE TABLE usage_attempt_balances (attempt_id, local_quiescent, summary_json);
+                CREATE TABLE store_meta (singleton, store_id, restore_epoch);
+                CREATE TABLE decision_approvals
+                    (id, revision, restore_epoch, content_digest, scope_digest, payload_json,
+                     operation_kind, state, target_id, created_at);
+                INSERT INTO store_meta VALUES (1,'store',0);
+                INSERT INTO usage_attempts VALUES ('local','home','snap','local-connection','EmbeddedLocal','Settled',
+                    '{"host_process":{"pid":44}}');
+                INSERT INTO usage_attempt_balances VALUES ('local',1,'{"outcome":"Completed","finished_at_ms":105}');
+                INSERT INTO operations VALUES ('reply','workspace.reply',110,'{"sessionId":"home","userEntryId":"owner-entry"}');
+                INSERT INTO transcript_chunks VALUES ('home','owner-entry','UserMessage',
+                    '{"content":[{"kind":"Text","text":"Synthetic request."}]}');
+                INSERT INTO operation_attempts VALUES ('reply','[{"requestId":"marked-request"}]');
+            """)
+            database.execute("INSERT INTO router_connections VALUES ('connection','DW-F22 Synthetic Preview',"
+                             "'CompatibleChat',?,1,1,101,'[{\"id\":\"scripted-stream-0\"}]')", (endpoint,))
+            database.execute("INSERT INTO router_models VALUES (?,'scripted-stream-0','CompatibleChat',"
+                             "'scripted-stream-0',1,'connection')", (model_id,))
+            provider = dict(connection="connection", profile="CompatibleChat", endpoint=endpoint, restoreEpoch=0)
+            reviewed = dict(session="home", store="store", purpose="Conversation", restoreEpoch=0,
+                            destination={"model": model_id, "provider": provider}, intent={"request": "marked-request"},
+                            lineage=[{"session": "home", "lastLocalPin": {"model": "snap", "connection": "local-connection"}}])
+
+            def stage(content):
+                checksum = digest(content)
+                proposal = "disclosure-" + checksum
+                database.execute("DELETE FROM decision_approvals")
+                database.execute("INSERT INTO decision_approvals VALUES (?,1,0,?,?,?,"
+                                 "'router.disclose_context','Pending','home',111)",
+                                 (proposal, checksum, digest({"owner": content, "authority": None}),
+                                  json.dumps({"binding": content, "reviewed": content})))
+                database.commit()
+                return proposal
+
+            args = (profile, "local", 109, 44, "Synthetic request.", endpoint, 100, digest)
+            stage({**reviewed, "intent": {"request": "different-request"}})
+            self.assertIsNone(find(*args))
+            stage({**reviewed, "destination": {"model": model_id, "provider": {**provider, "endpoint": endpoint + "/other"}}})
+            with self.assertRaisesRegex(ValueError, "exact conversation and verified destination"):
+                find(*args)
+            proposal = stage(reviewed)
+            bound = find(*args)
+            self.assertEqual((bound["approvalId"], bound["sessionId"], bound["ownerId"]), (proposal, "home", "reply"))
+            self.assertNotIn(endpoint, json.dumps(bound))
+            database.execute("UPDATE usage_attempts SET session_id='other-conversation'")
+            database.commit()
+            with self.assertRaisesRegex(ValueError, "changed conversations"):
+                find(*args)
+
     def test_loopback_model_must_match_the_live_connection_and_unique_label(self):
         find = controller["verified_loopback_model"]
         endpoint = "http://127.0.0.1:48567/v1"
@@ -705,7 +770,7 @@ class WindowsOwnerReply(unittest.TestCase):
             add_failure("unsettled-device", "current", quiescent=0)
             add_failure("different-outcome", "current", outcome="Cancelled")
             database.commit()
-            observe = controller["settled_local_reply"]
+            observe = controller["settled_owner_reply"]
 
             def observed(code=missing, expected=None, snapshot="snap", prompt="Synthetic prompt."):
                 return observe(profile, 100, snapshot, 44, prompt, code, expected)
@@ -741,8 +806,11 @@ class WindowsOwnerReply(unittest.TestCase):
                     CREATE TABLE operation_attempts (operation_id, state, observations_json);
                     CREATE TABLE transcript_chunks (session_id, entry_id, kind, payload_json);
                     CREATE TABLE usage_attempts
-                        (attempt_id, session_id, catalog_model_id, endpoint_profile, state, created_at, pricing_snapshot_json);
+                        (attempt_id, session_id, catalog_model_id, endpoint_profile, state, created_at, pricing_snapshot_json,
+                         connection_id);
                     CREATE TABLE usage_attempt_balances (attempt_id, local_quiescent, summary_json);
+                    CREATE TABLE decision_approvals (id, state, target_id, decided_at);
+                    CREATE TABLE protected_route_dispatches (approval_id);
                     INSERT INTO operations VALUES
                         ('reply','workspace.reply','Dispatching',50,'{"sessionId":"home","userEntryId":"intended"}'),
                         ('watcher','workspace.reply','ObservedComplete',52,'{"sessionId":"home","userEntryId":"watch","watcherSource":"watch"}'),
@@ -752,8 +820,8 @@ class WindowsOwnerReply(unittest.TestCase):
                         ('home','watch','UserMessage','{"content":[{"kind":"Text","text":"  Synthetic prompt.  "}]}'),
                         ('home','other','UserMessage','{"content":[{"kind":"Text","text":"Synthetic prompt."}]}');
                     INSERT INTO usage_attempts VALUES
-                        ('intermediate','home','snap','EmbeddedLocal','Settled',51,'{"host_process":{"pid":44}}'),
-                        ('final','home','snap','EmbeddedLocal','Settled',55,'{"host_process":{"pid":44}}');
+                        ('intermediate','home','snap','EmbeddedLocal','Settled',51,'{"host_process":{"pid":44}}','embedded'),
+                        ('final','home','snap','EmbeddedLocal','Settled',55,'{"host_process":{"pid":44}}','embedded');
                     INSERT INTO usage_attempt_balances VALUES
                         ('intermediate',1,'{"outcome":"Completed"}'),('final',1,'{"outcome":"Completed"}');
                 """)
@@ -762,7 +830,7 @@ class WindowsOwnerReply(unittest.TestCase):
                 unrelated = json.dumps([{"replySettlement": {"kind": "WorkspaceReplyUnavailable", "detail": "Other reply"}}])
                 database.executemany("INSERT INTO operation_attempts VALUES (?,'ObservedComplete',?)",
                                      [("watcher", unrelated), ("another", unrelated)])
-            find = controller["settled_local_reply"]
+            find = controller["settled_owner_reply"]
             prompt = "  Synthetic prompt.  "
             self.assertIsNone(find(profile, 50, "snap", 44, prompt))
             with sqlite3.connect(path) as database:
@@ -771,6 +839,20 @@ class WindowsOwnerReply(unittest.TestCase):
             self.assertIsNone(find(profile, 51, "snap", 44, prompt))
             self.assertIsNone(find(profile, 50, "other-snap", 44, prompt))
             self.assertIsNone(find(profile, 50, "snap", 45, prompt))
+            approval = dict(ownerId="reply", sessionId="home", modelId="remote", connectionId="fixture", approvalId="approval")
+            with sqlite3.connect(path) as database:
+                database.execute("UPDATE usage_attempts SET endpoint_profile='CompatibleChat', catalog_model_id='remote',"
+                                 "connection_id='fixture' WHERE attempt_id='final'")
+                database.execute("INSERT INTO decision_approvals VALUES ('approval','Approved','home',54)")
+            self.assertIsNone(find(profile, 50, None, 44, prompt, approval=approval))
+            with sqlite3.connect(path) as database:
+                database.execute("INSERT INTO protected_route_dispatches VALUES ('approval')")
+            self.assertEqual(find(profile, 50, None, 44, prompt, approval=approval), "final")
+            with self.assertRaisesRegex(ValueError, "not owned by the approved synthetic turn"):
+                find(profile, 50, None, 44, prompt, approval={**approval, "sessionId": "other"})
+            with sqlite3.connect(path) as database:
+                database.execute("UPDATE usage_attempts SET endpoint_profile='EmbeddedLocal', catalog_model_id='snap',"
+                                 "connection_id='embedded' WHERE attempt_id='final'")
             with sqlite3.connect(path) as database:
                 database.execute("UPDATE operation_attempts SET observations_json=? WHERE operation_id='reply'",
                                  (json.dumps([{"reconciliation":{"evidence":settlement}}]),))

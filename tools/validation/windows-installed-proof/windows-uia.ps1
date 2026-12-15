@@ -509,6 +509,46 @@ if ($data.selector.modelRow) {
 $pattern = $null
 switch ($mode) {
     'wait' { break }
+    'reviewedApprove' {
+        if ($data.selector.name -cne 'Approve exact proposal' -or $data.selector.type -cne 'Button' -or
+            $data.heading -cnotmatch '^Proposal disclosure-[a-f0-9]{64} @ [1-9][0-9]*$' -or
+            $data.reviewedSha256 -cnotmatch '^[a-f0-9]{64}$' -or $element.Current.IsOffscreen) {
+            throw 'Expected the exact reviewed loopback proposal and visible approval action.'
+        }
+        $heading = FindTarget @{name=$data.heading; type='Text'; includeOffscreen=$true}
+        $walker = [Windows.Automation.TreeWalker]::RawViewWalker
+        if (!$walker.GetParent($heading) -or $heading.Current.ProcessId -ne $ProcessId) {
+            throw 'The reviewed proposal does not belong to the installed process.'
+        }
+        $container = $element
+        while ($container -and !$heading.Equals($container) -and
+               $container.Current.ControlType -ne [Windows.Automation.ControlType]::Window) {
+            $headings = @(Elements @{name=$data.heading; type='Text'; includeOffscreen=$true} $container)
+            if ($headings.Count -eq 1 -and $headings[0].Equals($heading)) { break }
+            $container = $walker.GetParent($container)
+        }
+        if (!$container -or $container.Current.ControlType -eq [Windows.Automation.ControlType]::Window) {
+            throw 'The reviewed heading and approval button do not share an accessible detail.'
+        }
+        $textFilter = [Windows.Automation.PropertyCondition]::new(
+            $A::ControlTypeProperty, [Windows.Automation.ControlType]::Text)
+        $digest = [Security.Cryptography.SHA256]::Create()
+        try {
+            $matches = @($container.FindAll($T::Descendants, $textFilter) | Where-Object {
+                $text = $_.Current.Name
+                $text -and $_.Current.ProcessId -eq $ProcessId -and
+                    [BitConverter]::ToString($digest.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))).Replace('-', '').ToLowerInvariant() -ceq
+                    $data.reviewedSha256
+            })
+        } finally { $digest.Dispose() }
+        if ($matches.Count -ne 1 -or !$element.Current.IsEnabled -or
+            !$element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+            throw 'The exact reviewed binding and enabled approval were not visible in one detail.'
+        }
+        $pattern.Invoke()
+        $receipt.reviewedSha256 = $data.reviewedSha256
+        break
+    }
     'invoke' {
         if (!$element.Current.IsEnabled) { throw 'The exact UI control is disabled.' }
         if ($element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {

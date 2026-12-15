@@ -107,6 +107,20 @@ Use `selectLoopbackModel` to select `scripted-stream-0` from the registered
 `DW-F22 Synthetic Preview` connection. The controller verifies its saved
 endpoint against the live fixture, then the native picker confirms the selected
 model label.
+
+In the authorized synthetic mixed phase, start the frozen fixture before the
+marked local reply. Mark and send a separate tagged prompt after selecting the
+fixture model in the same conversation. Use `approveLoopback` with the
+completed `localReply` name, remote `startedMark` and remote `promptTag`,
+with `approveSyntheticLoopback` enabled in the reviewed phase configuration.
+The controller checks the tagged reply's pending disclosure, opens its exact
+approval detail, verifies the displayed review binding and checks the fixture
+trace before invoking the approval. Use `awaitLoopbackReply` with the same mark
+and tag to record the settled remote `name`. Stop the fixture after settlement.
+After closing the profile, capture the local and remote `ownerReply` roles with
+`"approval": "unique-approved-loopback"` to capture the exact reviewed approval
+and all associated remote windows for the mixed verifier.
+
 Use `DEVWORKS_CUDA_PROOF_WITNESS_DIR` on dev-host for independently observed
 `DW-472Observation` and `DW-472Offline` witnesses under the exact source
 directory. Plan and desktop hashes must match before the controller copies them
