@@ -103,6 +103,10 @@ ID. Campaign operations include ordinary launch/restart/close, UI actions,
 profile capture, snapshot verification, and the protected loopback responder.
 The responder must use the existing frozen workload manifest. The exact approved
 loopback destination must be visible for the ordinary owner approval action.
+Use `selectLoopbackModel` to select `scripted-stream-0` from the registered
+`DW-F22 Synthetic Preview` connection. The controller verifies its saved
+endpoint against the live fixture, then the native picker confirms the selected
+model label.
 Use `DEVWORKS_CUDA_PROOF_WITNESS_DIR` on dev-host for independently observed
 `DW-472Observation` and `DW-472Offline` witnesses under the exact source
 directory. Plan and desktop hashes must match before the controller copies them

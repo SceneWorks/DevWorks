@@ -365,6 +365,35 @@ class WindowsPositionedWork(unittest.TestCase):
 class WindowsCampaignSafety(unittest.TestCase):
     safety = controller["SAFETY"]
 
+    def test_loopback_model_must_match_the_live_connection_and_unique_label(self):
+        find = controller["verified_loopback_model"]
+        endpoint = "http://127.0.0.1:48567/v1"
+        with tempfile.TemporaryDirectory() as temporary, closing(
+                sqlite3.connect(Path(temporary) / "workspace.sqlite")) as database:
+            profile = Path(temporary)
+            database.executescript("""
+                CREATE TABLE router_connections (id, name, profile, endpoint, enabled, healthy);
+                CREATE TABLE router_models (display_name, endpoint_profile, upstream_model_id, enabled, connection_id);
+            """)
+            database.execute("INSERT INTO router_connections VALUES ('connection','DW-F22 Synthetic Preview',"
+                             "'CompatibleChat',?,1,NULL)", (endpoint,))
+            database.commit()
+            self.assertIsNone(find(profile, endpoint))
+            database.execute("INSERT INTO router_models VALUES ('scripted-stream-0','CompatibleChat',"
+                             "'scripted-stream-0',1,'connection')")
+            database.commit()
+            self.assertIsNone(find(profile, endpoint))
+            database.execute("UPDATE router_connections SET healthy=1")
+            database.commit()
+            self.assertEqual(find(profile, endpoint), {"name": "scripted-stream-0", "type": "Button"})
+            with self.assertRaisesRegex(ValueError, "exact approved loopback connection"):
+                find(profile, "http://127.0.0.1:49152/v1")
+            database.execute("INSERT INTO router_models VALUES ('scripted-stream-0','OpenAiResponses',"
+                             "'another-model',1,NULL)")
+            database.commit()
+            with self.assertRaisesRegex(ValueError, "exact approved loopback connection"):
+                find(profile, endpoint)
+
     def test_observer_stop_requires_a_clean_exit(self):
         process = Mock()
         stop = Mock()

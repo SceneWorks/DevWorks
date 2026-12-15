@@ -525,8 +525,13 @@ switch ($mode) {
     }
     'selectModel' {
         $name = $data.selector.name
-        if ($name -cnotin $modelChoices -or $data.selector.type -cne 'Button') {
-            throw 'Expected an exact official CUDA model choice.'
+        $valid = if ($data.syntheticLoopback -is [bool] -and $data.syntheticLoopback -eq $true) {
+            $name -ceq 'scripted-stream-0'
+        } else {
+            $name -cin $modelChoices
+        }
+        if (!$valid -or $data.selector.type -cne 'Button') {
+            throw 'Expected an exact official CUDA or synthetic loopback model choice.'
         }
         $combo = FindTarget @{name='Model or tier'; type='ComboBox'}
         if (!$combo.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {

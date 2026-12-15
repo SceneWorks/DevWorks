@@ -38,6 +38,8 @@ PROBE_BUTTONS = {"Settings", "Provider connections settings", "Chat", "Edit", "C
                  "OpenAI-compatible endpoint"} | PROBE_DISCLOSURES
 MIGRATIONS = "crates/devworks-adapters/src/storage/sqlite/migrations"
 LOOPBACK = re.compile(r"http://127\.0\.0\.1:[1-9]\d{0,4}/v1\Z")
+FIXTURE_CONNECTION = "DW-F22 Synthetic Preview"
+FIXTURE_MODEL = "scripted-stream-0"
 LOCAL_OWNER_FAULTS = {"LocalSnapshotUnreadable", "LocalMemoryUnavailable"}
 
 
@@ -145,6 +147,22 @@ def verified_model_selector(request, verified_models):
             and case in MODEL_CHOICES and case in verified_models,
             "selectModel requires one exact verified official model")
     return {"name": MODEL_CHOICES[case], "type": "Button"}
+
+
+def verified_loopback_model(profile, endpoint):
+    database = profile / "workspace.sqlite"
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
+        rows = connection.execute("""
+            SELECT m.endpoint_profile, m.upstream_model_id, c.name, c.profile, c.endpoint, c.enabled, c.healthy
+            FROM router_models m LEFT JOIN router_connections c ON m.connection_id = c.id
+            WHERE m.display_name = ? AND m.enabled = 1
+        """, (FIXTURE_MODEL,)).fetchall()
+    if not rows:
+        return None
+    require(len(rows) == 1 and rows[0][:6] ==
+            ("CompatibleChat", FIXTURE_MODEL, FIXTURE_CONNECTION, "CompatibleChat", endpoint, 1),
+            "the visible synthetic model must belong to the exact approved loopback connection")
+    return {"name": FIXTURE_MODEL, "type": "Button"} if rows[0][6] == 1 else None
 
 
 def verified_effort_choice(request, verified_models, cases):
@@ -967,12 +985,22 @@ def inside(args):
             require(request["action"] in {"invoke", "set", "check", "wait", "inventory", "checkFolderClosed",
                                           "checkAttachmentClosed", "selectFolder", "selectAttachment"}
                     or (mode == "campaign" and not probe_active and
-                        (request["action"] in {"selectModel", "selectEffort"} or is_tool_settings_disclosure(request)))
+                        (request["action"] in {"selectModel", "selectLoopbackModel", "selectEffort"}
+                         or is_tool_settings_disclosure(request)))
                     or (probe_active and is_probe_disclosure(instruction)),
                     "unsupported UI action")
             if request["action"] == "selectModel":
                 request["selector"] = verified_model_selector(request, verified_models)
                 del request["case"]
+            elif request["action"] == "selectLoopbackModel":
+                require(set(request) <= {"action", "timeoutSeconds"} and endpoint and LOOPBACK.fullmatch(endpoint)
+                        and responder is not None and responder.poll() is None,
+                        "selectLoopbackModel requires the live frozen synthetic loopback fixture")
+                request["selector"] = poll(lambda: verified_loopback_model(profile, endpoint),
+                                           request.get("timeoutSeconds", 30), "the exact fixture model did not become selectable")
+                require(responder.poll() is None, "the approved loopback fixture exited before model selection")
+                request["action"] = "selectModel"
+                request["syntheticLoopback"] = True
             elif request["action"] == "selectEffort":
                 request.update(verified_effort_choice(request, verified_models, read(plan)["cases"]))
                 del request["case"], request["effort"]
