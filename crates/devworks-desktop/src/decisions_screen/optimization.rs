@@ -73,7 +73,7 @@ impl Reviews {
             && cx.client.as_deref_mut().is_some_and(|client| {
                 let epoch = client.control_epoch();
                 client.task(
-                    DecisionsSlot::Optimization(self.ticket).into(),
+                    DecisionsSlot::OptimizationReview(self.ticket).into(),
                     "Reading optimization decision",
                     move |b| {
                         b.optimize(&project, cmd, epoch)
