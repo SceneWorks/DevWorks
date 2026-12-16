@@ -104,7 +104,7 @@ pub(super) struct Step {
     pub resolved: Vec<Resource>,
     pub answer: Option<String>,
     pub fatal: Option<&'static str>,
-    completed: bool,
+    pub(super) completed: bool,
 }
 impl Step {
     fn new() -> Self {

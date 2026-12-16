@@ -100,6 +100,11 @@ fn approved_agent(fx: &Fx, ctx: &InvocationContext) {
             }}}}),
         )?;
         let mut pin = tx.router().session_pin(ctx.session_id().unwrap())?.unwrap();
+        let mut model = tx.router().route_model(&pin.model_id)?.unwrap();
+        let previous = model.revision;
+        model.context_tokens = Some(524_288);
+        model.revision += 1;
+        tx.router().put_route_model(&model, Some(previous))?;
         pin.intent = serde_json::to_string(&RouteIntent::Tier {
             tier: TierName::Mid,
         })
@@ -107,14 +112,9 @@ fn approved_agent(fx: &Fx, ctx: &InvocationContext) {
         pin.revision += 1;
         tx.router().put_session_pin(&pin, Some(1))?;
         let project = ctx.project_id().unwrap().clone();
-        let mut groups = Vec::new();
-        for phase in ["implementation", "planning"] {
-            groups.push(
-                scope::assignment_decision_in(tx, &ctx, Some(phase))?
-                    .unwrap()
-                    .context,
-            );
-        }
+        let decision = scope::assignment_decision_in(tx, &ctx, None)?
+            .expect("the active assignment has a current native turn");
+        let groups = vec![decision.context];
         let policy = Policy {
             guarded: true,
             ..Default::default()
@@ -126,7 +126,7 @@ fn approved_agent(fx: &Fx, ctx: &InvocationContext) {
             scope: scope::FrozenScope { groups },
             route: scope::RouteBinding {
                 model: pin.model_id,
-                model_revision: 1,
+                model_revision: model.revision,
                 connection: pin.connection_id,
                 connection_revision: 1,
                 account_revision: 1,
@@ -163,6 +163,19 @@ async fn guarded_native_read_stages_exact_approval_and_holds_its_dependent_actio
         arguments: Mutex::new(None),
     });
     let (app, ctx, primary, args) = approval_wait::takeover_with(&fx, wire.clone()).await;
+    let owner = ctx.clone();
+    fx.tx(move |service, tx| {
+        let (exec, epoch) = owner.activation().unwrap();
+        service
+            .begin_turn(
+                tx,
+                owner.session_id().unwrap(),
+                owner.assignment_id().unwrap(),
+                exec,
+                epoch,
+            )?
+            .map_err(|e| StorageError::InvalidRecord(format!("turn: {e:?}")))
+    });
     approved_agent(&fx, &ctx);
     *wire.arguments.lock().unwrap() = Some(args);
     use devworks_core::ports::IdKind;
@@ -178,19 +191,6 @@ async fn guarded_native_read_stages_exact_approval_and_holds_its_dependent_actio
     let (head, binding) =
         devworks_engine::agent_turns::publish_first_context(engine, &ctx, &primary, &route)
             .unwrap();
-    let owner = ctx.clone();
-    fx.tx(move |service, tx| {
-        let (exec, epoch) = owner.activation().unwrap();
-        service
-            .begin_turn(
-                tx,
-                owner.session_id().unwrap(),
-                owner.assignment_id().unwrap(),
-                exec,
-                epoch,
-            )?
-            .map_err(|e| StorageError::InvalidRecord(format!("turn: {e:?}")))
-    });
     let mut invocation =
         devworks_engine::agent_turns::plan_generation(engine, &ctx, &route, &binding, &head)
             .unwrap();
@@ -508,10 +508,20 @@ async fn guarded_dreaming_prompt_reaches_the_approved_low_model_and_skips_explic
             finished.phase,
             DreamPhase::Completed,
             "{}",
-            finished.report.unwrap_or_default()
+            finished.report.as_ref().unwrap_or(&Value::Null)
         );
-        let checkpoint = finished.checkpoint.unwrap().request.unwrap();
-        assert_eq!(checkpoint.guarded.is_some(), !model_override);
+        // Completion clears the recovery checkpoint. The physical send witness survives.
+        let attempt = id(finished.report.as_ref().unwrap()["attemptId"]
+            .as_str()
+            .unwrap());
+        let sent = read(&*fx.store, |r| {
+            r.evals().eval_evidence(
+                location.project().unwrap(),
+                &attempt,
+                devworks_core::services::evals::policy::SENT,
+            )
+        });
+        assert_eq!(sent.is_some(), !model_override);
     }
     assert_eq!(*received.lock().unwrap(), [true, false]);
     app.shutdown().await;

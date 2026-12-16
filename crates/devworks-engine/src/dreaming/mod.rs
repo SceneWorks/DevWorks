@@ -303,7 +303,14 @@ impl NativeDreaming {
 
             let elapsed = elapsed_at_start
                 .saturating_add(clock.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-            match self.round(&context, lease, &run, &logical_id, frame, guarded, elapsed)? {
+            match self.round(
+                &context,
+                lease,
+                &run,
+                &logical_id,
+                (frame, guarded),
+                elapsed,
+            )? {
                 RoundGate::Budget => {
                     return self.finish(lease, DreamPhase::BudgetExhausted, "RunBudget", None);
                 }

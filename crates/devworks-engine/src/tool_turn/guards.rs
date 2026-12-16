@@ -107,18 +107,17 @@ impl GuardedCall {
             Err(StorageError::ScopeDenied) => return Ok(Refuse("guarded_owner_changed")),
             Err(error) => return Err(error),
         }
-        if let Some(feature) = attempt.feature_id {
-            if devworks_core::services::usage::budget::check(tx.usage(), &feature, Some(0))?
+        if let Some(feature) = attempt.feature_id
+            && (devworks_core::services::usage::budget::check(tx.usage(), &feature, Some(0))?
                 .is_some()
                 || devworks_core::services::runs::active_blockers(
                     tx.runs(),
                     &BlockerFilter::RootLevel(devworks_core::protocol::RootId(feature)),
                 )?
                 .iter()
-                .any(|hold| hold.cause == HoldCause::BudgetContinue)
-            {
-                return Ok(Refuse("guarded_budget_unavailable"));
-            }
+                .any(|hold| hold.cause == HoldCause::BudgetContinue))
+        {
+            return Ok(Refuse("guarded_budget_unavailable"));
         }
         let tail = session.last_durable_sequence() - self.start;
         if !(1..=128).contains(&tail)

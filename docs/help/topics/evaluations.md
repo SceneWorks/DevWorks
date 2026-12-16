@@ -102,6 +102,8 @@ Choose **Estimate calls and spend**. Review the exact request, estimated expense
 
 Open **Compare execution policies** to test delivery with the active instructions. Choose retrievable references, deltas, relevant skill sections, resolved operation summaries, stable cache prefixes or compaction timing. The optimizer compares each selection and the combined selection against unchanged delivery. Later generations try adding the remaining strategies to the retained choice. Repeated reads count toward the cost. Provider cache savings require measured usage. Clear all switches to generate text proposals or test a signed build.
 
+Choose **Guarded actions** independently to compare preplanned tool calls. A dependent call uses fixed arguments and a verified result from an earlier call. The broker still checks permission and approval. Denial or cancellation stops the chain. An uncertain effect stays on hold across restarts when the destination cannot prove its outcome. Check the destination and reconcile the original action before attempting it again. Review receipts for the earlier decision and every dispatched action. A skipped decision has no model charge.
+
 In **Optimization runs**, choose **Resume one optimization step** to advance the saved run. Inspect its generations, trial evidence, usage, scope and qualification result as it progresses. **Cancel optimization** requests a stop. After restarting DevWorks, select the same project and choose **Inspect latest optimization**, or enter the saved run ID and choose **Inspect run**. An optimization records proposed changes for separate review. Active instructions and builds continue to use their approved revisions.
 
 ### Capture an optimized training example

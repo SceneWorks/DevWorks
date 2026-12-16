@@ -108,6 +108,7 @@ impl TrialContext {
             resolved: original.map(|s| s.resolved.clone()).unwrap_or_default(),
             answer: None,
             fatal: None,
+            completed: false,
         })
     }
 

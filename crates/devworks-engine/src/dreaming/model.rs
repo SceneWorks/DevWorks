@@ -132,8 +132,7 @@ impl NativeDreaming {
         lease: &SweepLease,
         run: &DreamRunRow,
         request_id: &Id,
-        frame: ArtifactRef,
-        guarded: Option<GuardedMaterial>,
+        (frame, guarded): (ArtifactRef, Option<GuardedMaterial>),
         elapsed_ms: u64,
     ) -> Result<RoundGate, StorageError> {
         let checkpoint = run.checkpoint.as_ref().cloned().unwrap_or_default();
