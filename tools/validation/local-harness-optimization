@@ -24,7 +24,7 @@ base=scheduled_inference::suite_runs::optimization_tests::optimization_live
 test_name="$base::native_live_qwen_optimization_and_policy_comparison"
 cmd=(cargo test --locked -p devworks-engine --features local-inference --test runs --)
 "${cmd[@]}" --ignored --list | grep -Fx "$test_name: test"
-"${cmd[@]}" --exact "$base::local_campaign_preflight" | grep -F 'test result: ok. 1 passed'
+"${cmd[@]}" --nocapture --exact "$base::local_campaign_preflight" | grep -F 'test result: ok. 1 passed'
 if [[ "$1" == --run ]]; then
     revision=$(git rev-parse HEAD)
     echo "Starting DW-669 $revision MLX $DEVWORKS_DW669_BUILD"

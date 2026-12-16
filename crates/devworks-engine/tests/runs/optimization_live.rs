@@ -497,6 +497,12 @@ fn local_campaign_preflight() {
     let f = fixture();
     std::fs::write(f.h.root.join("skills/inspect/SKILL.md"), SKILL_TEXT).unwrap();
     f.tx(|_, tx| {
+        // The suite reserves at most one quarter of the fixture window for output.
+        let mut model = tx.router().route_model(&id("watch-model"))?.unwrap();
+        let previous = model.revision;
+        model.context_tokens = Some(i64::from(OUTPUT_TOKENS) * 4);
+        model.revision += 1;
+        tx.router().put_route_model(&model, Some(previous))?;
         let mut connection = tx.router().connection(&id("watch-connection"))?.unwrap();
         let revision = connection.revision;
         connection.local_free = true;
