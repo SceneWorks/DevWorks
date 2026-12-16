@@ -1442,6 +1442,14 @@ impl EvalRead for Unmodelled {
     ) -> Result<Vec<Id>, StorageError> {
         unmodelled()
     }
+    fn unindexed_suite_runs(
+        &self,
+        _: &ProjectId,
+        _: Option<&Id>,
+        _: u16,
+    ) -> Result<Vec<Id>, StorageError> {
+        unmodelled()
+    }
     fn rubric_runs(
         &self,
         _: &ProjectId,

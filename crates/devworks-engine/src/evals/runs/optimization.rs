@@ -242,7 +242,7 @@ fn split_case(case: Case) -> Result<Input, StorageError> {
     )
     .map_err(unavailable)?;
     let name = Id::new(lineage.to_owned()).map_err(unavailable)?;
-    let lineage = hash(("task-lineage-v1", name))?;
+    let lineage = rsi::task_lineage(&name)?;
     Ok(Input {
         case,
         split,

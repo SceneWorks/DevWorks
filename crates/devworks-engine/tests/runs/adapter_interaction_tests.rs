@@ -92,6 +92,27 @@ fn interaction_ports(
     ports
 }
 
+async fn run_ordinary_suite(f: &Fx, app: &Runtime, suite: &str, model: &Id) -> Value {
+    let mut args = json!({"projectId":project(),"suiteId":suite,"suiteRevision":"1",
+        "modelId":model,"repetitions":"1","maxTokens":"512","limitMicroUsd":"1"});
+    let estimate = query(f, app, runs::ESTIMATE, args.clone());
+    args["expectedEstimate"] = estimate["fingerprint"].clone();
+    args["kind"] = json!(runs::START);
+    let frame = json!({"protocol":PROTOCOL,"mode":"Command","requestKey":format!("ordinary-{suite}"),
+        "schemaRevision":REVISION,"body":args});
+    let run = match app
+        .command(&f.user, runs::START, frame.to_string().as_bytes())
+        .unwrap()
+    {
+        CommandReply::Recorded { receipt, .. } => match receipt.decision {
+            DomainDecision::Accepted { operation_id } => operation_id.0,
+            other => panic!("suite decision {other:?}"),
+        },
+        other => panic!("suite command reply {other:?}"),
+    };
+    wait_eval(f, app, &run).await
+}
+
 #[test]
 fn adapter_interaction_requires_qualified_routes_fresh_lineages_and_explicit_diagnostics() {
     exercise_interaction(false);
@@ -129,7 +150,22 @@ fn exercise_interaction(fail_adapted: bool) {
             })
             .collect();
         calls.lock().unwrap().push(adapted);
-        script.reply(&messages)
+        let prompt = messages
+            .last()
+            .and_then(|message| message["content"].as_str());
+        if prompt
+            .and_then(|content| serde_json::from_str::<Value>(content).ok())
+            .is_some_and(|prompt| prompt["transcript"].is_array())
+            && !messages.iter().any(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.lines().any(|line| line.starts_with("- inspect (")))
+            })
+        {
+            FINISH.to_owned()
+        } else {
+            script.reply(&messages)
+        }
     }));
     runtime().block_on(async {
         let app = boot(interaction_ports(
@@ -207,7 +243,48 @@ fn exercise_interaction(fail_adapted: bool) {
             app.shutdown().await;
             return;
         }
+        named_split_suite(&f, None, true, "ordinary", None);
+        let ordinary = run_ordinary_suite(&f, &app, "ordinary", &base).await;
+        assert_eq!(
+            ordinary["trialIds"].as_array().unwrap().len(),
+            4,
+            "{ordinary}"
+        );
+        let after_ordinary = dispatched.lock().unwrap().len();
+        assert!(after_ordinary > before, "{ordinary}");
+        let before = after_ordinary;
+
+        // A suite run from before the exposure ledger still binds its exact revision.
+        named_split_suite(&f, None, true, "legacy-ordinary", None);
+        let prior: Id = serde_json::from_value(ordinary["id"].clone()).unwrap();
+        f.tx(move |_, tx| {
+            let mut body = tx
+                .evals()
+                .eval_evidence(&project(), &prior, "suite/run")?
+                .unwrap();
+            let suite = id("legacy-ordinary");
+            let revision = tx.instructions().instruction_revision(&suite, 1)?.unwrap();
+            let run = id("legacy-suite-run");
+            body["id"] = json!(run);
+            body["plan"]["request"]["suiteId"] = json!(suite);
+            body["plan"]["content"] = json!(revision.content_digest);
+            tx.evals().insert_eval_evidence(&EvalEvidence {
+                project_id: project(),
+                run_id: run,
+                key: "suite/run".into(),
+                body,
+                calibration: None,
+            })
+        });
         for (command, reason) in [
+            (
+                compare("legacy-ordinary", &route.route_model_id, true),
+                "exposed by an earlier suite run",
+            ),
+            (
+                compare("ordinary", &route.route_model_id, true),
+                "sealed lineage used during development",
+            ),
             (
                 compare("fresh", &route.route_model_id, false),
                 "explicitly isolated diagnostic",
@@ -280,6 +357,22 @@ fn exercise_interaction(fail_adapted: bool) {
         }
         let cases = report["receiptCases"].as_array().unwrap();
         assert_eq!(cases.len(), 2);
+        let breakdown = report["economics"].as_array().unwrap();
+        assert_eq!(breakdown.len(), cases.len());
+        for (case, economics) in cases.iter().zip(breakdown) {
+            assert_eq!(economics["case"], case["identity"]);
+            let arms = economics["arms"].as_array().unwrap();
+            assert_eq!(arms.len(), 4);
+            for (arm, receipt) in arms.iter().zip(case["runs"].as_array().unwrap()) {
+                assert_eq!(&arm["receipt"], receipt);
+                assert_eq!(arm["totals"]["calls"], 3);
+                assert_eq!(arm["totals"]["inputTokens"], 48);
+                assert_eq!(arm["totals"]["outputTokens"], 15);
+                assert_eq!(arm["totals"]["priceBasis"], "LocalFree");
+                assert_eq!(arm["attributionComplete"], true);
+                assert_eq!(arm["economics"]["actorMicroUsd"], 0);
+            }
+        }
         let mut receipts = std::collections::BTreeSet::new();
         for case in cases {
             let arms = case["runs"].as_array().unwrap();
@@ -330,6 +423,16 @@ fn exercise_interaction(fail_adapted: bool) {
             .await
             .unwrap();
         assert_eq!(&replay["adapterComparison"], report);
+        assert_eq!(dispatched.lock().unwrap().len(), calls);
+        let refused = run_ordinary_suite(&f, &app, "fresh", &base).await;
+        assert_eq!(refused["state"], "Unavailable", "{refused}");
+        assert!(
+            refused["detail"]
+                .as_str()
+                .unwrap()
+                .contains("sealed material"),
+            "{refused}"
+        );
         assert_eq!(dispatched.lock().unwrap().len(), calls);
         assert_eq!(
             std::fs::read_to_string(f.h.root.join("skills/inspect/SKILL.md")).unwrap(),
