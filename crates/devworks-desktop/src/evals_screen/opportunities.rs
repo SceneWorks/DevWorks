@@ -79,26 +79,16 @@ fn show_opportunity(cx: &mut Cx, ui: &mut Ui, row: &Opportunity) {
                 row.priced_attempts,
                 row.physical_attempts
             ));
-            if row.priced_attempts > 0 {
-                let bases = row
-                    .evidence
-                    .iter()
-                    .filter_map(|e| e.cost_basis.as_deref())
-                    .collect::<std::collections::BTreeSet<_>>();
-                let labels = bases
-                    .into_iter()
-                    .map(super::economics::cost_basis_label)
-                    .collect::<Vec<_>>();
-                if !labels.is_empty() {
-                    ui.label(format!("Cost basis · {}", labels.join(", ")));
-                }
-                ui.label(format!(
-                    "Known associated attempt cost · ${}.{:06}",
-                    row.known_attempt_micro_usd / 1_000_000,
-                    row.known_attempt_micro_usd % 1_000_000
-                ));
-            } else {
+            if row.costs_by_basis.is_empty() {
                 ui.label("Associated attempt cost unavailable");
+            }
+            for (basis, price) in &row.costs_by_basis {
+                ui.label(format!(
+                    "{} · ${}.{:06}",
+                    super::economics::cost_basis_label(basis),
+                    price / 1_000_000,
+                    price % 1_000_000
+                ));
             }
             ui.label(format!(
                 "Recorded result bytes · {}",

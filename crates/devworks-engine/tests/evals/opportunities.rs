@@ -106,88 +106,158 @@ fn append(app: &Runtime, session: &StoredSession, capability: &str, args: &[u8],
 #[test]
 fn dw660_opportunities_replay_terminal_histories_and_protect_required_checks() {
     let h = Harness::new();
-    runtime().block_on(async {
-        let store = h.open();
-        seed_work(&*store);
-        let app = boot(composition(&h, store.clone(), vec![])).await.unwrap();
-        let owner = comparison_context(&*store);
-        let project = ProjectId(id("project"));
-        let stopped = session(&*store, "coordinator", false, Some("root"));
-        activation(&*store, ActivationPhase::Stopped);
-        assignment(&*store, "coordinator", false, AssignmentState::Waiting);
-        let passed = recorded_session(&*store, "passed", true, 1, 1);
-        let failed = recorded_session(&*store, "failed", false, 2, 1);
-        let live = recorded_session_at_boundary(&*store, "active", true, 1, 1, false);
-        let cap = "devworks-analysis/graph_cluster";
-        let required = "devworks-query/roles.read";
-        let mut grade = suite();
-        let mut gate = grade.checks.0[0].clone();
-        gate.id = id("required");
-        gate.measurement = devworks_core::protocol::records::EvalMeasurementKind::EnforcedRule;
-        gate.predicate =
-            serde_json::from_value(json!({"kind":"ToolSucceeded","operation":required})).unwrap();
-        for s in [&stopped, &passed, &failed, &live] {
-            for (tool, args, answer) in [
-                (cap, "a", "x"),
-                (cap, "a", "x"),
-                (cap, "b", "x"),
-                (cap, "b", "y"),
-                (required, "r", "v"),
-                (required, "r", "v"),
+    runtime().block_on(replay(&h));
+}
+
+async fn replay(h: &Harness) {
+    let store = h.open();
+    seed_work(&*store);
+    let app = boot(composition(h, store.clone(), vec![])).await.unwrap();
+    let owner = comparison_context(&*store);
+    let project = ProjectId(id("project"));
+    write(&*store,|tx|{
+            let repo=id("review-repository");
+            let project=ProjectId(id("project"));
+            tx.projects().insert_repository(&StoredRepository{id:repo.clone(),location:"review-fixture".into(),name:"Review fixture".into(),remote_url:None,primary:true,lifecycle:ACTIVE.into(),languages:vec![],revision:1,registered_at_ms:T0})?;
+            tx.projects().set_members(&project,std::slice::from_ref(&repo))?;
+            tx.work().set_work_repositories(&id("root"),std::slice::from_ref(&repo))?;
+            for (key,scope,subject,operation) in [
+                ("repository-work-gate", ConfigScope::Workspace,json!({"kind":"Skill","name":"Review skill"}),"devworks-query/sessions.transcript"),
+                ("unrelated-role-gate",ConfigScope::Workspace,json!({"kind":"Role","name":"worker"}),"devworks-analysis/graph_cluster")
             ] {
-                append(&app, s, tool, args.as_bytes(), answer.as_bytes());
+                let parsed=json!({"suite":{"measures":[subject],"checks":[{"id":"check","ruleRef":"verify","measurement":"Proxy","predicate":{"kind":"ToolSucceeded","operation":operation}}],"exceptions":[]}});
+                monitor::seed_revisions(tx,InstructionKind::Suite,key,key,scope,vec![(digest(key),parsed)])?;
             }
-        }
-        grade.checks.0.push(gate);
-        for s in [&passed, &failed, &stopped] {
-            host_grade(&h, &*store, s, &grade);
-        }
-        let rows = app.eval_opportunities(&owner, &project).unwrap();
-        assert_eq!(rows.len(), 1);
-        let row = &rows[0];
-        assert_eq!(row.pattern, Pattern::UnchangedGraphQuery);
-        assert_eq!(
-            (row.distinct_tasks, row.eligible_tasks, row.evidence.len()),
-            (3, 3, 3)
-        );
-        assert_eq!(row.priced_attempts, 0);
-        assert_eq!(row.observed_window_ms, Some(2));
-        assert!(
-            row.evidence.iter().all(|e| e.previous_call.is_some()
-                && e.sequence == 4
-                && e.priced_micro_usd.is_none())
-        );
-        assert!(
-            row.evidence
-                .iter()
-                .any(|e| e.session == stopped.id && e.outcome == "Completed")
-        );
-        assert!(
-            row.evidence.iter().any(|e| e.session == failed.id
-                && e.grades.iter().any(|(_, outcome)| outcome == "failed"))
-        );
-        assert!(
-            row.evidence.iter().any(|e| e.session == passed.id
-                && e.grades.iter().any(|(_, outcome)| outcome == "passed"))
-        );
-        assert_eq!(
-            app.eval_opportunities(&owner, &project).unwrap()[0].id,
-            row.id
-        );
-        for ctx in [
-            owner
-                .clone()
-                .with_lineage(Some(ProjectId(id("another-project"))), None, None),
-            owner
-                .clone()
-                .with_lineage(Some(project.clone()), Some(RootId(id("root"))), None),
-            principal(&*store, "reader-agent", PrincipalKind::Agent),
-        ] {
-            assert!(matches!(
-                app.eval_opportunities(&ctx, &project),
-                Err(StorageError::ScopeDenied)
-            ));
-        }
-        app.shutdown().await;
+            for (source,name) in [("skill","Example skill"),("repo-skill","Review skill")] {
+                monitor::seed_revisions(tx,InstructionKind::Skill,source,name,ConfigScope::Project(project.clone()),vec![(digest(source),json!({}))])?;
+            }
+            Ok(())
+        }).unwrap();
+    let stopped = session(&*store, "coordinator", false, Some("root"));
+    activation(&*store, ActivationPhase::Stopped);
+    assignment(&*store, "coordinator", false, AssignmentState::Waiting);
+    let passed = recorded_session(&*store, "passed", true, 1, 1);
+    let failed = recorded_session(&*store, "failed", false, 2, 1);
+    let live = recorded_session_at_boundary(&*store, "active", true, 1, 1, false);
+    let mixed = recorded_session_with_skill(
+        &*store,
+        "mixed",
+        true,
+        1,
+        1,
+        true,
+        "skill",
+        false,
+        "UserMessage",
+    );
+    let donor = recorded_session_with_skill(
+        &*store,
+        "prior-review",
+        true,
+        1,
+        1,
+        false,
+        "repo-skill",
+        true,
+        "UserMessage",
+    );
+    let sources = read(&*store, |r| {
+        r.sessions().context_sources(&donor.id, 0, 0, 500)
     });
+    write(&*store, move |tx| {
+        for mut row in sources {
+            row.session_id = id("coordinator");
+            tx.sessions().insert_context_source(&row)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let cap = "devworks-analysis/graph_cluster";
+    let required = "devworks-query/roles.read";
+    let mut grade = suite();
+    let mut gate = grade.checks.0[0].clone();
+    gate.id = id("required");
+    gate.predicate =
+        serde_json::from_value(json!({"kind":"ToolSucceeded","operation":required})).unwrap();
+    for s in [&stopped, &passed, &failed, &live, &mixed] {
+        for (tool, args, answer) in [
+            (cap, "a", "x"),
+            (cap, "b", "x"),
+            ("devworks-query/repositories.list", "one-off", "list"),
+            (cap, "a", "x"),
+            (cap, "b", "y"),
+            ("devworks-query/sessions.transcript", "t", "content"),
+            ("devworks-query/sessions.transcript", "t", "content"),
+            (required, "r", "v"),
+            (required, "r", "v"),
+        ] {
+            append(&app, s, tool, args.as_bytes(), answer.as_bytes());
+        }
+    }
+    grade.checks.0.push(gate);
+    for s in [&passed, &failed, &stopped, &mixed] {
+        host_grade(h, &*store, s, &grade);
+    }
+    let rows = app.eval_opportunities(&owner, &project).unwrap();
+    assert_eq!(rows.len(), 2);
+    let transcript = rows
+        .iter()
+        .find(|r| r.capability == "devworks-query/sessions.transcript")
+        .unwrap();
+    assert_eq!(transcript.distinct_tasks, 2);
+    assert!(
+        transcript
+            .evidence
+            .iter()
+            .all(|e| e.session == passed.id || e.session == failed.id)
+    );
+    let row = rows.iter().find(|r| r.capability == cap).unwrap();
+    assert_eq!(row.pattern, Pattern::UnchangedGraphQuery);
+    assert_eq!(
+        (row.distinct_tasks, row.eligible_tasks, row.evidence.len()),
+        (3, 4, 3)
+    );
+    assert_eq!(row.priced_attempts, 0);
+    assert_eq!(row.observed_window_ms, Some(2));
+    assert!(
+        row.evidence
+            .iter()
+            .all(|e| e.previous_call.is_some() && e.sequence == 8 && e.priced_micro_usd.is_none())
+    );
+    assert!(
+        row.evidence
+            .iter()
+            .any(|e| e.session == stopped.id && e.outcome == "Completed")
+    );
+    assert!(
+        row.evidence
+            .iter()
+            .any(|e| e.session == failed.id
+                && e.grades.iter().any(|(_, outcome)| outcome == "failed"))
+    );
+    assert!(
+        row.evidence
+            .iter()
+            .any(|e| e.session == passed.id
+                && e.grades.iter().any(|(_, outcome)| outcome == "passed"))
+    );
+    assert_eq!(
+        app.eval_opportunities(&owner, &project).unwrap()[0].id,
+        row.id
+    );
+    for ctx in [
+        owner
+            .clone()
+            .with_lineage(Some(ProjectId(id("another-project"))), None, None),
+        owner
+            .clone()
+            .with_lineage(Some(project.clone()), Some(RootId(id("root"))), None),
+        principal(&*store, "reader-agent", PrincipalKind::Agent),
+    ] {
+        assert!(matches!(
+            app.eval_opportunities(&ctx, &project),
+            Err(StorageError::ScopeDenied)
+        ));
+    }
+    app.shutdown().await;
 }

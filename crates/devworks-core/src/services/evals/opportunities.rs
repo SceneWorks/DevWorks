@@ -1,6 +1,8 @@
 //! Project-scoped hypotheses from terminal production work. Only the repeated operation
 //! gets nominated. A model's entire physical attempt cost is associated burden, never savings.
+mod protection;
 use super::{attribution, automatic, invalid, stored_report};
+use crate::ports::usage::CostClassification;
 use crate::{
     context::InvocationContext,
     fingerprint::canonical_digest,
@@ -81,7 +83,7 @@ pub struct Opportunity {
     pub observed_window_ms: Option<u64>,
     pub physical_attempts: usize,
     pub priced_attempts: usize,
-    pub known_attempt_micro_usd: i64,
+    pub costs_by_basis: BTreeMap<String, i64>,
     pub observed_result_bytes: i64,
     pub evidence: Vec<Occurrence>,
 }
@@ -97,6 +99,20 @@ fn is_command(capability: &str) -> bool {
         .is_some_and(|d| d.modes.iter().any(|m| m.mode == Mode::Command))
 }
 
+fn read_only(capability: &str) -> bool {
+    let Some((namespace, op)) = capability.split_once('/') else {
+        return false;
+    };
+    let Some(d) = registry::find(op) else {
+        return false;
+    };
+    match namespace {
+        "devworks-query" => d.modes.iter().any(|m| m.mode == Mode::Query),
+        "devworks" => d.modes.iter().all(|m| m.mode == Mode::Query),
+        _ => false,
+    }
+}
+
 fn read_pattern(capability: &str) -> Option<Pattern> {
     if capability.starts_with("devworks-analysis/") {
         return Some(Pattern::UnchangedGraphQuery);
@@ -104,11 +120,7 @@ fn read_pattern(capability: &str) -> Option<Pattern> {
     let op = capability
         .strip_prefix("devworks-query/")
         .or_else(|| capability.strip_prefix("devworks/"))?;
-    let descriptor = registry::find(op)?;
-    if !descriptor.modes.iter().any(|m| m.mode == Mode::Query)
-        || (capability.starts_with("devworks/")
-            && descriptor.modes.iter().any(|m| m.mode != Mode::Query))
-    {
+    if !read_only(capability) {
         return None;
     }
     Some(match op {
@@ -131,7 +143,7 @@ fn read_pattern(capability: &str) -> Option<Pattern> {
         op if op.ends_with(".read") || op.ends_with(".get") || op.ends_with(".search") => {
             Pattern::UnchangedRead
         }
-        _ => return None,
+        _ => Pattern::UnchangedRead,
     })
 }
 
@@ -167,21 +179,10 @@ impl Grading {
     }
     fn add_checks(&mut self, checks: &[EvalDeterministicCheck]) {
         for check in checks {
-            if matches!(check.measurement, EvalMeasurementKind::EnforcedRule) {
-                match &check.predicate {
-                    EvalPredicate::ToolSucceeded { operation } => {
-                        self.required.insert(operation.0.clone());
-                    }
-                    EvalPredicate::TranscriptContains { entry_kind, .. }
-                        if matches!(
-                            entry_kind.0.as_str(),
-                            "ToolCallRecorded" | "ToolResponseRecorded"
-                        ) =>
-                    {
-                        self.required.insert("*".into());
-                    }
-                    _ => {}
-                }
+            // ToolSucceeded is a proxy measurement. Removing its observed tool call would
+            // change the measured behavior, regardless of whether its outcome passed.
+            if let EvalPredicate::ToolSucceeded { operation } = &check.predicate {
+                self.required.insert(operation.0.clone());
             }
         }
     }
@@ -200,7 +201,6 @@ struct Scan<'a> {
     files: &'a ArtifactService,
     viewer: Viewer<'a>,
     project: &'a ProjectId,
-    required: Grading,
 }
 
 impl Scan<'_> {
@@ -266,30 +266,11 @@ impl Scan<'_> {
                 {
                     return Ok(None);
                 }
-                let mut identity = reference.sha256.as_str().to_owned();
-                // A native query envelope carries a fresh query ID and a global read position.
-                // Preserve the result, policy, scope and restore epoch when comparing it.
-                if reference.media_type == "application/json"
-                    && let Some(bytes) =
-                        self.files
-                            .read_recorded_evidence(self.read, reference, 8 * 1024 * 1024)?
-                    && let Ok(DomainQueryReply::Result { stamp, result, .. }) =
-                        serde_json::from_slice(&bytes)
-                    && call
-                        .capability_id
-                        .as_str()
-                        .split_once('/')
-                        .is_some_and(|(_, op)| op == result.operation())
-                {
-                    identity = digest(&json!([
-                        stamp.store_id,
-                        stamp.restore_epoch,
-                        stamp.policy_revision,
-                        stamp.scope_revision,
-                        result
-                    ]))?;
-                }
-                Ok(Some((identity, reference.byte_length.get(), false)))
+                Ok(Some((
+                    reference.sha256.as_str().into(),
+                    reference.byte_length.get(),
+                    false,
+                )))
             }
             _ => Ok(None),
         }
@@ -302,6 +283,7 @@ struct Observation {
     arguments: String,
     schema: String,
     result: String,
+    artifact: Option<ArtifactRef>,
     bytes: i64,
     failed: bool,
     entry: Id,
@@ -315,7 +297,7 @@ struct Observation {
 fn classify(
     previous: Option<&Observation>,
     current: &Observation,
-    priced: Option<i64>,
+    priced: Option<(i64, CostClassification)>,
 ) -> Vec<(Pattern, Option<Id>)> {
     let Some(pattern) = read_pattern(&current.capability).or_else(|| {
         (current.failed && is_command(&current.capability)).then_some(Pattern::RepeatedFailure)
@@ -345,7 +327,9 @@ fn classify(
     ));
     if !current.failed
         && current.attempt != old.attempt
-        && priced.is_some_and(|p| p >= EXPENSIVE_ATTEMPT_MICRO_USD)
+        && priced.is_some_and(|(p, basis)| {
+            basis == CostClassification::ReportedCharge && p >= EXPENSIVE_ATTEMPT_MICRO_USD
+        })
     {
         found.push((Pattern::DeterministicPaidDecision, Some(old.entry.clone())));
     }
@@ -399,6 +383,10 @@ impl Scan<'_> {
             arguments: tool_call.arguments.sha256.as_str().into(),
             schema: digest(&json!(tool_call.input_schema))?,
             result,
+            artifact: match outcome {
+                ToolOutcome::Completed { artifacts } => artifacts.into_iter().next(),
+                _ => None,
+            },
             bytes,
             failed,
             entry: entry.entry_id.clone(),
@@ -408,14 +396,51 @@ impl Scan<'_> {
         }))
     }
 
+    fn semantic_result(&self, row: &Observation) -> Result<Option<String>, StorageError> {
+        let Some(reference) = row
+            .artifact
+            .as_ref()
+            .filter(|r| r.media_type == "application/json")
+        else {
+            return Ok(None);
+        };
+        let Some(bytes) =
+            self.files
+                .read_recorded_evidence(self.read, reference, 8 * 1024 * 1024)?
+        else {
+            return Ok(None);
+        };
+        let Ok(DomainQueryReply::Result { stamp, result, .. }) = serde_json::from_slice(&bytes)
+        else {
+            return Ok(None);
+        };
+        if row
+            .capability
+            .split_once('/')
+            .is_none_or(|(_, op)| op != result.operation())
+        {
+            return Ok(None);
+        }
+        digest(&json!([
+            stamp.store_id,
+            stamp.restore_epoch,
+            stamp.policy_revision,
+            stamp.scope_revision,
+            result
+        ]))
+        .map(Some)
+    }
+
     fn session(
         &self,
         session: &StoredSession,
         terminal: &automatic::TerminalWork,
         groups: &mut Groups,
+        suites: &[protection::ProtectedSuite],
     ) -> Result<(), StorageError> {
         let grading = Grading::load(self.read.evals(), session)?;
-        let mut previous = HashMap::<String, Observation>::new();
+
+        let mut previous = HashMap::<(String, String, String), Observation>::new();
         let mut after = 0;
         let mut usage = HashMap::<Id, Option<AttemptEconomics>>::new();
         loop {
@@ -439,24 +464,100 @@ impl Scan<'_> {
                     return Err(invalid("incorrect tool entry kind"));
                 };
                 let capability = tool_call.capability_id.as_str();
-                if self.required.protects(capability)
-                    || grading.protects(capability)
-                    || (read_pattern(capability).is_none() && !is_command(capability))
+                if grading.protects(capability)
+                    || matches!(
+                        capability.split_once('/').map(|(_, op)| op),
+                        Some("github.checks" | "reviews.readiness")
+                    )
                 {
+                    if read_only(capability) {
+                        continue;
+                    }
+                    previous.clear();
+                    continue;
+                }
+                if read_pattern(capability).is_none() && !is_command(capability) {
                     previous.clear();
                     continue;
                 }
                 let key = &tool_call.call;
-                let Some(current) = self.observation(session, &entry, &tool_call)? else {
-                    previous.clear();
+                let Some(mut current) = self.observation(session, &entry, &tool_call)? else {
+                    if read_only(capability) || capability.starts_with("devworks-analysis/") {
+                        previous.remove(&(
+                            capability.into(),
+                            tool_call.arguments.sha256.as_str().into(),
+                            digest(&json!(tool_call.input_schema))?,
+                        ));
+                    } else {
+                        previous.clear();
+                    }
                     continue;
                 };
                 if is_command(capability) {
-                    previous.retain(|name, old| name == capability && old.failed);
+                    previous.retain(|(name, _, _), old| name == capability && old.failed);
                 }
-                let old = previous.insert(capability.into(), current.clone());
+                let identity = (
+                    current.capability.clone(),
+                    current.arguments.clone(),
+                    current.schema.clone(),
+                );
+                let mut old = previous.insert(identity.clone(), current.clone());
                 if old.is_none() && current.bytes < LARGE_RESPONSE {
                     continue;
+                }
+                let revision =
+                    attribution::revision_context(self.read.sessions(), session, &entry)?;
+                let mut protected = false;
+                for suite in suites {
+                    if suite.protects(self.read, self.project, capability, &revision)? {
+                        protected = true;
+                        break;
+                    }
+                }
+                if protected {
+                    previous.remove(&identity);
+                    continue;
+                }
+                if let Some(prior) = old.as_ref() {
+                    let source = self
+                        .read
+                        .sessions()
+                        .entries(&session.id, prior.sequence - 1, 1)?
+                        .into_iter()
+                        .find(|row| row.entry_id == prior.entry)
+                        .map(|row| {
+                            attribution::revision_context(self.read.sessions(), session, &row)
+                        })
+                        .transpose()?;
+                    if !matches!(
+                        (&source, &revision),
+                        (
+                            Some(EvalRevisionContext::Exact { .. }),
+                            EvalRevisionContext::Exact { .. }
+                        )
+                    ) || source.as_ref().is_none_or(|s| json!(s) != json!(revision))
+                    {
+                        old = None;
+                    }
+                }
+                if old.is_none() && current.bytes < LARGE_RESPONSE {
+                    continue;
+                }
+                // Only a viable second native query requires opening envelopes. Aliases
+                // already store result bytes directly. Identical blobs need no disk read.
+                if let Some(prior) = old.as_mut().filter(|p| {
+                    p.response < current.sequence
+                        && p.result != current.result
+                        && !p.failed
+                        && !current.failed
+                }) && read_only(capability)
+                {
+                    if let Some(semantic) = self.semantic_result(prior)? {
+                        prior.result = semantic;
+                    }
+                    if let Some(semantic) = self.semantic_result(&current)? {
+                        current.result = semantic;
+                    }
                 }
                 let attempt = match usage.entry(key.attempt_id.0.clone()) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -478,35 +579,10 @@ impl Scan<'_> {
                 let price = attempt
                     .filter(|a| a.monetary_complete && !a.unknown_tail)
                     .and_then(|a| a.priced_micro_usd);
-                let mut patterns = classify(old.as_ref(), &current, price);
+                let classified = price.zip(attempt.and_then(|a| a.cost_classification));
+                let patterns = classify(old.as_ref(), &current, classified);
                 if patterns.is_empty() {
                     continue;
-                }
-                let revision =
-                    attribution::revision_context(self.read.sessions(), session, &entry)?;
-                if let Some(old) = old
-                    .as_ref()
-                    .filter(|_| patterns.iter().any(|(_, prior)| prior.is_some()))
-                {
-                    let prior = self
-                        .read
-                        .sessions()
-                        .entries(&session.id, old.sequence - 1, 1)?
-                        .into_iter()
-                        .next()
-                        .filter(|row| row.entry_id == old.entry);
-                    let source = prior
-                        .as_ref()
-                        .map(|row| {
-                            attribution::revision_context(self.read.sessions(), session, row)
-                        })
-                        .transpose()?;
-                    if source
-                        .as_ref()
-                        .is_none_or(|prior| json!(prior) != json!(revision))
-                    {
-                        patterns.retain(|(_, prior)| prior.is_none());
-                    }
                 }
                 for (pattern, previous_call) in patterns {
                     let evidence = Occurrence {
@@ -560,22 +636,14 @@ pub fn discover(
     {
         return Err(StorageError::ScopeDenied);
     }
-    let mut required = Grading::default();
-    for (_, revision) in super::adoption::active_suites(
-        &mut super::adoption::Reader::Snapshot(read),
-        &ConfigScope::Project(project.clone()),
-        None,
-    )? {
-        required.add_checks(&crate::services::instructions::suite::parsed_of(&revision)?.checks);
-    }
     let scan = Scan {
-        required,
         read,
         files,
         viewer: Viewer::resolve(read.authority(), ctx)?,
         project,
     };
     let mut groups = Groups::new();
+    let mut suite_cache = HashMap::new();
     let mut tasks = HashMap::<Id, Option<i64>>::new();
     let mut after = None;
     loop {
@@ -611,7 +679,15 @@ pub fn discover(
                     .entry(task)
                     .and_modify(|time| *time = (*time).zip(terminal.at_ms).map(|(a, b)| a.max(b)))
                     .or_insert(terminal.at_ms);
-                scan.session(&session, &terminal, &mut groups)?;
+                let repos = read.sessions().session_repository_scope(&session.id)?;
+                let suites = match suite_cache.entry(repos) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let active = protection::suites(read, project, entry.key())?;
+                        entry.insert(active)
+                    }
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                };
+                scan.session(&session, &terminal, &mut groups, suites)?;
             }
         }
         if !more {
@@ -637,16 +713,30 @@ fn rank(
         if tasks.len() < 2 {
             continue;
         }
-        let attempts = evidence
-            .iter()
-            .map(|e| (&e.attempt, e.priced_micro_usd))
-            .collect::<HashMap<_, _>>();
-        let priced_attempts = attempts.values().flatten().count();
-        let cost = attempts
-            .values()
-            .flatten()
-            .try_fold(0i64, |s, p| s.checked_add(*p))
-            .ok_or_else(|| invalid("opportunity cost overflow"))?;
+        let mut attempts = HashSet::new();
+        let mut costs_by_basis = BTreeMap::<String, i64>::new();
+        let mut priced_attempts = 0;
+        for occurrence in &evidence {
+            if !attempts.insert(&occurrence.attempt) {
+                continue;
+            }
+            let Some((price, basis)) = occurrence
+                .priced_micro_usd
+                .zip(occurrence.cost_basis.as_deref())
+            else {
+                continue;
+            };
+            if CostClassification::parse(basis)
+                .is_none_or(|kind| kind == CostClassification::Untracked)
+            {
+                continue;
+            }
+            let total = costs_by_basis.entry(basis.into()).or_default();
+            *total = total
+                .checked_add(price)
+                .ok_or_else(|| invalid("opportunity cost overflow"))?;
+            priced_attempts += 1;
+        }
         let id = Id::new(digest(&json!([
             "opportunity-v1",
             project,
@@ -672,14 +762,31 @@ fn rank(
             observed_window_ms,
             physical_attempts: attempts.len(),
             priced_attempts,
-            known_attempt_micro_usd: cost,
+            costs_by_basis,
             evidence,
         });
     }
     ranked.sort_by_key(|o| {
         (
             std::cmp::Reverse(o.distinct_tasks),
-            std::cmp::Reverse(o.known_attempt_micro_usd),
+            std::cmp::Reverse(
+                o.costs_by_basis
+                    .get("ReportedCharge")
+                    .copied()
+                    .unwrap_or_default(),
+            ),
+            std::cmp::Reverse(
+                o.costs_by_basis
+                    .get("OfficialEstimate")
+                    .copied()
+                    .unwrap_or_default(),
+            ),
+            std::cmp::Reverse(
+                o.costs_by_basis
+                    .get("ConfiguredEstimate")
+                    .copied()
+                    .unwrap_or_default(),
+            ),
             std::cmp::Reverse(o.observed_result_bytes),
             std::cmp::Reverse(o.evidence.len()),
             o.id.as_str().to_owned(),
@@ -694,6 +801,80 @@ mod tests {
 
     fn id(s: &str) -> Id {
         Id::new(s).unwrap()
+    }
+
+    #[test]
+    fn dw660_ranks_reported_spend_separately_from_estimates_and_missing_cost() {
+        fn occurrence(
+            task: &str,
+            attempt: &str,
+            basis: Option<&str>,
+            cost: Option<i64>,
+        ) -> Occurrence {
+            Occurrence {
+                task: id(task),
+                session: id(task),
+                attempt: id(attempt),
+                call_entry: id(attempt),
+                sequence: 1,
+                response_sequence: 2,
+                previous_call: None,
+                session_revision: 1,
+                revision: super::super::empty_revision(0, "missing"),
+                arguments_digest: String::new(),
+                schema_digest: String::new(),
+                result_digest: String::new(),
+                result_bytes: 128,
+                outcome: "closed".into(),
+                grades: Vec::new(),
+                model: None,
+                priced_micro_usd: cost,
+                cost_basis: basis.map(str::to_owned),
+            }
+        }
+        let mut groups = Groups::new();
+        groups.insert(
+            (Pattern::OversizedResult, "actual".into()),
+            vec![
+                occurrence("first", "reported", Some("ReportedCharge"), Some(100)),
+                occurrence("first", "reported", Some("ReportedCharge"), Some(100)),
+                occurrence(
+                    "second",
+                    "estimated",
+                    Some("ConfiguredEstimate"),
+                    Some(5000),
+                ),
+                occurrence("second", "official", Some("OfficialEstimate"), Some(30)),
+                occurrence("second", "unknown", None, None),
+            ],
+        );
+        groups.insert(
+            (Pattern::OversizedResult, "subscription".into()),
+            vec![
+                occurrence(
+                    "first",
+                    "sub",
+                    Some("SubscriptionApiEquivalent"),
+                    Some(50000),
+                ),
+                occurrence("second", "free", Some("LocalFree"), Some(0)),
+            ],
+        );
+        let ranked = rank(&ProjectId(id("p")), groups, 2, Some(500)).unwrap();
+        assert_eq!(ranked[0].capability, "actual");
+        assert_eq!(
+            (ranked[0].physical_attempts, ranked[0].priced_attempts),
+            (4, 3)
+        );
+        assert_eq!(
+            ranked[0].costs_by_basis,
+            BTreeMap::from([
+                ("ReportedCharge".into(), 100),
+                ("ConfiguredEstimate".into(), 5000),
+                ("OfficialEstimate".into(), 30)
+            ])
+        );
+        assert_eq!(ranked[1].costs_by_basis["SubscriptionApiEquivalent"], 50000);
     }
 
     #[test]
@@ -731,6 +912,7 @@ mod tests {
                 arguments: "args".into(),
                 schema: "schema".into(),
                 result: "receipt".into(),
+                artifact: None,
                 bytes: 0,
                 failed,
                 entry: id("first"),
@@ -745,7 +927,29 @@ mod tests {
                 response: 4,
                 ..old.clone()
             };
-            let found = classify(Some(&old), &next, Some(EXPENSIVE_ATTEMPT_MICRO_USD));
+            let found = classify(
+                Some(&old),
+                &next,
+                Some((
+                    EXPENSIVE_ATTEMPT_MICRO_USD,
+                    CostClassification::ReportedCharge,
+                )),
+            );
+            for basis in [
+                CostClassification::ConfiguredEstimate,
+                CostClassification::OfficialEstimate,
+                CostClassification::SubscriptionApiEquivalent,
+            ] {
+                assert!(
+                    !classify(
+                        Some(&old),
+                        &next,
+                        Some((EXPENSIVE_ATTEMPT_MICRO_USD, basis))
+                    )
+                    .iter()
+                    .any(|(p, _)| *p == Pattern::DeterministicPaidDecision)
+                );
+            }
             assert!(found.contains(&(pattern, Some(old.entry.clone()))));
             assert_eq!(
                 found
