@@ -2097,7 +2097,7 @@ impl NativeProviders {
         ) {
             prepared.session_key = None;
         }
-        if let Some(delivery) = &prepared.recorded_context {
+        if let Some(delivery) = &mut prepared.recorded_context {
             use devworks_core::services::evals::skill_delivery::{
                 RecordedNativeRevisions, provider_role,
             };
@@ -2180,6 +2180,8 @@ impl NativeProviders {
                 provider_role(&attempt.role)
                     .and_then(|id| devworks_core::settings::catalog::AgentRole::parse(id.as_str()))
             };
+            delivery.reviewer_rubric = role.and_then(crate::evals::scoped_role::reviewer_rubric)
+                .is_some_and(|rubric| delivery.first_instruction_digest.as_ref() == Some(&sha256_hex(rubric.as_bytes())));
             prepared.evaluation_sources =
                 read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
                     devworks_core::services::evals::production::prepared_sources(
@@ -2464,6 +2466,7 @@ impl OwnedInferenceSource for LazySource {
             let publication = publication.clone();
             let source_fences = source_fences.clone();
             let custody = custody.clone();
+            let purpose = instruction_request.purpose.clone();
             let context_head_fence = context_head_fence.clone();
             let leased_adapter_pin = leased_adapter_pin.clone();
             let expected_snapshot_id = expected_snapshot_id.clone();
@@ -2644,6 +2647,9 @@ impl OwnedInferenceSource for LazySource {
                             )?;
                         }
                     }
+                    devworks_core::services::evals::production_scope::record(
+                        tx, &context, &captured, &purpose, publication.recorded_context.as_ref(), &source_fences, &publication.tools,
+                    )?;
                     if cancelled.is_cancelled() { return Err(StorageError::Cancelled); }
                     if let Some((request, approval)) = &disclosure {
                         let expected = approval.get().ok_or(StorageError::ScopeDenied)?;

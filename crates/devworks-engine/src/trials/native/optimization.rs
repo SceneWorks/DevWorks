@@ -2,20 +2,12 @@
 use super::*;
 use devworks_core::services::evals::policy::Policy;
 use devworks_core::{
-    ports::storage::{ConfigScope, KnowledgeScope, ReadSnapshot},
-    protocol::{
-        provider::ArtifactRef,
-        records::{EvalSubjectKind, EvalSubjectRef},
-    },
+    ports::storage::ReadSnapshot,
+    protocol::records::EvalSubjectRef,
     services::{
-        evals::adoption,
-        instructions::{
-            self,
-            adoption::{TrialInstruction, TrialSkillSubject},
-        },
-        settings::role_instructions,
+        evals::adoption::optimization::{ActiveText, trial_source},
+        instructions::adoption::{TrialInstruction, TrialSkillSubject},
     },
-    settings::catalog::AgentRole,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -24,6 +16,9 @@ pub(crate) struct ActiveBaseline {
     pub id: Id,
     pub revision: SubjectRevision,
     pub text: String,
+    /// The production owner at trial capture. Older journals predate this witness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_binding: Option<Digest>,
     // Freeze the other effective skills and role, including when only the subject is edited.
     delivery: Option<Digest>,
 }
@@ -35,6 +30,7 @@ impl ActiveBaseline {
             id,
             revision,
             text: String::new(),
+            owner_binding: None,
             delivery: None,
         }
     }
@@ -109,13 +105,6 @@ pub(super) struct FrozenDraft {
     pub(super) policy: Policy,
 }
 
-enum ActiveText {
-    Text(String),
-    Artifact(ArtifactRef),
-    Role(String, Option<i64>),
-    Skill,
-}
-
 struct Material {
     baseline: ActiveBaseline,
     skills: Option<tools::SandboxSkills>,
@@ -129,115 +118,14 @@ fn source(
     project: &ProjectId,
     subject: &EvalSubjectRef,
     id: &Id,
-) -> Result<(SubjectRevision, ActiveText), StorageError> {
+) -> Result<(SubjectRevision, ActiveText, Digest), StorageError> {
     if read.stamp().store_id != *ctx.store_id()
         || read.stamp().restore_epoch != ctx.restore_epoch().get()
         || read.actors().actor_kind(ctx.principal())? != Some(PrincipalKind::Human)
-        || !read
-            .projects()
-            .project(project)?
-            .is_some_and(|p| p.lifecycle == ACTIVE)
     {
         return Err(StorageError::ScopeDenied);
     }
-    match subject.kind {
-        EvalSubjectKind::Skill => {
-            let skill =
-                instructions::adoption::effective_skills_in(read.instructions(), Some(project))?
-                    .skills
-                    .into_iter()
-                    .find(|s| &s.instruction_id == id && s.name == subject.name.0)
-                    .ok_or(StorageError::ViewUnavailable)?;
-            Ok((
-                adoption::revision(skill.revision, &skill.content_digest)?,
-                ActiveText::Skill,
-            ))
-        }
-        EvalSubjectKind::Role => {
-            let role = AgentRole::parse(&subject.name.0).ok_or(StorageError::ScopeDenied)?;
-            let actual = role_instructions(read.configuration(), role, Some(project))
-                .map_err(|_| StorageError::ViewUnavailable)?;
-            let scope = ConfigScope::from(&actual.source.source_scope);
-            if instructions::role_item_id(role, &scope) != *id {
-                return Err(StorageError::ScopeDenied);
-            }
-            let text_hash = sha256_hex(actual.text.as_bytes());
-            let mirror = match read
-                .instructions()
-                .instruction_item(id)?
-                .and_then(|i| i.active_revision)
-            {
-                Some(n) => read
-                    .instructions()
-                    .instruction_revision(id, n)?
-                    .filter(|r| r.content["sha256"].as_str() == Some(text_hash.as_str())),
-                None => None,
-            };
-            let setting_hash =
-                devworks_core::fingerprint::canonical_digest(&actual.source.value.value.0)
-                    .map_err(|_| StorageError::ViewUnavailable)?;
-            let revision = if let Some(event) = read.evals().current_eval_adoption(id, &scope)? {
-                let rev: SubjectRevision =
-                    serde_json::from_value(event.payload["subject"]["candidate"].clone())
-                        .map_err(|_| StorageError::ViewUnavailable)?;
-                let matches = if event.payload["evidence"]["owner"] == "settings" {
-                    rev.revision.get() <= actual.source.revision.get()
-                        && rev.content.as_str() == setting_hash
-                } else {
-                    mirror.as_ref().is_some_and(|m| {
-                        m.revision == rev.revision.get() && m.content_digest == rev.content.as_str()
-                    })
-                };
-                if !matches {
-                    return Err(StorageError::ViewUnavailable);
-                }
-                rev
-            } else if let Some(mirror) = &mirror {
-                adoption::revision(mirror.revision, &mirror.content_digest)?
-            } else {
-                adoption::revision(actual.source.revision.get(), &setting_hash)?
-            };
-            Ok((
-                revision,
-                ActiveText::Role(actual.text, mirror.map(|m| m.revision)),
-            ))
-        }
-        EvalSubjectKind::Convention => {
-            let scopes = [
-                KnowledgeScope::Project(project.clone()),
-                KnowledgeScope::Workspace,
-            ];
-            let row = read
-                .conventions()
-                .convention(id, None, &scopes)?
-                .filter(|r| r.slug == subject.name.0 && r.lifecycle == "Active")
-                .ok_or(StorageError::ViewUnavailable)?;
-            let identity = adoption::knowledge::convention_revision(read.conventions(), &row)?;
-            let artifact =
-                serde_json::from_value(row.content_ref.ok_or(StorageError::ViewUnavailable)?)
-                    .map_err(|_| StorageError::ViewUnavailable)?;
-            Ok((identity, ActiveText::Artifact(artifact)))
-        }
-        EvalSubjectKind::LessonRule if id.as_str() == subject.name.0 => {
-            let row = devworks_core::services::knowledge::rules_for(read, Some(project), None)?
-                .into_iter()
-                .find(|r| r.id == *id)
-                .ok_or(StorageError::ViewUnavailable)?;
-            let history = read
-                .knowledge()
-                .knowledge_history_at(id, row.revision.get())?
-                .ok_or(StorageError::ViewUnavailable)?;
-            let revision = adoption::revision(
-                row.revision.get(),
-                &adoption::knowledge::rule_content(&history.snapshot),
-            )?;
-            Ok((
-                revision,
-                ActiveText::Text(row.value.ok_or(StorageError::ViewUnavailable)?.0),
-            ))
-        }
-        _ => Err(StorageError::ScopeDenied),
-    }
+    trial_source(read, project, subject, id)
 }
 
 impl NativeTrials {
@@ -262,7 +150,7 @@ impl NativeTrials {
         }
         let (ctx, subject, id, owner) = (ctx.clone(), subject.clone(), id.clone(), self.clone());
         tokio::task::spawn_blocking(move || {
-            let (revision, active) = devworks_core::ports::storage::read_snapshot(
+            let (revision, active, owner_binding) = devworks_core::ports::storage::read_snapshot(
                 owner.store.as_ref(),
                 &Default::default(),
                 |read| source(read, &ctx, &project, &subject, &id),
@@ -340,6 +228,7 @@ impl NativeTrials {
                     revision,
                     subject,
                     text,
+                    owner_binding: Some(owner_binding),
                     delivery,
                 },
                 role,
@@ -568,7 +457,7 @@ impl NativeTrials {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devworks_core::protocol::support::BoundedText;
+    use devworks_core::protocol::{records::EvalSubjectKind, support::BoundedText};
 
     #[test]
     fn trial_revision_binds_exact_text_subject_active_revision_and_delivery() {
@@ -583,8 +472,15 @@ mod tests {
                 content: digest(&"old"),
             },
             text: "old".into(),
+            owner_binding: None,
             delivery: None,
         };
+        let legacy = serde_json::to_value(&source).unwrap();
+        assert!(legacy.get("owner_binding").is_none());
+        let mut captured: ActiveBaseline = serde_json::from_value(legacy).unwrap();
+        assert!(captured.owner_binding.is_none());
+        captured.owner_binding = Some(digest(&"production owner"));
+        assert_ne!(digest(&source), digest(&captured));
         assert!(source.candidate("old").is_err());
         let mut policy = Policy::default();
         assert_eq!(source.treatment(None, policy).unwrap(), source.revision);

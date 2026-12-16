@@ -91,6 +91,21 @@ impl Panel {
         }
     }
 
+    pub fn review_update(&mut self, client: &mut Client, proposal: Id) {
+        self.open = true;
+        self.confirm = None;
+        self.error = None;
+        client.task(
+            UpdateSlot::ReviewAppUpdate.into(),
+            "Reading the selected update comparison",
+            move |backend| {
+                backend
+                    .review_app_update(&proposal)
+                    .map(|status| TaskOutput::AppUpdateStatus(Box::new(status)))
+            },
+        );
+    }
+
     pub fn review_eval_build_rollback(
         &mut self,
         client: &mut Client,
@@ -250,6 +265,13 @@ impl Panel {
                         });
                     }
 
+                    if matches!(status.progress, Progress::Downloading { .. })
+                        && ui.button("Cancel download").clicked()
+                        && let Some(client) = client.as_deref()
+                    {
+                        client.backend().cancel_update_download();
+                    }
+
                     if let Some(update) = &status.current
                         && let Some(client) = client.as_deref_mut()
                         && ui
@@ -257,22 +279,7 @@ impl Panel {
                             .clicked()
                     {
                         let proposal = update.proposal_id.clone();
-                        client.task(
-                            UpdateSlot::ReviewAppUpdate.into(),
-                            "Reading the selected update comparison",
-                            move |backend| {
-                                backend
-                                    .review_app_update(&proposal)
-                                    .map(|status| TaskOutput::AppUpdateStatus(Box::new(status)))
-                            },
-                        );
-                    }
-
-                    if matches!(status.progress, Progress::Downloading { .. })
-                        && ui.button("Cancel download").clicked()
-                        && let Some(client) = client.as_deref()
-                    {
-                        client.backend().cancel_update_download();
+                        self.review_update(client, proposal);
                     }
                 }
                 if ui.button("Check now").clicked()

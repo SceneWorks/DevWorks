@@ -43,7 +43,11 @@ pub(super) fn seed_revisions(
     Ok(())
 }
 
-fn setup(h: &Harness, store: &dyn ApplicationStore, confounded: bool) -> InvocationContext {
+fn setup_at_adoption(
+    h: &Harness,
+    store: &dyn ApplicationStore,
+    confounded: bool,
+) -> InvocationContext {
     seed_work(store);
     let ctx = comparison_context(store);
     h.advance(2);
@@ -67,6 +71,10 @@ fn setup(h: &Harness, store: &dyn ApplicationStore, confounded: bool) -> Invocat
             if confounded { 2 } else { 1 },
         );
     }
+    ctx
+}
+fn setup(h: &Harness, store: &dyn ApplicationStore, confounded: bool) -> InvocationContext {
+    let ctx = setup_at_adoption(h, store, confounded);
     h.advance(5);
     ctx
 }
@@ -763,3 +771,6 @@ fn unrelated_complete_work_is_excluded_but_missing_eligible_evidence_stays_visib
         });
     }
 }
+
+#[path = "optimization_monitor.rs"]
+mod optimization_monitor;

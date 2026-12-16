@@ -45,6 +45,7 @@ impl Screen for DecisionsUi {
         .approvals_screen(ui);
     }
     fn purge_live(&self, out: &mut crate::project_purge::Live) {
+        self.optimizations.purge_live(out);
         if let Some(devworks_core::protocol::data::DataScope::Project { project_id }) =
             self.selected.as_ref().and_then(|r| r.scope.as_ref())
         {
@@ -91,7 +92,25 @@ impl DecisionsUi {
             ctl.load_notification_history();
         }
     }
+    pub(crate) fn open_optimization(
+        &mut self,
+        cx: &mut Cx,
+        project: devworks_core::protocol::ProjectId,
+        run: Option<devworks_core::protocol::Id>,
+    ) {
+        self.tab = optimization::TAB;
+        cx.routes.entry(Route::Approvals).or_default().tab = self.tab;
+        self.notifications_open = false;
+        self.project = Some(project.0.as_str().to_owned());
+        self.optimizations.open(project, run);
+        self.optimizations.load(cx, self.project.as_deref());
+    }
+
     pub(crate) fn inspect_approval(&mut self, cx: &mut Cx, id: String) {
+        if self.tab == optimization::TAB {
+            self.tab = 0;
+            cx.routes.entry(Route::Approvals).or_default().tab = 0;
+        }
         DecisionsCtl {
             decisions: self,
             cx,
@@ -127,6 +146,12 @@ impl DecisionsCtl<'_, '_> {
             .is_some_and(|c| c.unresolved().iter().any(|u| u.slot == slot))
     }
     fn load_approvals(&mut self) {
+        if self.decisions.tab == optimization::TAB {
+            self.decisions
+                .optimizations
+                .load(self.cx, self.decisions.project.as_deref());
+            return;
+        }
         let fetch = self.decisions.approvals.reload_all();
         self.approval_page(fetch);
         let fetch = self.decisions.reviews.reload_all();
@@ -399,6 +424,9 @@ impl DecisionsCtl<'_, '_> {
         reply: Reply,
     ) -> Option<(DecisionsSlot, Reply)> {
         match (slot, reply) {
+            (DecisionsSlot::Optimization(ticket), Reply::Task(result)) => {
+                self.decisions.optimizations.apply(ticket, result);
+            }
             (DecisionsSlot::ApprovalsList, Reply::Query(q)) => {
                 let page = dops::approvals(q)
                     .map(|(rows, next)| Page::new(rows, next))
@@ -741,6 +769,10 @@ impl DecisionsCtl<'_, '_> {
                         );
                     }
                 }
+                Action::Optimization(cmd) => self.decisions.optimizations.send(self.cx, *cmd),
+                Action::ReviewOptimizationUpdate(id) => {
+                    self.cx.effects.push(Effect::ReviewOptimizationUpdate(id))
+                }
                 Action::Reload => {
                     self.decisions.approvals.reset();
                     self.decisions.reviews.reset();
@@ -884,6 +916,16 @@ impl DecisionsCtl<'_, '_> {
                         );
                     }
                 }
+                "optimizationreview" => {
+                    if let Some(project) = link.project_id {
+                        self.cx
+                            .effects
+                            .push(Effect::OpenOptimizationReview(project, Some(id)));
+                    } else {
+                        *self.cx.status =
+                            Some("The optimization notification has no project.".into());
+                    }
+                }
                 "approval" | "decision" => {
                     self.navigate(Route::Approvals);
                     self.cx
@@ -983,7 +1025,7 @@ impl DecisionsCtl<'_, '_> {
                     Header {
                         title: "Approvals",
                         summary: "Decisions waiting for you across every project.",
-                        tabs: &["Inbox", "History", "Knowledge review"],
+                        tabs: &["Inbox", "History", "Knowledge review", "Optimizations"],
                         tab,
                     },
                     state,
@@ -996,6 +1038,7 @@ impl DecisionsCtl<'_, '_> {
                             &mut state.0.project,
                         );
                         if state.0.project != old {
+                            state.0.optimizations.reset();
                             state.1.push(Action::Reload);
                         }
                         if tab == 1 {
@@ -1052,7 +1095,9 @@ impl DecisionsCtl<'_, '_> {
                         egui::ScrollArea::vertical()
                             .id_salt("approval-inbox")
                             .show(ui, |ui| {
-                                if tab == 2 && d.project.is_none() {
+                                if tab == optimization::TAB {
+                                    d.optimizations.list(ui);
+                                } else if tab == 2 && d.project.is_none() {
                                     ui.label("Select a project to review Knowledge. This informational queue belongs to one project.");
                                 } else if tab == 2 {
                                     if !d.reviews.loaded && online && d.reviews.error.is_none() {
@@ -1132,6 +1177,10 @@ impl DecisionsCtl<'_, '_> {
                         egui::ScrollArea::vertical()
                             .id_salt("approval-details")
                             .show(ui, |ui| {
+                                if state.0.tab == optimization::TAB {
+                                    state.0.optimizations.detail(ui, online, state.1);
+                                    return;
+                                }
                                 approval_detail(
                                     ui,
                                     state.0,
@@ -1370,7 +1419,15 @@ impl DecisionsCtl<'_, '_> {
                                 ui.hyperlink_to(label, &url.0);
                             }
                             if (link.target_id.is_some() || link.artifact.is_some())
-                                && ui.button(format!("Open {}", link.kind.0)).clicked()
+                                && ui
+                                    .button(
+                                        if link.kind.0.eq_ignore_ascii_case("optimizationReview") {
+                                            "Open optimization review".to_owned()
+                                        } else {
+                                            format!("Open {}", link.kind.0)
+                                        },
+                                    )
+                                    .clicked()
                             {
                                 actions.push(Action::Link(link.clone()));
                             }

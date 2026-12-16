@@ -32,10 +32,12 @@ pub enum Pattern {
     ContextReconstruction,
     OversizedResult,
     DeterministicPaidDecision,
+    AdoptionRegression,
 }
 impl Pattern {
     pub fn label(self) -> &'static str {
         match self {
+            Self::AdoptionRegression => "Regression after an approved change",
             Self::UnchangedRead => "Unchanged reads",
             Self::UnchangedGraphQuery => "Unchanged graph queries",
             Self::RepeatedDecisionOrCheck => "Repeated decisions or checks",
@@ -86,6 +88,8 @@ pub struct Opportunity {
     pub costs_by_basis: BTreeMap<String, i64>,
     pub observed_result_bytes: i64,
     pub evidence: Vec<Occurrence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub production_feedback: Option<super::production_scope::Feedback>,
 }
 
 fn digest(value: &Value) -> Result<String, StorageError> {
@@ -716,7 +720,34 @@ pub fn discover(
     let observed_window_ms = times
         .and_then(|t| u64::try_from(t.iter().max()?.checked_sub(*t.iter().min()?)?).ok())
         .filter(|n| *n > 0);
-    rank(project, groups, tasks.len(), observed_window_ms)
+    let mut result = rank(project, groups, tasks.len(), observed_window_ms)?;
+    for feedback in super::production_scope::discovery(read.evals(), project)? {
+        let observed = feedback
+            .baseline_tasks
+            .checked_add(feedback.candidate_tasks)
+            .ok_or_else(|| invalid("production task count"))?;
+        result.push(Opportunity {
+            id: Id::new(digest(&json!([
+                "adoption-regression-v1",
+                project,
+                feedback
+            ]))?)
+            .map_err(invalid)?,
+            project: project.clone(),
+            pattern: Pattern::AdoptionRegression,
+            capability: feedback.capability.clone(),
+            distinct_tasks: observed,
+            eligible_tasks: observed,
+            observed_window_ms: None,
+            physical_attempts: 0,
+            priced_attempts: 0,
+            costs_by_basis: BTreeMap::new(),
+            observed_result_bytes: 0,
+            evidence: vec![],
+            production_feedback: Some(feedback),
+        });
+    }
+    Ok(result)
 }
 
 fn rank(
@@ -770,6 +801,7 @@ fn rank(
             .try_fold(0i64, |sum, e| sum.checked_add(e.result_bytes))
             .ok_or_else(|| invalid("opportunity response size overflow"))?;
         ranked.push(Opportunity {
+            production_feedback: None,
             observed_result_bytes,
             id,
             project: project.clone(),

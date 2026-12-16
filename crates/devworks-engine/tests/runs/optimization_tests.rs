@@ -1,5 +1,8 @@
 //! Drive optimization through the native owner API with real SQLite, a real skill
 //! directory, approved suite revisions and a scripted provider transport.
+#[path = "optimization_decisions.rs"]
+mod optimization_decisions;
+
 use super::*;
 #[path = "optimized_training_imports.rs"]
 mod optimized_training_imports;
@@ -62,30 +65,44 @@ fn ports(f: &Fx, wire: Arc<dyn StreamingHttp>) -> Composition {
 }
 
 fn split_suite(f: &Fx, private_skill: Option<&Id>, separate_graders: bool) {
+    split_suite_with_cases(
+        f,
+        private_skill,
+        separate_graders,
+        &[
+            (
+                "train-case",
+                "cases/train/debugging/trace.json",
+                "TRAIN_PUBLIC Find the failing branch.",
+            ),
+            (
+                "validation-case",
+                "cases/validation/debugging/check.json",
+                "VALIDATION_PUBLIC Identify the failed check.",
+            ),
+            (
+                "sealed-case",
+                "cases/sealed/debugging/test.json",
+                "SEALED_PUBLIC Explain the failing test.",
+            ),
+            (
+                "second-sealed",
+                "cases/sealed/debugging/log.json",
+                "SEALED_SECOND Explain the log.",
+            ),
+        ],
+    );
+}
+
+fn split_suite_with_cases(
+    f: &Fx,
+    private_skill: Option<&Id>,
+    separate_graders: bool,
+    cases: &[(&'static str, &str, &str)],
+) {
     let mut resources = Vec::new();
     let mut projects = json!({});
-    for (name, path, task) in [
-        (
-            "train-case",
-            "cases/train/debugging/trace.json",
-            "TRAIN_PUBLIC Find the failing branch.",
-        ),
-        (
-            "validation-case",
-            "cases/validation/debugging/check.json",
-            "VALIDATION_PUBLIC Identify the failed check.",
-        ),
-        (
-            "sealed-case",
-            "cases/sealed/debugging/test.json",
-            "SEALED_PUBLIC Explain the failing test.",
-        ),
-        (
-            "second-sealed",
-            "cases/sealed/debugging/log.json",
-            "SEALED_SECOND Explain the log.",
-        ),
-    ] {
+    for &(name, path, task) in cases {
         let mut case = json!({"task":task,"source":name,"capturedAtMs":T0,"readOnly":true,
             "files":{},"checksPass":true,"reviewApproved":true,"grade":{"expectedAnswer":"complete",
                 "acceptedAnswers":["GRADER_PRIVATE_REFERENCE"]}});
@@ -268,6 +285,10 @@ fn configured_request(
         private_skill.then_some(&skill.instruction_id),
         separate_graders,
     );
+    request_for_installed_skill(f, app, skill.instruction_id)
+}
+
+fn request_for_installed_skill(f: &Fx, app: &Runtime, source: Id) -> Request {
     for root in ["root-f", "root-i"] {
         large_tool_result(f, app, root);
     }
@@ -285,7 +306,7 @@ fn configured_request(
         revision: Revision::new(1).unwrap(),
         model: id("watch-model"),
         subject: serde_json::from_value(json!({"kind":"Skill","name":"inspect"})).unwrap(),
-        source: skill.instruction_id.clone(),
+        source,
         max_tokens: 512,
         generations: 2,
         minutes: 30,
@@ -1252,7 +1273,9 @@ fn optimization_role_plans_exact_input_and_fences_rollback_before_send() {
             let project = current.context.project.clone();
             let approved = ApprovedRevision {
                 run: id("approved-role-campaign"),
-                candidate: None,
+                candidate: Some(devworks_core::services::evals::adoption::revision(
+                    2, &devworks_core::fingerprint::sha256_hex(replacement.as_bytes())
+                )?),
                 scope: FrozenScope {
                     groups: vec![current.context],
                 },
@@ -1333,11 +1356,57 @@ fn optimization_role_plans_exact_input_and_fences_rollback_before_send() {
             head
         );
         let fences = exact.source_fences.clone();
+        let delivered = devworks_core::providers::recording::RecordedProviderContext::from_material(
+            &serde_json::from_slice(&bytes).unwrap(),
+        );
+        let purpose = exact.request.purpose.clone();
         let actor = ctx.clone();
         f.tx(move |_, tx| {
             assert!(devworks_core::services::fences::inference_fences_hold(
                 tx, &actor, &fences
             )?);
+            use devworks_core::ports::storage::{AttemptState, StoredInferenceAttempt};
+            use devworks_core::services::evals::production_scope::{self, Delivery};
+            let decision = assignment_decision_in(tx, &actor, None)?.unwrap();
+            let attempt = StoredInferenceAttempt {
+                attempt_id: id("scoped-role-physical"),
+                request_id: id("scoped-role-request"),
+                operation_id: devworks_core::protocol::OperationId(id("role-operation")),
+                attempt_number: 1,
+                project_id: Some(project.clone()),
+                feature_id: None,
+                work_id: None,
+                assignment_id: actor.assignment_id().cloned(),
+                execution_root_id: actor.root_id().cloned(),
+                execution_id: actor.activation().map(|(id, _)| id.clone()),
+                session_id: actor.session_id().cloned(),
+                job_run_id: None,
+                actor_id: actor.principal().clone(),
+                role: decision.context.role.as_str().into(),
+                purpose: "Planning".into(),
+                catalog_model_id: decision.context.model.clone(),
+                connection_id: decision.connection,
+                endpoint_profile: "Chat".into(),
+                access_mode: "Custom".into(),
+                provider_model_id: None,
+                pricing_snapshot: json!({}),
+                state: AttemptState::Dispatched,
+                revision: 2,
+                created_at_ms: tx.now_ms(),
+            };
+            for _ in 0..2 {
+                production_scope::record(tx, &actor, &attempt, &purpose, Some(&delivered), &fences, &[])?;
+            }
+            let receipt: Delivery = serde_json::from_value(
+                tx.evals()
+                    .eval_evidence(&project, &attempt.attempt_id, production_scope::SENT)?
+                    .expect("host receipt"),
+            )
+            .unwrap();
+            assert_eq!(receipt.decision, decision.context);
+            let treatment = receipt.sources.iter().find(|s| s.id == source).unwrap();
+            assert_eq!(treatment.run, Some(id("approved-large-window-campaign")));
+            assert_eq!(treatment.generation, 2);
             append(tx, &project, &source, 2, None)?;
             assert!(!devworks_core::services::fences::inference_fences_hold(
                 tx, &actor, &fences

@@ -25,13 +25,17 @@ use devworks_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-fn apply_role(context: &mut ProviderContext, role: AgentRole, before: &str, after: String) -> bool {
-    let first = context.instructions.first().map(|b| b.text.as_str());
-    let rubric = match role {
+pub(crate) fn reviewer_rubric(role: AgentRole) -> Option<&'static str> {
+    match role {
         AgentRole::PlanReviewer => Some(crate::plan_review::RUBRIC),
         AgentRole::CodeReviewer => Some(crate::code_review::RUBRIC),
         _ => None,
-    };
+    }
+}
+
+fn apply_role(context: &mut ProviderContext, role: AgentRole, before: &str, after: String) -> bool {
+    let first = context.instructions.first().map(|b| b.text.as_str());
+    let rubric = reviewer_rubric(role);
     if rubric.is_some() && first == rubric {
         // The isolated reviewer has a host rubric instead of an editable first block.
         // Keep it, the tool notice, and every stamped instruction intact.

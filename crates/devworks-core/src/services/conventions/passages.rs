@@ -337,7 +337,11 @@ impl ConventionService {
                 } else {
                     ConventionAvailability::Available
                 },
-                reason: prepared.reason.clone().map(BoundedText),
+                reason: prepared
+                    .reason
+                    .clone()
+                    .or_else(|| prepared.scoped_generation.map(super::scoped_passage_reason))
+                    .map(BoundedText),
                 manifest_schema: model::manifest_schema(),
             },
         })

@@ -3,6 +3,7 @@
 pub(crate) mod instructions;
 pub mod knowledge;
 mod managed;
+pub mod optimization;
 pub mod routing;
 pub mod settings;
 use super::comparison::{ComparisonDesign, ComparisonEvidence, PairedContrast, SubjectRevision};
@@ -894,6 +895,37 @@ pub(crate) fn accepts(review: &Value, reason: &str) -> bool {
         return false;
     };
     decision_reason(review, text, review["overrideRequired"] == true).as_deref() == Some(reason)
+}
+pub fn check_optimization_control(
+    tx: &mut dyn WriteTransaction,
+    ctx: &crate::context::InvocationContext,
+) -> Result<(), StorageError> {
+    crate::services::conventions::control::check(
+        tx,
+        ctx,
+        &crate::protocol::OperationId(ctx.invocation_id().clone()),
+        &[],
+        None,
+    )?;
+    Ok(())
+}
+/// Only the scoped decision owner publishes this observation. Keep the original
+/// EVAL-05 labels even if a user explicitly overrode them.
+pub fn record_optimization(
+    tx: &mut dyn WriteTransaction,
+    actor: &ActorId,
+    project: &crate::protocol::ProjectId,
+    change: &Change,
+    result: Value,
+) -> Result<(), StorageError> {
+    adopted(
+        tx,
+        actor,
+        &ConfigScope::Project(project.clone()),
+        change,
+        result,
+        "optimization",
+    )
 }
 pub(crate) fn adopted(
     tx: &mut dyn WriteTransaction,

@@ -787,8 +787,67 @@ fn native_notification_preferences_use_their_own_revision_and_keep_in_app_access
 struct ReviewQueries {
     inner: std::sync::Arc<dyn Backend>,
     frames: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+    optimizations: std::sync::Mutex<Vec<serde_json::Value>>,
 }
 impl Backend for ReviewQueries {
+    fn control_epoch(&self) -> devworks_core::protocol::helpers::ControlEpoch {
+        self.inner.control_epoch()
+    }
+
+    fn optimize(
+        &self,
+        project: &devworks_core::protocol::ProjectId,
+        command: devworks_engine::evals::runs::optimization::Command,
+        epoch: devworks_core::protocol::helpers::ControlEpoch,
+    ) -> Result<serde_json::Value, String> {
+        use devworks_engine::evals::runs::optimization::{Command, ReviewAction};
+        let mut rows = self.optimizations.lock().unwrap();
+        match command {
+            Command::Reviews(requested) if &requested == project => Ok(json!(*rows)),
+            Command::Decide {
+                project: requested,
+                run,
+                binding,
+                action,
+                reason,
+                accept_override,
+            } if &requested == project
+                && !reason.is_empty()
+                && epoch == self.inner.control_epoch() =>
+            {
+                let row = rows
+                    .iter_mut()
+                    .find(|row| {
+                        row["project"] == json!(project)
+                            && row["run"] == run.as_str()
+                            && row["binding"] == binding.as_str()
+                    })
+                    .ok_or("Unexpected reviewed revision")?;
+                let next = match action {
+                    ReviewAction::Approve if row["status"] == "pending" && accept_override => {
+                        "active"
+                    }
+                    ReviewAction::Reject if row["status"] == "pending" && !accept_override => {
+                        "rejected"
+                    }
+                    ReviewAction::Rollback
+                        if row["status"] == "active"
+                            && row["canRollback"] == true
+                            && !accept_override =>
+                    {
+                        "reverted"
+                    }
+                    _ => return Err("Unexpected decision".into()),
+                };
+                row["status"] = json!(next);
+                row["reason"] = json!(reason);
+                row["canApprove"] = json!(false);
+                row["canRollback"] = json!(false);
+                Ok(row.clone())
+            }
+            _ => Err("Unexpected optimization request".into()),
+        }
+    }
     fn query(&self, op: &str, frame: &[u8]) -> devworks_core::gateway::QueryOutcome {
         if [
             "approvals.review_queue",
@@ -893,6 +952,7 @@ fn home_requires_a_project_for_knowledge_review_and_filters_before_paging() {
     let traced = std::sync::Arc::new(ReviewQueries {
         inner: b,
         frames: Default::default(),
+        optimizations: Default::default(),
     });
     let mut h = harness(
         shell_with(Ok(traced.clone()), &root, Script::default(), None),
@@ -1239,4 +1299,113 @@ fn plan_documents_with_text_the_redaction_would_change_are_refused_at_save() {
     let approved = get(&*b, &feature);
     assert!(approved.pending_plan.is_none());
     assert!(approved.approval.is_some());
+}
+
+#[test]
+fn native_optimization_reviews_and_notification_open_only_the_reviewed_project_and_revision() {
+    use devworks_core::ports::storage::{StoredNotification, WriteOptions, run_write};
+    use devworks_core::protocol::{ActorId, Id};
+    let root = Root::new("optimization-native-decisions");
+    let engine = start(&root);
+    let b = engine.backend();
+    let project = ops::project_changed(b.command(
+        "projects.create",
+        &ops::project_create(&*b, "Optimization project", "", &[]),
+    ))
+    .unwrap();
+    let row = |run: &str| {
+        json!({"project":project.id,"run":run,"binding":"a".repeat(64),
+        "status":"pending","review":{"overrideRequired":true},"canApprove":true,"canRollback":false})
+    };
+    let traced = std::sync::Arc::new(ReviewQueries {
+        inner: b,
+        frames: Default::default(),
+        optimizations: std::sync::Mutex::new(vec![row("proposal-a"), row("proposal-b")]),
+    });
+    let mut h = harness(
+        shell_with(Ok(traced.clone()), &root, Script::default(), None),
+        1800.0,
+        1400.0,
+    );
+    h.state_mut().navigate(Route::Approvals);
+    settle(&mut h);
+    press(&mut h, "Optimizations");
+    choose_review_project(&mut h, "Optimization project");
+    fn select(h: &mut Ui, label: &str) {
+        h.query_all_by_label(label)
+            .find(|n| n.accesskit_node().role() != Role::Label)
+            .unwrap()
+            .click();
+        settle(h);
+    }
+    fn reason(h: &mut Ui, text: &str) {
+        h.get_by_role_and_label(Role::MultilineTextInput, "Decision reason")
+            .focus();
+        h.step();
+        h.get_by_role_and_label(Role::MultilineTextInput, "Decision reason")
+            .type_text(text);
+        settle(h);
+    }
+    select(&mut h, "proposal-a · pending");
+    reason(&mut h, "Insufficient coverage");
+    press(&mut h, "Reject proposal");
+    assert_eq!(
+        traced.optimizations.lock().unwrap()[0]["status"],
+        "rejected"
+    );
+    select(&mut h, "proposal-b · pending");
+    reason(&mut h, "Accept the limitation for this project");
+    click(
+        &mut h,
+        Role::CheckBox,
+        "Override the recorded evaluation for approval",
+    );
+    press(&mut h, "Approve reviewed revision");
+    assert_eq!(traced.optimizations.lock().unwrap()[1]["status"], "active");
+
+    {
+        let mut rows = traced.optimizations.lock().unwrap();
+        rows[1]["canRollback"] = json!(true);
+        rows[1]["binding"] = json!("b".repeat(64));
+        rows[1]["monitor"] = json!({"regressed":true,"confounded":false});
+    }
+    let notice = StoredNotification {
+        id: Id::new("optimization-harm").unwrap(),
+        revision: 1,
+        user_id: ActorId(Id::new(devworks_desktop::host::USER_ACTOR).unwrap()),
+        project_id: Some(project.id.clone()),
+        root_id: None,
+        decision_id: None,
+        category: "Failure".into(),
+        priority: 1,
+        title: "Optimization cost increased".into(),
+        body: "Review the comparable production cohort.".into(),
+        source_id: "optimization-harm".into(),
+        links: json!([{"kind":"optimizationReview","targetId":"proposal-b","projectId":project.id}]),
+        requires_input: false,
+        read: false,
+        acknowledged: false,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    run_write(
+        &**engine.host().runtime().store(),
+        WriteOptions::fixture(),
+        move |tx| tx.decisions().put_notification(&notice, None),
+    )
+    .unwrap();
+    press(&mut h, "Notifications");
+    press(&mut h, "Read Optimization cost increased");
+    press(&mut h, "Open optimization review");
+    assert_eq!(h.state().route(), Route::Approvals);
+    assert_eq!(
+        h.state().decisions.project.as_deref(),
+        Some(project.id.0.as_str())
+    );
+    reason(&mut h, "Restore the measured baseline");
+    press(&mut h, "Confirm restore of reviewed baseline");
+    assert_eq!(
+        traced.optimizations.lock().unwrap()[1]["status"],
+        "reverted"
+    );
 }

@@ -119,6 +119,7 @@ pub fn record_for(
         return Ok(());
     }
     let mut loaded = Vec::new();
+    let mut scoped_convention = None;
     let mut claims: Vec<&KnowledgeClaim> = vec![];
     if let Some(result) = &result {
         match result {
@@ -160,10 +161,56 @@ pub fn record_for(
                 else {
                     return Ok(());
                 };
+                let mut revision = knowledge::convention_revision(tx.conventions(), &actual)?;
+                if let ConventionReadOutcome::Document { view } = outcome
+                    && matches!(view.format, ConventionFormat::Markdown)
+                    && view.passage.is_some()
+                {
+                    let baseline = knowledge::delivery_binding(&actual.id, &revision)?;
+                    if let Some(reason) = &view.reason {
+                        let Some(ctx) = ctx else { return Ok(()) };
+                        let Some(d) = super::applicability::assignment_decision_in(tx, ctx, None)?
+                        else {
+                            return Ok(());
+                        };
+                        let Some((generation, a)) = super::applicability::matched_approval_in(
+                            tx,
+                            &actual.id,
+                            &d.context,
+                            &d.connection,
+                            &baseline,
+                        )?
+                        else {
+                            return Ok(());
+                        };
+                        if reason.0
+                            != crate::services::conventions::scoped_passage_reason(generation)
+                        {
+                            return Ok(());
+                        }
+                        let Some(candidate) = a.candidate else {
+                            return Ok(());
+                        };
+                        revision = candidate;
+                        scoped_convention = Some(super::production_scope::Source {
+                            id: actual.id.clone(),
+                            baseline,
+                            run: Some(a.run),
+                            generation,
+                        });
+                    } else {
+                        scoped_convention = Some(super::production_scope::Source {
+                            id: actual.id.clone(),
+                            baseline,
+                            run: None,
+                            generation: 0,
+                        });
+                    }
+                }
                 loaded.push(LoadedRevision {
                     category: "eval.convention".into(),
                     id: actual.id.clone(),
-                    revision: knowledge::convention_revision(tx.conventions(), &actual)?,
+                    revision,
                 });
             }
             OperationResult::SkillsRead { value } => {
@@ -229,7 +276,14 @@ pub fn record_for(
     if call.ordinal != key.ordinal.get() {
         return Ok(());
     }
-    seal(tx, session, &call, bytes, &loaded)
+    seal(
+        tx,
+        session,
+        &call,
+        bytes,
+        &loaded,
+        scoped_convention.as_ref(),
+    )
 }
 
 /// Only the host's state-only update of a registered native command has empty
@@ -261,7 +315,7 @@ pub fn record_operation_status(
     {
         return Ok(());
     }
-    seal(tx, session, call, rendered.as_bytes(), &[])
+    seal(tx, session, call, rendered.as_bytes(), &[], None)
 }
 
 fn seal(
@@ -270,6 +324,7 @@ fn seal(
     call: &StoredToolCall,
     bytes: &[u8],
     loaded: &[LoadedRevision],
+    scoped_convention: Option<&super::production_scope::Source>,
 ) -> Result<(), StorageError> {
     let Some(entry) = tx
         .sessions()
@@ -312,7 +367,7 @@ fn seal(
         aggregate_id: session.as_str().into(),
         aggregate_revision: call.call_sequence,
         kind: "EvaluationToolMaterialDelivered".into(),
-        payload: json!({"sources":loaded,"call":tool_call.call}),
+        payload: json!({"sources":loaded,"call":tool_call.call,"scopedConvention":scoped_convention}),
     })?;
     Ok(())
 }

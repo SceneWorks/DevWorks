@@ -772,6 +772,17 @@ impl Shell {
                         self.updates.review_eval_build_rollback(client, id);
                     }
                 }
+                Effect::OpenOptimizationReview(project, run) => {
+                    self.navigate(Route::Approvals);
+                    self.with_typed(|d: &mut decisions::DecisionsUi, cx| {
+                        d.open_optimization(cx, project, run)
+                    });
+                }
+                Effect::ReviewOptimizationUpdate(id) => {
+                    if let Some(client) = &mut self.client {
+                        self.updates.review_update(client, id);
+                    }
+                }
                 Effect::InspectApproval(id) => {
                     self.with_typed(|d: &mut decisions::DecisionsUi, cx| d.inspect_approval(cx, id))
                 }

@@ -105,6 +105,15 @@ impl Funding {
         tx: &mut dyn WriteTransaction,
         ctx: &InvocationContext,
     ) -> Result<(), StorageError> {
+        self.validate_control(tx, ctx)?;
+        self.quote.recheck_price(tx)
+    }
+
+    pub fn validate_control(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        ctx: &InvocationContext,
+    ) -> Result<(), StorageError> {
         if ctx.principal_kind() != PrincipalKind::Human
             || ctx.principal() != &self.owner
             || ctx.project_id() != Some(&self.request.project_id)
@@ -137,7 +146,7 @@ impl Funding {
             &[],
             None,
         )?;
-        self.quote.recheck(tx)
+        self.quote.recheck_route(tx)
     }
 
     pub fn authorize_attempt(

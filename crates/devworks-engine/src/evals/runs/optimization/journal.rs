@@ -1,10 +1,10 @@
 use super::*;
 pub(super) const CANCEL: &str = "optimization/cancel-v1";
 const PLAN: &str = "optimization/plan-v1";
-fn key(i: usize) -> String {
+pub(super) fn key(i: usize) -> String {
     format!("optimization/step-v1/{i}")
 }
-fn index(actor: &ActorId) -> Result<Id, StorageError> {
+pub(super) fn index(actor: &ActorId) -> Result<Id, StorageError> {
     identity("optimization-index", &json!(actor))
 }
 use devworks_core::services::evals::applicability::evidence_head;
@@ -29,7 +29,7 @@ pub(super) fn put(
         calibration: None,
     })
 }
-fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, StorageError> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, StorageError> {
     serde_json::from_value(value).map_err(|_| unavailable("Invalid optimization history"))
 }
 pub(super) fn context(
@@ -49,7 +49,7 @@ pub(super) fn context(
         )
         .with_lineage(Some(project.clone()), None, None)
 }
-fn guard(
+pub(super) fn guard(
     tx: &mut dyn WriteTransaction,
     ctx: &InvocationContext,
     p: &ProjectId,
@@ -156,35 +156,43 @@ pub(super) async fn load(
                 decode(value)?
             }
         };
-        let campaign: Campaign = decode(
-            db.eval_evidence(&project, &run, PLAN)?
-                .ok_or(StorageError::ScopeDenied)?,
-        )?;
-        let c = &campaign.contract;
-        if c.owner != *ctx.principal() || c.request.project != project || run != campaign.run {
-            return Err(StorageError::ScopeDenied);
-        }
-        let mut steps = Vec::new();
-        while let Some(v) = db.eval_evidence(&project, &run, &key(steps.len()))? {
-            if steps.len() >= usize::from(c.request.generations) + 2 {
-                return Err(StorageError::ScopeDenied);
-            }
-            steps.push(decode(v)?)
-        }
-        let cancelled = db.eval_evidence(&project, &run, CANCEL)?.is_some();
-        let report = if matches!(steps.last(), Some(Step::Confirmed { .. })) {
-            db.eval_evidence(&project, &run, "rsi/confirmation-v1")?
-        } else {
-            None
-        };
-        Ok(Some(Snapshot {
-            campaign,
-            steps,
-            cancelled,
-            report,
-        }))
+        snapshot(db, &ctx, project, run)
     })
     .await
+}
+pub(super) fn snapshot(
+    db: &dyn EvalRead,
+    ctx: &InvocationContext,
+    project: ProjectId,
+    run: Id,
+) -> Result<Option<Snapshot>, StorageError> {
+    let campaign: Campaign = decode(
+        db.eval_evidence(&project, &run, PLAN)?
+            .ok_or(StorageError::ScopeDenied)?,
+    )?;
+    let c = &campaign.contract;
+    if c.owner != *ctx.principal() || c.request.project != project || run != campaign.run {
+        return Err(StorageError::ScopeDenied);
+    }
+    let mut steps = Vec::new();
+    while let Some(v) = db.eval_evidence(&project, &run, &key(steps.len()))? {
+        if steps.len() >= usize::from(c.request.generations) + 2 {
+            return Err(StorageError::ScopeDenied);
+        }
+        steps.push(decode(v)?)
+    }
+    let cancelled = db.eval_evidence(&project, &run, CANCEL)?.is_some();
+    let report = if matches!(steps.last(), Some(Step::Confirmed { .. })) {
+        db.eval_evidence(&project, &run, "rsi/confirmation-v1")?
+    } else {
+        None
+    };
+    Ok(Some(Snapshot {
+        campaign,
+        steps,
+        cancelled,
+        report,
+    }))
 }
 pub(super) async fn persist(
     w: &Worker,

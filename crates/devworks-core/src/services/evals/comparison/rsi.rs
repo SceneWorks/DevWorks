@@ -546,3 +546,22 @@ pub fn validate_limits(l: &Limits) -> Result<(), StorageError> {
     }
     Ok(())
 }
+
+/// Return only a report tied to the same immutable preregistration.
+pub fn reviewed(
+    db: &dyn crate::ports::storage::EvalRead,
+    project: &ProjectId,
+    run: &Id,
+) -> Result<(Plan, Report), StorageError> {
+    let load = |key| {
+        db.eval_evidence(project, run, key)?
+            .ok_or(StorageError::ScopeDenied)
+    };
+    let plan: Plan = serde_json::from_value(load(PLAN)?).map_err(|_| StorageError::ScopeDenied)?;
+    let report: Report =
+        serde_json::from_value(load(REPORT)?).map_err(|_| StorageError::ScopeDenied)?;
+    if digest(PLAN, &plan)? != report.preregistration {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok((plan, report))
+}
