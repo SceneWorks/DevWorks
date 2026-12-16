@@ -1542,6 +1542,36 @@ impl NativeProviders {
             .profile(model_id)
     }
 
+    /// Resolve the underlying local snapshot model ID for an `EmbeddedLocal` route.
+    /// For a base snapshot route this is `model_id` itself; for an admitted qualified adapter
+    /// route this is its verified `base_route_model_id` from durable admission history.
+    fn resolve_embedded_snapshot_id(&self, model_id: &Id) -> Result<Id, StorageError> {
+        read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+            let Some(model) = read.router().route_model(model_id)? else {
+                return Ok(model_id.clone());
+            };
+            if !devworks_core::services::router::qualified_adapter::is_qualified_adapter_upstream(
+                &model.upstream_model_id,
+            ) {
+                return Ok(model_id.clone());
+            }
+            let conn = model
+                .connection_id
+                .as_ref()
+                .map(|id| read.router().connection(id))
+                .transpose()?
+                .flatten();
+            match devworks_core::services::router::qualified_adapter::verify_catalog_adapter_eligibility(
+                &model,
+                conn.as_ref(),
+                read.history(),
+            ) {
+                Ok(Some(record)) => Ok(record.base_route_model_id),
+                _ => Err(StorageError::ScopeDenied),
+            }
+        })
+    }
+
     /// Refuse before reserving an attempt if the current Home pin cannot honor the reply options.
     /// Provider preparation still qualifies the binding and capability before dispatch.
     pub(crate) fn require_chat_reply_options(
@@ -1551,7 +1581,10 @@ impl NativeProviders {
         thinking_off_model: Option<&Id>,
     ) -> Result<(), StorageError> {
         let local = (binding.endpoint_profile == EndpointProfile::EmbeddedLocal)
-            .then(|| self.local_profile(&binding.model_id))
+            .then(|| {
+                let snapshot_id = self.resolve_embedded_snapshot_id(&binding.model_id)?;
+                self.local_profile(&snapshot_id)
+            })
             .transpose()?;
         if let Some(expected) = thinking_off_model
             && (expected != &binding.model_id
@@ -1644,8 +1677,9 @@ impl NativeProviders {
                     {
                         return Err(StorageError::ScopeDenied);
                     }
-                    let profile = self.local_profile(&binding.model_id)?;
-                    if profile.snapshot != binding.model_id.as_str()
+                    let snapshot_id = self.resolve_embedded_snapshot_id(&binding.model_id)?;
+                    let profile = self.local_profile(&snapshot_id)?;
+                    if profile.snapshot != snapshot_id.as_str()
                         || model.context_tokens != Some(i64::from(profile.context_tokens))
                         || profile.efforts != model.efforts
                         || profile.images != model.image_input
@@ -2094,9 +2128,7 @@ impl OwnedInferenceSource for LazySource {
             devworks_core::services::router::qualified_adapter::is_qualified_adapter_upstream(
                 &prepared.identity.upstream_model,
             );
-        let adapter_lease = if prepared.profile == EndpointProfile::EmbeddedLocal {
-            None
-        } else if let Some(runtime) = &self.owner.composition.adapter_runtime {
+        let adapter_lease = if let Some(runtime) = &self.owner.composition.adapter_runtime {
             let session_key = attempt
                 .session_id
                 .as_ref()
@@ -2126,7 +2158,9 @@ impl OwnedInferenceSource for LazySource {
         } else {
             None
         };
-        if let Some(lease) = &adapter_lease {
+        if prepared.profile != EndpointProfile::EmbeddedLocal
+            && let Some(lease) = &adapter_lease
+        {
             prepared.headers.extend(lease.wire_headers.clone());
         }
         let leased_adapter_pin =
@@ -2140,6 +2174,34 @@ impl OwnedInferenceSource for LazySource {
                     } => Some((route_digest.clone(), adapter_digest.clone())),
                     super::qualified_adapter::WeightBinding::BaseOnly { .. } => None,
                 });
+        let (local_snapshot_id, local_adapter_target, local_adapter_slot_generation) =
+            if prepared.profile == EndpointProfile::EmbeddedLocal && adapted {
+                let lease = adapter_lease.as_ref().ok_or_else(|| {
+                    StorageError::unavailable(
+                        Unavailable::UnsupportedRuntime,
+                        "qualified adapter lease missing for embedded local dispatch",
+                    )
+                })?;
+                let (base_route_model_id, slot_generation) = match &lease.weight_binding {
+                    super::qualified_adapter::WeightBinding::Adapted {
+                        base_route_model_id,
+                        slot_generation,
+                        ..
+                    } => (base_route_model_id.as_str().to_owned(), *slot_generation),
+                    super::qualified_adapter::WeightBinding::BaseOnly { .. } => {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                };
+                let target = lease.local_adapter_target.clone().ok_or_else(|| {
+                    StorageError::unavailable(
+                        Unavailable::UnsupportedRuntime,
+                        "LocalAdapterTargetMissing: no local PEFT adapter path registered",
+                    )
+                })?;
+                (base_route_model_id, Some(target), Some(slot_generation))
+            } else {
+                (attempt.catalog_model_id.as_str().to_owned(), None, None)
+            };
         self.adapter_lease = adapter_lease;
         if self.dream_reserve_input.is_some_and(|reserved| {
             u64::try_from(reserved).is_err() || prepared.body.len() as u64 > reserved as u64
@@ -2159,6 +2221,7 @@ impl OwnedInferenceSource for LazySource {
         let dream_lease = self.dream_lease.clone();
         let disclosure = self.disclosure.clone();
         let cancelled = cancellation.clone();
+        let expected_snapshot_id = local_snapshot_id.clone();
         let gate = move |local_publication: Option<u64>| {
             use devworks_core::providers::materialize::SchemaDocuments;
             owner.verify_instruction_context(
@@ -2191,6 +2254,7 @@ impl OwnedInferenceSource for LazySource {
             let custody = custody.clone();
             let context_head_fence = context_head_fence.clone();
             let leased_adapter_pin = leased_adapter_pin.clone();
+            let expected_snapshot_id = expected_snapshot_id.clone();
             owner
                 .usage
                 .accounting_fence()
@@ -2300,6 +2364,8 @@ impl OwnedInferenceSource for LazySource {
                             || &rec.route_digest != leased_route_digest
                             || &rec.adapter_digest != leased_adapter_digest
                             || tx.router().route_model(&rec.base_route_model_id)?.is_none()
+                            || (publication.profile == EndpointProfile::EmbeddedLocal
+                                && expected_snapshot_id != rec.base_route_model_id.as_str())
                         {
                             return Err(StorageError::ScopeDenied);
                         }
@@ -2316,7 +2382,7 @@ impl OwnedInferenceSource for LazySource {
                     }
                     if let Some(expected) = local_publication
                         && !tx.router().local_snapshots()?.into_iter().any(|row| {
-                            row.identity == captured.catalog_model_id.as_str()
+                            row.identity == expected_snapshot_id
                                 && row.enabled
                                 && row.state == LocalSnapshotState::Ready
                                 && row.publication == expected
@@ -2387,7 +2453,9 @@ impl OwnedInferenceSource for LazySource {
         let mut source: Box<dyn OwnedInferenceSource> =
             if prepared.profile == EndpointProfile::EmbeddedLocal {
                 Box::new(super::local::Source {
-                    snapshot: attempt.catalog_model_id.as_str().into(),
+                    snapshot: local_snapshot_id,
+                    adapter: local_adapter_target,
+                    adapter_slot_generation: local_adapter_slot_generation,
                     prepared: prepared.clone(),
                     worker: self.owner.local_worker()?.clone(),
                     slot: local_slot,

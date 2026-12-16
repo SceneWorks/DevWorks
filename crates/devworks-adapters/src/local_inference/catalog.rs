@@ -14,6 +14,10 @@ use std::sync::OnceLock;
 use devworks_core::fingerprint::{is_lower_hex, is_sha256_hex};
 use devworks_core::framing;
 use devworks_core::protocol::records::EffortName;
+use devworks_core::services::evals::sealed_comparison::{
+    BaseModelBinding, BaseModelFamily, BuildQuantizationTier,
+};
+use devworks_core::services::router::qualified_adapter::InstalledBuildIdentity;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -53,6 +57,14 @@ impl Backend {
             Self::Candle => "candle",
         }
     }
+
+    /// Canonical qualified platform identifier for `DW-472` / `DW-478` installed-build receipts.
+    pub const fn platform(self) -> &'static str {
+        match self {
+            Self::Mlx => "macos-arm64",
+            Self::Candle => "windows-x86_64",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -74,6 +86,13 @@ impl Model {
         match self {
             Self::Qwen4 => "qwen4",
             Self::Qwen38 => "qwen38",
+        }
+    }
+
+    pub const fn base_family(self) -> BaseModelFamily {
+        match self {
+            Self::Qwen4 => BaseModelFamily::Qwen4Moe,
+            Self::Qwen38 => BaseModelFamily::Qwen38Dense,
         }
     }
 
@@ -120,6 +139,14 @@ impl Build {
             Self::Q4 => "q4",
             Self::Q8 => "q8",
             Self::Bf16 => "bf16",
+        }
+    }
+
+    pub const fn quantization_tier(self) -> BuildQuantizationTier {
+        match self {
+            Self::Q4 => BuildQuantizationTier::Q4,
+            Self::Q8 => BuildQuantizationTier::Q8,
+            Self::Bf16 => BuildQuantizationTier::Bf16,
         }
     }
 }
@@ -331,6 +358,24 @@ impl Snapshot {
         self.total_bytes
     }
 
+    /// Exact SHA-256 hex digest of this snapshot's pinned `config.json`.
+    pub fn config_sha256(&self) -> Option<&str> {
+        self.files
+            .iter()
+            .find(|file| file.install_path == "config.json")
+            .map(|file| file.sha256.as_str())
+    }
+
+    /// Exact pinned base-model binding for `DW-478` qualified adapter admission and runtime checks.
+    pub fn base_model_binding(&self) -> Option<BaseModelBinding> {
+        Some(BaseModelBinding {
+            family: self.model.base_family(),
+            repo_id: self.publisher_source.repository.clone(),
+            revision: self.publisher_source.revision.clone(),
+            config_sha256: self.config_sha256()?.to_owned(),
+        })
+    }
+
     pub const fn license_evidence(&self) -> Evidence {
         match self.model {
             Model::Qwen4 => self.model.manifest(),
@@ -364,6 +409,48 @@ pub fn official_snapshots(backend: Backend) -> Result<&'static [Snapshot], Catal
     Ok(match backend {
         Backend::Mlx => &catalog[..4],
         Backend::Candle => &catalog[4..],
+    })
+}
+
+/// Deterministic content-addressed live identity of this exact installed native DevWorks/runtime
+/// build (`DW-472` / `DW-478`), binding the verified installed executable SHA-256 digest,
+/// package version, pinned runtime tag/commit, backend, platform, and official snapshot catalog
+/// identities.
+///
+/// Returns `None` (fail-closed) whenever `installed_binary_digest` is missing or not a valid
+/// 64-character lowercase SHA-256 hex digest, ensuring unverified or replaced binaries can never
+/// reuse an earlier build's qualification receipt or capability witnesses.
+pub fn live_installed_build_identity(
+    backend: Backend,
+    installed_binary_digest: Option<&str>,
+) -> Option<InstalledBuildIdentity> {
+    let binary_digest = installed_binary_digest.filter(|digest| is_sha256_hex(digest))?;
+    let snapshots = official_snapshots(backend).ok()?;
+    let mut digest = Sha256::new();
+    digest.update(b"DevWorks installed build identity v2\0");
+    fn field(digest: &mut Sha256, value: &str) {
+        digest.update((value.len() as u64).to_le_bytes());
+        digest.update(value.as_bytes());
+    }
+    field(&mut digest, binary_digest);
+    field(&mut digest, env!("CARGO_PKG_VERSION"));
+    field(&mut digest, RUNTIME_TAG);
+    field(&mut digest, RUNTIME_COMMIT);
+    field(&mut digest, backend.as_str());
+    field(&mut digest, backend.platform());
+    for snap in snapshots {
+        field(&mut digest, snap.identity.as_str());
+    }
+    let hex: String = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some(InstalledBuildIdentity {
+        installed_build_digest: format!("sha256:{hex}"),
+        platform: backend.platform().to_owned(),
+        runtime_tag: RUNTIME_TAG.to_owned(),
+        backend: backend.as_str().to_owned(),
     })
 }
 

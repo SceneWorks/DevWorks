@@ -227,6 +227,17 @@ fn capability_blocks(model: &StoredRouteModel, need: &Need) -> Vec<Block> {
 /// Whether inventory lists this exact concrete upstream identity. A dated snapshot and an
 /// undated provider alias are distinct identities; neither can keep the other's pin alive.
 pub fn lists(profile: &str, discovered: &BTreeSet<String>, upstream: &str) -> bool {
+    lists_with_alias(profile, discovered, upstream, None)
+}
+
+/// Like [`lists`], also matching a verified base snapshot identity when `profile == "EmbeddedLocal"`
+/// serves an admitted qualified adapter route whose base snapshot is installed in `discovered`.
+pub fn lists_with_alias(
+    profile: &str,
+    discovered: &BTreeSet<String>,
+    upstream: &str,
+    discovered_alias: Option<&str>,
+) -> bool {
     if profile == OPEN_ROUTER_PROFILE {
         return is_open_router_auto(upstream) || discovered.contains(upstream);
     }
@@ -236,6 +247,14 @@ pub fn lists(profile: &str, discovered: &BTreeSet<String>, upstream: &str) -> bo
             .any(|id| id.eq_ignore_ascii_case(upstream))
         {
             return true;
+        }
+        if profile == super::qualified_adapter::QUALIFIED_ADAPTER_EMBEDDED_PROFILE {
+            if let Some(base_snapshot_id) = discovered_alias {
+                return discovered
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(base_snapshot_id));
+            }
+            return false;
         }
         if let Some(base_repo) = super::qualified_adapter::parse_upstream_base_repo(upstream) {
             return discovered
@@ -259,6 +278,14 @@ pub struct Inventory {
 }
 
 pub fn inventory(model: &StoredRouteModel, connections: &[ConnectionStatus]) -> Inventory {
+    inventory_with_alias(model, None, connections)
+}
+
+pub fn inventory_with_alias(
+    model: &StoredRouteModel,
+    discovered_alias: Option<&str>,
+    connections: &[ConnectionStatus],
+) -> Inventory {
     if super::is_retired_claude_subscription(&model.endpoint_profile) {
         return Inventory {
             available: Some(false),
@@ -289,9 +316,14 @@ pub fn inventory(model: &StoredRouteModel, connections: &[ConnectionStatus]) -> 
     if model.endpoint_profile == OPEN_ROUTER_PROFILE
         && is_open_router_auto(&model.upstream_model_id)
         || permitted.iter().any(|c| {
-            c.discovered
-                .as_ref()
-                .is_some_and(|d| lists(&model.endpoint_profile, d, &model.upstream_model_id))
+            c.discovered.as_ref().is_some_and(|d| {
+                lists_with_alias(
+                    &model.endpoint_profile,
+                    d,
+                    &model.upstream_model_id,
+                    discovered_alias,
+                )
+            })
         })
     {
         Inventory {
@@ -314,13 +346,15 @@ pub fn inventory(model: &StoredRouteModel, connections: &[ConnectionStatus]) -> 
 /// The usable connection of `model` (preferring `preferred`), or why there is none.
 fn connection_for(
     model: &StoredRouteModel,
+    discovered_alias: Option<&str>,
     connections: &[ConnectionStatus],
     preferred: Option<&Id>,
 ) -> Result<Id, Block> {
-    serving_connection(
+    serving_connection_with_alias(
         &model.endpoint_profile,
         model.connection_id.as_ref(),
         &model.upstream_model_id,
+        discovered_alias,
         connections,
         preferred,
     )
@@ -330,6 +364,17 @@ pub(super) fn serving_connection(
     profile: &str,
     bound: Option<&Id>,
     upstream: &str,
+    connections: &[ConnectionStatus],
+    preferred: Option<&Id>,
+) -> Result<Id, Block> {
+    serving_connection_with_alias(profile, bound, upstream, None, connections, preferred)
+}
+
+fn serving_connection_with_alias(
+    profile: &str,
+    bound: Option<&Id>,
+    upstream: &str,
+    discovered_alias: Option<&str>,
     connections: &[ConnectionStatus],
     preferred: Option<&Id>,
 ) -> Result<Id, Block> {
@@ -355,7 +400,7 @@ pub(super) fn serving_connection(
     let lists = |c: &ConnectionStatus| {
         c.discovered
             .as_ref()
-            .is_none_or(|d| lists(profile, d, upstream))
+            .is_none_or(|d| lists_with_alias(profile, d, upstream, discovered_alias))
     };
     let usable: Vec<&ConnectionStatus> = serving
         .iter()
@@ -398,6 +443,28 @@ pub fn assess(
     need: &Need,
     preferred_connection: Option<&Id>,
 ) -> Assessed {
+    assess_with_alias(
+        model_id,
+        model,
+        None,
+        connections,
+        cooling,
+        need,
+        preferred_connection,
+    )
+}
+
+/// Assesses one pooled model, optionally supplying an admitted adapter's base snapshot identity
+/// for `EmbeddedLocal` discovery checks.
+pub fn assess_with_alias(
+    model_id: &Id,
+    model: Option<&StoredRouteModel>,
+    discovered_alias: Option<&str>,
+    connections: &[ConnectionStatus],
+    cooling: &BTreeMap<String, i64>,
+    need: &Need,
+    preferred_connection: Option<&Id>,
+) -> Assessed {
     let Some(model) = model else {
         return Assessed {
             model_id: model_id.clone(),
@@ -415,13 +482,14 @@ pub fn assess(
         };
     }
     let mut blocks = capability_blocks(model, need);
-    let connection = match connection_for(model, connections, preferred_connection) {
-        Ok(c) => Some(c),
-        Err(b) => {
-            blocks.push(b);
-            None
-        }
-    };
+    let connection =
+        match connection_for(model, discovered_alias, connections, preferred_connection) {
+            Ok(c) => Some(c),
+            Err(b) => {
+                blocks.push(b);
+                None
+            }
+        };
     if let Some(until) = cooling.get(model.id.as_str()) {
         blocks.push(Block::Cooling(*until));
     }
