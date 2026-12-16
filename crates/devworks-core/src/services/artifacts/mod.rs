@@ -2431,8 +2431,12 @@ impl ArtifactService {
                 Refusal::new(DomainErrorCode::PermissionDenied, target, None)
             })?;
             let change = change.ok_or_else(|| not_found("artifact_version", version_id))?;
-            let (_, version, _) =
-                self.target(snapshot, &effective, artifact_id, &change.baseline.version_id)?;
+            let (_, version, _) = self.target(
+                snapshot,
+                &effective,
+                artifact_id,
+                &change.baseline.version_id,
+            )?;
             if version_ref(&version) != change.baseline
                 || !self.exact_bytes_available(snapshot.artifacts(), &change.baseline)?
             {
