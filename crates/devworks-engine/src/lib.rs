@@ -235,6 +235,8 @@ pub mod jobs;
 mod keep_working;
 mod native_aliases;
 pub use keep_working::KeepWorkingStatus;
+mod guard_policy;
+mod guarded_tools;
 pub mod knowledge;
 pub mod mcp;
 pub mod mcp_sampling;

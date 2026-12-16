@@ -77,6 +77,7 @@ fn output(row: &ManagedResult) -> Result<(String, bool), StorageError> {
 pub(super) async fn consume(
     agent: &ManagedAgent<'_>,
     row: &ManagedResult,
+    cancel: &Cancellation,
 ) -> Result<(String, bool), StorageError> {
     let profile = &agent.profile;
     let (text, tools) = output(row)?;
@@ -90,30 +91,60 @@ pub(super) async fn consume(
             return Err(StorageError::ScopeDenied);
         }
     } else {
-        attach_frames(agent, row, tag, key).await?;
+        attach_frames(agent, row, tag, key.clone()).await?;
     }
     let frames = match &row.response {
         ManagedResponse::Turn { turn } => turn.frames.as_slice(),
         _ => &[],
     };
+    let mut calls = frames
+        .iter()
+        .filter_map(|f| match f {
+            ManagedFrame::ToolCall {
+                native_call_id,
+                ordinal,
+                ..
+            } => Some((native_call_id, *ordinal)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let guard = crate::guarded_tools::GuardPlan::parse(&text);
+    let guarded = guard.is_some();
+    let plan = if let Some(parsed) = guard {
+        calls.sort_by_key(|(_, ordinal)| *ordinal);
+        bind_source_plan(parsed, profile.guarded_policy().await?, &calls)
+    } else {
+        None
+    };
+    let mut completed = Vec::new();
     let mut refused = false;
-    for f in frames {
-        if let ManagedFrame::ToolCall {
-            native_call_id,
-            ordinal,
-            ..
-        } = f
-        {
-            let call = ToolCallKey {
-                attempt_id: AttemptId(row.attempt.clone()),
-                native_call_id: native_call_id.clone(),
-                ordinal: Counter::new(
-                    i64::try_from(*ordinal).map_err(|_| StorageError::ScopeDenied)?,
-                )
-                .map_err(|_| StorageError::ScopeDenied)?,
-            };
-            refused |= !settle_source(agent, row, call).await?;
+    let mut stopped = false;
+    for (i, (native_call_id, ordinal)) in calls.into_iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(StorageError::Cancelled);
         }
+        let call = ToolCallKey {
+            attempt_id: AttemptId(row.attempt.clone()),
+            native_call_id: native_call_id.clone(),
+            ordinal: Counter::new(i64::try_from(ordinal).map_err(|_| StorageError::ScopeDenied)?)
+                .map_err(|_| StorageError::ScopeDenied)?,
+        };
+        let allowed = !guarded
+            || (!stopped
+                && plan.as_ref().is_some_and(|plan| {
+                    crate::trials::permits_sync_guard(plan.steps[i].when.as_ref(), &completed)
+                }));
+        if guarded && (i == 0 || allowed) {
+            agent
+                .trials
+                .settled_managed_turn(profile.clone(), row)
+                .await?;
+        }
+        let result =
+            settle_source(agent, row, call, guarded.then_some(&key), allowed, cancel).await?;
+        completed.push(result);
+        refused |= allowed && !result;
+        stopped |= !result;
     }
     let cursor = row
         .transcript
@@ -133,6 +164,21 @@ pub(super) async fn consume(
     }
     Ok((text, tools))
 }
+// Every call admitted by attach_frames is the native code.source query schema. Its
+// ordinal identifies the call within the original immutable provider response.
+fn bind_source_plan(
+    parsed: Result<crate::guarded_tools::GuardPlan, &'static str>,
+    enabled: bool,
+    calls: &[(&String, u64)],
+) -> Option<crate::guarded_tools::GuardPlan> {
+    if !enabled || calls.windows(2).any(|p| p[0].1 >= p[1].1) {
+        return None;
+    }
+    parsed
+        .ok()
+        .filter(|p| p.matches_tools(calls.iter().map(|_| "code_source_query")))
+}
+
 async fn attach_frames(
     agent: &ManagedAgent<'_>,
     row: &ManagedResult,
@@ -348,6 +394,9 @@ async fn settle_source(
     agent: &ManagedAgent<'_>,
     receipt: &ManagedResult,
     call: ToolCallKey,
+    decision: Option<&Digest>,
+    allowed: bool,
+    cancel: &Cancellation,
 ) -> Result<bool, StorageError> {
     enum Pending {
         Settled(bool),
@@ -356,6 +405,12 @@ async fn settle_source(
     let p = agent.profile.clone();
     let session = receipt.session.clone();
     let check = call.clone();
+    let tag = decision.map(|decision| {
+        let witness = digest(&(decision, &call, allowed));
+        format!("eval.managed.guard.{}", witness.as_str())
+    });
+    let checked_tag = tag.clone();
+    let stopping = cancel.clone();
     let pending = store::write(agent.profile.store(), WriteOptions::observed(), move |tx| {
         let s = tx
             .sessions()
@@ -368,7 +423,39 @@ async fn settle_source(
             .filter(|r| r.ordinal == check.ordinal.get())
             .ok_or(StorageError::ScopeDenied)?;
         if let Some(outcome) = row.outcome {
+            if let Some(tag) = &checked_tag
+                && tx
+                    .configuration()
+                    .current(&ConfigScope::Workspace, tag)?
+                    .is_none_or(|mark| {
+                        mark.body != json!({"outcome":outcome,"sequence":row.response_sequence})
+                    })
+            {
+                return Err(StorageError::ScopeDenied);
+            }
             return Ok(Pending::Settled(outcome == "Completed"));
+        }
+        if stopping.is_cancelled() {
+            return Err(StorageError::Cancelled);
+        }
+        if !allowed {
+            append(
+                tx,
+                &p,
+                &s,
+                vec![TranscriptBody::ToolResponseRecorded {
+                    call: check,
+                    outcome: ToolOutcome::CancelledBeforeDispatch,
+                }],
+            )?;
+            tx.configuration().append_revision(
+                &ConfigScope::Workspace,
+                checked_tag.as_deref().ok_or(StorageError::ScopeDenied)?,
+                1,
+                1,
+                json!({"outcome":"CancelledBeforeDispatch","sequence":s.next_sequence}),
+            )?;
+            return Ok(Pending::Settled(false));
         }
         let entry = tx
             .sessions()
@@ -402,6 +489,9 @@ async fn settle_source(
         Pending::Read(r) => r,
     };
     let p = &agent.profile;
+    if cancel.is_cancelled() {
+        return Err(StorageError::Cancelled);
+    }
     let result = read_source(agent, receipt, &recorded).await;
     let mut stage = Staging {
         profile: p,
@@ -438,6 +528,17 @@ async fn settle_source(
             .filter(|r| r.ordinal == call.ordinal.get())
             .ok_or(StorageError::ScopeDenied)?;
         if let Some(outcome) = previous.outcome {
+            if let Some(tag) = &tag
+                && tx
+                    .configuration()
+                    .current(&ConfigScope::Workspace, tag)?
+                    .is_none_or(|mark| {
+                        mark.body
+                            != json!({"outcome":outcome,"sequence":previous.response_sequence})
+                    })
+            {
+                return Err(StorageError::ScopeDenied);
+            }
             return Ok((false, outcome == "Completed"));
         }
         let completed = outcome.is_some();
@@ -476,6 +577,10 @@ async fn settle_source(
             &s,
             vec![TranscriptBody::ToolResponseRecorded { call, outcome }],
         )?;
+        if let Some(tag) = &tag {
+            tx.configuration().append_revision(&ConfigScope::Workspace, tag, 1, 1,
+                json!({"outcome":if completed { "Completed" } else { "Failed" },"sequence":s.next_sequence}))?;
+        }
         Ok((true, completed))
     };
     let (written, completed) =
@@ -530,4 +635,42 @@ async fn read_source(
         serde_json::from_value(value).map_err(|_| StorageError::ScopeDenied)?,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn guarded_managed_reads_bind_the_exact_sorted_call_window() {
+        let text = r#"DEVWORKS_GUARDED_V1 {"steps":[{"tool":"code_source_query"},{"tool":"code_source_query","when":{"kind":"completed","after":0}}]}"#;
+        let parsed = || crate::guarded_tools::GuardPlan::parse(text).unwrap();
+        let first = String::from("first-native-id");
+        let second = String::from("second-native-id");
+        let calls = [(&first, 4), (&second, 7)];
+        let plan = bind_source_plan(parsed(), true, &calls).unwrap();
+        assert!(!crate::trials::permits_sync_guard(
+            plan.steps[1].when.as_ref(),
+            &[]
+        ));
+        assert!(!crate::trials::permits_sync_guard(
+            plan.steps[1].when.as_ref(),
+            &[false]
+        ));
+        assert!(crate::trials::permits_sync_guard(
+            plan.steps[1].when.as_ref(),
+            &[true]
+        ));
+        assert!(bind_source_plan(parsed(), false, &calls).is_none());
+        assert!(bind_source_plan(parsed(), true, &calls[..1]).is_none());
+        assert!(bind_source_plan(parsed(), true, &[(&first, 4), (&second, 4)]).is_none());
+        let wrong = text.replace("code_source_query", "other");
+        assert!(
+            bind_source_plan(
+                crate::guarded_tools::GuardPlan::parse(&wrong).unwrap(),
+                true,
+                &calls
+            )
+            .is_none()
+        );
+    }
 }

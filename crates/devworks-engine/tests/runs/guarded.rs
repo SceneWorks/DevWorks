@@ -1,0 +1,381 @@
+//! Scripted provider bytes travel through the native agent, broker, approval and SQLite.
+use super::*;
+use devworks_adapters::storage::sqlite::{SqliteConfig, SqliteStore};
+use devworks_core::protocol::records::{RouteIntent, TierName};
+use devworks_core::services::evals::applicability as scope;
+
+struct GuardWire {
+    arguments: Mutex<Option<Value>>,
+}
+impl StreamingHttp for GuardWire {
+    fn open(
+        &self,
+        request: &HttpRequest,
+        _: &StreamLimits,
+        _: &Cancellation,
+    ) -> Result<Box<dyn HttpStream>, TransportError> {
+        let req: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+        let tools = req["tools"].as_array();
+        let offered =
+            |name: &str| tools.is_some_and(|ts| ts.iter().any(|t| t["function"]["name"] == name));
+        let inspect = "desktop_inspect_query";
+        let control = "desktop_request_control_command";
+        let args = if offered(inspect) && offered(control) {
+            self.arguments.lock().unwrap().take()
+        } else {
+            None
+        };
+        let (delta, finish) = if let Some(args) = args {
+            let mut steps = Vec::new();
+            let mut calls = Vec::new();
+            for (i, (tool, after)) in [
+                (inspect, None),
+                (control, Some(0)),
+                (control, Some(1)),
+                (inspect, Some(0)),
+                (control, Some(3)),
+                (control, Some(0)),
+                (control, Some(0)),
+                (control, Some(0)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut step = json!({"tool":tool});
+                if let Some(after) = after {
+                    step["when"] = json!({"kind":"completed","after":after});
+                }
+                steps.push(step);
+                let arguments = if tool == inspect {
+                    json!({})
+                } else {
+                    args.clone()
+                };
+                calls.push(
+                    json!({"index":i, "id":format!("guarded-{i}"),"type":"function",
+                    "function":{"name":tool,"arguments":arguments.to_string()}}),
+                );
+            }
+            let plan = json!({"steps":steps});
+            (
+                json!({"content":format!("DEVWORKS_GUARDED_V1 {plan}"),"tool_calls":calls}),
+                "tool_calls",
+            )
+        } else {
+            (json!({"content":"finished"}), "stop")
+        };
+        let first = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+        let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+        Ok(Box::new(approval_wait::Body(Some(
+            format!("data: {first}\n\ndata: {end}\n\ndata: [DONE]\n\n").into_bytes(),
+        ))))
+    }
+}
+fn approved_agent(fx: &Fx, ctx: &InvocationContext) {
+    let ctx = ctx.clone();
+    fx.tx(move |_, tx| {
+        use devworks_core::services::evals::policy::Policy;
+        let tool_schema = devworks_core::settings::catalog::descriptor("tools.overrides")
+            .unwrap()
+            .schema_ref();
+        let tier_schema = devworks_core::settings::catalog::descriptor("routing.tierMid.members")
+            .unwrap()
+            .schema_ref();
+        tx.configuration().append_revision(
+            &ConfigScope::Workspace,
+            "settings",
+            2,
+            1,
+            json!({"values":{"routing.tierMid.members":{"schema":tier_schema,"value":["approval-wait-model"]},"tools.overrides":{"schema":tool_schema,"value":{
+                "devworks/desktop.request_control":true, "devworks/desktop.inspect":true
+            }}}}),
+        )?;
+        let mut pin = tx.router().session_pin(ctx.session_id().unwrap())?.unwrap();
+        pin.intent = serde_json::to_string(&RouteIntent::Tier {
+            tier: TierName::Mid,
+        })
+        .unwrap();
+        pin.revision += 1;
+        tx.router().put_session_pin(&pin, Some(1))?;
+        let project = ctx.project_id().unwrap().clone();
+        let mut groups = Vec::new();
+        for phase in ["implementation", "planning"] {
+            groups.push(
+                scope::assignment_decision_in(tx, &ctx, Some(phase))?
+                    .unwrap()
+                    .context,
+            );
+        }
+        let policy = Policy {
+            guarded: true,
+            ..Default::default()
+        };
+        let approval = scope::ApprovedRevision {
+            run: id("guarded-campaign"),
+            build: tx.running_image().unwrap(),
+            scope: scope::FrozenScope { groups },
+            route: scope::RouteBinding {
+                model: pin.model_id,
+                model_revision: 1,
+                connection: pin.connection_id,
+                connection_revision: 1,
+                account_revision: 1,
+            },
+            baseline: Policy::baseline(),
+            treatment: scope::Treatment::Policy(json!(policy)),
+        };
+        scope::append(tx, &project, &Policy::source(), 0, Some(&approval))?;
+        Ok(())
+    });
+}
+
+fn image_store(h: &Harness) -> Arc<SqliteStore> {
+    let mut config = SqliteConfig::new(
+        h.root.clone(),
+        h.clock(),
+        h.ids.clone(),
+        ActorId(id("host")),
+    );
+    config.relax_durability_for_tests();
+    config.running_image = Some("a".repeat(64).try_into().unwrap());
+    Arc::new(SqliteStore::open(config).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guarded_native_read_stages_exact_approval_and_holds_its_dependent_action() {
+    let _permit = native_runtime_case();
+    let h = Harness::new();
+    drop(h.open()); // seed the shared migrated fixture before binding an image to this boot
+    let store = image_store(&h);
+    seed(&h);
+    let fx = Fx::over(h, store);
+    let wire = Arc::new(GuardWire {
+        arguments: Mutex::new(None),
+    });
+    let (app, ctx, primary, args) = approval_wait::takeover_with(&fx, wire.clone()).await;
+    approved_agent(&fx, &ctx);
+    *wire.arguments.lock().unwrap() = Some(args);
+    use devworks_core::ports::IdKind;
+    use devworks_core::protocol::provider::{InferenceInput, ToolOutcome, TranscriptBody};
+    use devworks_core::services::sessions::{
+        transcript::{BatchOutcome, SessionBatch, SessionWriter},
+        turn,
+    };
+    let session = ctx.session_id().unwrap().clone();
+    let pin = read(&*fx.store, |r| r.router().session_pin(&session)).unwrap();
+    let route = devworks_core::services::router::choice_of(&pin).unwrap();
+    let engine = app.turn_engine();
+    let (head, binding) =
+        devworks_engine::agent_turns::publish_first_context(engine, &ctx, &primary, &route)
+            .unwrap();
+    let owner = ctx.clone();
+    fx.tx(move |service, tx| {
+        let (exec, epoch) = owner.activation().unwrap();
+        service
+            .begin_turn(
+                tx,
+                owner.session_id().unwrap(),
+                owner.assignment_id().unwrap(),
+                exec,
+                epoch,
+            )?
+            .map_err(|e| StorageError::InvalidRecord(format!("turn: {e:?}")))
+    });
+    let mut invocation =
+        devworks_engine::agent_turns::plan_generation(engine, &ctx, &route, &binding, &head)
+            .unwrap();
+    let providers = app.providers().unwrap();
+    // Offer the two currently selected broker tools together, independent of unrelated
+    // catalog growth and window ordering.
+    let InferenceInput::Generation { tools, .. } = &mut invocation.request.input else {
+        panic!("generation");
+    };
+    *tools = providers
+        .schemas()
+        .selected_agent_tools(&ctx)
+        .unwrap()
+        .into_iter()
+        .filter(|a| {
+            matches!(
+                a.wire_name.as_str(),
+                "desktop_inspect_query" | "desktop_request_control_command"
+            )
+        })
+        .collect();
+    assert_eq!(tools.len(), 2);
+    let produced = providers
+        .produce_cancellable(invocation, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        produced.result.outcome,
+        Some(devworks_core::services::usage::accounting::AttemptEnd::ToolCallsReady),
+        "accounting {:?}, faults {:?}",
+        produced.accounting,
+        produced.result.faults
+    );
+    let mut calls = read(&*fx.store, |r| r.sessions().entries(&session, 0, 500))
+        .into_iter()
+        .filter_map(
+            |e| match serde_json::from_value::<TranscriptBody>(e.body).ok()? {
+                TranscriptBody::ToolCallRecorded { tool_call } => Some(tool_call.call),
+                _ => None,
+            },
+        )
+        .collect::<Vec<_>>();
+    calls.sort_by_key(|c| c.ordinal.get());
+    assert_eq!(calls.len(), 8);
+    for key in &calls[..3] {
+        app.dispatch_tool_call(&ctx, &session, key).unwrap();
+    }
+    // Persist a fabricated prerequisite response, plus the last surviving marker of
+    // a distinct, possibly-dispatched effect whose gateway/destination has no receipt.
+    let forged = calls[3].clone();
+    let unknown = calls[5].clone();
+    let owner = ctx.clone();
+    fx.tx(move |_, tx| {
+        let id = owner.session_id().unwrap();
+        let row = tx.sessions().session(id)?.unwrap();
+        let bodies = vec![
+            TranscriptBody::ToolResponseRecorded {
+                call: forged,
+                outcome: ToolOutcome::Completed { artifacts: vec![] },
+            },
+            TranscriptBody::ToolDispatchStarted { call: unknown },
+        ];
+        let batch = turn::batch_of(
+            id,
+            tx.new_id(IdKind::TranscriptBatch),
+            row.context_epoch,
+            row.next_sequence,
+            bodies,
+            || tx.new_id(IdKind::TranscriptEntry),
+        );
+        assert!(matches!(
+            SessionWriter::append_in(tx, &owner, &SessionBatch::entries(batch))?,
+            BatchOutcome::Accepted(_)
+        ));
+        Ok(())
+    });
+    app.dispatch_tool_call(&ctx, &session, &calls[4]).unwrap();
+    app.cancel_tool_call_before_dispatch(&ctx, &session, &calls[6])
+        .unwrap();
+    assert!(app.dispatch_tool_call(&ctx, &session, &calls[6]).is_err());
+    let evidence = |i: usize| {
+        let key = devworks_core::fingerprint::sha256_hex(
+            json!(["guardedToolReceipt", session, calls[i]])
+                .to_string()
+                .as_bytes(),
+        );
+        read(&*fx.store, |s| {
+            s.history()
+                .event(&devworks_core::protocol::EventId(id(&key)))
+        })
+        .unwrap()
+    };
+    let first = evidence(0);
+    let effect = evidence(1);
+    assert_eq!(effect.payload["prerequisiteReceipt"], json!(first.id));
+    assert_eq!(effect.payload["decision"], first.payload["decision"]);
+    assert_eq!(effect.payload["avoidedModelDecision"], true);
+    let missing = app
+        .dispatch_tool_call(&ctx, &session, &calls[5])
+        .unwrap_err();
+    assert!(
+        format!("{missing}").contains("Human reconciliation"),
+        "{missing}"
+    );
+    let project = ctx.project_id().unwrap().clone();
+    fx.tx(move |_, tx| {
+        scope::append(
+            tx,
+            &project,
+            &devworks_core::services::evals::policy::Policy::source(),
+            1,
+            None,
+        )
+    });
+    app.dispatch_tool_call(&ctx, &session, &calls[7]).unwrap();
+    // Lose the running host after the dispatch marker and before a gateway receipt.
+    drop(app);
+    let (h, store) = fx.into_parts();
+    drop(store);
+    h.wait_released();
+    let store = image_store(&h);
+    let fx = Fx::over(h, store);
+    let app = approval_wait::runtime_with(&fx, Arc::new(Authority), wire, |_| {}).await;
+    for _ in 0..2 {
+        let err = app
+            .dispatch_tool_call(&ctx, &session, &calls[5])
+            .unwrap_err();
+        assert!(format!("{err}").contains("Human reconciliation"), "{err}");
+    }
+    let holds = read(&*fx.store, |r| {
+        devworks_core::services::runs::active_blockers(
+            r.runs(),
+            &BlockerFilter::Assignment(ctx.assignment_id().unwrap().clone()),
+        )
+    });
+    assert_eq!(
+        holds
+            .iter()
+            .filter(|h| h.cause == HoldCause::Reconciliation)
+            .count(),
+        1
+    );
+    let entries = read(&*fx.store, |s| {
+        s.sessions().entries(ctx.session_id().unwrap(), 0, 500)
+    });
+    let result = |id: &str| {
+        entries
+            .iter()
+            .find(|r| r.kind == "ToolResponseRecorded" && r.body["call"]["nativeCallId"] == id)
+            .unwrap_or_else(|| panic!("missing native tool response for {id}"))
+    };
+    assert_eq!(result("guarded-0").body["outcome"]["kind"], "Completed");
+    assert_eq!(
+        result("guarded-7").body["outcome"]["code"],
+        "guarded_policy_or_epoch_changed"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|r| r.kind == "ToolDispatchStarted"
+                && r.body["call"]["nativeCallId"] == "guarded-7")
+    );
+    let (approval, _) = approval_wait::answered(&fx, &ctx, "guarded-1");
+    assert!(read(&*fx.store, |s| s.decisions().approval(&approval)).is_some());
+    assert_eq!(
+        result("guarded-2").body["outcome"]["code"],
+        "guarded_condition_unmet"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|r| r.kind == "ToolDispatchStarted"
+                && r.body["call"]["nativeCallId"] == "guarded-2")
+    );
+    assert_eq!(
+        result("guarded-4").body["outcome"]["code"],
+        "guarded_prerequisite_unverified"
+    );
+    assert_eq!(
+        result("guarded-6").body["outcome"]["kind"],
+        "CancelledBeforeDispatch"
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|r| r.kind == "ToolDispatchStarted"
+                && r.body["call"]["nativeCallId"] == "guarded-5")
+            .count(),
+        1
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|r| r.kind == "ToolResponseRecorded"
+                && r.body["call"]["nativeCallId"] == "guarded-5")
+    );
+    app.shutdown().await;
+}

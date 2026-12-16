@@ -8997,6 +8997,8 @@ mod mcp_agent_tool;
 mod approval_wait;
 #[path = "runs/document_tools.rs"]
 mod document_tools;
+#[path = "runs/guarded.rs"]
+mod guarded;
 
 #[path = "runs/compaction.rs"]
 mod compaction;

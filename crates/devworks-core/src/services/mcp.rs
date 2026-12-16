@@ -403,6 +403,20 @@ struct Native {
     validator: Arc<dyn SchemaValidator>,
     artifacts: Arc<ArtifactService>,
 }
+pub fn tool_operation_id(session_id: &Id, call: &ToolCallKey) -> OperationId {
+    let identity = sha256_hex(
+        format!(
+            "{}\0{}\0{}\0{}",
+            session_id.as_str(),
+            call.attempt_id.0.as_str(),
+            call.native_call_id,
+            call.ordinal.as_str()
+        )
+        .as_bytes(),
+    );
+    OperationId(Id::new(format!("mcp-{identity}")).expect("bounded digest ID"))
+}
+
 impl McpClientService {
     pub fn new(ids: Arc<dyn IdSource>) -> Self {
         Self {
@@ -601,18 +615,7 @@ impl McpClientService {
                 "MCP tool arguments exceed bound".into(),
             ));
         }
-        let identity = sha256_hex(
-            format!(
-                "{}\0{}\0{}\0{}",
-                session_id.as_str(),
-                call.attempt_id.0.as_str(),
-                call.native_call_id,
-                call.ordinal.as_str()
-            )
-            .as_bytes(),
-        );
-        let operation_id =
-            OperationId(Id::new(format!("mcp-{identity}")).expect("bounded digest ID"));
+        let operation_id = tool_operation_id(session_id, call);
         let digest = sha256_hex(
             format!(
                 "{}\0{}\0{}",

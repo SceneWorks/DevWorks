@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Policy {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guarded: bool,
     pub context: ContextPolicy,
 }
 impl Policy {
@@ -13,7 +15,7 @@ impl Policy {
         self == &Self::default()
     }
     /// The desktop and the search share the same switches and order.
-    pub fn options(&mut self) -> [(&'static str, &mut bool); 6] {
+    pub fn options(&mut self) -> [(&'static str, &mut bool); 7] {
         [
             (
                 "Retrievable references",
@@ -33,6 +35,7 @@ impl Policy {
                 &mut self.context.stable_cache_prefixes,
             ),
             ("Compaction timing", &mut self.context.compaction_timing),
+            ("Guarded actions", &mut self.guarded),
         ]
     }
 

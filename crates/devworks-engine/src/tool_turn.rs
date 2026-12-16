@@ -1,5 +1,6 @@
 //! Host-owned framing of provider tool arguments. A provider chooses arguments only; the
 //! selected operation, mode, request identity and contract envelope come from the host.
+mod guards;
 use crate::runtime::{ReceiveStart, ReceiveWait};
 use crate::turn_error::artifact_read_fault;
 use crate::{providers::schemas::RegisteredSchemas, turn_engine::TurnEngine};
@@ -39,6 +40,7 @@ use devworks_core::{
         },
     },
 };
+use guards::GuardedCall;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -286,6 +288,65 @@ pub(crate) fn pending_calls(
             })
             .collect()
     })
+}
+
+/// Planned calls from one physical attempt share a worker in prerequisite order.
+pub(crate) fn dispatch_groups(
+    store: &dyn ApplicationStore,
+    calls: &[ToolCallKey],
+) -> Result<Vec<Vec<usize>>, StorageError> {
+    if calls.len() < 2 {
+        return Ok((0..calls.len()).map(|i| vec![i]).collect());
+    }
+    read_snapshot(store, &ReadOptions::default(), |read| {
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut attempts = std::collections::HashMap::new();
+        for (i, call) in calls.iter().enumerate() {
+            let attempt = call.attempt_id.0.as_str();
+            let group = match attempts.get(attempt) {
+                Some(group) => *group,
+                None => {
+                    let event = provider_result(read, attempt)?;
+                    let group = event
+                        .is_some_and(|e| e.payload.get("guardedPlan").is_some())
+                        .then_some(groups.len());
+                    if group.is_some() {
+                        groups.push(Vec::new());
+                    }
+                    attempts.insert(attempt, group);
+                    group
+                }
+            };
+            if let Some(g) = group {
+                groups[g].push(i);
+            } else {
+                groups.push(vec![i]);
+            }
+        }
+        for group in &mut groups {
+            group.sort_by_key(|i| calls[*i].ordinal.get());
+        }
+        Ok(groups)
+    })
+}
+
+fn provider_result(
+    read: &dyn ReadSnapshot,
+    attempt: &str,
+) -> Result<Option<EventRecord>, StorageError> {
+    Ok(read
+        .history()
+        .page(
+            &EventFilter::Aggregate {
+                kind: "provider_result".into(),
+                id: attempt.into(),
+            },
+            0,
+            1,
+        )?
+        .events
+        .into_iter()
+        .next())
 }
 
 /// Publish the first request context before inference. This fixes its exact bytes and provider
@@ -1912,6 +1973,8 @@ pub(crate) enum DispatchStep {
 /// response once the wait ends.
 pub(crate) struct ParkedReceive {
     pub(crate) wait: Box<ReceiveWait>,
+    guard: Option<GuardedCall>,
+    _guard_owner: Option<guards::DispatchOwner>,
     descriptor: &'static OperationDescriptor,
     raw: Vec<u8>,
     ctx: InvocationContext,
@@ -1924,6 +1987,8 @@ impl ParkedReceive {
     pub(crate) async fn finish(self, engine: &TurnEngine) -> Result<BatchOutcome, StorageError> {
         let Self {
             wait,
+            guard,
+            _guard_owner,
             descriptor,
             raw,
             ctx,
@@ -1949,6 +2014,7 @@ impl ParkedReceive {
                 &key,
                 outcome,
                 ResponsePayload {
+                    guard,
                     bytes,
                     document: None,
                     skill_read: None,
@@ -1981,7 +2047,7 @@ pub(crate) fn dispatch_step(
     cancellation: Option<&Cancellation>,
     defer_receive: bool,
 ) -> Result<DispatchStep, StorageError> {
-    let (call, started, call_sequence, context_epoch) =
+    let (call, started, call_sequence, context_epoch, receipt) =
         read_snapshot(store, &ReadOptions::default(), |read| {
             let session = authorized_session(read, ctx, session_id, SessionActors::AgentsAndHosts)?;
             let row = read
@@ -2017,10 +2083,24 @@ pub(crate) fn dispatch_step(
                 row.call_sequence,
                 session.last_durable_sequence(),
             )?;
-            Ok((tool_call, started, row.call_sequence, session.context_epoch))
+            let receipt = provider_result(read, key.attempt_id.0.as_str())?;
+            Ok((
+                tool_call,
+                started,
+                row.call_sequence,
+                session.context_epoch,
+                receipt,
+            ))
         })?;
 
-    if !started {
+    let plan = receipt.as_ref().and_then(|event| {
+        event.payload.get("guardedPlan").map(|value| {
+            serde_json::from_value(value.clone())
+                .ok()
+                .and_then(|p| GuardedCall::from_event(p, event, &call))
+        })
+    });
+    if !started || plan.is_some() {
         let (source, targets) = read_snapshot(store, &ReadOptions::default(), |read| {
             let attempt = read
                 .usage()
@@ -2031,15 +2111,7 @@ pub(crate) fn dispatch_step(
             {
                 return Err(StorageError::ScopeDenied);
             }
-            let page = read.history().page(
-                &EventFilter::Aggregate {
-                    kind: "provider_result".into(),
-                    id: key.attempt_id.0.as_str().into(),
-                },
-                0,
-                1,
-            )?;
-            let event = page.events.first().ok_or_else(|| {
+            let event = receipt.as_ref().ok_or_else(|| {
                 StorageError::unavailable(
                     Unavailable::UnsupportedRuntime,
                     "tool dispatch waits for settled provider provenance",
@@ -2087,6 +2159,65 @@ pub(crate) fn dispatch_step(
     if cancellation.is_some_and(Cancellation::is_cancelled) {
         return Err(StorageError::Cancelled);
     }
+    // Concurrent resumes share a dispatch marker. A local owner still submitting the
+    // call must finish before recovery interprets an absent receipt as an uncertain effect.
+    let mut guard_owner = plan
+        .as_ref()
+        .map(|_| guards::DispatchOwner::claim(ctx.store_id(), session_id, key))
+        .transpose()?;
+    let guard = match plan {
+        None => None,
+        Some(guard) => {
+            let decision = if let Some(bound) = &guard {
+                let (ctx, session_id, key, bound) =
+                    (ctx.clone(), session_id.clone(), key.clone(), bound.clone());
+                run_write(store, WriteOptions::settlement(), move |tx| {
+                    let session = authorized_session(
+                        &mut *tx,
+                        &ctx,
+                        &session_id,
+                        SessionActors::AgentsAndHosts,
+                    )?;
+                    bound.check(tx, &ctx, &session, &key)
+                })?
+            } else {
+                guards::Decision::Refuse("invalid_guarded_plan")
+            };
+            match decision {
+                guards::Decision::Allow => guard,
+                guards::Decision::Wait => {
+                    return Err(StorageError::unavailable(
+                        Unavailable::UnsupportedRuntime,
+                        "guarded call awaits its prerequisite",
+                    ));
+                }
+                guards::Decision::Refuse(code) if !started => {
+                    return record_response(
+                        store,
+                        artifacts,
+                        ctx,
+                        session_id,
+                        key,
+                        failed(code).0,
+                        ResponsePayload {
+                            guard,
+                            bytes: None,
+                            document: None,
+                            skill_read: None,
+                            coordinator: None,
+                        },
+                    )
+                    .map(DispatchStep::Answered);
+                }
+                guards::Decision::Refuse(_) => {
+                    return Err(guards::hold_unknown(store, ctx, session_id, key)?);
+                }
+            }
+        }
+    };
+    if cancellation.is_some_and(Cancellation::is_cancelled) {
+        return Err(StorageError::Cancelled);
+    }
     let mut document = None;
     let mut coordinator = None;
     let mut skill_read = None;
@@ -2112,7 +2243,8 @@ pub(crate) fn dispatch_step(
             .0;
         let arguments = devworks_core::framing::parse(&raw)
             .map_err(|_| invalid("recorded MCP tool arguments are invalid"))?;
-        mark_dispatch_started(store, ctx, session_id, key, cancellation)?;
+        let guarded_recovery =
+            mark_dispatch_started(store, ctx, session_id, key, cancellation, guard.as_ref())?;
         if cancellation.is_some_and(Cancellation::is_cancelled) {
             return Err(StorageError::Cancelled);
         }
@@ -2122,6 +2254,10 @@ pub(crate) fn dispatch_step(
                 "native MCP client unavailable",
             )
         })?;
+        if guarded_recovery {
+            let id = devworks_core::services::mcp::tool_operation_id(session_id, key);
+            guards::require_operation(store, ctx, session_id, key, &id)?;
+        }
         match service.queue_selected_tool(ctx, key, &alias, arguments) {
             Ok(operation_id) => accepted(
                 serde_json::to_vec(&json!({"operationId": operation_id})).map_err(invalid)?,
@@ -2130,14 +2266,25 @@ pub(crate) fn dispatch_step(
             Err(StorageError::InvalidRecord(_)) => failed("tool_invalid_arguments"),
             Err(error) => return Err(error),
         }
-    } else if crate::native_aliases::Alias::from_capability(call.capability_id.as_str()).is_some() {
+    } else if let Some(alias) =
+        crate::native_aliases::Alias::from_capability(call.capability_id.as_str())
+    {
         let raw = artifacts
             .read_exact(store, ctx, &call.arguments, 8 * 1024 * 1024)
             .map_err(artifact_read_fault)?
             .0;
         let args = devworks_core::framing::parse(&raw)
             .map_err(|_| invalid("recorded analysis tool arguments are invalid"))?;
-        mark_dispatch_started(store, ctx, session_id, key, cancellation)?;
+        let recovering =
+            mark_dispatch_started(store, ctx, session_id, key, cancellation, guard.as_ref())?;
+        // Composite aliases that require a command can have partial writes without
+        // a single command receipt for the outer call.
+        if recovering && !alias.selected(|_, mode| mode == Mode::Query) {
+            return Err(guards::hold_unknown(store, ctx, session_id, key)?);
+        }
+        if cancellation.is_some_and(Cancellation::is_cancelled) {
+            return Err(StorageError::Cancelled);
+        }
         match schemas.dispatch_native_alias(
             engine,
             ctx,
@@ -2159,13 +2306,18 @@ pub(crate) fn dispatch_step(
         // A package tool runs as its own durable operation; the response records it accepted.
         // The dispatch marker commits first: once the operation is runnable, a cancellation can
         // no longer record the call cancelled before dispatch.
-        mark_dispatch_started(store, ctx, session_id, key, cancellation)?;
+        let guarded_recovery =
+            mark_dispatch_started(store, ctx, session_id, key, cancellation, guard.as_ref())?;
         let bytes = artifacts
             .read_exact(store, ctx, &call.native_item, 1024 * 1024)
             .map_err(artifact_read_fault)?
             .0;
         let native: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
         let wire_name = native_wire_name(&native)?;
+        if guarded_recovery {
+            let id = devworks_core::services::packages::invoke::tool_operation_id(session_id, key);
+            guards::require_operation(store, ctx, session_id, key, &id)?;
+        }
         match crate::package_tools::queue_bound(store, schemas, ctx, session_id, &call, wire_name) {
             Ok(operation_id) => accepted(
                 serde_json::to_vec(&json!({"operationId": operation_id})).map_err(invalid)?,
@@ -2204,12 +2356,16 @@ pub(crate) fn dispatch_step(
         if cancellation.is_some_and(Cancellation::is_cancelled) {
             return Err(StorageError::Cancelled);
         }
-        if result.is_ok() {
-            mark_dispatch_started(store, ctx, session_id, key, cancellation)?;
+        let guarded_recovery = if result.is_ok() {
+            let replay =
+                mark_dispatch_started(store, ctx, session_id, key, cancellation, guard.as_ref())?;
             if cancellation.is_some_and(Cancellation::is_cancelled) {
                 return Err(StorageError::Cancelled);
             }
-        }
+            replay
+        } else {
+            false
+        };
         match result {
             Ok((descriptor, Mode::Query, raw)) => {
                 let search = capture_document_search(store, ctx, descriptor, &raw)?;
@@ -2268,6 +2424,21 @@ pub(crate) fn dispatch_step(
                 }
             }
             Ok((descriptor, Mode::Command, raw)) => {
+                if guarded_recovery {
+                    let request = admission::decode(
+                        Selection {
+                            operation: descriptor.name,
+                            mode: Mode::Command,
+                        },
+                        &raw,
+                    )
+                    .map_err(|_| StorageError::ScopeDenied)?;
+                    if !read_snapshot(store, &ReadOptions::default(), |s| {
+                        request.has_matching_receipt(s.receipts(), ctx)
+                    })? {
+                        return Err(guards::hold_unknown(store, ctx, session_id, key)?);
+                    }
+                }
                 let reply = if defer_receive && descriptor.name == "agents.receive" {
                     match engine.begin_receive(
                         ctx,
@@ -2281,6 +2452,8 @@ pub(crate) fn dispatch_step(
                         ReceiveStart::Waiting(wait) => {
                             return Ok(DispatchStep::Parked(Box::new(ParkedReceive {
                                 wait,
+                                guard,
+                                _guard_owner: guard_owner.take(),
                                 descriptor,
                                 raw,
                                 ctx: ctx.clone(),
@@ -2290,7 +2463,15 @@ pub(crate) fn dispatch_step(
                         }
                     }
                 } else {
-                    engine.command(ctx, descriptor.name, &raw)
+                    engine.admitter.command_with(
+                        ctx,
+                        descriptor.name,
+                        &raw,
+                        WriteOptions {
+                            cancellation: cancellation.cloned(),
+                            ..WriteOptions::command()
+                        },
+                    )
                 };
                 coordinator = CoordinatorObservation::new(
                     ctx,
@@ -2303,6 +2484,32 @@ pub(crate) fn dispatch_step(
             Err(_) => failed("tool_invalid_arguments"),
         }
     };
+    if guard.is_some() && matches!(outcome, ToolOutcome::OutcomeUnknown { .. }) {
+        return Err(guards::hold_unknown(store, ctx, session_id, key)?);
+    }
+    if guard.is_some()
+        && let ToolOutcome::OperationAccepted { operation_id, .. } = &outcome
+    {
+        let state = read_snapshot(store, &ReadOptions::default(), |s| {
+            Ok(s.operations().operation(operation_id)?.map(|op| op.state))
+        })?;
+        match state {
+            Some(
+                OperationState::ObservedComplete
+                | OperationState::Failed
+                | OperationState::CancelledBeforeDispatch,
+            ) => {}
+            None | Some(OperationState::OutcomeUnknown | OperationState::NeedsInput) => {
+                return Err(guards::hold_unknown(store, ctx, session_id, key)?);
+            }
+            _ => {
+                return Err(StorageError::unavailable(
+                    Unavailable::UnsupportedRuntime,
+                    "guarded call awaits its journaled operation",
+                ));
+            }
+        }
+    }
     record_response(
         store,
         artifacts,
@@ -2311,6 +2518,7 @@ pub(crate) fn dispatch_step(
         key,
         outcome,
         ResponsePayload {
+            guard,
             bytes,
             document,
             skill_read,
@@ -2321,6 +2529,7 @@ pub(crate) fn dispatch_step(
 }
 
 struct ResponsePayload {
+    guard: Option<GuardedCall>,
     bytes: Option<Vec<u8>>,
     document: Option<DocumentToolOutput>,
     skill_read: Option<RecordedSkillRead>,
@@ -2654,6 +2863,20 @@ fn record_response(
             .sessions()
             .session(&session_id)?
             .ok_or(StorageError::ScopeDenied)?;
+        if let Some(guard) = &payload.guard {
+            let call = tx
+                .sessions()
+                .tool_call(&session_id, &key.attempt_id.0, &key.native_call_id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            let dispatched = devworks_core::services::sessions::transcript::tool_dispatch_started(
+                tx.sessions(),
+                &session_id,
+                &key,
+                call.call_sequence,
+                session.last_durable_sequence(),
+            )?;
+            guard.record(tx, &ctx, &session, &key, &outcome, dispatched)?;
+        }
         let batch = turn::batch_of(
             &session_id,
             tx.new_id(IdKind::TranscriptBatch),
@@ -2686,50 +2909,71 @@ fn mark_dispatch_started(
     session_id: &Id,
     key: &ToolCallKey,
     cancellation: Option<&Cancellation>,
-) -> Result<(), StorageError> {
+    guard: Option<&GuardedCall>,
+) -> Result<bool, StorageError> {
     let ctx = ctx.clone();
     let session_id = session_id.clone();
     let key = key.clone();
     let cancellation = cancellation.cloned();
+    let guard = guard.cloned();
     run_write(store, WriteOptions::settlement(), move |tx| {
-        if cancellation
-            .as_ref()
-            .is_some_and(Cancellation::is_cancelled)
-        {
-            return Err(StorageError::Cancelled);
-        }
-        let session =
-            authorized_session(&mut *tx, &ctx, &session_id, SessionActors::AgentsAndHosts)?;
-        let row = tx
-            .sessions()
-            .tool_call(&session_id, &key.attempt_id.0, &key.native_call_id)?
-            .ok_or(StorageError::ScopeDenied)?;
-        if row.ordinal != key.ordinal.get() || row.response_sequence.is_some() {
-            return Err(StorageError::ScopeDenied);
-        }
-        if devworks_core::services::sessions::transcript::tool_dispatch_started(
-            &*tx.sessions(),
+        mark_started_in(
+            tx,
+            &ctx,
             &session_id,
             &key,
-            row.call_sequence,
-            session.last_durable_sequence(),
-        )? {
-            return Ok(());
-        }
-        let batch = turn::batch_of(
-            &session_id,
-            tx.new_id(IdKind::TranscriptBatch),
-            session.context_epoch,
-            session.next_sequence,
-            vec![TranscriptBody::ToolDispatchStarted { call: key }],
-            || tx.new_id(IdKind::TranscriptEntry),
-        );
-        match SessionWriter::append_in(tx, &ctx, &SessionBatch::entries(batch))? {
-            BatchOutcome::Accepted(_) => Ok(()),
-            BatchOutcome::Replayed(_) => Err(invalid("tool dispatch marker unexpectedly replayed")),
-            BatchOutcome::Refused(_) => Err(StorageError::ScopeDenied),
-        }
+            cancellation.as_ref(),
+            guard.as_ref(),
+        )
     })
+}
+
+fn mark_started_in(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    session_id: &Id,
+    key: &ToolCallKey,
+    cancellation: Option<&Cancellation>,
+    guard: Option<&GuardedCall>,
+) -> Result<bool, StorageError> {
+    if cancellation.is_some_and(Cancellation::is_cancelled) {
+        return Err(StorageError::Cancelled);
+    }
+    let session = authorized_session(&mut *tx, ctx, session_id, SessionActors::AgentsAndHosts)?;
+    if let Some(g) = guard
+        && !matches!(g.check(tx, ctx, &session, key)?, guards::Decision::Allow)
+    {
+        return Err(StorageError::Busy);
+    }
+    let row = tx
+        .sessions()
+        .tool_call(session_id, &key.attempt_id.0, &key.native_call_id)?
+        .ok_or(StorageError::ScopeDenied)?;
+    if row.ordinal != key.ordinal.get() || row.response_sequence.is_some() {
+        return Err(StorageError::ScopeDenied);
+    }
+    if devworks_core::services::sessions::transcript::tool_dispatch_started(
+        &*tx.sessions(),
+        session_id,
+        key,
+        row.call_sequence,
+        session.last_durable_sequence(),
+    )? {
+        return Ok(guard.is_some());
+    }
+    let batch = turn::batch_of(
+        session_id,
+        tx.new_id(IdKind::TranscriptBatch),
+        session.context_epoch,
+        session.next_sequence,
+        vec![TranscriptBody::ToolDispatchStarted { call: key.clone() }],
+        || tx.new_id(IdKind::TranscriptEntry),
+    );
+    match SessionWriter::append_in(tx, ctx, &SessionBatch::entries(batch))? {
+        BatchOutcome::Accepted(_) => Ok(false),
+        BatchOutcome::Replayed(_) => Err(invalid("tool dispatch marker unexpectedly replayed")),
+        BatchOutcome::Refused(_) => Err(StorageError::ScopeDenied),
+    }
 }
 
 /// A cancellation is final only when its response commits before the dispatch marker. Once

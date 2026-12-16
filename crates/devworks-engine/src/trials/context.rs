@@ -31,6 +31,9 @@ fn historical_read(policy: ContextPolicy) -> bool {
 // An Applied receipt can invalidate earlier workspace, queue, or service state.
 // Reading a file only allocates an immutable process output page.
 fn state_changed(step: &TrialStep) -> bool {
+    if step.action.get("guarded").is_some() {
+        return true;
+    }
     step.action.get("operation").is_some()
         && step.observation.pointer("/receipt/decision/kind") == Some(&json!("Applied"))
         && !(step.action["operation"] == "process.execute"
@@ -126,7 +129,11 @@ impl TrialContext {
                 return Err("cancelled");
             }
             let allowed = visible(step, private);
-            let original = if allowed {
+            let projected;
+            let original = if allowed && step.action.get("guarded").is_some() {
+                projected = super::public_observation(step.observation.clone());
+                &projected
+            } else if allowed {
                 &step.observation
             } else {
                 &unavailable

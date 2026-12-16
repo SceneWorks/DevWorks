@@ -1,6 +1,7 @@
 //! One delivery owns a Dreaming sweep. Provider results and action receipts can be recovered
 //! independently, and an uncertain original send never grants a second network request.
 mod graph;
+mod guards;
 mod model;
 mod reviews;
 mod similar;
@@ -165,7 +166,7 @@ impl NativeDreaming {
                         "Resume the journaled Dreaming tool calls".into(),
                     ));
                 }
-                match self.consume(lease, &context, &run, &round)? {
+                match self.consume(lease, &context, &run, &round, cancellation)? {
                     RoundStep::Finish(phase, reason) => {
                         return self.finish(lease, phase, reason, Some(&round));
                     }
@@ -675,6 +676,7 @@ impl NativeDreaming {
         ctx: &InvocationContext,
         run: &DreamRunRow,
         round: &RoundObservation,
+        cancellation: &Cancellation,
     ) -> Result<RoundStep, StorageError> {
         if round.result.outcome == Some(AttemptEnd::Incomplete) {
             return Ok(RoundStep::Finish(DreamPhase::Partial, "ProviderIncomplete"));
@@ -718,7 +720,7 @@ impl NativeDreaming {
                 let bytes = self.exact(ctx, artifact, 2 * 1024 * 1024)?;
                 let bodies: Vec<ProviderBody> = serde_json::from_slice(&bytes)
                     .map_err(|_| invalid("invalid Dreaming result artifact"))?;
-                self.apply_tool_round(lease, ctx, run, bodies)
+                self.apply_tool_round(lease, ctx, run, bodies, cancellation)
             }
             _ => Ok(RoundStep::Finish(DreamPhase::Failed, "ProviderFailed")),
         }

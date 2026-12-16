@@ -1507,6 +1507,8 @@ impl NativeProviders {
                     .map_err(|_| invalid("stored provider attempt identity"))?,
                 binding: serde_json::from_value(body["binding"].clone())
                     .map_err(|_| invalid("stored provider binding"))?,
+                guarded_plan: serde_json::from_value(body["guardedPlan"].clone())
+                    .map_err(|_| invalid("stored guarded plan"))?,
                 turn_start_sequence: body["turnStartSequence"].as_i64(),
                 source_context: serde_json::from_value(body["sourceContext"].clone())
                     .map_err(|_| invalid("stored provider source context"))?,
