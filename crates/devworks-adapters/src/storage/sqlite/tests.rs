@@ -1860,7 +1860,9 @@ fn claude_cutover_preserves_historical_identity_on_upgrade_and_restore() {
     let old = Harness::new();
     let legacy = &MIGRATIONS[..MIGRATIONS.partition_point(|migration| migration.version <= 90)];
     assert_eq!(legacy.last().unwrap().version, 90);
-    let latest = MIGRATIONS.last().unwrap().version;
+    let current = MIGRATIONS.last().unwrap();
+    let latest = current.version;
+    let minimum_reader = current.minimum_reader;
     std::fs::create_dir_all(old.root.path()).unwrap();
     let source = old.root.join(DATABASE_FILE);
     let conn = old.raw();
@@ -1972,7 +1974,7 @@ fn claude_cutover_preserves_historical_identity_on_upgrade_and_restore() {
         assert_eq!(history(conn), history_before);
         assert!(matches!(
             migrations::check(conn, legacy),
-            Err(StorageError::IncompatibleSchema(reason)) if reason.contains(&format!("requires reader version {latest}"))
+            Err(StorageError::IncompatibleSchema(reason)) if reason.contains(&format!("requires reader version {minimum_reader}"))
         ));
     };
     verify(&Connection::open(restored).unwrap());
