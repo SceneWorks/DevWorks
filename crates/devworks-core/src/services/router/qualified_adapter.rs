@@ -2043,6 +2043,7 @@ pub fn admit_qualified_adapter_route(
         kind: QUALIFIED_ADAPTER_ADMITTED_EVENT.into(),
         payload: json!({
             "record": record,
+            "comparisonExclusions": evidence.d5_report.map(|report| report.paired_cases.iter().map(|case| (&case.case_identity, &case.lineage_id)).collect::<Vec<_>>()),
         }),
     })?;
 
@@ -2100,11 +2101,47 @@ pub fn revoke_qualified_adapter_route(
     Ok(())
 }
 
-/// Load the latest durable state of a qualified adapter route from `history`.
-pub fn load_qualified_adapter_state(
+/// Comparison-only lineage evidence retained at admission. Earlier admissions
+/// remain routable; an experiment requires the original D5 case exclusions.
+pub fn adapter_comparison_exclusions(
+    tx: &mut dyn WriteTransaction,
+    record: &QualifiedAdapterRouteRecord,
+) -> Result<Vec<(Digest, Id)>, StorageError> {
+    let event = latest_adapter_event(tx.history(), &record.route_model_id)?
+        .ok_or(StorageError::ScopeDenied)?;
+    if event.kind != QUALIFIED_ADAPTER_ADMITTED_EVENT
+        || event.payload["record"]["routeDigest"] != record.route_digest
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    if let Some(cases) = event.payload.get("comparisonExclusions") {
+        return serde_json::from_value(cases.clone()).map_err(|_| {
+            StorageError::InvalidRecord("Invalid adapter comparison lineage evidence".into())
+        });
+    }
+    let report = crate::services::evals::sealed_comparison::load_unique_sealed_report(
+        tx.evals(),
+        &record.d5_report_digest,
+    )?;
+    if report.bindings.base_model != record.base_model
+        || report.bindings.adapter.adapter_digest != record.adapter_digest
+        || report.bindings.offered_build.quantization_tier != record.build_tier
+        || report.bindings.offered_build.runtime_tag != record.runtime_tag
+        || report.bindings.offered_build.backend != record.backend
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(report
+        .paired_cases
+        .into_iter()
+        .map(|case| (case.case_identity, case.lineage_id))
+        .collect())
+}
+
+fn latest_adapter_event(
     history: &dyn HistoryRead,
     route_model_id: &Id,
-) -> Result<StoredQualifiedAdapterState, StorageError> {
+) -> Result<Option<crate::ports::storage::EventRecord>, StorageError> {
     let filter = EventFilter::Aggregate {
         kind: QUALIFIED_ADAPTER_AGGREGATE.to_owned(),
         id: route_model_id.as_str().to_owned(),
@@ -2121,6 +2158,15 @@ pub fn load_qualified_adapter_state(
         }
         after = page.next_after;
     }
+    Ok(latest)
+}
+
+/// Load the latest durable state of a qualified adapter route from `history`.
+pub fn load_qualified_adapter_state(
+    history: &dyn HistoryRead,
+    route_model_id: &Id,
+) -> Result<StoredQualifiedAdapterState, StorageError> {
+    let latest = latest_adapter_event(history, route_model_id)?;
     let Some(event) = latest else {
         return Ok(StoredQualifiedAdapterState::Missing);
     };

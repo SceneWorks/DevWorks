@@ -103,6 +103,9 @@ pub trait EvalRead {
         run: &Id,
         key: &str,
     ) -> Result<Option<Value>, StorageError>;
+    /// Up to two locations of an exact DW-477 report, to distinguish a unique
+    /// persisted report from absent or ambiguous legacy provenance.
+    fn sealed_report_locations(&self, digest: &str) -> Result<Vec<(ProjectId, Id)>, StorageError>;
     /// Frozen DW-473 manifests in exclusive ascending dataset ID order, including historical freezes.
     fn training_dataset_ids(
         &self,
@@ -114,6 +117,13 @@ pub trait EvalRead {
     fn unindexed_optimization_campaigns(
         &self,
         project: &ProjectId,
+        limit: u16,
+    ) -> Result<Vec<Id>, StorageError>;
+    /// Trial-producing suite runs without verified case exposure, in ascending ID order.
+    fn unindexed_suite_runs(
+        &self,
+        project: &ProjectId,
+        after: Option<&Id>,
         limit: u16,
     ) -> Result<Vec<Id>, StorageError>;
     /// Native rubric manifests for a project and metric, in exclusive ascending run order.

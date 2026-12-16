@@ -9,6 +9,7 @@ use crate::ports::storage::{
 };
 use crate::protocol::{ActorId, Id, ProjectId, provider::Digest};
 use crate::services::evals::{economics, sealed_comparison as sealed, trial};
+pub(super) use assess::interval;
 pub use assess::{CaseResult, Contrast, Interval, Observation, Path, Report};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,6 +17,26 @@ use std::collections::{BTreeSet, HashSet};
 
 const PLAN: &str = "rsi/preregistration-v1";
 const REPORT: &str = "rsi/confirmation-v1";
+pub const SUITE_EXPOSURE: &str = "suite/case-exposure-v1";
+
+pub fn task_lineage(name: &Id) -> Result<Digest, StorageError> {
+    let digest = crate::fingerprint::canonical_digest(&json!(("task-lineage-v1", name)))
+        .map_err(|_| invalid("invalid task lineage"))?;
+    digest.try_into().map_err(invalid)
+}
+
+pub fn suite_case_lineage(path: &str) -> Result<Option<Digest>, StorageError> {
+    let Some(path) = path.strip_suffix(".json") else {
+        return Ok(None);
+    };
+    let parts: Vec<_> = path.split('/').collect();
+    let name = match parts.as_slice() {
+        ["cases", "train" | "validation" | "sealed", _, name]
+        | ["cases", "train" | "validation" | "sealed", _, _, _, name] => name,
+        _ => return Ok(None),
+    };
+    Id::new(*name).ok().as_ref().map(task_lineage).transpose()
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Resource {
@@ -232,51 +253,98 @@ pub fn preregister(
             Err(invalid("harness registration is frozen"))
         };
     }
-    if sealed::find_spent_sealed_split_in_tx(tx, project, &[], plan.sealed_manifest.as_str())?
-        .is_some()
-    {
-        return Err(invalid("sealed manifest already spent"));
-    }
-    let ledger = sealed::spent_split_ledger_run_id();
-    let mut keys = BTreeSet::new();
-    sealed::reserve_manifest(
+    let cases = plan
+        .cases
+        .iter()
+        .map(|c| (c.lineage.clone(), c.identity.clone(), c.runs.to_vec()))
+        .collect::<Vec<_>>();
+    let development = plan
+        .training_lineages
+        .iter()
+        .chain(&plan.validation_lineages)
+        .cloned()
+        .collect::<Vec<_>>();
+    reserve_cases(
         tx,
         project,
         run,
-        plan.sealed_manifest.as_str(),
+        &plan.sealed_manifest,
+        &binding,
         "harness",
-        binding.as_str(),
+        &cases,
+        &development,
     )?;
-    for c in &plan.cases {
-        keys.insert(format!("rsi/lineage/{}", c.lineage.as_str()));
-        keys.insert(format!("rsi/case/{}", c.identity.as_str()));
-        for id in &c.runs {
+    put(tx, project, run, PLAN, plan)
+}
+
+/// Atomically reserve an unopened population and its exact native receipt IDs.
+/// The caller commits its immutable plan in this same transaction and checks retries against it.
+#[allow(clippy::too_many_arguments)]
+pub fn reserve_cases(
+    tx: &mut dyn WriteTransaction,
+    project: &ProjectId,
+    run: &Id,
+    manifest: &Digest,
+    binding: &Digest,
+    kind: &str,
+    cases: &[(Digest, Digest, Vec<Id>)],
+    development_lineages: &[Digest],
+) -> Result<(), StorageError> {
+    if sealed::find_spent_sealed_split_in_tx(tx, project, &[], manifest.as_str())?.is_some() {
+        return Err(invalid("sealed manifest already spent"));
+    }
+    if cases.is_empty() {
+        return Err(invalid("sealed manifest is empty"));
+    }
+    let ledger = sealed::spent_split_ledger_run_id();
+    let mut keys = BTreeSet::new();
+    sealed::reserve_manifest(tx, project, run, manifest.as_str(), kind, binding.as_str())?;
+    for (lineage, identity, runs) in cases {
+        if runs.is_empty()
+            || !keys.insert(format!("rsi/lineage/{}", lineage.as_str()))
+            || !keys.insert(format!("rsi/case/{}", identity.as_str()))
+        {
+            return Err(invalid("duplicate or empty sealed case"));
+        }
+        for id in runs {
             if trial::load_receipt(tx.evals(), project, id)?.is_some()
                 || tx.evals().eval_evidence(project, id, START)?.is_some()
             {
                 return Err(invalid("sealed trial predates registration"));
             }
-            keys.insert(format!("rsi/trial/{}", id.as_str()));
+            if !keys.insert(format!("rsi/trial/{}", id.as_str())) {
+                return Err(invalid("duplicate sealed trial"));
+            }
         }
     }
-    let development: Vec<_> = plan
-        .training_lineages
+    let development: Vec<_> = development_lineages
         .iter()
-        .chain(&plan.validation_lineages)
         .map(|d| format!("rsi/lineage/{}", d.as_str()))
         .collect();
+    if development.iter().any(|key| keys.contains(key)) {
+        return Err(invalid("development and sealed lineages overlap"));
+    }
     let mut projects = sealed::list_all_store_project_ids(tx.projects())?;
     if !projects.contains(project) {
         projects.push(project.clone());
     }
+    let lineages = cases
+        .iter()
+        .map(|(lineage, _, _)| lineage.as_str())
+        .collect::<BTreeSet<_>>();
+    let identities = cases
+        .iter()
+        .map(|(_, identity, _)| identity.as_str())
+        .collect::<BTreeSet<_>>();
     for p in projects {
-        for c in &plan.cases {
+        check_legacy_suite_exposure(tx, &p, &lineages, &identities)?;
+        for (lineage, identity, _) in cases {
             if tx
                 .evals()
                 .eval_evidence(
                     &p,
                     &ledger,
-                    &format!("rsi/development/{}", c.lineage.as_str()),
+                    &format!("rsi/development/{}", lineage.as_str()),
                 )?
                 .is_some()
             {
@@ -287,7 +355,7 @@ pub fn preregister(
                 .eval_evidence(
                     &p,
                     &ledger,
-                    &format!("rsi/development-case/{}", c.identity.as_str()),
+                    &format!("rsi/development-case/{}", identity.as_str()),
                 )?
                 .is_some()
             {
@@ -300,11 +368,7 @@ pub fn preregister(
             }
         }
     }
-    for d in plan
-        .training_lineages
-        .iter()
-        .chain(&plan.validation_lineages)
-    {
+    for d in development_lineages {
         let key = format!("rsi/development/{}", d.as_str());
         if tx.evals().eval_evidence(project, &ledger, &key)?.is_none() {
             put(tx, project, &ledger, &key, &true)?;
@@ -313,7 +377,59 @@ pub fn preregister(
     for key in keys {
         put(tx, project, &ledger, &key, &binding)?;
     }
-    put(tx, project, run, PLAN, plan)
+    Ok(())
+}
+
+// Earlier suite workers committed the exact approved revision before preparing their
+// trials. Treat all bound cases in that revision as exposed, including after partial runs.
+fn check_legacy_suite_exposure(
+    tx: &mut dyn WriteTransaction,
+    project: &ProjectId,
+    lineages: &BTreeSet<&str>,
+    identities: &BTreeSet<&str>,
+) -> Result<(), StorageError> {
+    use crate::services::{evals::runs, instructions::suite};
+    let unverifiable = || invalid("An earlier suite run has unverified case exposure");
+    let mut after = None;
+    loop {
+        let runs = tx
+            .evals()
+            .unindexed_suite_runs(project, after.as_ref(), 64)?;
+        for id in &runs {
+            let run = runs::read_run(tx.evals(), project, id)?.ok_or_else(unverifiable)?;
+            if &run.id != id || &run.plan.request.project_id != project {
+                return Err(unverifiable());
+            }
+            if run.plan.estimate.expected_trials.get() == 0 {
+                continue;
+            }
+            let request = &run.plan.request;
+            let revision = tx
+                .instructions()
+                .instruction_revision(&request.suite_id, request.suite_revision.get())?
+                .filter(|r| r.content_digest == run.plan.content.as_str())
+                .ok_or_else(unverifiable)?;
+            let definition = suite::parsed_of(&revision)?;
+            let criteria = definition.comparison.ok_or_else(unverifiable)?;
+            if criteria.case_projects.is_empty() {
+                return Err(unverifiable());
+            }
+            for (path, case) in criteria.case_projects {
+                if identities.contains(case.case_identity.as_str())
+                    || suite_case_lineage(&path)?
+                        .is_some_and(|lineage| lineages.contains(lineage.as_str()))
+                {
+                    return Err(invalid(
+                        "A sealed case or lineage was exposed by an earlier suite run",
+                    ));
+                }
+            }
+        }
+        if runs.len() < 64 {
+            return Ok(());
+        }
+        after = runs.last().cloned();
+    }
 }
 
 /// Read host-owned trial evidence in one snapshot. Finalization is idempotent, including
@@ -490,12 +606,20 @@ pub fn development_evidence(
     receipt: &trial::TrialReceipt,
     resource: Resource,
 ) -> Result<(Observation, Value), StorageError> {
-    let usage = economics::trial::arm(read, receipt)?;
-    let observation = assess::observation(receipt, &usage, resource)?;
+    let (observation, usage) = observation_with_economics(read, receipt, resource)?;
     Ok((
         observation,
         json!({"totals":usage["totals"],"contextDelivery":usage["contextDelivery"],"attributionComplete":usage["attributionComplete"]}),
     ))
+}
+
+pub fn observation_with_economics(
+    read: &dyn crate::ports::storage::ReadSnapshot,
+    receipt: &trial::TrialReceipt,
+    resource: Resource,
+) -> Result<(Observation, Value), StorageError> {
+    let usage = economics::trial::arm(read, receipt)?;
+    Ok((assess::observation(receipt, &usage, resource)?, usage))
 }
 
 /// Register development exposure before sending a single training example.
@@ -505,23 +629,70 @@ pub fn expose_development(
     project: &ProjectId,
     cases: &[(Digest, Digest)],
 ) -> Result<(), StorageError> {
+    expose_cases(
+        tx,
+        project,
+        cases
+            .iter()
+            .map(|(lineage, identity)| (Some(lineage), identity)),
+    )
+}
+
+/// The suite worker calls this only after verifying every approved case against its frozen input.
+pub fn expose_suite_cases(
+    tx: &mut dyn WriteTransaction,
+    project: &ProjectId,
+    run: &Id,
+    cases: &[(Option<Digest>, Digest)],
+) -> Result<(), StorageError> {
+    expose_cases(
+        tx,
+        project,
+        cases
+            .iter()
+            .map(|(lineage, identity)| (lineage.as_ref(), identity)),
+    )?;
+    if tx
+        .evals()
+        .eval_evidence(project, run, SUITE_EXPOSURE)?
+        .is_none()
+    {
+        put(tx, project, run, SUITE_EXPOSURE, &true)?;
+    }
+    Ok(())
+}
+
+fn expose_cases<'a>(
+    tx: &mut dyn WriteTransaction,
+    project: &ProjectId,
+    cases: impl IntoIterator<Item = (Option<&'a Digest>, &'a Digest)>,
+) -> Result<(), StorageError> {
     let ledger = sealed::spent_split_ledger_run_id();
-    let projects = sealed::list_all_store_project_ids(tx.projects())?;
+    let mut projects = sealed::list_all_store_project_ids(tx.projects())?;
+    if !projects.contains(project) {
+        projects.push(project.clone());
+    }
     for (lineage, identity) in cases {
         for p in &projects {
             for key in [
-                format!("rsi/lineage/{}", lineage.as_str()),
-                format!("rsi/case/{}", identity.as_str()),
-            ] {
+                lineage.map(|lineage| format!("rsi/lineage/{}", lineage.as_str())),
+                Some(format!("rsi/case/{}", identity.as_str())),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 if tx.evals().eval_evidence(p, &ledger, &key)?.is_some() {
                     return Err(invalid("sealed material cannot be used for development"));
                 }
             }
         }
         for key in [
-            format!("rsi/development/{}", lineage.as_str()),
-            format!("rsi/development-case/{}", identity.as_str()),
-        ] {
+            lineage.map(|lineage| format!("rsi/development/{}", lineage.as_str())),
+            Some(format!("rsi/development-case/{}", identity.as_str())),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if tx.evals().eval_evidence(project, &ledger, &key)?.is_none() {
                 put(tx, project, &ledger, &key, &true)?;
             }

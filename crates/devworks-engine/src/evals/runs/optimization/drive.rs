@@ -7,7 +7,7 @@ struct Draft {
 }
 
 impl Contract {
-    fn original(&self) -> Variant {
+    pub(super) fn original(&self) -> Variant {
         Variant {
             revision: self.baseline.revision.clone(),
             policy: Policy::default(),
@@ -53,13 +53,13 @@ fn parse(text: &str, c: &Contract, previous: &[&History]) -> Result<Vec<Variant>
         })
         .collect()
 }
-struct Driver<'a> {
-    worker: &'a Worker,
-    ctx: &'a InvocationContext,
-    campaign: &'a Campaign,
-    materials: Materials,
-    cancel: &'a Cancellation,
-    trials: NativeTrials,
+pub(super) struct Driver<'a> {
+    pub(super) worker: &'a Worker,
+    pub(super) ctx: &'a InvocationContext,
+    pub(super) campaign: &'a Campaign,
+    pub(super) materials: &'a Materials,
+    pub(super) cancel: &'a Cancellation,
+    pub(super) trials: NativeTrials,
 }
 impl Driver<'_> {
     fn c(&self) -> &Contract {
@@ -141,7 +141,7 @@ impl Driver<'_> {
         }
         parse(&reply, c, history).map(Some)
     }
-    fn arm(
+    pub(super) fn arm(
         &self,
         case: &Input,
         variant: &Variant,
@@ -180,7 +180,7 @@ impl Driver<'_> {
             measurement_binding: Some(c.measurement.clone()),
         })
     }
-    fn receipt(&self, arm: &TrialArm, v: &Variant) -> Id {
+    pub(super) fn receipt(&self, arm: &TrialArm, v: &Variant) -> Id {
         let id = if self.c().build.is_some() {
             native::build_arm_ids(&arm.id)[usize::from(v.revision != self.c().baseline.revision)]
                 .clone()
@@ -189,7 +189,7 @@ impl Driver<'_> {
         };
         native::receipt_id(self.ctx, &id, 1)
     }
-    async fn execute(
+    pub(super) async fn execute(
         &self,
         case: &Input,
         variant: &Variant,
@@ -648,7 +648,7 @@ pub(super) async fn advance(
         worker: w,
         ctx,
         campaign: &state.campaign,
-        materials,
+        materials: &materials,
         cancel,
         trials,
     };
@@ -813,7 +813,7 @@ impl crate::Runtime {
             worker: w,
             ctx: &owner,
             campaign: &state.campaign,
-            materials,
+            materials: &materials,
             cancel: &cancel,
             trials,
         };

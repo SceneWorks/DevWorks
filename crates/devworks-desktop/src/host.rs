@@ -1871,6 +1871,7 @@ impl Backend for DesktopBackend {
                 | Command::Training { .. }
                 | Command::Sample(_)
                 | Command::Decide { .. }
+                | Command::CompareAdapter(_)
         ) && !self.host.runtime.control_quiet_since(received)
         {
             return Err("Release desktop control and review the optimization again.".into());

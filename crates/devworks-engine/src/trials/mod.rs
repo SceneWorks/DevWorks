@@ -560,6 +560,22 @@ fn classify_fatal_step_error(
     }
 }
 
+pub(crate) fn trial_request_id(
+    campaign: &Id,
+    snapshot: &str,
+    repetition: u16,
+    turn: u8,
+    cache_revision: Option<&Digest>,
+) -> Result<Id, &'static str> {
+    let identity = (campaign, snapshot, repetition, turn);
+    let encoded = match cache_revision {
+        Some(revision) => serde_json::to_vec(&("frozen-trial-cache-v1", revision, identity)),
+        None => serde_json::to_vec(&identity),
+    }
+    .map_err(|_| "invalid request identity")?;
+    Id::new(format!("trial-{}", sha256_hex(&encoded))).map_err(|_| "invalid request identity")
+}
+
 async fn run_one_with_worker(
     campaign: &Id,
     snapshot: &FrozenTrial,
@@ -775,26 +791,18 @@ async fn execute(
                 turns_completed: turn.saturating_sub(1),
             };
         }
-        let identity = (campaign, snapshot.identity(), run.repetition, turn);
-        let encoded = match inference.cache_revision() {
-            Some(revision) => serde_json::to_vec(&("frozen-trial-cache-v1", revision, identity)),
-            None => serde_json::to_vec(&identity),
-        };
-        let digest = match encoded {
-            Ok(bytes) => sha256_hex(&bytes),
-            Err(_) => {
-                return RunExecution::InfrastructureFailure {
-                    class: InfraErrorClass::SandboxSetup,
-                    detail: "invalid request identity",
-                };
-            }
-        };
-        let request_id = match Id::new(format!("trial-{digest}")) {
+        let request_id = match trial_request_id(
+            campaign,
+            snapshot.identity(),
+            run.repetition,
+            turn,
+            inference.cache_revision(),
+        ) {
             Ok(id) => id,
-            Err(_) => {
+            Err(reason) => {
                 return RunExecution::InfrastructureFailure {
                     class: InfraErrorClass::SandboxSetup,
-                    detail: "invalid request identity",
+                    detail: reason,
                 };
             }
         };

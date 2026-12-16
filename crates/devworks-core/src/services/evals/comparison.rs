@@ -6,6 +6,7 @@ mod native;
 mod paired;
 mod recorded;
 pub mod rsi;
+pub mod factorial;
 
 pub use judged::{JudgeObservation, RubricSelection, recorded_selections};
 pub use native::{

@@ -22,8 +22,8 @@ use devworks_core::{
     ports::{
         mcp::{SamplingCall, SamplingMessage, SamplingRefusal},
         storage::{
-            ACTIVE, ApplicationStore, EvalEvidence, EvalRead, StorageError, WriteOptions,
-            WriteTransaction,
+            ACTIVE, ApplicationStore, EvalEvidence, EvalRead, ReadSnapshot, StorageError,
+            WriteOptions, WriteTransaction,
         },
     },
     protocol::{ActorId, OperationId, ProjectId, Revision, provider::Digest},
@@ -180,6 +180,7 @@ pub struct NativeTrials {
     training_capture: Option<Arc<crate::evals::rollout_capture::optimized::LiveCapture>>,
     guarded: bool,
     suite_custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
+    ordinary_suite: bool,
     instructions: Option<Arc<devworks_core::services::instructions::InstructionService>>,
     builds: Option<build::BuildTrials>,
     managed_assignments: Option<managed_assignment::ManagedAssignments>,
@@ -371,6 +372,7 @@ impl NativeTrials {
         Self {
             training_capture: None,
             suite_custody: None,
+            ordinary_suite: false,
             guarded: false,
             instructions: None,
             builds: None,
@@ -398,6 +400,11 @@ impl NativeTrials {
         self.training_capture = Some(capture);
         self
     }
+    pub(crate) fn with_ordinary_suite(mut self) -> Self {
+        self.ordinary_suite = true;
+        self
+    }
+
     pub(crate) fn with_suite_custody(
         mut self,
         custody: Arc<dyn devworks_core::services::usage::host::AttemptCustody>,
@@ -1487,6 +1494,12 @@ impl NativeTrials {
                 .map_err(|_| invalid("trial inference session unavailable"))?
                 .map_err(|_| StorageError::ScopeDenied)?;
                 let agent = Agent {
+                    suite_trial: self.ordinary_suite.then(|| OrdinarySuiteTrial {
+                        receipt: id.clone(),
+                        arm: execution.arm.id.clone(),
+                        snapshot: execution.snapshot.clone(),
+                        repetition,
+                    }),
                     cache_revision: FrozenTrialCache::for_manifest(&execution, &id),
                     owner: self,
                     grant,
@@ -1826,7 +1839,105 @@ impl FrozenTrialCache {
     }
 }
 
+/// A native trial run ID minted only after its persisted manifest and start are checked.
+pub(crate) struct OrdinarySuiteTrial {
+    receipt: Id,
+    arm: Id,
+    snapshot: Digest,
+    repetition: u16,
+}
+
+impl OrdinarySuiteTrial {
+    pub(crate) fn binding(&self, turn: u8) -> Value {
+        json!({"receipt":self.receipt,"arm":self.arm,"snapshot":self.snapshot,
+            "repetition":self.repetition,"turn":turn})
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrdinarySuiteTurn {
+    receipt: Id,
+    arm: Id,
+    snapshot: Digest,
+    repetition: u16,
+    turn: u8,
+}
+
+impl OrdinarySuiteTurn {
+    fn matches_request(
+        &self,
+        manifest: &Manifest,
+        owner: &ActorId,
+        campaign: &Id,
+        receipt: &Id,
+        request: &Id,
+    ) -> bool {
+        manifest.owner == *owner
+            && manifest.arm.id == self.arm
+            && manifest.snapshot == self.snapshot
+            && (1..=manifest.repetitions).contains(&self.repetition)
+            && (1..=MAX_TURNS).contains(&self.turn)
+            && self.receipt == *receipt
+            && trial_request_id(
+                campaign,
+                self.snapshot.as_str(),
+                self.repetition,
+                self.turn,
+                None,
+            )
+            .is_ok_and(|derived| derived == *request)
+    }
+}
+
+pub(crate) fn verify_ordinary_suite_trial(
+    read: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+    request: &devworks_core::protocol::provider::InferenceRequest,
+    binding: &Value,
+) -> Result<bool, StorageError> {
+    use devworks_core::{protocol::provider::ModelSelection, services::evals::runs};
+    let (Some(project), ModelSelection::Model { model_id }, Ok(binding)) = (
+        ctx.project_id(),
+        &request.options.selection,
+        serde_json::from_value::<OrdinarySuiteTurn>(binding.clone()),
+    ) else {
+        return Ok(false);
+    };
+    let campaign = campaign(ctx, &binding.arm);
+    let Some(manifest) = saved_manifest(read.evals(), project, &campaign)? else {
+        return Ok(false);
+    };
+    let Some(run) = runs::read_run(read.evals(), project, ctx.invocation_id())? else {
+        return Ok(false);
+    };
+    Ok(run.id == *ctx.invocation_id()
+        && run.runner == *ctx.principal()
+        && run.plan.request.project_id == *project
+        && manifest.project == *project
+        && manifest.arm.subject == run.plan.request.suite_id
+        && manifest.arm.revision == run.plan.request.suite_revision
+        && manifest.arm.model == *model_id
+        && manifest.arm.subject_field == SubjectField::Model
+        && manifest.arm.instructions.is_empty()
+        && manifest.arm.max_tokens == run.plan.request.max_tokens
+        && manifest.arm.temperature.is_none()
+        && manifest.repetitions == run.plan.request.repetitions
+        && binding.matches_request(
+            &manifest,
+            ctx.principal(),
+            &campaign,
+            &receipt_id(ctx, &binding.arm, binding.repetition),
+            &request.request_id,
+        )
+        && read
+            .evals()
+            .eval_evidence(project, &binding.receipt, "trial/start-v1")?
+            == Some(json!({"registration":null})))
+}
+
 struct Agent<'a> {
+    suite_trial: Option<OrdinarySuiteTrial>,
     cache_revision: Option<FrozenTrialCache>,
     policy: devworks_core::services::evals::policy::Policy,
     owner: &'a NativeTrials,
@@ -1863,6 +1974,7 @@ impl TrialInference for Agent<'_> {
         .with_training_capture(a.training_capture.clone())
         .with_evaluation_route(self.route.clone())
         .with_evaluation_custody(a.suite_custody.clone())
+        .with_ordinary_suite_trial(self.suite_trial.as_ref().map(|trial| (trial, turn.turn)))
         .with_frozen_trial_cache(self.cache_revision.clone());
         let call = SamplingCall {
             ordinal: turn.turn,
@@ -2286,6 +2398,32 @@ mod tests {
             managed: None,
             managed_trial: None,
         }
+    }
+
+    #[test]
+    fn ordinary_suite_turn_refuses_forged_request_receipt_and_owner() {
+        let manifest = test_manifest(&test_case());
+        let campaign = Id::new("native-suite-campaign").unwrap();
+        let receipt = Id::new("native-suite-receipt").unwrap();
+        let other = Id::new("different-id").unwrap();
+        let witness = OrdinarySuiteTurn {
+            receipt: receipt.clone(),
+            arm: manifest.arm.id.clone(),
+            snapshot: manifest.snapshot.clone(),
+            repetition: 1,
+            turn: 2,
+        };
+        let request = trial_request_id(&campaign, witness.snapshot.as_str(), 1, 2, None).unwrap();
+        assert!(witness.matches_request(&manifest, &manifest.owner, &campaign, &receipt, &request));
+        assert!(!witness.matches_request(&manifest, &manifest.owner, &campaign, &receipt, &other));
+        assert!(!witness.matches_request(&manifest, &manifest.owner, &campaign, &other, &request));
+        assert!(!witness.matches_request(
+            &manifest,
+            &ActorId(other),
+            &campaign,
+            &receipt,
+            &request
+        ));
     }
 
     #[test]
