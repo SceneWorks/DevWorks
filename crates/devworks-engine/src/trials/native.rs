@@ -1593,9 +1593,12 @@ impl NativeTrials {
                 put(tx, &project, &receipt.id, "trial/producer-v1".into(), json!(image))?;
             }
             // Keep volatile timing out of the frozen measurement and receipt identity.
-            let resumed=devworks_core::services::evals::comparison::rsi::trial_resumed(tx.evals(),&project,&receipt.id)?;
+            let resumed = devworks_core::services::evals::comparison::rsi::trial_resumed(
+                tx.evals(), &project, &receipt.id,
+            )?;
+            let elapsed_ms = (!resumed).then_some(elapsed.as_millis());
             put(tx,&project,&receipt.id,"trial/economics-v1".into(),
-                json!({"elapsedMs":(!resumed).then(||elapsed.as_millis()),"managedTools":managed_tools}))?;
+                json!({"elapsedMs":elapsed_ms,"managedTools":managed_tools}))?;
             put(
                 tx,
                 &project,
