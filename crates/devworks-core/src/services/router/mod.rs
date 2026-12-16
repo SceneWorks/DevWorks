@@ -375,6 +375,9 @@ struct Facts {
     cooling: BTreeMap<String, i64>,
     /// Qualified adapter routes that failed durable admission, integrity, revocation, or LocalFree checks.
     adapter_blocks: BTreeMap<String, &'static str>,
+    /// Verified base route upstream model IDs for admitted qualified adapter routes (used for
+    /// `EmbeddedLocal` discovery checks against installed snapshot IDs in `discovered`).
+    adapter_base_routes: BTreeMap<String, String>,
 }
 
 /// The configured members of every tier (Settings, workspace scope), in order.
@@ -473,23 +476,50 @@ fn collect_adapter_connections(
     Ok(conns)
 }
 
-fn collect_adapter_blocks(
+fn collect_adapter_state(
     rows: &[StoredRouteModel],
     conns: &BTreeMap<String, Option<StoredConnection>>,
     history: &dyn HistoryRead,
-) -> BTreeMap<String, &'static str> {
+) -> (BTreeMap<String, &'static str>, BTreeMap<String, String>) {
     let mut blocks = BTreeMap::new();
+    let mut base_routes = BTreeMap::new();
     for row in rows {
         if qualified_adapter::is_qualified_adapter_upstream(&row.upstream_model_id) {
             let conn = conns.get(row.id.as_str()).and_then(|c| c.as_ref());
-            if let Err(code) =
-                qualified_adapter::verify_catalog_adapter_eligibility(row, conn, history)
-            {
-                blocks.insert(row.id.as_str().to_owned(), code);
+            match qualified_adapter::verify_catalog_adapter_eligibility(row, conn, history) {
+                Ok(Some(record)) => {
+                    let base = rows.iter().find(|candidate| {
+                        candidate.id == record.base_route_model_id
+                            && !qualified_adapter::is_qualified_adapter_upstream(
+                                &candidate.upstream_model_id,
+                            )
+                            && (row.endpoint_profile
+                                != qualified_adapter::QUALIFIED_ADAPTER_EMBEDDED_PROFILE
+                                || (candidate.endpoint_profile
+                                    == qualified_adapter::QUALIFIED_ADAPTER_EMBEDDED_PROFILE
+                                    && candidate.connection_id == row.connection_id))
+                    });
+                    match base {
+                        None => {
+                            blocks.insert(
+                                row.id.as_str().to_owned(),
+                                qualified_adapter::ADAPTER_BASE_ROUTE_MISSING,
+                            );
+                        }
+                        Some(base) => {
+                            base_routes
+                                .insert(row.id.as_str().to_owned(), base.upstream_model_id.clone());
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(code) => {
+                    blocks.insert(row.id.as_str().to_owned(), code);
+                }
             }
         }
     }
-    blocks
+    (blocks, base_routes)
 }
 
 fn facts(snapshot: &dyn ReadSnapshot, now: i64) -> Result<Facts, StorageError> {
@@ -533,7 +563,7 @@ fn facts_with(
 ) -> Result<Facts, StorageError> {
     let rows = routing_models(router)?;
     let conns = collect_adapter_connections(&rows, router)?;
-    let adapter_blocks = collect_adapter_blocks(&rows, &conns, history);
+    let (adapter_blocks, adapter_base_routes) = collect_adapter_state(&rows, &conns, history);
     let ordered = rows.iter().map(|m| m.id.clone()).collect();
     let models = rows
         .into_iter()
@@ -546,6 +576,7 @@ fn facts_with(
         ordered,
         cooling: select::active_cooldowns(&cooldowns, now),
         adapter_blocks,
+        adapter_base_routes,
     })
 }
 fn facts_from_tx(
@@ -560,7 +591,7 @@ fn facts_from_tx(
         let cooldowns = router.cooldowns()?;
         (rows, conns, cooldowns)
     };
-    let adapter_blocks = collect_adapter_blocks(&rows, &conns, tx.history());
+    let (adapter_blocks, adapter_base_routes) = collect_adapter_state(&rows, &conns, tx.history());
     let ordered = rows.iter().map(|m| m.id.clone()).collect();
     let models = rows
         .into_iter()
@@ -572,6 +603,7 @@ fn facts_from_tx(
         ordered,
         cooling: select::active_cooldowns(&cooldowns, now),
         adapter_blocks,
+        adapter_base_routes,
     })
 }
 
@@ -649,9 +681,12 @@ impl Facts {
                 .filter(|c| c.id == pin.connection_id)
                 .cloned()
                 .collect();
-            let mut assessed = select::assess(
+            let mut assessed = select::assess_with_alias(
                 &pin.model_id,
                 self.models.get(pin.model_id.as_str()),
+                self.adapter_base_routes
+                    .get(pin.model_id.as_str())
+                    .map(String::as_str),
                 &scope,
                 &self.cooling,
                 need,
@@ -739,9 +774,12 @@ impl Facts {
                 let conn = target_connection
                     .as_ref()
                     .or_else(|| preferred.filter(|(m, _)| *m == &id).map(|(_, c)| c));
-                let mut candidate = select::assess(
+                let mut candidate = select::assess_with_alias(
                     &id,
                     self.models.get(id.as_str()),
+                    self.adapter_base_routes
+                        .get(id.as_str())
+                        .map(String::as_str),
                     scope,
                     &self.cooling,
                     need,
@@ -1485,7 +1523,11 @@ impl InferenceRouter {
                 row.availability_reason = Some(wire_label(adapter_block));
                 row.offered_efforts = Some(BoundedList(Vec::new()));
             } else {
-                let mut inventory = select::inventory(m, &connections);
+                let mut inventory = select::inventory_with_alias(
+                    m,
+                    f.adapter_base_routes.get(m.id.as_str()).map(String::as_str),
+                    &connections,
+                );
                 if qualified_adapter::is_qualified_adapter_upstream(&m.upstream_model_id)
                     && inventory.available.is_none()
                     && connections.iter().any(|c| {
@@ -1978,9 +2020,12 @@ impl InferenceRouter {
                 .filter(|c| c.id == pin.connection_id)
                 .cloned()
                 .collect();
-            let mut a = select::assess(
+            let mut a = select::assess_with_alias(
                 &pin.model_id,
                 f.models.get(pin.model_id.as_str()),
+                f.adapter_base_routes
+                    .get(pin.model_id.as_str())
+                    .map(String::as_str),
                 &scope,
                 &f.cooling,
                 &need,

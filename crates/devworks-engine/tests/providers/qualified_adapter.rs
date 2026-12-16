@@ -40,8 +40,8 @@ use devworks_core::services::router::qualified_adapter::{
     QUALIFIED_ADAPTER_REFUSAL_AGGREGATE, QualifiedAdapterError, QualifiedAdapterEvidence,
     QualifiedAdapterRouteCandidate, QualifiedAdapterRouteRecord, ServingMatrixEntry,
     ServingMatrixSource, ServingQualificationMatrix, admit_qualified_adapter_route,
-    load_active_qualified_adapter_route, reverify_qualified_adapter_for_reload,
-    revoke_qualified_adapter_route,
+    load_active_qualified_adapter_route, qualified_adapter_embedded_route_id,
+    reverify_qualified_adapter_for_reload, revoke_qualified_adapter_route,
 };
 use devworks_core::services::usage::accounting;
 use devworks_engine::providers::driver::NativeInvocation;
@@ -2984,4 +2984,1035 @@ fn prepare_adapted_dispatch_rejects_second_adapter_when_capacity_full_with_activ
         Some((2, 1))
     );
     drop(lease_b);
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end EmbeddedLocal (DW-F22 + DW-478) integration tests
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EmbeddedLoadEvent {
+    snapshot: String,
+    adapter: Option<devworks_core::providers::local::AdapterLoadTarget>,
+}
+
+#[derive(Clone)]
+struct ScriptedEmbeddedAdapterRuntime {
+    expected_snapshot: String,
+    loads: Arc<Mutex<Vec<EmbeddedLoadEvent>>>,
+    fail_adapted_mismatch: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ScriptedEmbeddedAdapterRuntime {
+    fn new(expected_snapshot: impl Into<String>) -> Self {
+        Self {
+            expected_snapshot: expected_snapshot.into(),
+            loads: Arc::new(Mutex::new(Vec::new())),
+            fail_adapted_mismatch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn base_load_count(&self) -> usize {
+        self.loads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.adapter.is_none())
+            .count()
+    }
+
+    fn adapted_load_count(&self) -> usize {
+        self.loads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.adapter.is_some())
+            .count()
+    }
+}
+
+struct ScriptedEmbeddedLoaded {
+    reply_text: String,
+    emit_tool: bool,
+}
+
+impl devworks_core::providers::local::Loaded for ScriptedEmbeddedLoaded {
+    fn generate(
+        &self,
+        request: &devworks_core::providers::local::Request,
+        cancellation: &Cancellation,
+        event: &mut dyn FnMut(devworks_core::providers::local::Delta),
+    ) -> Result<devworks_core::providers::local::Output, devworks_core::providers::local::Fault>
+    {
+        use devworks_core::providers::local;
+        if cancellation.is_cancelled() {
+            return Ok(local::Output {
+                finish: local::Finish::Cancelled,
+                tools: Vec::new(),
+                reasoning: None,
+                usage: local::Usage::default(),
+            });
+        }
+        event(local::Delta::Reasoning("local-thought".into()));
+        event(local::Delta::Text(self.reply_text.clone()));
+        let usage = local::Usage {
+            prompt_tokens: Some(16),
+            generated_tokens: Some(5),
+            prefix_hit_tokens: Some(0),
+        };
+        event(local::Delta::Usage(usage));
+        let tools = if self.emit_tool && !request.tools.is_empty() {
+            vec![local::ToolCall {
+                name: request.tools[0].wire_name.clone(),
+                arguments: serde_json::from_value(json!({"sessionId": "session"})).unwrap(),
+            }]
+        } else {
+            Vec::new()
+        };
+        Ok(local::Output {
+            finish: local::Finish::Stop,
+            tools,
+            reasoning: Some("local-thought".into()),
+            usage,
+        })
+    }
+
+    fn synchronize(&self) -> Result<(), devworks_core::providers::local::Fault> {
+        Ok(())
+    }
+}
+
+impl devworks_core::providers::local::Runtime for ScriptedEmbeddedAdapterRuntime {
+    fn profile(
+        &self,
+        model_id: &Id,
+    ) -> Result<devworks_core::providers::local::Profile, StorageError> {
+        if model_id.as_str() != self.expected_snapshot {
+            return Err(StorageError::unavailable(
+                devworks_core::ports::storage::Unavailable::UnsupportedRuntime,
+                "LocalSnapshotMissing",
+            ));
+        }
+        Ok(devworks_core::providers::local::Profile {
+            snapshot: self.expected_snapshot.clone(),
+            context_tokens: 10_000,
+            efforts: vec!["Low".into(), "High".into(), "XHigh".into()],
+            images: true,
+            tools: true,
+            thinking: true,
+            structured_output: true,
+        })
+    }
+
+    fn publication(&self, snapshot: &str) -> Result<u64, devworks_core::providers::local::Fault> {
+        if snapshot != self.expected_snapshot {
+            return Err(devworks_core::providers::local::Fault {
+                code: "LocalSnapshotMissing",
+                detail: "unknown snapshot".into(),
+            });
+        }
+        Ok(0)
+    }
+
+    fn load(
+        &self,
+        snapshot: &str,
+        _cancellation: &Cancellation,
+    ) -> Result<
+        devworks_core::providers::local::LoadedSnapshot,
+        devworks_core::providers::local::Fault,
+    > {
+        self.loads.lock().unwrap().push(EmbeddedLoadEvent {
+            snapshot: snapshot.to_owned(),
+            adapter: None,
+        });
+        Ok(devworks_core::providers::local::LoadedSnapshot {
+            publication: 0,
+            model: Box::new(ScriptedEmbeddedLoaded {
+                reply_text: "base-embedded-reply".into(),
+                emit_tool: false,
+            }),
+        })
+    }
+
+    fn load_adapted(
+        &self,
+        snapshot: &str,
+        adapter: &devworks_core::providers::local::AdapterLoadTarget,
+        _cancellation: &Cancellation,
+    ) -> Result<
+        devworks_core::providers::local::LoadedSnapshot,
+        devworks_core::providers::local::Fault,
+    > {
+        self.loads.lock().unwrap().push(EmbeddedLoadEvent {
+            snapshot: snapshot.to_owned(),
+            adapter: Some(adapter.clone()),
+        });
+        if self
+            .fail_adapted_mismatch
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(devworks_core::providers::local::Fault {
+                code: "LocalAdapterMismatch",
+                detail: "scripted adapter digest mismatch".into(),
+            });
+        }
+        Ok(devworks_core::providers::local::LoadedSnapshot {
+            publication: 0,
+            model: Box::new(ScriptedEmbeddedLoaded {
+                reply_text: format!("adapted-embedded-reply:{}", adapter.expected_adapter_digest),
+                emit_tool: false,
+            }),
+        })
+    }
+}
+
+fn admit_embedded_qwen4_adapter(f: &Fx, disk: &DiskAdapterFixture) -> QualifiedAdapterRouteRecord {
+    let adapter_route_id = qualified_adapter_embedded_route_id(&f.model, &disk.adapter_digest);
+    let base = qwen4_base_binding(&disk.base_config_sha256);
+    let matrix = ServingQualificationMatrix::build(vec![ServingMatrixEntry {
+        entry_id: "sw-7394-mlx-q4-embedded".into(),
+        source: ServingMatrixSource::Qwen4Sw7394,
+        runtime_tag: "inference-v0.12.0".into(),
+        backend: "mlx".into(),
+        platform: "macos-arm64".into(),
+        build_tier: BuildQuantizationTier::Q4,
+        base_model: base.clone(),
+        qualified: true,
+        published_digest: digest_ref('1'),
+    }])
+    .unwrap();
+    let d5 = build_d5_report(
+        base.clone(),
+        &disk.adapter_digest,
+        BuildQuantizationTier::Q4,
+        BuildQuantizationTier::Q4,
+        false,
+        true,
+    );
+    let receipt = build_receipt(true);
+    let live_build = build_live_build();
+    let witnesses = build_witnesses(
+        base.clone(),
+        BuildQuantizationTier::Q4,
+        &disk.adapter_digest,
+        None,
+    );
+    let candidate = QualifiedAdapterRouteCandidate {
+        route_model_id: adapter_route_id,
+        display_name: "Qwen4 Q4 Embedded Qualified Adapter".into(),
+        base_route_model_id: f.model.clone(),
+        connection_id: id("connection"),
+        base_model: base,
+        adapter_id: "qwen4-harness-v1".into(),
+        adapter_digest: disk.adapter_digest.clone(),
+        runtime_tag: "inference-v0.12.0".into(),
+        backend: "mlx".into(),
+        platform: "macos-arm64".into(),
+        build_tier: BuildQuantizationTier::Q4,
+        installed_build_digest: digest_ref('8'),
+        context_tokens: None,
+        efforts: Vec::new(),
+    };
+    let owner = f.context.clone();
+    write(f.store.as_ref(), move |tx| {
+        let evidence = QualifiedAdapterEvidence {
+            serving_matrix: Some(&matrix),
+            d5_report: Some(&d5),
+            installed_build: Some(&live_build),
+            installed_build_receipt: Some(&receipt),
+            capability_witnesses: Some(&witnesses),
+        };
+        let redactor = Redactor::default();
+        Ok(
+            admit_qualified_adapter_route(tx, &owner, &candidate, &evidence, &redactor)
+                .expect("EmbeddedLocal qualified adapter admission must succeed"),
+        )
+    })
+    .unwrap()
+}
+
+fn embedded_invocation(
+    f: &Fx,
+    model_id: &Id,
+    request_id: &str,
+    admission_key: &str,
+    continuation: Option<devworks_core::protocol::provider::ArtifactRef>,
+) -> NativeInvocation {
+    let model = read(f.store.as_ref(), |s| s.router().route_model(model_id)).unwrap();
+    let pin = read(f.store.as_ref(), |s| s.router().session_pin(&id("session")));
+    let pin_fence = pin
+        .as_ref()
+        .map(|p| devworks_core::services::router::accounting::PinFence {
+            id: p.pin_id.clone(),
+            revision: p.revision,
+        });
+    let mut req = f.generation(Vec::new());
+    req.request_id = id(request_id);
+    if let Some(next_context) = continuation
+        && let InferenceInput::Generation { context, .. } = &mut req.input
+    {
+        *context = next_context;
+    }
+    req.options.selection = ModelSelection::Model {
+        model_id: model.id.clone(),
+    };
+    let query = PriceQuery {
+        catalog_model_id: model.id.clone(),
+        provider_model_id: Some(model.upstream_model_id.clone()),
+        connection_id: id("connection"),
+        endpoint_profile: "EmbeddedLocal".into(),
+        service_tier: None,
+        input_tokens: Some(16),
+        cache_write_ttl_ms: None,
+        processing_region: None,
+        required_modalities: vec!["Text".into()],
+    };
+    let quote = read(f.store.as_ref(), |s| {
+        devworks_core::services::prices::CatalogPriceResolver.quote(s, &query)
+    });
+    let mut inv = f.native_invocation(
+        req,
+        PricingContext {
+            input_semantics: InputSemantics::Unknown,
+            cache_read_possible: false,
+            cache_write_possible: false,
+            cache_write_ttl_ms: None,
+        },
+        vec!["Text".into()],
+        None,
+        None,
+        false,
+    );
+    inv.logical.model_id = model.id.clone();
+    inv.logical.pin_id = pin.as_ref().map(|p| p.pin_id.clone());
+    inv.attempt.admission_key = id(admission_key);
+    inv.attempt.selection = AttemptSelection::Conversation {
+        intent: RouteIntent::Model { model_id: model.id },
+        effort: EffortName::Default,
+        required_capabilities: vec![],
+        pin: pin_fence,
+    };
+    inv.attempt.query = query;
+    inv.attempt.quote = quote;
+    inv
+}
+
+fn router_command(f: &Fx, op: &str, frame: serde_json::Value) -> serde_json::Value {
+    let authority = devworks_core::authority::HostAuthority {
+        store: f.store.as_ref(),
+        clock: f.h.clock.as_ref(),
+        protected_branches: &[],
+    };
+    let gateway = devworks_core::gateway::Gateway {
+        authority: &authority,
+        store: f.store.as_ref(),
+        ids: f.h.ids.as_ref(),
+    };
+    let reply = UseCases::new()
+        .with_router(Arc::new(InferenceRouter::new(
+            f.h.ids.clone(),
+            f.h.clock(),
+            f.connections.clone(),
+        )))
+        .command(
+            &gateway,
+            &f.context,
+            op,
+            &serde_json::to_vec(&frame).unwrap(),
+        )
+        .unwrap();
+    serde_json::to_value(reply).unwrap()
+}
+
+fn router_query(f: &Fx, op: &str, frame: serde_json::Value) -> serde_json::Value {
+    let authority = devworks_core::authority::HostAuthority {
+        store: f.store.as_ref(),
+        clock: f.h.clock.as_ref(),
+        protected_branches: &[],
+    };
+    let gateway = devworks_core::gateway::Gateway {
+        authority: &authority,
+        store: f.store.as_ref(),
+        ids: f.h.ids.as_ref(),
+    };
+    let reply = UseCases::new()
+        .with_router(Arc::new(InferenceRouter::new(
+            f.h.ids.clone(),
+            f.h.clock(),
+            f.connections.clone(),
+        )))
+        .query(
+            &gateway,
+            &f.context,
+            op,
+            &serde_json::to_vec(&frame).unwrap(),
+        )
+        .unwrap();
+    serde_json::to_value(reply).unwrap()
+}
+
+#[test]
+fn embedded_local_qualified_adapter_end_to_end_opt_in_dispatch_and_return_to_base() {
+    runtime().block_on(async {
+        let f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+        let disk = create_disk_adapter_fixture(&f.h.root, "embedded-e2e");
+
+        let record = admit_embedded_qwen4_adapter(&f, &disk);
+        let adapter_route_id = record.route_model_id.clone();
+        let stored_row = read(f.store.as_ref(), |s| {
+            s.router().route_model(&adapter_route_id)
+        })
+        .unwrap();
+        assert_eq!(stored_row.endpoint_profile, "EmbeddedLocal");
+        assert_eq!(stored_row.efforts, vec!["Low", "High", "XHigh"]);
+        assert_eq!(stored_row.context_tokens, Some(10_000));
+
+        // 1. Router catalog & availability expose the EmbeddedLocal adapter as available because
+        //    its base snapshot ("a"*64) is installed & discovered.
+        let catalog = router_query(
+            &f,
+            "router.catalog",
+            json!({
+                "mode": "Query",
+                "protocol": "1.0-draft.1",
+                "schemaRevision": 45,
+                "queryId": "q-embedded-catalog",
+                "body": {
+                    "kind": "router.catalog",
+                    "page": { "limit": 50 },
+                    "includeDisabled": false
+                }
+            }),
+        );
+        let items = catalog["result"]["value"]["items"]
+            .as_array()
+            .unwrap_or_else(|| panic!("unexpected router.catalog shape: {catalog}"));
+        let adapter_item = items
+            .iter()
+            .find(|item| item["id"] == adapter_route_id.as_str())
+            .expect("EmbeddedLocal adapter route must appear in catalog at schemaRevision 45");
+        assert_eq!(adapter_item["endpointProfile"], "EmbeddedLocal");
+        assert_eq!(adapter_item["available"], true);
+
+        let avail = router_query(
+            &f,
+            "router.availability",
+            json!({
+                "mode": "Query",
+                "protocol": "1.0-draft.1",
+                "schemaRevision": 45,
+                "queryId": "q-embedded-avail",
+                "body": {
+                    "kind": "router.availability",
+                    "intent": { "kind": "Model", "modelId": adapter_route_id.as_str() },
+                    "effort": "High",
+                    "requiredCapabilities": ["tools", "vision"]
+                }
+            }),
+        );
+        let avail_val = avail["answer"]["result"]["value"]
+            .as_object()
+            .or_else(|| avail["result"]["value"].as_object())
+            .unwrap_or_else(|| panic!("unexpected router.availability shape: {avail}"));
+        assert_eq!(avail_val["available"], true);
+
+        // 2. Opt-in route selection pins the EmbeddedLocal adapter route.
+        let routed = router_command(
+            &f,
+            "router.route",
+            json!({
+                "mode": "Command",
+                "protocol": "1.0-draft.1",
+                "schemaRevision": 45,
+                "requestKey": "route-embedded-adapter",
+                "body": {
+                    "kind": "router.route",
+                    "sessionId": "session",
+                    "expectedContextEpoch": "0",
+                    "intent": { "kind": "Model", "modelId": adapter_route_id.as_str() },
+                    "effort": "Default",
+                    "requiredCapabilities": ["tools", "vision"]
+                }
+            }),
+        );
+        assert_eq!(routed["receipt"]["decision"]["kind"], "Applied");
+        assert_eq!(
+            routed["receipt"]["decision"]["result"]["value"]["modelId"],
+            adapter_route_id.as_str()
+        );
+        assert_eq!(
+            routed["receipt"]["decision"]["result"]["value"]["resolvedEndpointProfile"],
+            "EmbeddedLocal"
+        );
+
+        // 3. Wire real EmbeddedLocal ProviderDriver + AdapterRuntimeManager + FsAdapterArtifactVerifier.
+        let verifier = FsAdapterArtifactVerifier::new();
+        verifier.register(
+            &adapter_route_id,
+            InstalledAdapterPaths {
+                base_config_path: disk.base_config_path.clone(),
+                peft_dir: disk.peft_dir.clone(),
+            },
+        );
+        let adapter_runtime = AdapterRuntimeManager::new(2, build_live_build(), verifier.clone());
+        adapter_runtime.register_base_route(BaseRuntimeConfig {
+            base_route_model_id: f.model.clone(),
+            base_model: qwen4_base_binding(&disk.base_config_sha256),
+            runtime_tag: "inference-v0.12.0".into(),
+            backend: "mlx".into(),
+            build_tier: BuildQuantizationTier::Q4,
+            base_weights_digest: format!("sha256:{}", f.model.as_str()),
+        });
+        let local_rt = ScriptedEmbeddedAdapterRuntime::new(f.model.as_str());
+        let mut comp = tool_runtime_composition(&f);
+        comp.config.providers = Some(
+            ProviderComposition::new(f.http.clone())
+                .with_local_runtime(Arc::new(local_rt.clone()))
+                .with_adapter_runtime(adapter_runtime.clone()),
+        );
+        let app = devworks_engine::boot(comp).await.unwrap();
+
+        // Dispatch adapted request end-to-end through EmbeddedLocal worker!
+        let progress = app
+            .produce_and_dispatch_native_turn(
+                embedded_invocation(
+                    &f,
+                    &adapter_route_id,
+                    "req-emb-adapted-1",
+                    "adm-emb-adapted-1",
+                    None,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            progress.provider.result.outcome,
+            Some(AttemptEnd::Completed)
+        );
+        let DriveOutcome::Settled(balance) = &progress.provider.accounting else {
+            panic!("expected Settled, got {:?}", progress.provider.accounting);
+        };
+        assert_eq!(balance.classification, CostClassification::LocalFree);
+        assert_eq!(balance.priced_micro_usd, Some(0));
+        assert!(balance.local_quiescent);
+        assert_eq!(local_rt.adapted_load_count(), 1);
+        assert_eq!(local_rt.base_load_count(), 0);
+        let observed_load = local_rt.loads.lock().unwrap()[0].clone();
+        assert_eq!(observed_load.snapshot, f.model.as_str());
+        let target = observed_load
+            .adapter
+            .expect("load_adapted must receive exact AdapterLoadTarget");
+        assert_eq!(target.peft_dir, disk.peft_dir);
+        assert_eq!(target.expected_adapter_digest, record.adapter_digest);
+        assert_eq!(target.expected_base_model, QWEN4_OFFICIAL_BASE_REPO);
+        assert_eq!(target.expected_base_config_sha256, disk.base_config_sha256);
+
+        // 4. Switch pin cleanly back to the base snapshot route and dispatch -> worker drops
+        //    the adapted resident and loads unadapted base weights cleanly.
+        let repinned = router_command(
+            &f,
+            "router.pin",
+            json!({
+                "mode": "Command",
+                "protocol": "1.0-draft.1",
+                "schemaRevision": 45,
+                "requestKey": "repin-embedded-base",
+                "body": {
+                    "kind": "router.pin",
+                    "sessionId": "session",
+                    "expectedPinRevision": "1",
+                    "intent": { "kind": "Model", "modelId": f.model.as_str() },
+                    "effort": "Default"
+                }
+            }),
+        );
+        assert_eq!(repinned["receipt"]["decision"]["kind"], "Applied");
+        // Replaying adapted-route native reasoning directly onto the base route must fail closed
+        // (`ForeignNative`), proving cross-route native continuation isolation.
+        let raw_cont = progress
+            .continuation
+            .expect("completed turn publishes continuation");
+        let foreign_err = match app
+            .produce_and_dispatch_native_turn(
+                embedded_invocation(
+                    &f,
+                    &f.model,
+                    "req-emb-base-foreign",
+                    "adm-emb-base-foreign",
+                    Some(raw_cont.clone()),
+                ),
+                None,
+            )
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("adapted native continuation must be refused on base route"),
+        };
+        assert!(
+            foreign_err.to_string().contains("ForeignNative"),
+            "expected ForeignNative, got: {foreign_err}"
+        );
+        // Dispatching a base-route turn on the same live EmbeddedLocal worker drops the adapted
+        // resident cleanly and loads unadapted base weights (`load`, NOT `load_adapted`).
+        insert_session(f.store.as_ref(), "session-base", f.context.principal());
+        let base_routed = router_command(
+            &f,
+            "router.route",
+            json!({
+                "mode": "Command",
+                "protocol": "1.0-draft.1",
+                "schemaRevision": 45,
+                "requestKey": "route-embedded-base-session",
+                "body": {
+                    "kind": "router.route",
+                    "sessionId": "session-base",
+                    "expectedContextEpoch": "0",
+                    "intent": { "kind": "Model", "modelId": f.model.as_str() },
+                    "effort": "Default",
+                    "requiredCapabilities": []
+                }
+            }),
+        );
+        assert_eq!(base_routed["receipt"]["decision"]["kind"], "Applied");
+        let mut base_inv =
+            embedded_invocation(&f, &f.model, "req-emb-base-2", "adm-emb-base-2", None);
+        base_inv.context = f.context.clone().with_session(id("session-base"));
+        base_inv.logical.session_id = Some(id("session-base"));
+        let base_pin = read(f.store.as_ref(), |s| {
+            s.router().session_pin(&id("session-base"))
+        })
+        .unwrap();
+        base_inv.logical.pin_id = Some(base_pin.pin_id.clone());
+        base_inv.attempt.selection = AttemptSelection::Conversation {
+            intent: RouteIntent::Model {
+                model_id: f.model.clone(),
+            },
+            effort: EffortName::Default,
+            required_capabilities: vec![],
+            pin: Some(devworks_core::services::router::accounting::PinFence {
+                id: base_pin.pin_id,
+                revision: base_pin.revision,
+            }),
+        };
+        if let InferenceInput::Generation { session_id, .. } = &mut base_inv.request.input {
+            *session_id = id("session-base");
+        }
+        let base_progress = app
+            .produce_and_dispatch_native_turn(base_inv, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            base_progress.provider.result.outcome,
+            Some(AttemptEnd::Completed)
+        );
+        let DriveOutcome::Settled(base_balance) = &base_progress.provider.accounting else {
+            panic!(
+                "expected Settled, got {:?}",
+                base_progress.provider.accounting
+            );
+        };
+        assert_eq!(base_balance.classification, CostClassification::LocalFree);
+        assert_eq!(base_balance.priced_micro_usd, Some(0));
+        assert_eq!(local_rt.adapted_load_count(), 1);
+        assert_eq!(local_rt.base_load_count(), 1);
+        assert_eq!(local_rt.loads.lock().unwrap()[1].adapter, None);
+    });
+}
+
+#[test]
+fn embedded_local_adapter_eviction_reload_tamper_refusal_and_restart_isolation() {
+    runtime().block_on(async {
+        let f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+        let disk = create_disk_adapter_fixture(&f.h.root, "embedded-lifecycle");
+        let original_weights =
+            std::fs::read(disk.peft_dir.join(PEFT_ADAPTER_WEIGHTS_FILENAME)).unwrap();
+        let record = admit_embedded_qwen4_adapter(&f, &disk);
+        let adapter_route_id = record.route_model_id.clone();
+
+        // Pin the adapted route.
+        let routed = router_command(
+            &f,
+            "router.route",
+            json!({
+                "mode": "Command",
+                "protocol": "1.0-draft.1",
+                "schemaRevision": 45,
+                "requestKey": "route-embedded-life",
+                "body": {
+                    "kind": "router.route",
+                    "sessionId": "session",
+                    "expectedContextEpoch": "0",
+                    "intent": { "kind": "Model", "modelId": adapter_route_id.as_str() },
+                    "effort": "Default",
+                    "requiredCapabilities": []
+                }
+            }),
+        );
+        assert_eq!(routed["receipt"]["decision"]["kind"], "Applied");
+
+        let verifier = FsAdapterArtifactVerifier::new();
+        verifier.register(
+            &adapter_route_id,
+            InstalledAdapterPaths {
+                base_config_path: disk.base_config_path.clone(),
+                peft_dir: disk.peft_dir.clone(),
+            },
+        );
+        let adapter_runtime = AdapterRuntimeManager::new(2, build_live_build(), verifier.clone());
+        adapter_runtime.register_base_route(BaseRuntimeConfig {
+            base_route_model_id: f.model.clone(),
+            base_model: qwen4_base_binding(&disk.base_config_sha256),
+            runtime_tag: "inference-v0.12.0".into(),
+            backend: "mlx".into(),
+            build_tier: BuildQuantizationTier::Q4,
+            base_weights_digest: format!("sha256:{}", f.model.as_str()),
+        });
+        let local_rt = ScriptedEmbeddedAdapterRuntime::new(f.model.as_str());
+        let mut comp = tool_runtime_composition(&f);
+        comp.config.providers = Some(
+            ProviderComposition::new(f.http.clone())
+                .with_local_runtime(Arc::new(local_rt.clone()))
+                .with_adapter_runtime(adapter_runtime.clone()),
+        );
+        let app = devworks_engine::boot(comp).await.unwrap();
+
+        // 1. Cold adapted load (slot_generation=1) -> load_adapted #1.
+        let r1 = app
+            .produce_and_dispatch_native_turn(
+                embedded_invocation(&f, &adapter_route_id, "req-life-1", "adm-life-1", None),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.provider.result.outcome, Some(AttemptEnd::Completed));
+        assert_eq!(local_rt.adapted_load_count(), 1);
+
+        // 2. Second adapted request reuses resident (same snapshot + adapter + slot_generation=1).
+        let r2 = app
+            .produce_and_dispatch_native_turn(
+                embedded_invocation(
+                    &f,
+                    &adapter_route_id,
+                    "req-life-2",
+                    "adm-life-2",
+                    r1.continuation,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.provider.result.outcome, Some(AttemptEnd::Completed));
+        assert_eq!(local_rt.adapted_load_count(), 1);
+        let cont_after_r2 = r2.continuation;
+
+        // 3. Evict adapter, tamper with weights on disk -> fails closed BEFORE load_adapted!
+        assert!(adapter_runtime.evict_adapter(&adapter_route_id));
+        std::fs::write(
+            disk.peft_dir.join(PEFT_ADAPTER_WEIGHTS_FILENAME),
+            b"tampered-weights-bytes",
+        )
+        .unwrap();
+        let err = match app
+            .produce_and_dispatch_native_turn(
+                embedded_invocation(
+                    &f,
+                    &adapter_route_id,
+                    "req-life-3-tamper",
+                    "adm-life-3-tamper",
+                    cont_after_r2.clone(),
+                ),
+                None,
+            )
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("tampered PEFT weights must fail closed on eviction reload"),
+        };
+        assert!(
+            err.to_string().contains(ADAPTER_ARTIFACT_TAMPERED),
+            "expected AdapterArtifactTampered, got: {err}"
+        );
+        assert_eq!(local_rt.adapted_load_count(), 1);
+
+        // 4. Restore exact weights -> reload succeeds with slot_generation=2, forcing local::Worker
+        //    to drop the stale resident and call load_adapted fresh (#2)!
+        std::fs::write(
+            disk.peft_dir.join(PEFT_ADAPTER_WEIGHTS_FILENAME),
+            &original_weights,
+        )
+        .unwrap();
+        let r4 = app
+            .produce_and_dispatch_native_turn(
+                embedded_invocation(
+                    &f,
+                    &adapter_route_id,
+                    "req-life-4-reload",
+                    "adm-life-4-reload",
+                    cont_after_r2,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.provider.result.outcome, Some(AttemptEnd::Completed));
+        assert_eq!(local_rt.adapted_load_count(), 2);
+        let cont_after_r4 = r4.continuation;
+
+        // 5. Disabling the underlying base snapshot in local_snapshots fails closed on reload.
+        assert!(adapter_runtime.evict_adapter(&adapter_route_id));
+        let model_id_str = f.model.as_str().to_owned();
+        write(f.store.as_ref(), move |tx| {
+            let mut snap = tx
+                .router()
+                .local_snapshots()?
+                .into_iter()
+                .find(|s| s.identity == model_id_str)
+                .unwrap();
+            snap.enabled = false;
+            tx.router().put_local_snapshot(&snap)?;
+            Ok(())
+        })
+        .unwrap();
+        let err_disabled_snap = match app
+            .produce_and_dispatch_native_turn(
+                embedded_invocation(
+                    &f,
+                    &adapter_route_id,
+                    "req-life-5-disabled-snap",
+                    "adm-life-5-disabled-snap",
+                    cont_after_r4.clone(),
+                ),
+                None,
+            )
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("disabled base snapshot must fail closed on adapter reload"),
+        };
+        assert!(
+            err_disabled_snap
+                .to_string()
+                .contains("AdapterBaseRouteMissing"),
+            "unexpected error: {err_disabled_snap}"
+        );
+        assert_eq!(local_rt.adapted_load_count(), 2);
+
+        // Re-enable base snapshot and simulate process restart:
+        let model_id_str = f.model.as_str().to_owned();
+        write(f.store.as_ref(), move |tx| {
+            let mut snap = tx
+                .router()
+                .local_snapshots()?
+                .into_iter()
+                .find(|s| s.identity == model_id_str)
+                .unwrap();
+            snap.enabled = true;
+            tx.router().put_local_snapshot(&snap)?;
+            Ok(())
+        })
+        .unwrap();
+        drop(app);
+
+        // 6a. Restart with mismatched InstalledBuildIdentity -> fails closed!
+        let mut wrong_build = build_live_build();
+        wrong_build.installed_build_digest = digest_ref('e');
+        let restarted_wrong = AdapterRuntimeManager::new(2, wrong_build, verifier.clone());
+        restarted_wrong.register_base_route(BaseRuntimeConfig {
+            base_route_model_id: f.model.clone(),
+            base_model: qwen4_base_binding(&disk.base_config_sha256),
+            runtime_tag: "inference-v0.12.0".into(),
+            backend: "mlx".into(),
+            build_tier: BuildQuantizationTier::Q4,
+            base_weights_digest: format!("sha256:{}", f.model.as_str()),
+        });
+        let err_restart_wrong = restarted_wrong
+            .prepare_adapted_dispatch(
+                f.store.as_ref(),
+                &AttemptId(id("att-restart-wrong")),
+                &adapter_route_id,
+                "session",
+                0,
+            )
+            .expect_err("restart with mismatched installed build must fail closed");
+        assert!(
+            err_restart_wrong
+                .to_string()
+                .contains(ADAPTER_INSTALLED_BUILD_MISMATCH),
+            "unexpected restart error: {err_restart_wrong}"
+        );
+
+        // 6b. Restart with matching InstalledBuildIdentity -> restores and dispatches cleanly!
+        let restarted_ok = AdapterRuntimeManager::new(2, build_live_build(), verifier.clone());
+        restarted_ok.register_base_route(BaseRuntimeConfig {
+            base_route_model_id: f.model.clone(),
+            base_model: qwen4_base_binding(&disk.base_config_sha256),
+            runtime_tag: "inference-v0.12.0".into(),
+            backend: "mlx".into(),
+            build_tier: BuildQuantizationTier::Q4,
+            base_weights_digest: format!("sha256:{}", f.model.as_str()),
+        });
+        let local_rt_restarted = ScriptedEmbeddedAdapterRuntime::new(f.model.as_str());
+        let mut comp2 = tool_runtime_composition(&f);
+        comp2.config.providers = Some(
+            ProviderComposition::new(f.http.clone())
+                .with_local_runtime(Arc::new(local_rt_restarted.clone()))
+                .with_adapter_runtime(restarted_ok),
+        );
+        let app2 = devworks_engine::boot(comp2).await.unwrap();
+        let r6 = app2
+            .produce_and_dispatch_native_turn(
+                embedded_invocation(
+                    &f,
+                    &adapter_route_id,
+                    "req-life-6-restart",
+                    "adm-life-6-restart",
+                    cont_after_r4,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r6.provider.result.outcome, Some(AttemptEnd::Completed));
+        assert_eq!(local_rt_restarted.adapted_load_count(), 1);
+    });
+}
+
+#[test]
+fn embedded_local_adapter_fails_closed_without_runtime_target_or_on_mismatch() {
+    runtime().block_on(async {
+        let f = Fx::new("EmbeddedLocal", Script::sse(""), false);
+        let disk = create_disk_adapter_fixture(&f.h.root, "embedded-failclosed");
+        let record = admit_embedded_qwen4_adapter(&f, &disk);
+        let adapter_route_id = record.route_model_id.clone();
+
+        let routed = router_command(
+            &f,
+            "router.route",
+            json!({
+                "mode": "Command",
+                "protocol": "1.0-draft.1",
+                "schemaRevision": 45,
+                "requestKey": "route-embedded-fc",
+                "body": {
+                    "kind": "router.route",
+                    "sessionId": "session",
+                    "expectedContextEpoch": "0",
+                    "intent": { "kind": "Model", "modelId": adapter_route_id.as_str() },
+                    "effort": "Default",
+                    "requiredCapabilities": []
+                }
+            }),
+        );
+        assert_eq!(routed["receipt"]["decision"]["kind"], "Applied");
+
+        // 1. Missing adapter_runtime on ProviderComposition fails closed without touching local runtime.
+        let local_rt_no_mgr = ScriptedEmbeddedAdapterRuntime::new(f.model.as_str());
+        let mut comp_no_mgr = tool_runtime_composition(&f);
+        comp_no_mgr.config.providers = Some(
+            ProviderComposition::new(f.http.clone())
+                .with_local_runtime(Arc::new(local_rt_no_mgr.clone())),
+        );
+        let app_no_mgr = devworks_engine::boot(comp_no_mgr).await.unwrap();
+        let err_no_mgr = match app_no_mgr
+            .produce_and_dispatch_native_turn(
+                embedded_invocation(&f, &adapter_route_id, "req-fc-1", "adm-fc-1", None),
+                None,
+            )
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("EmbeddedLocal adapted route without adapter_runtime must fail closed"),
+        };
+        assert!(
+            err_no_mgr
+                .to_string()
+                .contains("qualified adapter runtime is not installed"),
+            "unexpected error: {err_no_mgr}"
+        );
+        assert_eq!(local_rt_no_mgr.adapted_load_count(), 0);
+        assert_eq!(local_rt_no_mgr.base_load_count(), 0);
+        drop(app_no_mgr);
+
+        // 2. Native LocalAdapterMismatch fault fails cleanly without poisoning subsequent base requests.
+        let verifier = FsAdapterArtifactVerifier::new();
+        verifier.register(
+            &adapter_route_id,
+            InstalledAdapterPaths {
+                base_config_path: disk.base_config_path.clone(),
+                peft_dir: disk.peft_dir.clone(),
+            },
+        );
+        let adapter_runtime = AdapterRuntimeManager::new(2, build_live_build(), verifier.clone());
+        adapter_runtime.register_base_route(BaseRuntimeConfig {
+            base_route_model_id: f.model.clone(),
+            base_model: qwen4_base_binding(&disk.base_config_sha256),
+            runtime_tag: "inference-v0.12.0".into(),
+            backend: "mlx".into(),
+            build_tier: BuildQuantizationTier::Q4,
+            base_weights_digest: format!("sha256:{}", f.model.as_str()),
+        });
+        let local_rt = ScriptedEmbeddedAdapterRuntime::new(f.model.as_str());
+        local_rt
+            .fail_adapted_mismatch
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut comp = tool_runtime_composition(&f);
+        comp.config.providers = Some(
+            ProviderComposition::new(f.http.clone())
+                .with_local_runtime(Arc::new(local_rt.clone()))
+                .with_adapter_runtime(adapter_runtime),
+        );
+        let app = devworks_engine::boot(comp).await.unwrap();
+        let failed = app
+            .produce_and_dispatch_native_turn(
+                embedded_invocation(&f, &adapter_route_id, "req-fc-2", "adm-fc-2", None),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(failed.provider.result.outcome, Some(AttemptEnd::Failed));
+        assert!(
+            failed
+                .provider
+                .result
+                .faults
+                .iter()
+                .any(|f| f.contains("LocalAdapterMismatch")),
+            "expected LocalAdapterMismatch fault, got {:?}",
+            failed.provider.result.faults
+        );
+
+        // Repin to base route -> works cleanly even after the adapted mismatch!
+        let repinned = router_command(
+            &f,
+            "router.pin",
+            json!({
+                "mode": "Command",
+                "protocol": "1.0-draft.1",
+                "schemaRevision": 45,
+                "requestKey": "repin-fc-base",
+                "body": {
+                    "kind": "router.pin",
+                    "sessionId": "session",
+                    "expectedPinRevision": "1",
+                    "intent": { "kind": "Model", "modelId": f.model.as_str() },
+                    "effort": "Default"
+                }
+            }),
+        );
+        assert_eq!(repinned["receipt"]["decision"]["kind"], "Applied");
+        let recovered = app
+            .produce_and_dispatch_native_turn(
+                embedded_invocation(&f, &f.model, "req-fc-3-base", "adm-fc-3-base", None),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.provider.result.outcome,
+            Some(AttemptEnd::Completed)
+        );
+        assert_eq!(local_rt.base_load_count(), 1);
+    });
 }

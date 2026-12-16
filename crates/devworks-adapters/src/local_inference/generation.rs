@@ -22,6 +22,172 @@ impl Runtime {
     pub fn new(snapshots: Arc<SnapshotManager>) -> Self {
         Self { snapshots }
     }
+
+    fn load_with_adapter(
+        &self,
+        identity: &str,
+        adapter: Option<&local::AdapterLoadTarget>,
+        cancellation: &Cancellation,
+    ) -> Result<local::LoadedSnapshot, local::Fault> {
+        let (flag, _registration) = cancellation_flag(cancellation);
+        flag.check().map_err(runtime_fault)?;
+        let snapshot = snapshot(identity)?;
+        let resolved = self
+            .snapshots
+            .resolve(identity, cancellation)
+            .map_err(snapshot_fault)?;
+        if resolved.snapshot.identity != snapshot.identity
+            || resolved.snapshot.backend != snapshot.backend
+        {
+            return Err(fault(
+                "LocalSnapshotMismatch",
+                "Resolved registration differs from the qualified snapshot.",
+            ));
+        }
+        let root_path = resolved.path;
+        flag.check().map_err(runtime_fault)?;
+        let provider = match snapshot.backend {
+            Backend::Mlx => "mlx-llama",
+            Backend::Candle => {
+                if std::env::var_os("CANDLE_LLM_DEVICE")
+                    .is_some_and(|value| !value.eq_ignore_ascii_case("auto"))
+                {
+                    return Err(fault(
+                        "LocalRuntimeUnavailable",
+                        "The embedded Candle route requires CUDA.",
+                    ));
+                }
+                "candle-llama"
+            }
+        };
+        let root = root_path
+            .to_str()
+            .ok_or_else(|| fault("LocalSnapshotMismatch", "Snapshot path is not UTF-8."))?;
+        let mut spec = llm::LoadSpec::dense(root).with_cancel(flag);
+        if let Some(target) = adapter {
+            let expected_config = snapshot.config_sha256().ok_or_else(|| {
+                fault(
+                    "LocalAdapterMismatch",
+                    "Official snapshot catalog entry is missing config.json SHA-256.",
+                )
+            })?;
+            if expected_config != target.expected_base_config_sha256 {
+                return Err(fault(
+                    "LocalAdapterMismatch",
+                    "Qualified adapter base config SHA-256 differs from the official snapshot.",
+                ));
+            }
+            if snapshot.publisher_source.repository != target.expected_base_model {
+                return Err(fault(
+                    "LocalAdapterMismatch",
+                    "Qualified adapter base model repository differs from the official snapshot.",
+                ));
+            }
+            let peft_dir = target.peft_dir.to_str().ok_or_else(|| {
+                fault(
+                    "LocalAdapterMismatch",
+                    "Qualified adapter directory path is not UTF-8.",
+                )
+            })?;
+            spec = spec.with_adapter_spec(
+                llm::LlmAdapterSpec::from_source(peft_dir)
+                    .with_expected_digest(target.expected_adapter_digest.clone())
+                    .with_expected_base_model(target.expected_base_model.clone())
+                    .with_expected_base_config_sha256(target.expected_base_config_sha256.clone()),
+            );
+        }
+        let catalog =
+            runtime::catalog().map_err(|err| fault("LocalRuntimeUnavailable", err.to_string()))?;
+        let model = catalog
+            .text()
+            .load_textllm(provider, &spec)
+            .map_err(|error| {
+                snapshot_runtime_fault(&self.snapshots, identity, resolved.publication, error)
+            })?;
+        let native = model.descriptor();
+        let caps = &native.capabilities;
+        let expected = &snapshot.capabilities;
+        let efforts = expected
+            .efforts
+            .iter()
+            .map(|level| match level {
+                EffortName::Low => Ok(llm::ReasoningEffort::Low),
+                EffortName::Medium => Ok(llm::ReasoningEffort::Medium),
+                EffortName::High => Ok(llm::ReasoningEffort::High),
+                EffortName::XHigh => Ok(llm::ReasoningEffort::XHigh),
+                _ => Err(fault(
+                    "LocalSnapshotMismatch",
+                    "Unknown official reasoning effort.",
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let constraints = expected
+            .constraints
+            .iter()
+            .map(|kind| match kind {
+                Constraint::Json => llm::ConstraintKind::Json,
+                Constraint::JsonSchema => llm::ConstraintKind::JsonSchema,
+            })
+            .collect::<Vec<_>>();
+        let conforms = native.backend == snapshot.backend.as_str()
+            && caps.max_context_tokens as u64 == u64::from(expected.context_tokens)
+            && caps.supports_system_prompt == expected.system_prompt
+            && caps.supports_vision == expected.image_input
+            && caps.supports_video == expected.video_input
+            && caps.supports_audio == expected.audio_input
+            && caps.supports_tools == expected.tools
+            && caps.supports_thinking == expected.thinking
+            && caps.supports_thinking == expected.thinking_can_be_disabled
+            && caps.supports_reasoning_effort == !efforts.is_empty()
+            && caps.supports_preserve_thinking == expected.preserve_thinking
+            && equal_members(&caps.supported_constraints, &constraints)
+            && equal_members(&caps.reasoning_efforts, &efforts)
+            && (snapshot.model != Model::Qwen4
+                || caps
+                    .speculative
+                    .iter()
+                    .any(|entry| entry.proposer == llm::SpeculativeProposer::Mtp));
+        if !conforms {
+            if let Err(error) = model.synchronize_before_release() {
+                std::mem::forget(model);
+                return Err(fault("LocalSynchronizationFailed", error.to_string()));
+            }
+            return Err(fault(
+                "LocalSnapshotMismatch",
+                "Loaded capabilities differ from the registered snapshot.",
+            ));
+        }
+        let adapter_matches = match adapter {
+            Some(target) => {
+                caps.supports_lora_adapter
+                    && model
+                        .adapter_identity()
+                        .map(|loaded| loaded.adapter_digest.as_str())
+                        == Some(target.expected_adapter_digest.as_str())
+            }
+            None => model.adapter_identity().is_none(),
+        };
+        if !adapter_matches {
+            if let Err(error) = model.synchronize_before_release() {
+                std::mem::forget(model);
+                return Err(fault("LocalSynchronizationFailed", error.to_string()));
+            }
+            return Err(fault(
+                "LocalAdapterMismatch",
+                "Loaded adapter identity differs from the qualified adapter route.",
+            ));
+        }
+        Ok(local::LoadedSnapshot {
+            publication: resolved.publication,
+            model: Box::new(Loaded {
+                model,
+                family: snapshot.model,
+                snapshots: self.snapshots.clone(),
+                identity: identity.to_owned(),
+                publication: resolved.publication,
+            }),
+        })
+    }
 }
 
 fn snapshot(id: &str) -> Result<&'static Snapshot, local::Fault> {
@@ -88,112 +254,16 @@ impl local::Runtime for Runtime {
         identity: &str,
         cancellation: &Cancellation,
     ) -> Result<local::LoadedSnapshot, local::Fault> {
-        let (flag, _registration) = cancellation_flag(cancellation);
-        flag.check().map_err(runtime_fault)?;
-        let snapshot = snapshot(identity)?;
-        let resolved = self
-            .snapshots
-            .resolve(identity, cancellation)
-            .map_err(snapshot_fault)?;
-        if resolved.snapshot.identity != snapshot.identity
-            || resolved.snapshot.backend != snapshot.backend
-        {
-            return Err(fault(
-                "LocalSnapshotMismatch",
-                "Resolved registration differs from the qualified snapshot.",
-            ));
-        }
-        let root = resolved.path;
-        flag.check().map_err(runtime_fault)?;
-        let provider = match snapshot.backend {
-            Backend::Mlx => "mlx-llama",
-            Backend::Candle => {
-                if std::env::var_os("CANDLE_LLM_DEVICE")
-                    .is_some_and(|value| !value.eq_ignore_ascii_case("auto"))
-                {
-                    return Err(fault(
-                        "LocalRuntimeUnavailable",
-                        "The embedded Candle route requires CUDA.",
-                    ));
-                }
-                "candle-llama"
-            }
-        };
-        let root = root
-            .to_str()
-            .ok_or_else(|| fault("LocalSnapshotMismatch", "Snapshot path is not UTF-8."))?;
-        let spec = llm::LoadSpec::dense(root).with_cancel(flag);
-        let catalog =
-            runtime::catalog().map_err(|err| fault("LocalRuntimeUnavailable", err.to_string()))?;
-        let model = catalog
-            .text()
-            .load_textllm(provider, &spec)
-            .map_err(|error| {
-                snapshot_runtime_fault(&self.snapshots, identity, resolved.publication, error)
-            })?;
-        let native = model.descriptor();
-        let caps = &native.capabilities;
-        let expected = &snapshot.capabilities;
-        let efforts = expected
-            .efforts
-            .iter()
-            .map(|level| match level {
-                EffortName::Low => Ok(llm::ReasoningEffort::Low),
-                EffortName::Medium => Ok(llm::ReasoningEffort::Medium),
-                EffortName::High => Ok(llm::ReasoningEffort::High),
-                EffortName::XHigh => Ok(llm::ReasoningEffort::XHigh),
-                _ => Err(fault(
-                    "LocalSnapshotMismatch",
-                    "Unknown official reasoning effort.",
-                )),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let constraints = expected
-            .constraints
-            .iter()
-            .map(|kind| match kind {
-                Constraint::Json => llm::ConstraintKind::Json,
-                Constraint::JsonSchema => llm::ConstraintKind::JsonSchema,
-            })
-            .collect::<Vec<_>>();
-        let conforms = native.backend == snapshot.backend.as_str()
-            && caps.max_context_tokens as u64 == u64::from(expected.context_tokens)
-            && caps.supports_system_prompt == expected.system_prompt
-            && caps.supports_vision == expected.image_input
-            && caps.supports_video == expected.video_input
-            && caps.supports_audio == expected.audio_input
-            && caps.supports_tools == expected.tools
-            && caps.supports_thinking == expected.thinking
-            && caps.supports_thinking == expected.thinking_can_be_disabled
-            && caps.supports_reasoning_effort == !efforts.is_empty()
-            && caps.supports_preserve_thinking == expected.preserve_thinking
-            && equal_members(&caps.supported_constraints, &constraints)
-            && equal_members(&caps.reasoning_efforts, &efforts)
-            && (snapshot.model != Model::Qwen4
-                || caps
-                    .speculative
-                    .iter()
-                    .any(|entry| entry.proposer == llm::SpeculativeProposer::Mtp));
-        if !conforms {
-            if let Err(error) = model.synchronize_before_release() {
-                std::mem::forget(model);
-                return Err(fault("LocalSynchronizationFailed", error.to_string()));
-            }
-            return Err(fault(
-                "LocalSnapshotMismatch",
-                "Loaded capabilities differ from the registered snapshot.",
-            ));
-        }
-        Ok(local::LoadedSnapshot {
-            publication: resolved.publication,
-            model: Box::new(Loaded {
-                model,
-                family: snapshot.model,
-                snapshots: self.snapshots.clone(),
-                identity: identity.to_owned(),
-                publication: resolved.publication,
-            }),
-        })
+        self.load_with_adapter(identity, None, cancellation)
+    }
+
+    fn load_adapted(
+        &self,
+        identity: &str,
+        adapter: &local::AdapterLoadTarget,
+        cancellation: &Cancellation,
+    ) -> Result<local::LoadedSnapshot, local::Fault> {
+        self.load_with_adapter(identity, Some(adapter), cancellation)
     }
 }
 

@@ -76,6 +76,15 @@ pub trait AdapterArtifactVerifier: Send + Sync {
         &self,
         record: &QualifiedAdapterRouteRecord,
     ) -> Result<ObservedAdapterArtifacts, QualifiedAdapterError>;
+
+    /// Return the on-disk [`devworks_core::providers::local::AdapterLoadTarget`] needed by an
+    /// embedded local runtime (`EndpointProfile::EmbeddedLocal`) to mount this exact adapter.
+    fn adapter_load_target(
+        &self,
+        _record: &QualifiedAdapterRouteRecord,
+    ) -> Option<devworks_core::providers::local::AdapterLoadTarget> {
+        None
+    }
 }
 
 /// Filesystem paths for one installed qualified adapter and its pinned base snapshot `config.json`.
@@ -215,6 +224,23 @@ impl AdapterArtifactVerifier for FsAdapterArtifactVerifier {
                 ))
             })?;
         Self::measure_paths(&paths)
+    }
+
+    fn adapter_load_target(
+        &self,
+        record: &QualifiedAdapterRouteRecord,
+    ) -> Option<devworks_core::providers::local::AdapterLoadTarget> {
+        let paths = self
+            .routes
+            .locked()
+            .get(record.route_model_id.as_str())
+            .cloned()?;
+        Some(devworks_core::providers::local::AdapterLoadTarget {
+            peft_dir: paths.peft_dir,
+            expected_adapter_digest: record.adapter_digest.clone(),
+            expected_base_model: record.base_model.repo_id.clone(),
+            expected_base_config_sha256: record.base_model.config_sha256.clone(),
+        })
     }
 }
 
@@ -567,6 +593,7 @@ pub struct ActiveDispatchLease {
     pub kv_key: KvCacheKey,
     pub kv_namespace_digest: String,
     pub wire_headers: Vec<(String, String)>,
+    pub local_adapter_target: Option<devworks_core::providers::local::AdapterLoadTarget>,
     released: bool,
 }
 
@@ -703,6 +730,7 @@ impl AdapterRuntimeManager {
             kv_key,
             kv_namespace_digest,
             wire_headers,
+            local_adapter_target: None,
             released: false,
         }))
     }
@@ -745,6 +773,7 @@ impl AdapterRuntimeManager {
 
         // 2. Fast path: atomically reuse an un-evicted matching resident slot under lock so no
         //    TOCTOU race with concurrent `evict_adapter` is possible.
+        let fast_local_target = self.verifier.adapter_load_target(&record);
         {
             let mut st = self.state.locked();
             let resident_matches = st
@@ -772,6 +801,7 @@ impl AdapterRuntimeManager {
                         slot_generation,
                         session_key,
                         context_epoch,
+                        fast_local_target,
                     ));
                 }
             }
@@ -794,6 +824,7 @@ impl AdapterRuntimeManager {
             )
             .map_err(|e| StorageError::InvalidRecord(e.to_string()))
         })?;
+        let local_target = self.verifier.adapter_load_target(&verified_record);
 
         // 4. Mount (or reuse if another thread concurrently loaded the exact same verified route)
         //    under lock, enforcing registered base runtime compatibility and LRU eviction.
@@ -859,9 +890,11 @@ impl AdapterRuntimeManager {
             slot_generation,
             session_key,
             context_epoch,
+            local_target,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_adapted_lease(
         self: &Arc<Self>,
         st: &mut ManagerState,
@@ -870,6 +903,7 @@ impl AdapterRuntimeManager {
         slot_generation: u64,
         session_key: &str,
         context_epoch: i64,
+        local_adapter_target: Option<devworks_core::providers::local::AdapterLoadTarget>,
     ) -> ActiveDispatchLease {
         let base_weights_digest = st
             .base_routes
@@ -947,6 +981,7 @@ impl AdapterRuntimeManager {
             kv_key,
             kv_namespace_digest,
             wire_headers,
+            local_adapter_target,
             released: false,
         }
     }

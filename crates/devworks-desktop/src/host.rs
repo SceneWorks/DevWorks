@@ -402,6 +402,10 @@ pub struct Host {
     /// reached only from the user's native UI; everything else goes through the gateway.
     connections: Arc<ConnectionService>,
     local_snapshots: Option<Arc<devworks_adapters::local_inference::snapshots::SnapshotManager>>,
+    local_adapter_runtime:
+        Option<Arc<devworks_engine::providers::qualified_adapter::AdapterRuntimeManager>>,
+    local_adapter_verifier:
+        Option<Arc<devworks_engine::providers::qualified_adapter::FsAdapterArtifactVerifier>>,
     /// The OS secret facility, when the production one is used (switchable to session-only).
     switchable: Option<Arc<SwitchableSecrets>>,
     /// The web tools, stopped first at shutdown so no fetch holds a request thread.
@@ -419,11 +423,61 @@ enum Restart {
     CancelledUpdate(Box<InstallApproval>),
 }
 
+/// Build the local qualified-adapter runtime manager and on-disk verifier seeded with this
+/// build's exact live `InstalledBuildIdentity` (`DW-472`) and every official base snapshot for
+/// `backend`.
+pub fn build_local_adapter_runtime(
+    backend: devworks_adapters::local_inference::catalog::Backend,
+) -> (
+    Arc<devworks_engine::providers::qualified_adapter::AdapterRuntimeManager>,
+    Arc<devworks_engine::providers::qualified_adapter::FsAdapterArtifactVerifier>,
+) {
+    use devworks_adapters::local_inference::catalog::{
+        RUNTIME_TAG, live_installed_build_identity, official_snapshots,
+    };
+    use devworks_engine::providers::qualified_adapter::{
+        AdapterRuntimeManager, BaseRuntimeConfig, FsAdapterArtifactVerifier,
+    };
+    let verifier = FsAdapterArtifactVerifier::new();
+    let installed_build = live_installed_build_identity(backend);
+    let manager = AdapterRuntimeManager::new(2, installed_build, verifier.clone());
+    if let Ok(official) = official_snapshots(backend) {
+        for snap in official {
+            if let (Ok(base_id), Some(base_model)) =
+                (Id::new(snap.identity.as_str()), snap.base_model_binding())
+            {
+                manager.register_base_route(BaseRuntimeConfig {
+                    base_route_model_id: base_id,
+                    base_model,
+                    runtime_tag: RUNTIME_TAG.to_owned(),
+                    backend: snap.backend.as_str().to_owned(),
+                    build_tier: snap.build.quantization_tier(),
+                    base_weights_digest: format!("sha256:{}", snap.identity.as_str()),
+                });
+            }
+        }
+    }
+    (manager, verifier)
+}
+
 impl Host {
     pub fn local_snapshots(
         &self,
     ) -> Option<&Arc<devworks_adapters::local_inference::snapshots::SnapshotManager>> {
         self.local_snapshots.as_ref()
+    }
+
+    pub fn local_adapter_runtime(
+        &self,
+    ) -> Option<&Arc<devworks_engine::providers::qualified_adapter::AdapterRuntimeManager>> {
+        self.local_adapter_runtime.as_ref()
+    }
+
+    pub fn local_adapter_verifier(
+        &self,
+    ) -> Option<&Arc<devworks_engine::providers::qualified_adapter::FsAdapterArtifactVerifier>>
+    {
+        self.local_adapter_verifier.as_ref()
     }
 
     /// Qualify the official runtime and model options for the user's selected worktree.
@@ -902,6 +956,11 @@ async fn compose(
     } else {
         None
     };
+    let local_adapter_pair = local_snapshots
+        .as_ref()
+        .map(|manager| build_local_adapter_runtime(manager.backend()));
+    let local_adapter_runtime = local_adapter_pair.as_ref().map(|(m, _)| m.clone());
+    let local_adapter_verifier = local_adapter_pair.as_ref().map(|(_, v)| v.clone());
     let providers = match config.providers.clone() {
         Some(providers) => providers,
         None => {
@@ -921,9 +980,19 @@ async fn compose(
                 )
             ))]
             let providers = match &local_snapshots {
-                Some(manager) => providers.with_local_runtime(Arc::new(
-                    devworks_adapters::local_inference::generation::Runtime::new(manager.clone()),
-                )),
+                Some(manager) => {
+                    let providers = providers.with_local_runtime(Arc::new(
+                        devworks_adapters::local_inference::generation::Runtime::new(
+                            manager.clone(),
+                        ),
+                    ));
+                    match &local_adapter_runtime {
+                        Some(adapter_runtime) => {
+                            providers.with_adapter_runtime(adapter_runtime.clone())
+                        }
+                        None => providers,
+                    }
+                }
                 None => providers,
             };
             providers
@@ -1170,6 +1239,8 @@ async fn compose(
         authority,
         connections,
         local_snapshots,
+        local_adapter_runtime,
+        local_adapter_verifier,
         switchable,
         web,
         mcp_clients,

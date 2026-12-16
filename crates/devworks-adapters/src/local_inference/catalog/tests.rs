@@ -281,3 +281,53 @@ fn catalog_rejects_duplicate_capability_and_artifact_keys_in_raw_json() {
         );
     }
 }
+
+#[test]
+fn live_installed_build_identity_and_snapshot_bindings_are_exact_and_deterministic() {
+    use devworks_core::services::evals::sealed_comparison::{
+        BaseModelFamily, BuildQuantizationTier,
+    };
+
+    let mlx_a = live_installed_build_identity(Backend::Mlx);
+    let mlx_b = live_installed_build_identity(Backend::Mlx);
+    let cuda = live_installed_build_identity(Backend::Candle);
+    mlx_a.validate().unwrap();
+    cuda.validate().unwrap();
+    assert_eq!(mlx_a, mlx_b);
+    assert_ne!(mlx_a.installed_build_digest, cuda.installed_build_digest);
+    assert_eq!(mlx_a.platform, "macos-arm64");
+    assert_eq!(mlx_a.backend, "mlx");
+    assert_eq!(mlx_a.runtime_tag, RUNTIME_TAG);
+    assert_eq!(cuda.platform, "windows-x86_64");
+    assert_eq!(cuda.backend, "candle");
+    assert_eq!(cuda.runtime_tag, RUNTIME_TAG);
+
+    for backend in [Backend::Mlx, Backend::Candle] {
+        let snaps = official_snapshots(backend).unwrap();
+        assert_eq!(snaps.len(), 4);
+        for snap in snaps {
+            let cfg_sha = snap
+                .config_sha256()
+                .expect("official snapshot has config.json");
+            assert!(is_sha256_hex(cfg_sha));
+            let binding = snap
+                .base_model_binding()
+                .expect("official snapshot yields BaseModelBinding");
+            binding.validate().unwrap();
+            assert_eq!(binding.config_sha256, cfg_sha);
+            assert_eq!(binding.repo_id, snap.publisher_source.repository);
+            assert_eq!(binding.revision, snap.publisher_source.revision);
+            match snap.model {
+                Model::Qwen4 => assert_eq!(binding.family, BaseModelFamily::Qwen4Moe),
+                Model::Qwen38 => assert_eq!(binding.family, BaseModelFamily::Qwen38Dense),
+            }
+            match snap.build {
+                Build::Q4 => assert_eq!(snap.build.quantization_tier(), BuildQuantizationTier::Q4),
+                Build::Q8 => assert_eq!(snap.build.quantization_tier(), BuildQuantizationTier::Q8),
+                Build::Bf16 => {
+                    assert_eq!(snap.build.quantization_tier(), BuildQuantizationTier::Bf16)
+                }
+            }
+        }
+    }
+}
