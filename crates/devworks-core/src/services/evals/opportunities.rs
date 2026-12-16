@@ -410,17 +410,35 @@ impl Scan<'_> {
         else {
             return Ok(None);
         };
-        let Ok(DomainQueryReply::Result { stamp, result, .. }) = serde_json::from_slice(&bytes)
-        else {
+        let Some((_, operation)) = row.capability.split_once('/') else {
             return Ok(None);
         };
-        if row
-            .capability
-            .split_once('/')
-            .is_none_or(|(_, op)| op != result.operation())
-        {
-            return Ok(None);
-        }
+        let (stamp, result) = if operation == "sessions.transcript" {
+            let Ok(page) = serde_json::from_slice::<TranscriptPage>(&bytes) else {
+                return Ok(None);
+            };
+            if page.validate().is_err() {
+                return Ok(None);
+            }
+            (
+                page.stamp,
+                json!([
+                    page.session_id,
+                    page.entries,
+                    page.has_more,
+                    page.has_more.then_some(page.next_cursor)
+                ]),
+            )
+        } else {
+            let Ok(DomainQueryReply::Result { stamp, result, .. }) = serde_json::from_slice(&bytes)
+            else {
+                return Ok(None);
+            };
+            if result.operation() != operation {
+                return Ok(None);
+            }
+            (stamp, json!(result))
+        };
         digest(&json!([
             stamp.store_id,
             stamp.restore_epoch,

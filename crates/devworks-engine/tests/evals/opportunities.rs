@@ -47,6 +47,13 @@ fn append(app: &Runtime, session: &StoredSession, capability: &str, args: &[u8],
         args,
         json!({"kind":"ProviderEvidence","sessionId":s.id,"attemptId":attempt}),
     );
+    let transcript;
+    let output = if capability == "devworks-query/sessions.transcript" {
+        transcript=serde_json::to_vec(&json!({"protocol":"1.0-draft.1","queryId":native,"stamp":{"storeId":"store","restoreEpoch":"1","scopeRevision":"1","policyRevision":"1","sequence":seq.to_string()},"sessionId":s.id,"entries":[],"nextCursor":format!("end-{seq}"),"hasMore":false})).unwrap();
+        transcript.as_slice()
+    } else {
+        output
+    };
     let result = artifact(
         app,
         output,
