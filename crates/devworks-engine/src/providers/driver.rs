@@ -538,6 +538,7 @@ impl NativeProviders {
         &self,
         ctx: &InvocationContext,
         request: &InferenceRequest,
+        attempt: &StoredInferenceAttempt,
         targets: Option<&[(Id, Vec<String>)]>,
         scoped_skills: bool,
     ) -> Result<
@@ -593,6 +594,10 @@ impl NativeProviders {
                                             plan["routes"][arm].as_str() == Some(model_id.as_str())
                                         )
                                 )
+                        } else if crate::evals::runs::optimization::authorized_policy_comparison_attempt(
+                            read, ctx, project, &operation_id.0, request, attempt,
+                        )? {
+                            true
                         } else {
                             crate::evals::rollout_capture::optimized::authorized_draw(
                                 read,
@@ -2070,8 +2075,13 @@ impl NativeProviders {
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| invalid("current OpenRouter policy"))?;
-        let skill_eligibility =
-            self.verify_instruction_context(context, request, targets, scoped_skill.is_some())?;
+        let skill_eligibility = self.verify_instruction_context(
+            context,
+            request,
+            attempt,
+            targets,
+            scoped_skill.is_some(),
+        )?;
         let private_schemas = DreamMaterialSchemas;
         let registered_schemas = self.schemas.for_request(context);
         let materials = OwnedMaterials {
@@ -2476,6 +2486,7 @@ impl OwnedInferenceSource for LazySource {
             owner.verify_instruction_context(
                 &context,
                 &instruction_request,
+                &captured,
                 instruction_targets.as_deref(),
                 scoped_skills,
             )?;

@@ -20,6 +20,53 @@ const ADAPTER: [Contrast<4>; 5] = [
     ("harnessOnAdapter", [0, 0, -1, 1]),
     ("interaction", [1, -1, -1, 1]),
 ];
+const POLICIES: [Contrast<5>; 4] = [
+    ("B-A", [-1, 1, 0, 0, 0]),
+    ("C-B", [0, -1, 1, 0, 0]),
+    ("D-C", [0, 0, -1, 1, 0]),
+    ("E-A", [-1, 0, 0, 0, 1]),
+];
+
+/// Arm order is current, planning, planning with context, planning with context
+/// and guarded actions, and current with guarded actions. Keep incomplete
+/// pairs visible so an unmeasured outcome cannot appear as a tie.
+pub fn assess_policies(
+    cases: &[Case<5>],
+    limits: &rsi::Limits,
+    diagnostic: bool,
+) -> Result<Value, StorageError> {
+    let mut report = assess(cases, limits, &POLICIES, diagnostic)?;
+    for (name, _) in POLICIES {
+        let result = &report["contrasts"][name];
+        let quality = result["qualityDelta"]["lower"].as_f64();
+        let resource = result["resourceDelta"]["upper"].as_f64();
+        let covered = report["byWorkflow"]
+            .as_object()
+            .is_some_and(|groups| groups.values().all(|group| group[name]["complete"] == true));
+        let protected = report["byWorkflow"].as_object().is_some_and(|groups| {
+            groups.values().all(|group| {
+                group[name]["qualityDelta"]["lower"]
+                    .as_f64()
+                    .is_some_and(|lower| lower >= -limits.subgroup_noninferiority)
+            })
+        });
+        let better = quality.zip(resource).is_some_and(|(lower, upper)| {
+            (lower >= limits.min_quality_gain && upper <= limits.max_mean_increase)
+                || (lower >= -limits.quality_noninferiority && upper <= -limits.min_saving)
+        });
+        let conclusion = if result["criticalLosses"].as_u64().is_some_and(|n| n > 0) {
+            "criticalRegression"
+        } else if diagnostic {
+            "diagnostic"
+        } else if result["complete"] == true && covered && protected && better {
+            "demonstratedImprovement"
+        } else {
+            "noDemonstratedImprovement"
+        };
+        report["contrasts"][name]["conclusion"] = json!(conclusion);
+    }
+    Ok(report)
+}
 
 /// Arm order is old harness, new harness, old with adapter, new with adapter.
 /// The interaction is the change in harness effect after enabling the adapter.
@@ -210,5 +257,33 @@ mod tests {
         assert_eq!(r["contrasts"]["combined"]["resourcePairs"], 1);
         rows[1].arms[3] = rows[1].arms[1].clone();
         assert!(assess_adapter(&rows, &limits(), false).is_err());
+    }
+
+    #[test]
+    fn policy_contrasts_keep_arm_order_and_report_missing_pairs() {
+        let rows = [0_u8, 1].map(|case| Case {
+            identity: Digest::try_from(format!("{:064x}", case * 10)).unwrap(),
+            lineage: Digest::try_from(format!("{:064x}", case * 10 + 1)).unwrap(),
+            workflow: Id::new("dreaming").unwrap(),
+            critical: true,
+            arms: std::array::from_fn(|arm| rsi::Observation {
+                receipt: Digest::try_from(format!("{:064x}", usize::from(case) * 10 + arm + 2))
+                    .unwrap(),
+                passed: [Some(true), Some(false), Some(true), None, Some(true)][arm],
+                budget_exhausted: false,
+                resource: Some([10, 11, 9, 5, 4][arm]),
+                price_basis: None,
+            }),
+        });
+        let report = assess_policies(&rows, &limits(), true).unwrap();
+        assert_eq!(report["contrasts"]["B-A"]["criticalLosses"], 2);
+        assert_eq!(report["contrasts"]["C-B"]["wins"], 2);
+        assert_eq!(report["contrasts"]["D-C"]["qualityPairs"], 0);
+        assert_eq!(report["contrasts"]["D-C"]["complete"], false);
+        assert_eq!(
+            report["byWorkflow"]["dreaming"]["E-A"]["resourceDelta"]["mean"],
+            -6.
+        );
+        assert_eq!(report["adoptionAuthorized"], false);
     }
 }

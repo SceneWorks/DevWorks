@@ -46,10 +46,20 @@ fn class_key(attempt: &Id) -> String {
     format!("optimization/attempt-class/{}", attempt.as_str())
 }
 
+pub(super) fn trial_custody_claimed(
+    evals: &dyn EvalRead,
+    project: &devworks_core::protocol::ProjectId,
+    run: &Id,
+    attempt: &Id,
+) -> Result<bool, StorageError> {
+    Ok(evals.eval_evidence(project, run, &class_key(attempt))? == Some(json!(Class::Trial)))
+}
+
 struct CampaignCustody {
     owner: InvocationContext,
     funding: Funding,
     training_dataset: Option<Id>,
+    producer: Option<devworks_core::protocol::provider::Digest>,
     deadline_ms: i64,
     class: Class,
     cancel: Cancellation,
@@ -78,6 +88,13 @@ impl CampaignCustody {
         attempt: &StoredInferenceAttempt,
     ) -> Result<(), StorageError> {
         self.active(tx)?;
+        if let Some(producer) = &self.producer {
+            crate::evals::scope::authorize_tx(tx, &self.owner)?;
+            crate::evals::scope::project_tx(tx, &self.owner, &self.funding.request.project_id)?;
+            if tx.running_image().as_ref() != Some(producer) {
+                return Err(StorageError::ScopeDenied);
+            }
+        }
         if let Some(id) = &self.training_dataset {
             let p = &self.funding.request.project_id;
             crate::evals::scope::authorize_tx(tx, &self.owner)?;
@@ -150,6 +167,22 @@ pub(super) fn custody(
 ) -> Arc<dyn AttemptCustody> {
     scoped_custody(ctx, funding, deadline_ms, class, cancel, None)
 }
+
+pub(super) fn comparison_custody(
+    ctx: &InvocationContext,
+    campaign: &super::Campaign,
+    cancel: &Cancellation,
+) -> Arc<dyn AttemptCustody> {
+    Arc::new(CampaignCustody {
+        training_dataset: None,
+        producer: Some(campaign.contract.producer.clone()),
+        owner: ctx.clone(),
+        funding: campaign.contract.funding.clone(),
+        deadline_ms: campaign.deadline,
+        class: Class::Trial,
+        cancel: cancel.clone(),
+    })
+}
 pub(super) fn scoped_custody(
     ctx: &InvocationContext,
     funding: &Funding,
@@ -160,6 +193,7 @@ pub(super) fn scoped_custody(
 ) -> Arc<dyn AttemptCustody> {
     Arc::new(CampaignCustody {
         training_dataset,
+        producer: None,
         owner: ctx.clone(),
         funding: funding.clone(),
         deadline_ms,
@@ -187,6 +221,7 @@ pub(super) async fn propose(
     }
     let guard = Arc::new(CampaignCustody {
         training_dataset: None,
+        producer: None,
         owner: ctx.clone(),
         funding: funding.clone(),
         deadline_ms,

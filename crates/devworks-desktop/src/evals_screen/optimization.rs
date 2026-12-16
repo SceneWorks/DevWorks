@@ -7,9 +7,13 @@ use devworks_core::{
         provider::Digest,
         records::{EvalSubjectKind, EvalSuiteRecord},
     },
-    services::evals::comparison::rsi::{Limits, Resource},
+    providers::context_policy::ContextPolicy,
+    services::evals::{
+        comparison::rsi::{Limits, Resource},
+        policy::Policy,
+    },
 };
-use devworks_engine::evals::runs::optimization::{Command, Request};
+use devworks_engine::evals::runs::optimization::{Command, PolicyComparisonRequest, Request};
 use eframe::egui::{self, Ui};
 use serde_json::Value;
 
@@ -24,7 +28,7 @@ struct Draft {
     max_tokens: u32,
     spend: i64,
     limits: Limits,
-    policy: devworks_core::services::evals::policy::Policy,
+    policy: Policy,
 }
 
 impl Draft {
@@ -275,6 +279,7 @@ fn criteria(ui: &mut Ui, limits: &mut Limits) {
 
 enum Pending {
     Estimate(Box<Request>),
+    EstimatePolicyComparison(Box<PolicyComparisonRequest>),
     Start,
     Inspect,
     Advance,
@@ -296,6 +301,10 @@ pub(super) struct Panel {
     estimate: Option<Estimate>,
     run_id: String,
     comparison_suite: Option<(Id, Revision)>,
+    policy_suite: Option<(Id, Revision)>,
+    comparison_policy: Policy,
+    comparison_spend: i64,
+    policy_estimate: Option<(Box<PolicyComparisonRequest>, Value)>,
     adapter_id: String,
     training_trial: String,
     sample_dir: Option<std::path::PathBuf>,
@@ -330,7 +339,10 @@ impl Panel {
         let Some(pending) = self.pending.take() else {
             return;
         };
-        let run_operation = !matches!(pending, Pending::Estimate(_));
+        let run_operation = !matches!(
+            pending,
+            Pending::Estimate(_) | Pending::EstimatePolicyComparison(_)
+        );
         let received = result
             .and_then(|out| match out {
                 TaskOutput::Optimization(value) => Ok(value),
@@ -345,6 +357,16 @@ impl Panel {
                         digest,
                         details: value,
                     });
+                } else if let Pending::EstimatePolicyComparison(request) = pending {
+                    if value.get("maxCalls").and_then(Value::as_u64).is_none()
+                        || value["suite"] != request.suite.as_str()
+                        || value["revision"] != request.revision.as_str()
+                        || value["limitMicroUsd"] != request.limit_micro_usd
+                        || value["context"] != serde_json::json!(request.context)
+                    {
+                        return Err("The estimate does not match the comparison request.".into());
+                    }
+                    self.policy_estimate = Some((request, value));
                 } else if matches!(pending, Pending::Inspect) && value.is_null() {
                     self.run = None;
                     self.empty = true;
@@ -373,7 +395,10 @@ impl Panel {
         let submitted = cx.online().is_ok()
             && cx.client.as_deref_mut().is_some_and(|client| {
                 let received = client.control_epoch();
-                let network = matches!(&command, Command::Sample(_) | Command::CompareAdapter(_));
+                let network = matches!(
+                    &command,
+                    Command::Sample(_) | Command::CompareAdapter(_) | Command::ComparePolicies(_)
+                );
                 let task = move |backend: &dyn crate::backend::Backend| {
                     backend
                         .optimize(&project, command, received)
@@ -422,6 +447,7 @@ impl Panel {
                     let estimate = self.estimate.take().unwrap();
                     self.run = None;
                     self.run_id.clear();
+                    self.policy_estimate = None;
                     self.draft = None;
                     self.send(
                         cx,
@@ -481,6 +507,7 @@ impl Panel {
             {
                 self.run = None;
                 self.empty = false;
+                self.policy_estimate = None;
             }
             let run = frame::id(self.run_id.trim());
             if ui
@@ -489,6 +516,7 @@ impl Panel {
                 && let Some(run) = run
             {
                 self.run = None;
+                self.policy_estimate = None;
                 self.send(
                     cx,
                     project,
@@ -504,6 +532,7 @@ impl Panel {
             {
                 self.run = None;
                 self.run_id.clear();
+                self.policy_estimate = None;
                 self.send(
                     cx,
                     project,
@@ -535,7 +564,89 @@ impl Panel {
             if let Some(result) = value.get("adapterComparison").filter(|r| !r.is_null()) {
                 json_view(ui, "Harness and adapter comparison", result);
             }
+            let policy_report = value.get("policyComparison").filter(|r| !r.is_null());
+            if let Some(report) = policy_report {
+                ui.collapsing("Five matched policies result", |ui| {
+                    if let Some(route) = report["routeKind"].as_str() {
+                        ui.label(format!("Inference route · {route}"));
+                    }
+                    if report["diagnostic"] == true {
+                        ui.label("Diagnostic only. The parent campaign has no qualified harness.");
+                    }
+                    for (key, label) in [
+                        ("contrasts", "Paired effects"),
+                        ("byWorkflow", "Results by workflow"),
+                        ("conditions", "Frozen conditions"),
+                        ("economics", "Usage and cost"),
+                        ("receiptCases", "Trial receipts by case"),
+                    ] {
+                        if let Some(details) = report.get(key) {
+                            json_view(ui, label, details);
+                        }
+                    }
+                    json_view(ui, "Full five-condition report", report);
+                });
+            }
             if !running && let Some(run) = frame::id(&self.run_id) {
+                if policy_report.is_none()
+                    && value["status"] != "cancelled"
+                    && value["request"].get("policy").is_none()
+                    && value["request"]["subject"]["kind"]
+                        .as_str()
+                        .is_some_and(|kind| kind != "Build")
+                {
+                    let next = ui.collapsing("Compare five matched policies", |ui| {
+                        ui.label("Runs A, the original harness, B, the planning candidate, C, B with context changes, D, C with guarded actions, and E, guarded actions on A. Trials use the parent run’s route. Adoption requires a separate review.");
+                        if let Some(plan) = value.get("policyComparisonPlan").filter(|p| !p.is_null()) {
+                            comparison_summary(ui, "Frozen comparison plan", plan);
+                            let request = frozen_policy_comparison(project, &run, plan);
+                            if ui.add_enabled(idle && request.is_some(), egui::Button::new("Resume five matched conditions")).clicked() {
+                                return request.map(|r| (Pending::Compare, Command::ComparePolicies(Box::new(r))));
+                            }
+                        } else if let Some((_, details)) = &self.policy_estimate {
+                            comparison_summary(ui, "Exact comparison estimate", details);
+                            if ui.add_enabled(idle, egui::Button::new("Authorize spending and run five matched conditions")).clicked()
+                                && let Some((request, _)) = self.policy_estimate.take()
+                            {
+                                return Some((Pending::Compare, Command::ComparePolicies(request)));
+                            }
+                            if ui.add_enabled(idle, egui::Button::new("Edit comparison settings")).clicked() {
+                                self.policy_estimate = None;
+                            }
+                        } else {
+                            let suite = independent_suite(
+                                ui, "Policy comparison suite", suites, selected, &value["request"]["suite"],
+                                &mut self.policy_suite,
+                            );
+                            ui.label("Context strategies for C and D");
+                            // The experiment assigns guarded actions to D and E.
+                            let [references, deltas, sections, summaries, cache, compaction, _] =
+                                self.comparison_policy.options();
+                            for (name, enabled) in [references, deltas, sections, summaries, cache, compaction] {
+                                ui.checkbox(enabled, name);
+                            }
+                            let label = ui.label("Comparison spending limit (USD millionths)");
+                            ui.add(egui::DragValue::new(&mut self.comparison_spend).range(0..=i64::MAX))
+                                .labelled_by(label.id);
+                            let request = policy_comparison_request(
+                                project, &run, suite, self.comparison_policy.context, self.comparison_spend,
+                            );
+                            if ui.add_enabled(idle && request.is_some(), egui::Button::new("Estimate comparison calls and spend")).clicked()
+                                && let Some(request) = request
+                            {
+                                return Some((
+                                    Pending::EstimatePolicyComparison(Box::new(request.clone())),
+                                    Command::EstimatePolicyComparison(Box::new(request)),
+                                ));
+                            }
+                        }
+                        None
+                    }).body_returned.flatten();
+                    if let Some((pending, command)) = next {
+                        self.send(cx, project, pending, command);
+                        return;
+                    }
+                }
                 let mut compare = None;
                 let diagnostic = value["status"] != "qualified";
                 ui.collapsing("Compare harness and adapter effects",|ui|{
@@ -543,21 +654,15 @@ impl Panel {
                     if diagnostic {
                         ui.label("Diagnostic only. No harness qualified. The comparison cannot support a claim of improvement.");
                     }
-                    let choices=||suites.iter().chain(selected).filter(|s|s.approved && s.active_revision.as_ref()==Some(&s.revision) && value["request"]["suite"]!=s.id.as_str());
-                    let label=|s:&EvalSuiteRecord|format!("{} · revision {}",s.name.0,s.revision.as_str());
-                    let suite=choices().find(|s|self.comparison_suite.as_ref().is_some_and(|(id,rev)|*id==s.id && *rev==s.revision));
-                    egui::ComboBox::from_label("Independent suite")
-                        .selected_text(suite.map_or_else(||"Choose a fresh revision".to_owned(),label))
-                        .show_ui(ui,|ui|{
-                            for s in choices(){
-                                ui.selectable_value(&mut self.comparison_suite,Some((s.id.clone(),s.revision.clone())),label(s));
-                            }
-                        });
+                    let suite = independent_suite(
+                        ui, "Adapter comparison suite", suites, selected, &value["request"]["suite"],
+                        &mut self.comparison_suite,
+                    );
                     field(ui,"Qualified adapter route ID",&mut self.adapter_id);
                     let adapter=frame::id(self.adapter_id.trim());
                     let label=if diagnostic {"Run isolated diagnostic"} else {"Run four matched conditions"};
                     if ui.add_enabled(idle && adapter.is_some() && suite.is_some(),egui::Button::new(label)).clicked()
-                        && let (Some((suite,revision)),Some(adapter))=(self.comparison_suite.clone(),adapter) {
+                        && let (Some((suite,revision)),Some(adapter))=(suite,adapter) {
                         compare=Some(devworks_engine::evals::runs::optimization::InteractionRequest{
                             project:project.clone(),run:run.clone(),suite,revision,adapter,diagnostic});
                     }
@@ -572,7 +677,8 @@ impl Panel {
                     return;
                 }
                 if matches!(self.pending, Some(Pending::Compare))
-                    && ui.button("Cancel adapter comparison").clicked()
+                    && cx.online().is_ok()
+                    && ui.button("Cancel comparison").clicked()
                 {
                     self.send(
                         cx,
@@ -713,6 +819,96 @@ impl Panel {
     }
 }
 
+fn independent_suite(
+    ui: &mut Ui,
+    title: &str,
+    suites: &[EvalSuiteRecord],
+    selected: Option<&EvalSuiteRecord>,
+    parent: &Value,
+    choice: &mut Option<(Id, Revision)>,
+) -> Option<(Id, Revision)> {
+    let choices = || {
+        suites
+            .iter()
+            .chain(selected.filter(|selected| {
+                !suites
+                    .iter()
+                    .any(|s| s.id == selected.id && s.revision == selected.revision)
+            }))
+            .filter(|s| {
+                s.approved
+                    && s.active_revision.as_ref() == Some(&s.revision)
+                    && parent != s.id.as_str()
+            })
+    };
+    let label = |s: &EvalSuiteRecord| format!("{} · revision {}", s.name.0, s.revision.as_str());
+    let current = choices().find(|s| {
+        choice
+            .as_ref()
+            .is_some_and(|(id, rev)| *id == s.id && *rev == s.revision)
+    });
+    egui::ComboBox::from_label(title)
+        .selected_text(current.map_or_else(|| "Choose a fresh revision".to_owned(), label))
+        .show_ui(ui, |ui| {
+            for s in choices() {
+                ui.selectable_value(choice, Some((s.id.clone(), s.revision.clone())), label(s));
+            }
+        });
+    choices()
+        .find(|s| {
+            choice
+                .as_ref()
+                .is_some_and(|(id, rev)| *id == s.id && *rev == s.revision)
+        })
+        .map(|s| (s.id.clone(), s.revision.clone()))
+}
+
+fn comparison_summary(ui: &mut Ui, label: &str, details: &Value) {
+    let estimate = details["estimatedMicroUsd"]
+        .as_i64()
+        .map_or_else(|| "Unknown".to_owned(), |usd| usd.to_string());
+    ui.label(format!(
+        "Maximum calls · {}    Estimated cost (USD millionths) · {estimate}    Spending limit · {}",
+        details["maxCalls"], details["limitMicroUsd"],
+    ));
+    json_view(ui, label, details);
+}
+
+fn policy_comparison_request(
+    project: &ProjectId,
+    run: &Id,
+    suite: Option<(Id, Revision)>,
+    context: ContextPolicy,
+    limit_micro_usd: i64,
+) -> Option<PolicyComparisonRequest> {
+    let (suite, revision) = suite?;
+    (context != ContextPolicy::default() && limit_micro_usd >= 0).then(|| PolicyComparisonRequest {
+        project: project.clone(),
+        run: run.clone(),
+        suite,
+        revision,
+        context,
+        limit_micro_usd,
+    })
+}
+
+fn frozen_policy_comparison(
+    project: &ProjectId,
+    run: &Id,
+    plan: &Value,
+) -> Option<PolicyComparisonRequest> {
+    policy_comparison_request(
+        project,
+        run,
+        Some((
+            frame::id(plan["suite"].as_str()?)?,
+            serde_json::from_value(plan["revision"].clone()).ok()?,
+        )),
+        serde_json::from_value(plan["context"].clone()).ok()?,
+        plan["limitMicroUsd"].as_i64()?,
+    )
+}
+
 fn successful_training_trials(run: &Value) -> Vec<&str> {
     let mut choices = Vec::new();
     for generation in run["history"].as_array().into_iter().flatten() {
@@ -788,5 +984,82 @@ mod tests {
         panel.apply(0, Ok(TaskOutput::Optimization(Value::Null)));
         assert!(panel.error.is_none());
         assert!(panel.empty);
+    }
+
+    #[test]
+    fn policy_comparison_estimate_and_resume_keep_exact_owner_inputs() {
+        let project = ProjectId(Id::new("project-1").unwrap());
+        let run = Id::new("campaign-1").unwrap();
+        let suite = Id::new("followup-suite").unwrap();
+        let revision = Revision::new(3).unwrap();
+        let selected = Some((suite.clone(), revision.clone()));
+        let context = ContextPolicy {
+            deltas: true,
+            stable_cache_prefixes: true,
+            ..ContextPolicy::default()
+        };
+        assert!(policy_comparison_request(&project, &run, None, context, 30).is_none());
+        assert!(
+            policy_comparison_request(
+                &project,
+                &run,
+                selected.clone(),
+                ContextPolicy::default(),
+                30
+            )
+            .is_none()
+        );
+        let request = policy_comparison_request(&project, &run, selected, context, 30).unwrap();
+        let plan = json!({
+            "suite": suite, "revision": revision, "context": context,
+            "limitMicroUsd": 30, "maxCalls": 35, "routeKind": "hosted",
+        });
+        let mut panel = Panel {
+            pending: Some(Pending::EstimatePolicyComparison(Box::new(request.clone()))),
+            ..Panel::default()
+        };
+        let mut wrong = plan.clone();
+        wrong["limitMicroUsd"] = json!(31);
+        panel.apply(0, Ok(TaskOutput::Optimization(wrong)));
+        assert!(panel.policy_estimate.is_none());
+        assert!(panel.error.is_some());
+
+        panel.pending = Some(Pending::EstimatePolicyComparison(Box::new(request)));
+        panel.apply(0, Ok(TaskOutput::Optimization(plan.clone())));
+        let (reviewed, _) = panel.policy_estimate.take().unwrap();
+        let resumed = frozen_policy_comparison(&project, &run, &plan).unwrap();
+        assert_eq!(reviewed.project, resumed.project);
+        assert_eq!(reviewed.run, resumed.run);
+        assert_eq!(reviewed.suite, resumed.suite);
+        assert_eq!(reviewed.revision, resumed.revision);
+        assert_eq!(reviewed.context, resumed.context);
+        assert_eq!(reviewed.limit_micro_usd, resumed.limit_micro_usd);
+    }
+
+    #[test]
+    fn policy_comparison_receipts_survive_an_inspect_reply() {
+        let report = json!({
+            "routeKind": "local",
+            "diagnostic": true,
+            "adoptionAuthorized": false,
+            "contrasts": {"C-B": {"covered": 7}},
+        });
+        let response = || {
+            Ok(TaskOutput::Optimization(json!({
+                "run": "campaign-1",
+                "status": "unchanged",
+                "policyComparison": report,
+            })))
+        };
+        let mut panel = Panel {
+            pending: Some(Pending::Compare),
+            ..Panel::default()
+        };
+        panel.apply(0, response());
+        assert_eq!(panel.run.as_ref().unwrap()["policyComparison"], report);
+        panel.pending = Some(Pending::Inspect);
+        panel.run = None;
+        panel.apply(0, response());
+        assert_eq!(panel.run.unwrap()["policyComparison"], report);
     }
 }

@@ -533,6 +533,36 @@ pub fn development_evidence(
     ))
 }
 
+/// Compact comparison evidence retains all cost classes and every attributed
+/// physical attempt ID, including retries no longer referenced by a trial step.
+pub fn policy_evidence(
+    read: &dyn crate::ports::storage::ReadSnapshot,
+    receipt: &trial::TrialReceipt,
+    resource: Resource,
+) -> Result<(Observation, Value, Vec<Id>), StorageError> {
+    let usage = economics::trial::arm(read, receipt)?;
+    let observation = assess::observation(receipt, &usage, resource)?;
+    let attempts = usage["attempts"]
+        .as_array()
+        .ok_or_else(|| invalid("missing trial attempts"))?;
+    let ids = attempts
+        .iter()
+        .map(|row| {
+            serde_json::from_value(row["attemptId"].clone())
+                .map_err(|_| invalid("invalid trial attempt identity"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((
+        observation,
+        json!({
+            "totals":usage["totals"],"economics":usage["economics"],
+            "attributionComplete":usage["attributionComplete"],"gaps":usage["gaps"],
+            "contextRefetches":usage["contextRefetches"],
+        }),
+        ids,
+    ))
+}
+
 /// Register development exposure before sending a single training example.
 /// A crashed/no-win campaign still consumes these lineages for future confirmation.
 pub fn expose_development(

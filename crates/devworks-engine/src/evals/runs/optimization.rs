@@ -5,6 +5,8 @@ mod applicability;
 mod decisions;
 mod drive;
 mod interaction;
+mod policy_comparison;
+pub(crate) use policy_comparison::authorized_attempt as authorized_policy_comparison_attempt;
 mod sampling;
 pub use decisions::ReviewAction;
 pub use drive::TrainingSample;
@@ -60,8 +62,20 @@ pub struct InteractionRequest {
     pub adapter: Id,
     pub diagnostic: bool,
 }
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyComparisonRequest {
+    pub project: ProjectId,
+    pub run: Id,
+    pub suite: Id,
+    pub revision: Revision,
+    pub context: devworks_core::providers::context_policy::ContextPolicy,
+    pub limit_micro_usd: i64,
+}
 pub enum Command {
     CompareAdapter(Box<InteractionRequest>),
+    ComparePolicies(Box<PolicyComparisonRequest>),
+    EstimatePolicyComparison(Box<PolicyComparisonRequest>),
     CancelComparison {
         project: ProjectId,
         run: Id,
@@ -547,6 +561,9 @@ impl crate::Runtime {
         let project = match &command {
             Command::Sample(sample) => &sample.project,
             Command::CompareAdapter(request) => &request.project,
+            Command::ComparePolicies(request) | Command::EstimatePolicyComparison(request) => {
+                &request.project
+            }
             Command::CancelComparison { project, .. } => project,
             Command::Start { request, .. } | Command::Estimate(request) => &request.project,
             Command::Cancel { project, .. }
@@ -586,6 +603,36 @@ impl crate::Runtime {
             return Ok(view);
         }
         let run = match command {
+            Command::EstimatePolicyComparison(request) => {
+                return Box::pin(policy_comparison::compare(
+                    w,
+                    &ctx,
+                    *request,
+                    true,
+                    Cancellation::new(),
+                ))
+                .await;
+            }
+            Command::ComparePolicies(request) => {
+                let state = load(w, &ctx, &project, Some(&request.run))
+                    .await?
+                    .ok_or(StorageError::ScopeDenied)?;
+                let lease = Lease::take(
+                    &w.optimizations,
+                    policy_comparison::experiment(&project, &request.run)?,
+                )?;
+                Box::pin(policy_comparison::compare(
+                    w,
+                    &ctx,
+                    *request,
+                    false,
+                    lease.1.clone(),
+                ))
+                .await?;
+                return state
+                    .view(w, &context(w, &ctx, &state.campaign.run, &project))
+                    .await;
+            }
             Command::CompareAdapter(request) => {
                 let state = load(w, &ctx, &project, Some(&request.run))
                     .await?
@@ -607,13 +654,14 @@ impl crate::Runtime {
                     .await?
                     .ok_or(StorageError::ScopeDenied)?;
                 let key = identity("interaction", &json!([project, run]))?;
-                if let Some(token) = w
-                    .optimizations
-                    .lock()
-                    .map_err(|_| StorageError::Busy)?
-                    .get(&key)
+                let policy = policy_comparison::experiment(&project, &run)?;
                 {
-                    token.cancel();
+                    let active = w.optimizations.lock().map_err(|_| StorageError::Busy)?;
+                    for key in [key, policy] {
+                        if let Some(token) = active.get(&key) {
+                            token.cancel();
+                        }
+                    }
                 }
                 return state
                     .view(w, &context(w, &ctx, &state.campaign.run, &project))

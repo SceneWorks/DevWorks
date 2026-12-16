@@ -100,7 +100,7 @@ Set the generation, time, output token and spending limits. One million USD mill
 
 Choose **Estimate calls and spend**. Review the exact request, estimated expense, maximum calls and case coverage. **Edit settings** returns to the form for a new estimate. **Authorize spending and start** creates the run under the reviewed limits.
 
-Open **Compare execution policies** to test delivery with the active instructions. Choose retrievable references, deltas, relevant skill sections, resolved operation summaries, stable cache prefixes or compaction timing. The optimizer compares each selection and the combined selection against unchanged delivery. Later generations try adding the remaining strategies to the retained choice. Repeated reads count toward the cost. Provider cache savings require measured usage. Clear all switches to generate text proposals or test a signed build.
+Open **Compare execution policies** to test delivery with the active instructions. Choose retrievable references, deltas, relevant skill sections, resolved operation summaries, stable cache prefixes or compaction timing. The optimizer compares each selection and the combined selection against unchanged delivery. Later generations try adding the remaining strategies to the retained choice. Repeated reads count toward the cost. Provider cache savings require measured usage. Context strategies can apply in native agent turns and project Dreaming. Recapture an exact original under current permissions when a reference no longer resolves. Mandatory instructions, tool schemas and errors remain available. Clear all switches to generate text proposals or test a signed build.
 
 Choose **Guarded actions** independently to compare preplanned tool calls. A dependent call uses fixed arguments and a verified result from an earlier call. The broker still checks permission and approval. Denial or cancellation stops the chain. An uncertain effect stays on hold across restarts when the destination cannot prove its outcome. Check the destination and reconcile the original action before attempting it again. Review receipts for the earlier decision and every dispatched action. A skipped decision has no model charge.
 
@@ -110,7 +110,7 @@ In **Optimization runs**, choose **Resume one optimization step** to advance the
 
 Under **Local training permissions**, select a successful training trial and approve its replay. A qualified example can supply a fresh draw through the original approved route. Select a trusted local directory with regular files named `policy.json` (the DW-F23 PolicyIdentity), `config.json` and `tokenizer.json`. Qwen 3.8 also uses `chat_template.jinja`. Qwen 4 uses the temporal patch size in its vision configuration. These files identify the sampler and verify its prompt. They do not load weights or switch the serving model.
 
-Set a draw number and a separate spending limit in millionths of a US dollar. Choose **Capture fresh scored example**. Keep the number unchanged when checking a completed draw. After a failed draw, inspect usage before choosing a new number. A provider must attest to the same policy and report scored tokens for each turn. Ordinary chat responses cannot supply training data. Refusal or revocation blocks further use of the example.
+Set a draw number and a separate spending limit in millionths of a US dollar. Choose **Capture fresh scored example**. Keep the number unchanged when checking a completed draw. After a failed draw, inspect usage before choosing a new number. A provider must attest to the same policy and report scored tokens for each turn. Ordinary chat responses cannot supply training data. Refusal or revocation blocks further use of the example. The handoff retains the task lineage, harness revision, dataset and scored sampler identity. Keep validation cases, sealed cases and relatives of their lineages out of training. DevWorks records a reason when an example is ineligible.
 
 ### Separate a harness change from an adapter change
 
@@ -124,3 +124,25 @@ Each case runs four times. Read the arms in this order.
 4. Candidate harness with the adapter.
 
 The interaction is the harness effect with the adapter minus the harness effect without it. A positive quality difference means more passes. A negative resource difference means less consumption. Check coverage, critical losses and uncertainty before interpreting a mean. The report cannot authorize adoption. If no harness qualified, **Run isolated diagnostic** freezes an exploratory candidate and reports measurements only.
+
+### Compare planning, context and guarded actions
+
+Inspect a finished instruction optimization and expand **Compare five matched policies**. Choose a separate active, approved suite for the same subject. Use fresh sealed cases for implementation, debugging, review, planning, delivery, Dreaming and recovery. Select the exact context strategies to test. Set the comparison spending limit and choose **Estimate comparison calls and spend**. Review the estimate and select **Authorize spending and run five matched conditions**. Trials use isolated fixtures and the parent's approved model route. Production writes and messages are unavailable.
+
+| Condition | What runs |
+| --- | --- |
+| A | Original harness |
+| B | Planning candidate |
+| C | B with the selected context strategies |
+| D | C with guarded actions |
+| E | A with guarded actions |
+
+Open **Five matched policies result** to inspect the planning effect (B−A), context effect (C−B), guarded actions after planning and context (D−C), and guarded actions alone (E−A). Read paired wins and losses, coverage, uncertainty, per-case receipts and usage together. Check the **Inference route** when reading an effect. Local and hosted inference require separate runs with independent sealed evidence. Cache, elapsed and cost measurements apply to the recorded route and fixtures.
+
+Use **Cancel comparison** to stop a running comparison. After an interruption, inspect the original run and choose **Resume five matched conditions** for its frozen plan while time and budget remain. A result marked **Diagnostic only** comes from a parent campaign without a qualified harness. A completed comparison supplies evidence for inspection. The active revision changes only through its separate approval path.
+
+### Review, monitor and restore a revision
+
+Choose **Open optimization reviews** and inspect the exact candidate, baseline, scope, limits and case evidence in **Decisions**. Approve the reviewed revision or reject the proposal. For a managed build, use **Review managed installation** and follow the normal install and restart approvals. An approval override keeps the recorded evaluation verdict and the reason for proceeding visible.
+
+Check **Production monitoring** for comparable task counts, regressions and limits. Inspect a regression notification before choosing **Confirm restore of reviewed baseline**. Restore requires the exact reviewed state and a compatible baseline. A newer edit or an incomparable cohort can prevent a restore offer.

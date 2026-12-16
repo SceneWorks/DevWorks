@@ -235,7 +235,7 @@ fn trial_driver<'a>(
     })
 }
 
-fn check_dataset_lineages(
+pub(super) fn check_dataset_lineages(
     tx: &mut dyn WriteTransaction,
     sealed: &BTreeSet<String>,
 ) -> Result<(), StorageError> {
