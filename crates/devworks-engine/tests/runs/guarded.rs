@@ -1,6 +1,8 @@
 //! Scripted provider bytes travel through the native agent, broker, approval and SQLite.
 use super::*;
-use devworks_adapters::storage::sqlite::{SqliteConfig, SqliteStore};
+use devworks_adapters::storage::sqlite::{
+    DATABASE_FILE, SqliteConfig, SqliteStore, seed_migrated_store,
+};
 use devworks_core::protocol::records::{RouteIntent, TierName};
 use devworks_core::services::evals::applicability as scope;
 
@@ -140,7 +142,7 @@ fn approved_agent(fx: &Fx, ctx: &InvocationContext, references: bool) {
     });
 }
 
-fn image_store(h: &Harness) -> Arc<SqliteStore> {
+fn image_store(h: &Harness, store_id: &str) -> Arc<SqliteStore> {
     let mut config = SqliteConfig::new(
         h.root.clone(),
         h.clock(),
@@ -149,6 +151,11 @@ fn image_store(h: &Harness) -> Arc<SqliteStore> {
     );
     config.relax_durability_for_tests();
     config.running_image = Some("a".repeat(64).try_into().unwrap());
+    if !h.root.join(DATABASE_FILE).exists() {
+        // The in-process dispatch owner keys on store identity. Separate fixtures
+        // can generate the same session and call IDs while running in parallel.
+        seed_migrated_store(&h.root, store_id, h.now(), &config.app_build);
+    }
     Arc::new(SqliteStore::open(config).unwrap())
 }
 
@@ -225,8 +232,12 @@ impl devworks_core::ports::AuthorityPort for DenyControl {
 async fn guarded_agent(scenario: Scenario) {
     let _permit = native_runtime_case();
     let h = Harness::new();
-    drop(h.open()); // seed the shared migrated fixture before binding an image to this boot
-    let store = image_store(&h);
+    let store_id = match scenario {
+        Scenario::Approval => "guarded-approval-store",
+        Scenario::Denial => "guarded-denial-store",
+        Scenario::AppliedRecovery => "guarded-applied-recovery-store",
+    };
+    let store = image_store(&h, store_id);
     seed(&h);
     let fx = Fx::over(h, store);
     let wire = Arc::new(GuardWire {
@@ -470,7 +481,7 @@ async fn guarded_agent(scenario: Scenario) {
     let (h, store) = fx.into_parts();
     drop(store);
     h.wait_released();
-    let store = image_store(&h);
+    let store = image_store(&h, store_id);
     let fx = Fx::over(h, store);
     let resumed_dispatches = Arc::new(AtomicUsize::new(0));
     let app = approval_wait::runtime_with(
@@ -734,8 +745,7 @@ async fn verify_dream_trail(guarded: bool, references: bool, explicit_model: boo
     use devworks_core::services::evals::policy::{Policy, SENT};
 
     let h = Harness::new();
-    drop(h.open());
-    let store = image_store(&h);
+    let store = image_store(&h, "guarded-dreaming-store");
     seed(&h);
     let fx = Fx::over(h, store);
     seed_local_route(&fx);
