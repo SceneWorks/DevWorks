@@ -59,8 +59,8 @@
 pub(crate) mod dream_actions;
 mod fusion;
 mod scoped;
-pub(crate) use scoped::{current_rule, lesson_still_current};
 pub use scoped::{LessonWitness, apply_scoped_lessons};
+pub(crate) use scoped::{current_rule, lesson_still_current};
 mod graph;
 pub mod import;
 pub mod model;

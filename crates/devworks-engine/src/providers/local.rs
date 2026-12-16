@@ -32,6 +32,8 @@ use std::{
 };
 
 type SendGate = Box<dyn Fn(u64) -> Result<(), StorageError> + Send>;
+/// An installed model may spend several minutes loading before the first token.
+pub(crate) const COLD_LOAD_DEADLINE_MS: u32 = 900_000;
 const POLL: Duration = Duration::from_millis(20);
 const MAX_ADMITTED: usize = 3;
 const MAX_EVENTS: usize = 64;

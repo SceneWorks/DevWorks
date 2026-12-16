@@ -1,64 +1,6 @@
 //! Immutable execution choices shared by the optimizer and the approved runtime.
 //! Empty policy means the host's existing behavior. Never infer a policy from model output.
-use crate::providers::context_policy::ContextPolicy;
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Policy {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub guarded: bool,
-    pub context: ContextPolicy,
-}
-impl Policy {
-    pub fn unchanged(&self) -> bool {
-        self == &Self::default()
-    }
-    /// The desktop and the search share the same switches and order.
-    pub fn options(&mut self) -> [(&'static str, &mut bool); 7] {
-        [
-            (
-                "Retrievable references",
-                &mut self.context.retrievable_references,
-            ),
-            ("Deltas", &mut self.context.deltas),
-            (
-                "Relevant skill sections",
-                &mut self.context.relevant_skill_sections,
-            ),
-            (
-                "Resolved operation summaries",
-                &mut self.context.resolved_operation_summaries,
-            ),
-            (
-                "Stable cache prefixes",
-                &mut self.context.stable_cache_prefixes,
-            ),
-            ("Compaction timing", &mut self.context.compaction_timing),
-            ("Guarded actions", &mut self.guarded),
-        ]
-    }
-
-    /// Test the requested bundle as well as each remaining addition to the
-    /// retained parent. Never silently enable a strategy the owner left off.
-    pub fn competitors(mut self, parent: Self) -> Vec<(Self, &'static str)> {
-        let mut result = Vec::new();
-        for (index, (label, on)) in self.options().into_iter().enumerate() {
-            if !*on {
-                continue;
-            }
-            let mut other = parent;
-            *other.options()[index].1 = true;
-            if other != parent {
-                result.push((other, label));
-            }
-        }
-        if result.len() > 1 {
-            result.push((self, "Combined selected strategies"));
-        }
-        result
-    }
-}
+pub use crate::kernel::optimization::{Applied, GuardedMaterial, Policy};
 
 // One slot per project. Replacing it requires a decision against the current head.
 // An unknown policy format never opts an agent in.
@@ -144,20 +86,6 @@ pub fn dream_scope(
             role: dreaming,
         },
     })
-}
-
-/// Frozen between native preparation and the last transactional send gate.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Applied {
-    pub policy: Policy,
-    pub revision: usize,
-    pub context: DecisionContext,
-}
-/// The precise selection whose instructions were included when sizing and freezing a frame.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GuardedMaterial {
-    pub applied: Applied,
-    pub connection: Id,
 }
 
 impl GuardedMaterial {

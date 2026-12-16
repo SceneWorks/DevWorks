@@ -6,19 +6,11 @@ use crate::{
     providers::{context::ProviderContext, instructions::*},
     services::evals::{
         adoption,
-        applicability::{self, DecisionContext, Treatment},
+        applicability::{self, Treatment},
     },
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct LessonWitness {
-    decision: DecisionContext,
-    connection: Id,
-    pub(crate) claim: Id,
-    revision: i64,
-    generation: usize,
-    baseline: Digest,
-}
+pub use crate::kernel::optimization::LessonWitness;
 
 fn binding(
     k: &dyn KnowledgeRead,

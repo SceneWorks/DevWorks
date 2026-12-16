@@ -424,7 +424,7 @@ impl DecisionsCtl<'_, '_> {
         reply: Reply,
     ) -> Option<(DecisionsSlot, Reply)> {
         match (slot, reply) {
-            (DecisionsSlot::Optimization(ticket), Reply::Task(result)) => {
+            (DecisionsSlot::OptimizationReview(ticket), Reply::Task(result)) => {
                 self.decisions.optimizations.apply(ticket, result);
             }
             (DecisionsSlot::ApprovalsList, Reply::Query(q)) => {

@@ -81,6 +81,16 @@ enum Origin {
     },
 }
 
+impl Origin {
+    fn deadline_ms(&self, endpoint: &str) -> u32 {
+        if matches!(self, Self::Evaluation { .. }) && endpoint == "EmbeddedLocal" {
+            crate::providers::local::COLD_LOAD_DEADLINE_MS
+        } else {
+            SAMPLE_DEADLINE_MS
+        }
+    }
+}
+
 fn unavailable(reason: &'static str) -> impl Fn(StorageError) -> SamplingRefusal {
     move |_| SamplingRefusal::Failed(reason)
 }
@@ -662,7 +672,7 @@ impl McpSampling {
                 },
                 effort: None,
                 output_schema: None,
-                deadline_ms: SAMPLE_DEADLINE_MS,
+                deadline_ms: self.origin.deadline_ms(&route.query.endpoint_profile),
             },
             authority_revision: ctx.policy_revision().clone(),
             control_generation: revision(generation)?,
@@ -973,5 +983,21 @@ impl McpSampler for EngineSampler {
         );
         self.runtime
             .block_on(sampling.sample(&grant, &call, Some(cancel.clone())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_load_allowance_is_specific_to_embedded_evaluations() {
+        let evaluation = Origin::Evaluation {
+            request: Id::new("evaluation").unwrap(),
+            model: Id::new("model").unwrap(),
+        };
+        assert_eq!(evaluation.deadline_ms("EmbeddedLocal"), 900_000);
+        assert_eq!(evaluation.deadline_ms("OpenAiResponses"), 60_000);
+        assert_eq!(Origin::Mcp.deadline_ms("EmbeddedLocal"), 60_000);
     }
 }

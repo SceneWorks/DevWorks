@@ -164,7 +164,7 @@ pub(crate) fn apply(
 ) -> Result<
     (
         ContextDelivery,
-        std::collections::HashSet<crate::services::dreaming::windows::DreamGraphView>,
+        std::collections::HashSet<crate::kernel::dreaming_history::DreamGraphView>,
     ),
     crate::providers::ProviderError,
 > {

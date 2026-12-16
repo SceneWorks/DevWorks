@@ -9,15 +9,7 @@ use crate::protocol::{Id, ProjectId, provider::Digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DecisionContext {
-    pub project: ProjectId,
-    pub model: Id,
-    pub family: Id,
-    pub phase: Id,
-    pub role: Id,
-}
+pub use crate::kernel::optimization::{DecisionContext, RoleWitness};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -453,17 +445,6 @@ pub fn assignment_decision_in(
     phase: Option<&str>,
 ) -> Result<Option<NativeDecision>, StorageError> {
     decision(&mut Reader::Write(tx), ctx, phase)
-}
-
-/// A compact reference to one exact scoped decision; identical text reapproved later
-/// has a different generation. The project-local journal owns the full evidence.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoleWitness {
-    pub decision: DecisionContext,
-    pub connection: Id,
-    pub source: Id,
-    pub generation: usize,
-    pub run: Id,
 }
 
 pub struct ScopedRole {

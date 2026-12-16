@@ -5,6 +5,7 @@ mod common;
 use common::*;
 use devworks_core::ports::storage::{StoredProject, WriteOptions, run_write};
 use devworks_core::protocol::{Id, ProjectId};
+use devworks_core::settings::catalog::AgentRole;
 use devworks_desktop::instructions_ops as iop;
 use devworks_desktop::shell::Shell;
 use eframe::egui::{Key, Modifiers, accesskit::Role};
@@ -56,7 +57,7 @@ fn roles_are_drafted_and_reset_and_harness_skills_are_created() {
     open_settings(&mut h, Page::Roles);
     assert!(has_text(&h, "Role instructions"));
     wait(&mut h, "every role read", |s| {
-        s.settings.instructions.roles.len() == 7
+        s.settings.instructions.roles.len() == AgentRole::ALL.len()
             && s.settings.instructions.skills.result().is_some()
     });
     for (id, r) in &h.state().settings.instructions.roles {
