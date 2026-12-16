@@ -1019,6 +1019,7 @@ impl EvalSupervisor {
             &run_id,
             &config.pilot_id,
             &redactor,
+            bundle_digests(&bundles),
         )
         .await?;
 
@@ -1079,6 +1080,7 @@ impl EvalSupervisor {
         bundles: Vec<RolloutInterchangeBundle>,
         redactor: Redactor,
     ) -> Result<GrpoTrainingBatch, EngineTrainingPilotError> {
+        let digests = bundle_digests(&bundles);
         let auth_ctx = ctx.clone();
         let auth_owner = owner_project.clone();
         let auth_projects = source_projects.clone();
@@ -1088,7 +1090,12 @@ impl EvalSupervisor {
             for p in &auth_projects {
                 scope::project(snapshot, &auth_ctx, p)?;
             }
-            Ok(())
+            super::rollout_capture::optimized::verify_imports(
+                snapshot,
+                &auth_ctx,
+                &auth_projects,
+                &digests,
+            )
         })
         .await?;
         let res = probe_and_build_grpo_batch(&config, &bundles, &expected_policy, &redactor)?;
@@ -1123,6 +1130,12 @@ impl EvalSupervisor {
             &request.run_id,
             &request.config.pilot_id,
             &redactor,
+            bundle_digests(
+                request
+                    .train_bundles
+                    .iter()
+                    .chain(std::iter::once(&request.dev_bundle)),
+            ),
         )
         .await?;
 
@@ -1853,6 +1866,7 @@ impl EvalSupervisor {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn verify_pilot_scope(
         &self,
         ctx: &InvocationContext,
@@ -1861,6 +1875,7 @@ impl EvalSupervisor {
         run_id: &Id,
         pilot_id: &str,
         redactor: &Redactor,
+        digests: Vec<(String, String)>,
     ) -> Result<(), EngineTrainingPilotError> {
         if source_projects.is_empty() {
             return Err(EngineTrainingPilotError::Pilot(
@@ -1880,6 +1895,12 @@ impl EvalSupervisor {
                     Err(other) => return Err(other),
                 }
             }
+            super::rollout_capture::optimized::verify_imports(
+                snapshot,
+                &auth_ctx,
+                &check_projects,
+                &digests,
+            )?;
             Ok(None)
         })
         .await?;
@@ -1938,6 +1959,15 @@ impl EvalSupervisor {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+fn bundle_digests<'a>(
+    bundles: impl IntoIterator<Item = &'a RolloutInterchangeBundle>,
+) -> Vec<(String, String)> {
+    bundles
+        .into_iter()
+        .map(|b| (b.dataset_manifest_digest.clone(), b.fixture_digest.clone()))
+        .collect()
+}
 
 fn validate_dev_bundle(
     config: &PilotRunConfig,

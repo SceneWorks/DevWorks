@@ -298,6 +298,11 @@ impl EvalSupervisor {
                     {
                         scope::project_tx(tx, &write_ctx, &case.lineage.project_id)?;
                     }
+                    super::runs::optimization::training::reserve_dataset_holdouts(
+                        tx,
+                        &owner_project,
+                        &to_persist.manifest,
+                    )?;
                     training_dataset::persist_frozen_dataset(
                         tx,
                         &owner_project,
@@ -348,6 +353,12 @@ impl EvalSupervisor {
         store::read(&self.store, move |snapshot| {
             scope::authorize(snapshot, &ctx)?;
             scope::project(snapshot, &ctx, &project)?;
+            super::runs::optimization::training::authorize_read(
+                snapshot,
+                &ctx,
+                &project,
+                &dataset_id,
+            )?;
             let Some(manifest) =
                 training_dataset::load_manifest(snapshot.evals(), &project, &dataset_id)?
             else {
@@ -440,6 +451,12 @@ impl EvalSupervisor {
         store::read(&self.store, move |snapshot| {
             scope::authorize(snapshot, &ctx)?;
             scope::project(snapshot, &ctx, &project)?;
+            super::runs::optimization::training::authorize_read(
+                snapshot,
+                &ctx,
+                &project,
+                &dataset_id,
+            )?;
             let Some(export) = training_dataset::load_split_export(
                 snapshot.evals(),
                 &project,

@@ -8,7 +8,7 @@ fn index(actor: &ActorId) -> Result<Id, StorageError> {
     identity("optimization-index", &json!(actor))
 }
 use devworks_core::services::evals::applicability::evidence_head;
-fn put(
+pub(super) fn put(
     tx: &mut dyn WriteTransaction,
     p: &ProjectId,
     id: &Id,
@@ -92,6 +92,7 @@ pub(super) async fn start(
         .filter(|i| i.split != Split::Sealed)
         .map(|i| (i.lineage.clone(), i.case.frozen.case_identity()))
         .collect::<Vec<_>>();
+    let split_keys = training::split_keys(materials)?;
     let run = identity("optimization", &json!(estimate))?;
     store::write(&w.store, WriteOptions::command(), move |tx| {
         let project = contract.request.project.clone();
@@ -108,6 +109,7 @@ pub(super) async fn start(
         if tx.evals().eval_evidence(&project, &run, PLAN)?.is_some() {
             return Ok(run);
         }
+        training::register_splits(tx, &project, &run, &split_keys)?;
         rsi::expose_development(tx, &project, &development)?;
         let deadline = tx
             .now_ms()

@@ -1,6 +1,8 @@
 //! Drive optimization through the native owner API with real SQLite, a real skill
 //! directory, approved suite revisions and a scripted provider transport.
 use super::*;
+#[path = "../common/sampler_tokenizer.rs"]
+mod sampler_tokenizer;
 use devworks_adapters::fs::skills::NativeSkillFiles;
 use devworks_adapters::index::NativeSourceTree;
 use devworks_adapters::storage::sqlite::{SqliteConfig, SqliteStore};
@@ -9,6 +11,7 @@ use devworks_core::services::artifacts::{host::HostArtifactPublication, version_
 use devworks_core::services::evals::comparison::rsi::{Limits, Resource};
 use devworks_core::services::instructions::SkillRoots;
 use devworks_engine::Runtime;
+use devworks_engine::evals::rollout_capture::CoreLlmPromptVerifier;
 use devworks_engine::evals::runs::optimization::{Command, Request};
 use devworks_engine::runtime::InstructionComposition;
 
@@ -56,7 +59,7 @@ fn ports(f: &Fx, wire: Arc<dyn StreamingHttp>) -> Composition {
     ports
 }
 
-fn split_suite(f: &Fx, private_skill: Option<&Id>) {
+fn split_suite(f: &Fx, private_skill: Option<&Id>, separate_graders: bool) {
     let mut resources = Vec::new();
     let mut projects = json!({});
     for (name, path, task) in [
@@ -92,22 +95,36 @@ fn split_suite(f: &Fx, private_skill: Option<&Id>) {
             )]);
         }
         let frozen = FrozenTrial::freeze(serde_json::from_value(case.clone()).unwrap()).unwrap();
+        let check = if separate_graders && name != "train-case" {
+            "held-out"
+        } else {
+            "finish"
+        };
         let resource = seed_text_in(f, name, None, &case.to_string(), true);
         resources.push(
             json!({"path":path,"artifact":resource,"sha256":resource["sha256"],
             "byteCount":resource["byteLength"],"executable":false}),
         );
         projects[path] = json!({"project":"project-a","caseIdentity":frozen.case_identity(),
-            "snapshot":frozen.identity(),"fixture":frozen.fixture_digest(),"checkId":"finish",
-            "scorerDigest":frozen.measurement_digest(&id("finish"))});
+            "snapshot":frozen.identity(),"fixture":frozen.fixture_digest(),"checkId":check,
+            "scorerDigest":frozen.measurement_digest(&id(check))});
     }
-    let source = json!({"checks":[{"id":"finish","ruleRef":"EVAL-10","measurement":"Proxy",
+    let mut source = json!({"checks":[{"id":"finish","ruleRef":"EVAL-10","measurement":"Proxy",
         "predicate":{"kind":"ToolSucceeded","operation":"skills.read"}}],
         "measures":[{"kind":"Skill","name":"inspect"}],"exceptions":[],
         "comparison":{"targetMetric":"finish","metrics":[{"checkId":"finish",
           "direction":"higher_is_better","method":"difference_in_mean_run_pass_rates","uncertainty":"hoeffding",
           "confidence":0.95,"minimumEffect":0.1,"minimumSample":1,"minimumCoverage":1.0,"provisional":false}],
           "caseProjects":projects}});
+    if separate_graders {
+        let mut check = source["checks"][0].clone();
+        check["id"] = json!("held-out");
+        source["checks"].as_array_mut().unwrap().push(check);
+        let metrics = source["comparison"]["metrics"].as_array_mut().unwrap();
+        let mut metric = metrics[0].clone();
+        metric["checkId"] = json!("held-out");
+        metrics.push(metric);
+    }
     let doc = seed_text_in(
         f,
         "optimization-suite-doc",
@@ -231,8 +248,20 @@ fn approve_installed_skill(
 }
 
 fn request_with_skill_visibility(f: &Fx, app: &Runtime, private_skill: bool) -> Request {
+    configured_request(f, app, private_skill, false)
+}
+fn configured_request(
+    f: &Fx,
+    app: &Runtime,
+    private_skill: bool,
+    separate_graders: bool,
+) -> Request {
     let skill = approve_installed_skill(f, app);
-    split_suite(f, private_skill.then_some(&skill.instruction_id));
+    split_suite(
+        f,
+        private_skill.then_some(&skill.instruction_id),
+        separate_graders,
+    );
     for root in ["root-f", "root-i"] {
         large_tool_result(f, app, root);
     }
@@ -579,8 +608,10 @@ fn optimization_refuses_to_preview_a_skill_protected_by_the_approved_suite() {
 #[derive(Default)]
 struct SkillWire {
     calls: Mutex<Vec<Value>>,
+    verifier: Mutex<Option<Arc<CoreLlmPromptVerifier>>>,
     proposals: AtomicUsize,
     stop_after_first_generation: bool,
+    sensitive_proposal: bool,
 }
 impl StreamingHttp for SkillWire {
     fn open(
@@ -619,15 +650,39 @@ impl StreamingHttp for SkillWire {
             }.to_string()
         } else {
             match self.proposals.fetch_add(1, Ordering::SeqCst) {
+                0 if self.sensitive_proposal => PROPOSE.replace(
+                    "Answer directly.",
+                    "-----BEGIN PRIVATE KEY----- Secret example. Answer directly.",
+                ),
                 0 => PROPOSE.to_owned(),
                 1 if self.stop_after_first_generation => "[]".to_owned(),
                 1 => REFINE.to_owned(),
                 _ => panic!("unexpected proposer request"),
             }
         };
-        self.calls.lock().unwrap().push(payload);
-        let frame = json!({"choices":[{"index":0,"delta":{"content":reply},"finish_reason":"stop"}],
+        let mut frame = json!({"choices":[{"index":0,"delta":{"content":reply},"finish_reason":"stop"}],
             "usage":{"prompt_tokens":100,"completion_tokens":128,"total_tokens":228}});
+        if let Some(verifier) = self.verifier.lock().unwrap().as_ref() {
+            let turns = messages
+                .iter()
+                .map(|m| {
+                    if m["role"] == "system" {
+                        core_llm::Message::system(m["content"].as_str().unwrap())
+                    } else {
+                        core_llm::Message::user(m["content"].as_str().unwrap())
+                    }
+                })
+                .collect::<Vec<_>>();
+            let ids = verifier
+                .render_prompt_token_ids(&turns, &core_llm::RenderOptions::generation())
+                .unwrap();
+            let sampled = verifier.tokenizer().encode(&reply, false).unwrap();
+            frame["vllm_sampler"] = json!({"policy_version":"scripted-sampler","sampling_support":{"support_kind":"greedy","temperature":0.0,"top_p":1.0,"top_k":0,"presence_penalty":0.0,"presence_penalty_generated_only":false,"repetition_penalty":1.0,"repetition_context":0}});
+            frame["prompt_token_ids"] = json!(ids);
+            frame["choices"][0]["processed_logprobs"] = json!(vec![0.0; sampled.len()]);
+            frame["choices"][0]["token_ids"] = json!(sampled);
+        }
+        self.calls.lock().unwrap().push(payload);
         Ok(Box::new(AgentStream {
             head: ResponseHead {
                 status: 200,
@@ -1146,4 +1201,333 @@ fn optimization_role_plans_exact_input_and_fences_rollback_before_send() {
         assert_eq!(json!(plan().unwrap().request), json!(baseline_plan.request));
         app.shutdown().await;
     });
+}
+
+// A separately commissioned DW-473 case has a different suite, task, grader and case
+// identity. Only its native parent task is related to the optimizer fixture (trace).
+fn independent_dataset(
+    split: devworks_core::services::evals::training_dataset::DatasetSplit,
+) -> devworks_core::services::evals::training_dataset::DatasetFreezeRequest {
+    use devworks_core::services::evals::training_dataset::*;
+    let digest = "f".repeat(64);
+    let candidate = serde_json::from_value(json!({
+        "split":split,
+        "lineage":{"projectId":project(),"lineageId":"unrelated-line","taskId":"other-task",
+            "rootTaskId":"other-root","parentTaskId":"trace","genealogyGroup":"independent-group"},
+        "identities":{"suiteId":"independent-suite","suiteRevision":Revision::new(1).unwrap(),
+            "suiteContentDigest":digest,"caseId":"other-case","caseIdentity":digest,
+            "caseSnapshotDigest":digest,"graderId":"other-grader","graderDigest":digest,
+            "fixtureDigest":digest,"fixtureProvenanceDigest":digest},
+        "repositoryWorkState":{"repositoryId":"repo","baseCommit":"0123456789abcdef0123456789abcdef01234567",
+            "repositoryStateDigest":digest,"workStateDigest":digest},
+        "harness":{"harnessId":"native","harnessVersion":"one","harnessDigest":digest,
+            "roleId":"independent-role","roleDigest":digest,"toolSchemaDigest":digest},
+        "permissions":DataPermissions::approved_local_training(),
+        "surfaces":{"sourcePayload":{"task":"Check independent fixture."},"fixtureProvenance":{"origin":"approved"}}
+    })).unwrap();
+    DatasetFreezeRequest {
+        dataset_id: id("independent-dataset"),
+        destination: DatasetDestination::LocalTraining,
+        external_training_approval: None,
+        public_distribution_approval: None,
+        enforce_project_disjoint_splits: false,
+        allowed_projects: None,
+        refusal_policy: RefusalPolicy::FailClosed,
+        candidates: vec![candidate],
+    }
+}
+
+#[test]
+fn optimized_training_refuses_preexisting_independent_dataset_relative() {
+    use devworks_core::authority::redact::Redactor;
+    use devworks_core::services::evals::training_dataset as dataset;
+    let _case = native_runtime_case();
+    let f = fixture();
+    runtime().block_on(async {
+        // Use the unmodified DW-473 storage owner to recreate a freeze from before the
+        // optimizer exclusion ledger existed. The historical manifest must suffice.
+        let legacy = dataset::freeze_training_dataset(
+            &independent_dataset(dataset::DatasetSplit::SealedFinal),
+            &Redactor::new(),
+        )
+        .unwrap();
+        f.tx(move |_, tx| {
+            dataset::persist_frozen_dataset(tx, &project(), &legacy, &Redactor::new())
+        });
+        let app = boot(ports(&f, Arc::new(SkillWire::default())))
+            .await
+            .unwrap();
+        let req = configured_request(&f, &app, false, true);
+        let run = start(&f, &app, req).await;
+        let view = app
+            .optimize(
+                &f.user,
+                Command::Advance {
+                    project: project(),
+                    run: run.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let trial =
+            serde_json::from_value(view["history"][0]["scores"][1]["trials"][0].clone()).unwrap();
+        let result = app
+            .optimize(
+                &f.user,
+                Command::Training {
+                    project: project(),
+                    run,
+                    trial,
+                    approve: true,
+                },
+            )
+            .await
+            .unwrap();
+        let decision = &result["trainingDecision"];
+        assert_eq!(decision["reason"], "held_out_relative", "{decision}");
+        let id = serde_json::from_value(decision["dataset"].clone()).unwrap();
+        f.tx(move |_, tx| {
+            assert!(dataset::load_manifest(tx.evals(), &project(), &id)?.is_none());
+            Ok(())
+        });
+        app.shutdown().await;
+    });
+}
+
+#[test]
+fn optimized_training_handoff_replays_freezes_and_enforces_revocation() {
+    use devworks_core::services::evals::training_dataset::DatasetSplit;
+    let _case = native_runtime_case();
+    let f = fixture();
+    runtime().block_on(async {
+        let wire = Arc::new(SkillWire::default());
+        let app = boot(ports(&f, wire.clone())).await.unwrap();
+        let req = configured_request(&f, &app, false, true);
+        let run = start(&f, &app, req).await;
+        let generation = app
+            .optimize(
+                &f.user,
+                Command::Advance {
+                    project: project(),
+                    run: run.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let h = &generation["history"][0];
+        let trial: Id = serde_json::from_value(h["scores"][1]["trials"][0].clone()).unwrap();
+        let command = |approve| Command::Training {
+            project: project(),
+            run: run.clone(),
+            trial: trial.clone(),
+            approve,
+        };
+        let result = app.optimize(&f.user, command(true)).await.unwrap();
+        assert_eq!(
+            result["trainingDecision"]["status"], "Qualified for fresh capture",
+            "{result}"
+        );
+        let dataset: Id =
+            serde_json::from_value(result["trainingDecision"]["dataset"].clone()).unwrap();
+        let again = app.optimize(&f.user, command(true)).await.unwrap();
+        assert_eq!(result["trainingDecision"], again["trainingDecision"]);
+        let export = app
+            .evals()
+            .load_training_dataset_split(
+                &f.user,
+                project(),
+                dataset.clone(),
+                DatasetSplit::Training,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let case = &export.cases[0];
+        assert_eq!(case.record.identities.run_id.as_ref(), Some(&trial));
+        assert_eq!(
+            case.surfaces.derived_artifacts.as_ref().unwrap()["provenance"]["parent"],
+            h["parent"]["revision"]
+        );
+        let witness = app
+            .evals()
+            .load_qualified_task_witness(
+                &f.user,
+                project(),
+                dataset.clone(),
+                case.record.identities.case_identity.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(witness.reproducible);
+        assert_eq!(
+            witness.harness_digest.as_ref(),
+            Some(&case.record.harness.harness_digest)
+        );
+        assert!(
+            !export
+                .canonical_json()
+                .unwrap()
+                .contains("GRADER_PRIVATE_REFERENCE")
+        );
+        use devworks_core::services::evals::rollout_capture::{BaseModelFamily, PolicyIdentity};
+        use devworks_engine::evals::runs::optimization::TrainingSample;
+        let verifier = Arc::new(
+            CoreLlmPromptVerifier::for_qwen4_json(
+                &sampler_tokenizer::deterministic_qwen_tokenizer_json(),
+                2,
+            )
+            .unwrap(),
+        );
+        let sample = |retry_index| TrainingSample {
+            dataset: dataset.clone(),
+            project: project(),
+            retry_index,
+            verifier: verifier.clone(),
+            limit_micro_usd: 1_000_000,
+            policy: PolicyIdentity {
+                policy_version: "scripted-sampler".into(),
+                base_family: BaseModelFamily::Qwen4Moe,
+                base_model_repo: "fixture-model".into(),
+                base_model_revision: "fixture-revision".into(),
+                base_config_sha256: "a".repeat(64),
+                adapter_digest: None,
+                template: verifier.template_identity().clone(),
+            },
+        };
+        assert!(
+            app.sample_optimized_training_example(&f.user, sample(0), Cancellation::new())
+                .await
+                .is_err(),
+            "ordinary transcript cannot qualify"
+        );
+        *wire.verifier.lock().unwrap() = Some(verifier.clone());
+        let bundle = app
+            .sample_optimized_training_example(&f.user, sample(1), Cancellation::new())
+            .await
+            .unwrap();
+        let calls = wire.calls.lock().unwrap().len();
+        assert_eq!(
+            app.sample_optimized_training_example(&f.user, sample(1), Cancellation::new())
+                .await
+                .unwrap(),
+            bundle
+        );
+        assert_eq!(wire.calls.lock().unwrap().len(), calls);
+        let capture = app
+            .evals()
+            .load_rollout_bundle(&f.user, project(), bundle.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(capture.episodes.len(), 1);
+        assert_eq!(capture.episodes[0].turns.len(), 3);
+        assert!(capture.episodes[0].reward.passed);
+        assert_eq!(
+            capture.episodes[0].turns[0].tool_receipts[0].tool_name,
+            "skills.read"
+        );
+        assert_eq!(
+            capture.dataset_manifest_digest,
+            format!("sha256:{}", witness.dataset_manifest_digest.as_str())
+        );
+        let conflicting = app
+            .evals()
+            .freeze_training_dataset(
+                &f.user,
+                project(),
+                independent_dataset(DatasetSplit::Development),
+                devworks_core::authority::redact::Redactor::new(),
+            )
+            .await;
+        assert!(
+            conflicting.is_err(),
+            "a later freeze cannot reserve an optimized training relative for development"
+        );
+        app.optimize(&f.user, command(false)).await.unwrap();
+        assert!(
+            app.evals()
+                .load_rollout_bundle(&f.user, project(), bundle)
+                .await
+                .is_err()
+        );
+        assert!(app.optimize(&f.user, command(true)).await.is_err());
+        assert!(
+            app.evals()
+                .load_training_dataset_split(&f.user, project(), dataset, DatasetSplit::Training)
+                .await
+                .is_err()
+        );
+        app.shutdown().await;
+    });
+}
+
+#[test]
+fn optimized_training_quarantines_shared_graders_and_sensitive_trajectories() {
+    let _case = native_runtime_case();
+    for sensitive in [false, true] {
+        let f = fixture();
+        runtime().block_on(async {
+            let wire = Arc::new(SkillWire {
+                sensitive_proposal: sensitive,
+                ..Default::default()
+            });
+            let app = boot(ports(&f, wire)).await.unwrap();
+            let req = configured_request(&f, &app, false, sensitive);
+            let run = start(&f, &app, req).await;
+            let view = app
+                .optimize(
+                    &f.user,
+                    Command::Advance {
+                        project: project(),
+                        run: run.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            let trial: Id =
+                serde_json::from_value(view["history"][0]["scores"][1]["trials"][0].clone())
+                    .unwrap();
+            let result = app
+                .optimize(
+                    &f.user,
+                    Command::Training {
+                        project: project(),
+                        run,
+                        trial,
+                        approve: true,
+                    },
+                )
+                .await
+                .unwrap();
+            let decision = &result["trainingDecision"];
+            assert_eq!(decision["status"], "Quarantined", "{decision}");
+            assert_eq!(
+                decision["reason"],
+                if sensitive {
+                    "sensitive_evidence"
+                } else {
+                    "held_out_relative"
+                }
+            );
+            let dataset: Id = serde_json::from_value(decision["dataset"].clone()).unwrap();
+            f.tx(move |_, tx| {
+                assert!(
+                    devworks_core::services::evals::training_dataset::load_manifest(
+                        tx.evals(),
+                        &project(),
+                        &dataset
+                    )?
+                    .is_none()
+                );
+                let audit = tx
+                    .evals()
+                    .eval_evidence(&project(), &dataset, "optimization/training-quarantine-v1")?
+                    .unwrap();
+                assert!(!audit.to_string().contains("PRIVATE KEY"));
+                Ok(())
+            });
+            app.shutdown().await;
+        });
+    }
 }

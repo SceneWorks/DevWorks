@@ -551,23 +551,26 @@ impl NativeProviders {
             && ctx.session_id() == Some(session_id)
             && session_id == &devworks_core::services::evals::runs::usage_session(&operation_id.0)
             && read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
-                let Some(row) =
-                    read.evals()
-                        .eval_evidence(project, &operation_id.0, "optimization/plan-v1")?
-                else {
-                    return Ok(false);
+                let owned = match read.evals().eval_evidence(
+                    project,
+                    &operation_id.0,
+                    "optimization/plan-v1",
+                )? {
+                    Some(row) => {
+                        row["contract"]["owner"] == serde_json::json!(ctx.principal())
+                            && row["run"] == serde_json::json!(operation_id.0)
+                    }
+                    None => crate::evals::rollout_capture::optimized::authorized_draw(
+                        read,
+                        ctx,
+                        project,
+                        &operation_id.0,
+                    )?,
                 };
-                Ok(
-                    row["contract"]["owner"] == serde_json::json!(ctx.principal())
-                        && row["run"] == serde_json::json!(operation_id.0)
-                        && read.sessions().session(session_id)?.is_some_and(|s| {
-                            crate::package_host::inference::is_evaluation_session(
-                                &s,
-                                ctx,
-                                operation_id,
-                            )
-                        }),
-                )
+                Ok(owned
+                    && read.sessions().session(session_id)?.is_some_and(|s| {
+                        crate::package_host::inference::is_evaluation_session(&s, ctx, operation_id)
+                    }))
             })?
         {
             let (bytes, source) = self

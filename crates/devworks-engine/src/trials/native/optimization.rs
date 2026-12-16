@@ -374,7 +374,7 @@ impl NativeTrials {
         workspace: &mut Workspace,
     ) -> Result<(), StorageError> {
         let bound = m.instruction.as_ref().ok_or(StorageError::ScopeDenied)?;
-        let mut material = self
+        let material = self
             .active_material(ctx, &bound.subject, &m.arm.subject)
             .await?;
         let baseline = &material.baseline;
@@ -402,12 +402,73 @@ impl NativeTrials {
         {
             return Err(StorageError::ScopeDenied);
         }
-        if let (Some(skills), Some(replacement)) = (&mut material.skills, &draft.replacement) {
-            skills.replace(&baseline.id, &expected, replacement)?;
+        Self::apply_workspace(workspace, material, &expected, draft.replacement.as_deref())
+    }
+    fn apply_workspace(
+        workspace: &mut Workspace,
+        mut material: Material,
+        revision: &SubjectRevision,
+        replacement: Option<&str>,
+    ) -> Result<(), StorageError> {
+        if let (Some(skills), Some(replacement)) = (&mut material.skills, replacement) {
+            skills.replace(&material.baseline.id, revision, replacement)?;
         }
         workspace.skills = material.skills.map(Arc::new);
         workspace.instruction_resources = Arc::new(material.resources);
         Ok(())
+    }
+}
+
+impl NativeTrials {
+    /// Replay only the stored candidate's actions. Each control starts from a clean
+    /// disposable repository, with the same host tools as ordinary native trials.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn qualify_optimized_example(
+        &self,
+        ctx: &InvocationContext,
+        id: &Id,
+        frozen: &FrozenTrial,
+        actions: &[Value],
+        baseline: &ActiveBaseline,
+        revision: &SubjectRevision,
+        replacement: Option<&str>,
+    ) -> Result<crate::trials::qualification::TaskQualificationRun, StorageError> {
+        let mut workspace = self.workspace.clone();
+        if let Some(text) = replacement {
+            let material = self
+                .active_material(ctx, &baseline.subject, &baseline.id)
+                .await?;
+            if digest(&material.baseline) != digest(baseline)
+                || material.baseline.candidate(text)? != *revision
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            Self::apply_workspace(&mut workspace, material, revision, replacement)?;
+        }
+        use crate::trials::qualification::*;
+        let reference = ScriptedPolicy(|turn: QualificationTurn| {
+            actions
+                .get(usize::from(turn.turn).saturating_sub(1))
+                .cloned()
+                .ok_or("incomplete candidate trajectory")
+        });
+        let noop = ScriptedPolicy(|_| Ok(json!({"answer":"No changes made"})));
+        let wrong = ScriptedPolicy(|_| Ok(json!({"answer":"Incorrect control answer"})));
+        Ok(qualify_with_workspace(
+            id,
+            frozen,
+            workspace,
+            MAX_TURNS,
+            QualificationControlArms {
+                reference: &reference,
+                alternate_valid: None,
+                no_op: &noop,
+                known_wrong: &wrong,
+                extra_contamination_probes: vec![],
+            },
+            Cancellation::new(),
+        )
+        .await)
     }
 }
 

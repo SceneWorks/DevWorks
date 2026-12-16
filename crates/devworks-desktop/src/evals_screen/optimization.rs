@@ -287,6 +287,7 @@ pub(super) struct Panel {
     draft: Option<Draft>,
     estimate: Option<Estimate>,
     run_id: String,
+    training_trial: String,
     run: Option<Value>,
     error: Option<String>,
     empty: bool,
@@ -504,9 +505,44 @@ impl Panel {
                 }
             }
             json_view(ui, "Full run record", value);
-            if value["status"] == "running"
-                && let Some(run) = frame::id(&self.run_id)
-            {
+            let running = value["status"] == "running";
+            if let Some(result) = value.get("trainingDecision") {
+                json_view(ui, "Local training handoff", result);
+            }
+            let mut decision = None;
+            ui.collapsing("Local training permissions", |ui| {
+                ui.label("Choose a successful candidate trial from the training history. Approval permits local collection, retention and training on its public fixture, redacted actions, scores and fresh sampler output.");
+                let choices = successful_training_trials(value);
+                egui::ComboBox::from_label("Training trial")
+                    .selected_text(if self.training_trial.is_empty() { "Select a trial" } else { self.training_trial.as_str() })
+                    .show_ui(ui, |ui| {
+                        for &trial in &choices {
+                            ui.selectable_value(&mut self.training_trial, trial.to_owned(), trial);
+                        }
+                    });
+                let valid = choices.contains(&self.training_trial.as_str());
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(idle && valid, egui::Button::new("Approve example and verify replay")).clicked() {decision = Some(true);}
+                    if ui.add_enabled(idle && valid, egui::Button::new("Refuse or revoke example")).clicked() {decision = Some(false);}
+                });
+            });
+            if let (Some(approve), Some(trial), Some(run)) = (
+                decision,
+                frame::id(self.training_trial.trim()),
+                frame::id(&self.run_id),
+            ) {
+                self.send(
+                    cx,
+                    project,
+                    Pending::Inspect,
+                    Command::Training {
+                        project: project.clone(),
+                        run,
+                        trial,
+                        approve,
+                    },
+                );
+            } else if running && let Some(run) = frame::id(&self.run_id) {
                 if ui
                     .add_enabled(idle, egui::Button::new("Resume one optimization step"))
                     .clicked()
@@ -551,6 +587,30 @@ impl Panel {
             ui.colored_label(theme::RED, error);
         }
     }
+}
+
+fn successful_training_trials(run: &Value) -> Vec<&str> {
+    let mut choices = Vec::new();
+    for generation in run["history"].as_array().into_iter().flatten() {
+        let Some(scores) = generation["scores"].as_array() else {
+            continue;
+        };
+        for score in scores.iter().skip(1) {
+            let (Some(trials), Some(passed)) =
+                (score["trials"].as_array(), score["passed"].as_array())
+            else {
+                continue;
+            };
+            for (trial, pass) in trials.iter().zip(passed) {
+                if pass.as_bool() == Some(true)
+                    && let Some(id) = trial.as_str()
+                {
+                    choices.push(id);
+                }
+            }
+        }
+    }
+    choices
 }
 
 #[cfg(test)]

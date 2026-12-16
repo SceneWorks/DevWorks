@@ -1864,8 +1864,10 @@ impl Backend for DesktopBackend {
         received: ControlEpoch,
     ) -> Result<serde_json::Value, String> {
         use devworks_engine::evals::runs::optimization::Command;
-        if matches!(&command, Command::Start { .. } | Command::Advance { .. })
-            && !self.host.runtime.control_quiet_since(received)
+        if matches!(
+            &command,
+            Command::Start { .. } | Command::Advance { .. } | Command::Training { .. }
+        ) && !self.host.runtime.control_quiet_since(received)
         {
             return Err("Release desktop control and review the optimization again.".into());
         }

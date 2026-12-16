@@ -175,6 +175,7 @@ impl Repetitions {
 
 #[derive(Clone)]
 pub struct NativeTrials {
+    training_capture: Option<Arc<crate::evals::rollout_capture::optimized::LiveCapture>>,
     suite_custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     instructions: Option<Arc<devworks_core::services::instructions::InstructionService>>,
     builds: Option<build::BuildTrials>,
@@ -341,6 +342,7 @@ impl NativeTrials {
         processes: Arc<dyn devworks_core::ports::process::ProcessHost>,
     ) -> Self {
         Self {
+            training_capture: None,
             suite_custody: None,
             instructions: None,
             builds: None,
@@ -360,6 +362,13 @@ impl NativeTrials {
                 processes,
             },
         }
+    }
+    pub(crate) fn with_training_capture(
+        mut self,
+        capture: Arc<crate::evals::rollout_capture::optimized::LiveCapture>,
+    ) -> Self {
+        self.training_capture = Some(capture);
+        self
     }
     pub(crate) fn with_suite_custody(
         mut self,
@@ -1749,6 +1758,7 @@ impl TrialInference for Agent<'_> {
             turn.request_id.clone(),
             self.arm.model.clone(),
         )
+        .with_training_capture(a.training_capture.clone())
         .with_evaluation_route(self.route.clone())
         .with_evaluation_custody(a.suite_custody.clone());
         let call = SamplingCall {

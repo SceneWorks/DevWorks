@@ -296,6 +296,23 @@ pub async fn qualify_frozen_task(
     arms: QualificationControlArms<'_>,
     cancel: Cancellation,
 ) -> TaskQualificationRun {
+    let workspace = Workspace {
+        git,
+        storage,
+        processes,
+        instruction_resources: Default::default(),
+        skills: None,
+    };
+    qualify_with_workspace(campaign, snapshot, workspace, max_turns, arms, cancel).await
+}
+pub(super) async fn qualify_with_workspace(
+    campaign: &Id,
+    snapshot: &FrozenTrial,
+    workspace: Workspace,
+    max_turns: u8,
+    arms: QualificationControlArms<'_>,
+    cancel: Cancellation,
+) -> TaskQualificationRun {
     let default_probes = default_contamination_probes();
     let mut schedule: Vec<(ControlArmKind, &dyn QualificationPolicy)> = Vec::new();
     schedule.push((ControlArmKind::Reference, arms.reference));
@@ -317,17 +334,17 @@ pub async fn qualify_frozen_task(
 
     for (idx, (arm_kind, policy)) in schedule.into_iter().enumerate() {
         let reset_ordinal = u16::try_from(idx + 1).expect("bounded control arm count");
-        let mut config = IsolatedTrialConfig::new(
-            campaign.clone(),
+        let run = run_one_with_options(
+            campaign,
+            snapshot,
             reset_ordinal,
-            git.clone(),
-            storage.clone(),
-            processes.clone(),
-        );
-        config.max_turns = max_turns;
-        config.cancel = cancel.clone();
-
-        let run = execute_isolated_trial(snapshot, config, policy).await;
+            max_turns,
+            workspace.clone(),
+            &PolicyAdapter(policy),
+            &cancel,
+            None,
+        )
+        .await;
         let verdict = verdict_from_run(arm_kind, reset_ordinal, snapshot, &run);
         verdicts.push(verdict);
         runs.push((arm_kind, run));
