@@ -127,7 +127,7 @@ The interaction is the harness effect with the adapter minus the harness effect 
 
 ### Compare planning, context and guarded actions
 
-Inspect a finished instruction optimization and expand **Compare five matched policies**. Choose a separate active, approved suite for the same subject. Use fresh sealed cases for implementation, debugging, review, planning, delivery, Dreaming and recovery. Select the exact context strategies to test. Set the comparison spending limit and choose **Estimate comparison calls and spend**. Review the estimate and select **Authorize spending and run five matched conditions**. Trials use isolated fixtures and the parent's approved model route. Production writes and messages are unavailable.
+Inspect a finished instruction optimization and expand **Compare five matched policies**. Choose a separate active, approved suite for the same subject. Use fresh sealed sandbox cases labeled implementation, debugging, review, planning, delivery, Dreaming and recovery. Select the exact context strategies to test. Set the comparison spending limit and choose **Estimate comparison calls and spend**. Review the estimate and select **Authorize spending and run five matched conditions**. If DevWorks reports that the estimate has changed, inspect the run and request a new estimate before authorizing it. Trials use isolated fixtures and the parent's approved model route. Production writes and messages are unavailable.
 
 | Condition | What runs |
 | --- | --- |
@@ -137,7 +137,7 @@ Inspect a finished instruction optimization and expand **Compare five matched po
 | D | C with guarded actions |
 | E | A with guarded actions |
 
-Open **Five matched policies result** to inspect the planning effect (B−A), context effect (C−B), guarded actions after planning and context (D−C), and guarded actions alone (E−A). Read paired wins and losses, coverage, uncertainty, per-case receipts and usage together. Check the **Inference route** when reading an effect. Local and hosted inference require separate runs with independent sealed evidence. Cache, elapsed and cost measurements apply to the recorded route and fixtures.
+Open **Five matched policies result** to inspect the planning effect (B−A), context effect (C−B), guarded actions after planning and context (D−C), and guarded actions alone (E−A). Read paired wins and losses, coverage, uncertainty, per-case receipts and usage together. Check the **Inference route** when reading an effect. Local and hosted inference require separate runs with independent sealed evidence. Cache, elapsed and cost measurements apply to the recorded route and fixtures. Workflow labels group sandbox cases. Demonstrating live workflow coverage requires native workflow receipts. Demonstrating deployment gains requires comparable production outcomes.
 
 Use **Cancel comparison** to stop a running comparison. After an interruption, inspect the original run and choose **Resume five matched conditions** for its frozen plan while time and budget remain. A result marked **Diagnostic only** comes from a parent campaign without a qualified harness. A completed comparison supplies evidence for inspection. The active revision changes only through its separate approval path.
 

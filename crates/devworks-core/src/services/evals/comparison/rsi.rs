@@ -19,6 +19,15 @@ const PLAN: &str = "rsi/preregistration-v1";
 const REPORT: &str = "rsi/confirmation-v1";
 pub const SUITE_EXPOSURE: &str = "suite/case-exposure-v1";
 
+/// A failed treatment earns no savings. Any extra cost still counts.
+pub fn success_adjusted_cost<T: Ord>(baseline: T, treatment: T, passed: bool) -> T {
+    if passed {
+        treatment
+    } else {
+        baseline.max(treatment)
+    }
+}
+
 pub fn task_lineage(name: &Id) -> Result<Digest, StorageError> {
     let digest = crate::fingerprint::canonical_digest(&json!(("task-lineage-v1", name)))
         .map_err(|_| invalid("invalid task lineage"))?;

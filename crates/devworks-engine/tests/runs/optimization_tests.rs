@@ -171,6 +171,9 @@ fn named_split_suite_with_cases(
             .unwrap_or_else(|| format!("{suite}-{file}"));
             path = format!("{parent}/{file}");
         }
+        if suite == optimization_policy_comparison::SUITE {
+            optimization_policy_comparison::configure_case(&path, &mut case);
+        }
         let frozen = FrozenTrial::freeze(serde_json::from_value(case.clone()).unwrap()).unwrap();
         let check = if separate_graders && !path.starts_with("cases/train/") {
             held_out.as_str()

@@ -293,6 +293,21 @@ struct Estimate {
     details: Value,
 }
 
+struct PolicyEstimate {
+    request: Box<PolicyComparisonRequest>,
+    digest: Digest,
+    details: Value,
+}
+
+impl PolicyEstimate {
+    fn authorize(self) -> Command {
+        Command::ComparePolicies {
+            request: self.request,
+            estimate: self.digest,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     ticket: u64,
@@ -304,7 +319,7 @@ pub(super) struct Panel {
     policy_suite: Option<(Id, Revision)>,
     comparison_policy: Policy,
     comparison_spend: i64,
-    policy_estimate: Option<(Box<PolicyComparisonRequest>, Value)>,
+    policy_estimate: Option<PolicyEstimate>,
     adapter_id: String,
     training_trial: String,
     sample_dir: Option<std::path::PathBuf>,
@@ -366,7 +381,15 @@ impl Panel {
                     {
                         return Err("The estimate does not match the comparison request.".into());
                     }
-                    self.policy_estimate = Some((request, value));
+                    let digest =
+                        serde_json::from_value(value["estimate"].clone()).map_err(|_| {
+                            "The comparison estimate has no valid fingerprint.".to_owned()
+                        })?;
+                    self.policy_estimate = Some(PolicyEstimate {
+                        request,
+                        digest,
+                        details: value,
+                    });
                 } else if matches!(pending, Pending::Inspect) && value.is_null() {
                     self.run = None;
                     self.empty = true;
@@ -397,7 +420,10 @@ impl Panel {
                 let received = client.control_epoch();
                 let network = matches!(
                     &command,
-                    Command::Sample(_) | Command::CompareAdapter(_) | Command::ComparePolicies(_)
+                    Command::Sample(_)
+                        | Command::CompareAdapter(_)
+                        | Command::ComparePolicies { .. }
+                        | Command::ResumePolicyComparison { .. }
                 );
                 let task = move |backend: &dyn crate::backend::Backend| {
                     backend
@@ -567,6 +593,7 @@ impl Panel {
             let policy_report = value.get("policyComparison").filter(|r| !r.is_null());
             if let Some(report) = policy_report {
                 ui.collapsing("Five matched policies result", |ui| {
+                    ui.label("Workflow labels group sandbox cases. Live coverage and deployment gains require separate evidence.");
                     if let Some(route) = report["routeKind"].as_str() {
                         ui.label(format!("Inference route · {route}"));
                     }
@@ -597,18 +624,18 @@ impl Panel {
                 {
                     let next = ui.collapsing("Compare five matched policies", |ui| {
                         ui.label("Runs A, the original harness, B, the planning candidate, C, B with context changes, D, C with guarded actions, and E, guarded actions on A. Trials use the parent run’s route. Adoption requires a separate review.");
-                        if let Some(plan) = value.get("policyComparisonPlan").filter(|p| !p.is_null()) {
+                        if let Some(command) = resume_policy_comparison(project, &run, value) {
+                            let plan = &value["policyComparisonPlan"];
                             comparison_summary(ui, "Frozen comparison plan", plan);
-                            let request = frozen_policy_comparison(project, &run, plan);
-                            if ui.add_enabled(idle && request.is_some(), egui::Button::new("Resume five matched conditions")).clicked() {
-                                return request.map(|r| (Pending::Compare, Command::ComparePolicies(Box::new(r))));
+                            if ui.add_enabled(idle, egui::Button::new("Resume five matched conditions")).clicked() {
+                                return Some((Pending::Compare, command));
                             }
-                        } else if let Some((_, details)) = &self.policy_estimate {
-                            comparison_summary(ui, "Exact comparison estimate", details);
+                        } else if let Some(estimate) = &self.policy_estimate {
+                            comparison_summary(ui, "Exact comparison estimate", &estimate.details);
                             if ui.add_enabled(idle, egui::Button::new("Authorize spending and run five matched conditions")).clicked()
-                                && let Some((request, _)) = self.policy_estimate.take()
+                                && let Some(estimate) = self.policy_estimate.take()
                             {
-                                return Some((Pending::Compare, Command::ComparePolicies(request)));
+                                return Some((Pending::Compare, estimate.authorize()));
                             }
                             if ui.add_enabled(idle, egui::Button::new("Edit comparison settings")).clicked() {
                                 self.policy_estimate = None;
@@ -892,21 +919,14 @@ fn policy_comparison_request(
     })
 }
 
-fn frozen_policy_comparison(
-    project: &ProjectId,
-    run: &Id,
-    plan: &Value,
-) -> Option<PolicyComparisonRequest> {
-    policy_comparison_request(
-        project,
-        run,
-        Some((
-            frame::id(plan["suite"].as_str()?)?,
-            serde_json::from_value(plan["revision"].clone()).ok()?,
-        )),
-        serde_json::from_value(plan["context"].clone()).ok()?,
-        plan["limitMicroUsd"].as_i64()?,
-    )
+fn resume_policy_comparison(project: &ProjectId, run: &Id, view: &Value) -> Option<Command> {
+    (view["run"] == run.as_str()
+        && view["policyComparisonPlan"].is_object()
+        && view["policyComparison"].is_null())
+    .then(|| Command::ResumePolicyComparison {
+        project: project.clone(),
+        run: run.clone(),
+    })
 }
 
 fn successful_training_trials(run: &Value) -> Vec<&str> {
@@ -987,7 +1007,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_comparison_estimate_and_resume_keep_exact_owner_inputs() {
+    fn policy_comparison_start_requires_the_reviewed_estimate_and_exact_owner_inputs() {
         let project = ProjectId(Id::new("project-1").unwrap());
         let run = Id::new("campaign-1").unwrap();
         let suite = Id::new("followup-suite").unwrap();
@@ -1010,7 +1030,7 @@ mod tests {
             .is_none()
         );
         let request = policy_comparison_request(&project, &run, selected, context, 30).unwrap();
-        let plan = json!({
+        let preview = json!({
             "suite": suite, "revision": revision, "context": context,
             "limitMicroUsd": 30, "maxCalls": 35, "routeKind": "hosted",
         });
@@ -1018,22 +1038,51 @@ mod tests {
             pending: Some(Pending::EstimatePolicyComparison(Box::new(request.clone()))),
             ..Panel::default()
         };
-        let mut wrong = plan.clone();
+        panel.apply(0, Ok(TaskOutput::Optimization(preview.clone())));
+        assert!(panel.policy_estimate.is_none());
+        assert!(panel.error.is_some());
+
+        let digest: Digest = "a".repeat(64).try_into().unwrap();
+        let mut preview = preview;
+        preview["estimate"] = json!(digest);
+        let mut wrong = preview.clone();
         wrong["limitMicroUsd"] = json!(31);
+        panel.pending = Some(Pending::EstimatePolicyComparison(Box::new(request.clone())));
         panel.apply(0, Ok(TaskOutput::Optimization(wrong)));
         assert!(panel.policy_estimate.is_none());
         assert!(panel.error.is_some());
 
-        panel.pending = Some(Pending::EstimatePolicyComparison(Box::new(request)));
-        panel.apply(0, Ok(TaskOutput::Optimization(plan.clone())));
-        let (reviewed, _) = panel.policy_estimate.take().unwrap();
-        let resumed = frozen_policy_comparison(&project, &run, &plan).unwrap();
-        assert_eq!(reviewed.project, resumed.project);
-        assert_eq!(reviewed.run, resumed.run);
-        assert_eq!(reviewed.suite, resumed.suite);
-        assert_eq!(reviewed.revision, resumed.revision);
-        assert_eq!(reviewed.context, resumed.context);
-        assert_eq!(reviewed.limit_micro_usd, resumed.limit_micro_usd);
+        panel.pending = Some(Pending::EstimatePolicyComparison(Box::new(request.clone())));
+        panel.apply(0, Ok(TaskOutput::Optimization(preview)));
+        let Command::ComparePolicies {
+            request: reviewed,
+            estimate,
+        } = panel.policy_estimate.take().unwrap().authorize()
+        else {
+            panic!("the reviewed preview must produce the authorization command");
+        };
+        assert_eq!(estimate, digest);
+        assert_eq!(json!(*reviewed), json!(request));
+    }
+
+    #[test]
+    fn policy_comparison_resume_requires_an_unfinished_frozen_plan_for_the_same_parent() {
+        let project = ProjectId(Id::new("project-1").unwrap());
+        let run = Id::new("campaign-1").unwrap();
+        let mut view = json!({"run": run});
+        assert!(resume_policy_comparison(&project, &run, &view).is_none());
+
+        view["policyComparisonPlan"] = json!({"suite": "followup-suite"});
+        let another = Id::new("campaign-2").unwrap();
+        assert!(resume_policy_comparison(&project, &another, &view).is_none());
+        assert!(matches!(
+            resume_policy_comparison(&project, &run, &view),
+            Some(Command::ResumePolicyComparison { project: saved_project, run: saved_run })
+                if saved_project == project && saved_run == run
+        ));
+
+        view["policyComparison"] = json!({"contrasts": {}});
+        assert!(resume_policy_comparison(&project, &run, &view).is_none());
     }
 
     #[test]

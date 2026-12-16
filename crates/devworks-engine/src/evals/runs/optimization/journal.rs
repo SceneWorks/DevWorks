@@ -65,14 +65,32 @@ pub(super) async fn ticket(
     ctx: &InvocationContext,
     contract: &Contract,
 ) -> Result<Digest, StorageError> {
+    issue_ticket(
+        w,
+        ctx,
+        &contract.request.project,
+        hash(contract)?,
+        "optimization",
+        TICKET,
+    )
+    .await
+}
+
+pub(super) async fn issue_ticket(
+    w: &Worker,
+    ctx: &InvocationContext,
+    project: &ProjectId,
+    binding: Digest,
+    identity_kind: &'static str,
+    key: &'static str,
+) -> Result<Digest, StorageError> {
     let ctx = ctx.clone();
-    let binding = hash(contract)?;
-    let project = contract.request.project.clone();
+    let project = project.clone();
     store::write(&w.store, WriteOptions::command(), move |tx| {
         guard(tx, &ctx, &project)?;
         let estimate = hash((&binding, tx.new_id(devworks_core::ports::IdKind::Operation)))?;
-        let run = identity("optimization", &json!(estimate))?;
-        put(tx, &project, &run, TICKET, json!(binding))?;
+        let run = identity(identity_kind, &json!(estimate))?;
+        put(tx, &project, &run, key, json!(binding))?;
         Ok(estimate)
     })
     .await

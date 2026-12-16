@@ -62,8 +62,8 @@ pub struct InteractionRequest {
     pub adapter: Id,
     pub diagnostic: bool,
 }
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyComparisonRequest {
     pub project: ProjectId,
     pub run: Id,
@@ -74,7 +74,14 @@ pub struct PolicyComparisonRequest {
 }
 pub enum Command {
     CompareAdapter(Box<InteractionRequest>),
-    ComparePolicies(Box<PolicyComparisonRequest>),
+    ComparePolicies {
+        request: Box<PolicyComparisonRequest>,
+        estimate: Digest,
+    },
+    ResumePolicyComparison {
+        project: ProjectId,
+        run: Id,
+    },
     EstimatePolicyComparison(Box<PolicyComparisonRequest>),
     CancelComparison {
         project: ProjectId,
@@ -561,10 +568,10 @@ impl crate::Runtime {
         let project = match &command {
             Command::Sample(sample) => &sample.project,
             Command::CompareAdapter(request) => &request.project,
-            Command::ComparePolicies(request) | Command::EstimatePolicyComparison(request) => {
-                &request.project
-            }
-            Command::CancelComparison { project, .. } => project,
+            Command::ComparePolicies { request, .. }
+            | Command::EstimatePolicyComparison(request) => &request.project,
+            Command::CancelComparison { project, .. }
+            | Command::ResumePolicyComparison { project, .. } => project,
             Command::Start { request, .. } | Command::Estimate(request) => &request.project,
             Command::Cancel { project, .. }
             | Command::Advance { project, .. }
@@ -608,12 +615,12 @@ impl crate::Runtime {
                     w,
                     &ctx,
                     *request,
-                    true,
+                    policy_comparison::Action::Estimate,
                     Cancellation::new(),
                 ))
                 .await;
             }
-            Command::ComparePolicies(request) => {
+            Command::ComparePolicies { request, estimate } => {
                 let state = load(w, &ctx, &project, Some(&request.run))
                     .await?
                     .ok_or(StorageError::ScopeDenied)?;
@@ -625,13 +632,31 @@ impl crate::Runtime {
                     w,
                     &ctx,
                     *request,
-                    false,
+                    policy_comparison::Action::Start(estimate),
                     lease.1.clone(),
                 ))
                 .await?;
                 return state
                     .view(w, &context(w, &ctx, &state.campaign.run, &project))
                     .await;
+            }
+            Command::ResumePolicyComparison { run, .. } => {
+                let state = load(w, &ctx, &project, Some(&run))
+                    .await?
+                    .ok_or(StorageError::ScopeDenied)?;
+                let experiment = policy_comparison::experiment(&project, &run)?;
+                let lease = Lease::take(&w.optimizations, experiment.clone())?;
+                let request =
+                    policy_comparison::frozen_request(w, &ctx, &project, &experiment).await?;
+                Box::pin(policy_comparison::compare(
+                    w,
+                    &ctx,
+                    request,
+                    policy_comparison::Action::Resume,
+                    lease.1.clone(),
+                ))
+                .await?;
+                return state.view(w, &context(w, &ctx, &run, &project)).await;
             }
             Command::CompareAdapter(request) => {
                 let state = load(w, &ctx, &project, Some(&request.run))

@@ -2,13 +2,17 @@
 use super::*;
 use devworks_core::{
     protocol::provider::{InferencePurpose, InferenceRequest, ModelSelection},
-    services::evals::{applicability::RouteBinding, comparison::factorial},
+    services::evals::{
+        applicability::RouteBinding, comparison::factorial, task_qualification::TrialOutcome,
+    },
 };
 
 const PLAN: &str = "optimization/policy-comparison-plan-v1";
 const REPORT: &str = "optimization/policy-comparison-report-v1";
 const DEADLINE: &str = "optimization/policy-comparison-deadline-v1";
 const AUTHORITY: &str = "optimization/policy-comparison-authority-v1";
+const TICKET: &str = "optimization/policy-comparison-estimate-v1";
+const ESTIMATE_KIND: &str = "policy-comparison-estimate";
 const PHASE: &str = "policy-comparison";
 const ARMS: [&str; 5] = ["A", "B", "C", "D", "E"];
 const WORKFLOWS: [&str; 7] = [
@@ -23,6 +27,34 @@ const WORKFLOWS: [&str; 7] = [
 
 pub(super) fn experiment(project: &ProjectId, parent: &Id) -> Result<Id, StorageError> {
     identity(PHASE, &json!([project, parent]))
+}
+
+pub(super) enum Action {
+    Estimate,
+    Start(Digest),
+    Resume,
+}
+
+pub(super) async fn frozen_request(
+    w: &Worker,
+    ctx: &InvocationContext,
+    project: &ProjectId,
+    run: &Id,
+) -> Result<PolicyComparisonRequest, StorageError> {
+    let (owner, project, run) = (ctx.clone(), project.clone(), run.clone());
+    store::read(&w.store, move |read| {
+        scope::authorize(read, &owner)?;
+        scope::project(read, &owner, &project)?;
+        let plan = read
+            .evals()
+            .eval_evidence(&project, &run, PLAN)?
+            .ok_or_else(|| unavailable("There is no frozen policy comparison to resume"))?;
+        if plan["owner"] != json!(owner.principal()) {
+            return Err(StorageError::ScopeDenied);
+        }
+        decode(plan["request"].clone())
+    })
+    .await
 }
 
 #[derive(Serialize, Deserialize)]
@@ -191,7 +223,7 @@ pub(super) async fn compare(
     w: &Worker,
     ctx: &InvocationContext,
     request: PolicyComparisonRequest,
-    estimate: bool,
+    action: Action,
     cancel: Cancellation,
 ) -> Result<Value, StorageError> {
     let state = load(w, ctx, &request.project, Some(&request.run))
@@ -213,21 +245,27 @@ pub(super) async fn compare(
             Ok((
                 read.evals().eval_evidence(&project, &run, PLAN)?,
                 read.evals().eval_evidence(&project, &parent, REPORT)?,
+                read.evals().eval_evidence(&project, &run, TICKET)?,
             ))
         })
         .await?
     };
-    if let (Some(plan), existing) = previous {
+    if let (Some(plan), existing, used_ticket) = previous {
         if plan["request"] != json!(request) {
             return Err(unavailable(
                 "This campaign already froze a different policy comparison",
             ));
         }
-        if estimate {
-            return Ok(plan["summary"].clone());
-        }
-        if let Some(report) = existing {
-            return Ok(report);
+        match action {
+            Action::Resume => {
+                if let Some(report) = existing {
+                    return Ok(report);
+                }
+            }
+            Action::Start(estimate) if used_ticket == Some(json!(estimate)) => {
+                return existing.ok_or_else(|| unavailable("Resume the frozen comparison"));
+            }
+            _ => return Err(unavailable("Resume the frozen comparison")),
         }
     }
 
@@ -334,10 +372,11 @@ pub(super) async fn compare(
         })
         .await?
     };
-    let summary = json!({
+    let mut summary = json!({
         "suite":request.suite,"revision":request.revision,"context":request.context,
         "model":req.model,"routeKind":route_kind,"maxCalls":max_calls,"limitMicroUsd":req.limit_micro_usd,
         "estimatedMicroUsd":funding.estimated_micro_usd(),"minutes":req.minutes,
+        "workflowAttestation":"fixtureDeclared",
     });
     let mut campaign = Campaign {
         run: run.clone(),
@@ -404,6 +443,7 @@ pub(super) async fn compare(
         "parentScope":parent.scope,"plannerScope":treatment_scope,"planner":hash(planner)?,
         "diagnostic":diagnostic,"conditions":conditions,"funding":campaign.contract.funding,
         "settings":settings,"limits":req.limits,"providerSeed":null,"seedMatched":false,
+        "workflowAttestation":"fixtureDeclared",
         "repetition":1,"maxTurns":MAX_TURNS,
         "cases":cases,
     });
@@ -417,10 +457,13 @@ pub(super) async fn compare(
             "The sealed comparison exceeds retained evidence capacity",
         ));
     }
-    if estimate {
+    let binding = hash(&plan)?;
+    if matches!(action, Action::Estimate) {
+        summary["estimate"] = json!(
+            issue_ticket(w, &owner, &request.project, binding, ESTIMATE_KIND, TICKET,).await?
+        );
         return Ok(summary);
     }
-    let binding = hash(&plan)?;
     campaign.deadline = freeze(
         w,
         &owner,
@@ -430,6 +473,7 @@ pub(super) async fn compare(
         sealed_keys,
         &binding,
         &cancel,
+        action,
     )
     .await?;
     let driver = drive::Driver {
@@ -478,7 +522,6 @@ pub(super) async fn compare(
             }
             let matched = (
                 cfg.read_only,
-                cfg.git_version.clone(),
                 cfg.operating_system.clone(),
                 cfg.architecture.clone(),
             );
@@ -516,6 +559,7 @@ pub(super) async fn compare(
     report["registration"] = json!(binding);
     report["routeKind"] = json!(route_kind);
     report["execution"] = json!("isolatedNativeTrials");
+    report["workflowAttestation"] = json!("fixtureDeclared");
     report["providerSeed"] = Value::Null;
     report["seedMatched"] = json!(false);
     report["seedCoverage"] = json!(
@@ -530,7 +574,7 @@ pub(super) async fn compare(
         "attributedAttempts":attempts.len(),
         "allAttemptsAttributed":usize::try_from(comparison_usage.totals.attempts.get()).ok() == Some(attempts.len()),
         "arms":arm_economics(&evaluated, &costs),
-        "breakEven":break_even(parent, &parent_usage, &comparison_usage, &costs, &report),
+        "breakEven":break_even(parent, &parent_usage, &comparison_usage, &evaluated, &costs, &report),
     });
     let project = request.project;
     let parent_id = request.run;
@@ -555,8 +599,15 @@ impl CasePlan {
         settings: &TrialSettings,
     ) -> Result<(), StorageError> {
         let cfg = &r.configuration;
+        let unavailable_before_model = cfg.effective_models.is_empty()
+            && r.passed.is_none()
+            && matches!(
+                r.outcome.as_ref(),
+                Some(TrialOutcome::Cancelled { .. } | TrialOutcome::InfrastructureFailure { .. })
+            );
+        let environment_unmeasured = unavailable_before_model && cfg.git_version.is_none();
         if r.id != self.runs[index]
-            || !r.isolation_verified
+            || !(r.isolation_verified || environment_unmeasured)
             || r.repetition != 1
             || r.snapshot != self.snapshot
             || r.fixture != self.fixture
@@ -566,11 +617,16 @@ impl CasePlan {
             || r.subject != c.baseline.id
             || json!(r.verified_subject) != json!(c.request.subject)
             || cfg.requested_model != c.request.model
-            || cfg.effective_models.as_slice() != std::slice::from_ref(&c.request.model)
+            || (!unavailable_before_model
+                && cfg.effective_models.as_slice() != std::slice::from_ref(&c.request.model))
             || cfg.max_turns != MAX_TURNS
             || cfg.max_output_tokens != c.request.max_tokens
             || cfg.temperature.is_some()
-            || r.settings != *settings
+            || (!unavailable_before_model && r.settings.models != settings.models)
+            || (!environment_unmeasured && r.settings.environment != settings.environment)
+            || r.settings.tools != settings.tools
+            || r.settings.budgets != settings.budgets
+            || r.settings.other != settings.other
         {
             return Err(unavailable(
                 "A comparison arm differs from its frozen controls",
@@ -605,6 +661,7 @@ async fn freeze(
     keys: Vec<(bool, Vec<String>)>,
     binding: &Digest,
     cancel: &Cancellation,
+    action: Action,
 ) -> Result<i64, StorageError> {
     let reserved = cases
         .iter()
@@ -622,10 +679,21 @@ async fn freeze(
             return Err(StorageError::Cancelled);
         }
         if let Some(previous) = tx.evals().eval_evidence(project, run, PLAN)? {
-            if previous != plan {
+            if !matches!(action, Action::Resume) || previous != plan {
                 return Err(unavailable("The frozen policy comparison controls changed"));
             }
         } else {
+            let Action::Start(estimate) = action else {
+                return Err(unavailable(
+                    "There is no frozen policy comparison to resume",
+                ));
+            };
+            let ticket = identity(ESTIMATE_KIND, &json!(estimate))?;
+            if tx.evals().eval_evidence(project, &ticket, TICKET)? != Some(json!(binding)) {
+                return Err(unavailable(
+                    "The comparison estimate changed. Review the current quote.",
+                ));
+            }
             let sealed = keys
                 .iter()
                 .flat_map(|(_, keys)| keys.iter().cloned())
@@ -634,6 +702,7 @@ async fn freeze(
             training::register_splits(tx, project, run, &keys)?;
             rsi::reserve_cases(tx, project, run, &manifest, &binding, PHASE, &reserved, &[])?;
             put(tx, project, run, PLAN, plan)?;
+            put(tx, project, run, TICKET, json!(estimate))?;
             let authority = AttemptAuthority {
                 plan: binding.clone(),
                 project: project.clone(),
@@ -681,7 +750,10 @@ async fn evidence(
         {
             return Err(StorageError::ScopeDenied);
         }
-        rsi::policy_evidence(read, &receipt, resource)
+        let (observation, mut economics, attempts) =
+            rsi::policy_evidence(read, &receipt, resource)?;
+        economics["outcome"] = json!(receipt.outcome);
+        Ok((observation, economics, attempts))
     })
     .await
 }
@@ -748,6 +820,7 @@ fn break_even(
     parent: &Contract,
     parent_usage: &funding::CampaignUsage,
     comparison_usage: &funding::CampaignUsage,
+    outcomes: &[factorial::Case<5>],
     costs: &[Value],
     report: &Value,
 ) -> Value {
@@ -763,19 +836,23 @@ fn break_even(
         cost.checked_add(t.reported_micro_usd.get())
     });
     let mut result = json!({"investmentMicroUsd":investment,"observedTasks":parent.tasks,"windowMs":parent.window,"byContrast":{}});
-    for (name, from, to) in [("B-A", 0, 1), ("C-B", 1, 2), ("D-C", 2, 3), ("E-A", 0, 4)] {
+    for (name, from, to) in factorial::POLICY_PAIRS {
         let compare = &report["contrasts"][name];
         let demonstrated = compare["conclusion"] == "demonstratedImprovement";
         let pairs: Option<Vec<_>> = costs
             .iter()
-            .map(|case| {
+            .zip(outcomes)
+            .map(|(case, outcome)| {
                 let price = |i: usize| {
                     let arm = &case["arms"][i];
                     (arm["totals"]["priceBasis"] == "ReportedCharge")
                         .then(|| arm["totals"]["pricedMicroUsd"].as_i64())
                         .flatten()
                 };
-                Some((price(from)?, price(to)?))
+                let before = price(from)?;
+                let after =
+                    rsi::success_adjusted_cost(before, price(to)?, outcome.arms[to].passed?);
+                Some((before, after))
             })
             .collect();
         let estimate =
