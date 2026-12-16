@@ -138,9 +138,7 @@ impl Population {
                     Some(passed),
                     vec![],
                 )?;
-                let Some((cost, basis)) = resource(&usage, b.limits.resource)
-                    .filter(|(n, _)| *n <= u64::from(b.limits.max_resource))
-                else {
+                let Some((cost, basis)) = resource(&usage, b.limits.resource) else {
                     self.coverage.unknown_sessions += 1;
                     continue;
                 };

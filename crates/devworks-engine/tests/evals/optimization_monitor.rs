@@ -68,14 +68,22 @@ fn attempt(
     approval: &ApprovedRevision,
     candidate: bool,
     receipt: bool,
+    explicit: bool,
+    ordinal: usize,
 ) -> Result<(), StorageError> {
     let project = ProjectId(id("project"));
-    let now = tx.sessions().session(session)?.unwrap().created_at_ms;
-    let request = id(&format!("request-{}", session.as_str()));
+    let row = tx.sessions().session(session)?.unwrap();
+    let now = row.created_at_ms;
+    let assignment_id = row
+        .root_id
+        .as_ref()
+        .map(|_| AssignmentId(id(&format!("asg-{}", session.as_str()))));
+    let execution_id = row.root_id.as_ref().map(|_| id("activation"));
+    let request = id(&format!("request-{}-{ordinal}", session.as_str()));
     let operation = tx.operations().record_intent(NewOperation {
         id: OperationId(request.clone()),
-        root_id: None,
-        assignment_id: None,
+        root_id: row.root_id.clone(),
+        assignment_id: assignment_id.clone(),
         capability: "router.inference".into(),
         schema_version: 1,
         args_digest: "controlled".into(),
@@ -97,10 +105,15 @@ fn attempt(
         pin_id: None,
         created_at_ms: now,
     })?;
+    let intent = if explicit {
+        json!({"kind":"Model","modelId":"model"})
+    } else {
+        json!({"kind":"DevWorksAuto"})
+    };
     let pricing = json!({"admission_key":request,"intent_digest":"a".repeat(64),"quote":{"classification":"LocalFree","currency":"USD","connection_revision":1,"rates":null,"tariffs":[]},
         "query":{"catalog_model_id":"model","connection_id":"conn","endpoint_profile":"CompatibleChat","access_mode":"Custom","required_modalities":["Text"]},
         "price_generation":1,"override_revision":1,"pricing":{"input_semantics":"Inclusive","cache_read_possible":false,"cache_write_possible":false},
-        "selection":{"Conversation":{"intent":{"kind":"Model","modelId":"model"},"effort":"Default","required_capabilities":[]}},
+        "selection":{"Conversation":{"intent":intent,"effort":"Default","required_capabilities":[]}},
         "admitted_boot_id":tx.store().boot_id,"cache_diagnostics":[]});
     let mut a = StoredInferenceAttempt {
         attempt_id: physical.id.0,
@@ -109,10 +122,10 @@ fn attempt(
         attempt_number: 1,
         project_id: Some(project.clone()),
         feature_id: None,
-        work_id: None,
-        assignment_id: None,
-        execution_root_id: None,
-        execution_id: None,
+        work_id: row.root_id.as_ref().map(|root| root.0.clone()),
+        assignment_id,
+        execution_root_id: row.root_id,
+        execution_id,
         session_id: Some(session.clone()),
         job_run_id: None,
         actor_id: ActorId(id("host")),
@@ -216,17 +229,47 @@ fn optimization_monitor_notifies_for_measured_harm_and_supersedes_it_on_missing_
         route(tx)?;
         applicability::append(tx,&p,&source,0,Some(&approved))?;
         let evidence=json!({"optimization":{"run":approved.run,"source":source,"revision":1,"scope":approved.scope,"build":approved.build,"route":approved.route,
-            "baseline":approved.baseline,"measurement":measure,"limits":{"resource":"Calls","maxResource":10,"maxMeanIncrease":1.,"minSaving":1.,"minQualityGain":0.1,
+            "baseline":approved.baseline,"measurement":measure,"limits":{"resource":"Calls","maxResource":1,"maxMeanIncrease":1.,"minSaving":1.,"minQualityGain":0.1,
             "qualityNoninferiority":0.1,"subgroupNoninferiority":0.1,"confidence":0.95,"minPairs":4}}});
         tx.history().append(NewEvent{id:EventId(id("scoped")),actor:ActorId(id("host")),project_id:Some(p),root_id:None,operation_id:None,aggregate_kind:"eval_adoption".into(),
             aggregate_id:"skill".into(),aggregate_revision:2,kind:"EvalSubjectAdopted".into(),payload:json!({"provenance":"optimization","scope":"project:project","subject":subject(),"evidence":evidence})})?;
         for i in 0..12 {
             for (prefix,candidate) in [("base",false),("after",true)] {
-                attempt(tx,&id(&format!("{prefix}-{i}")),&approved,candidate,true)?;
+                let session = id(&format!("{prefix}-{i}"));
+                attempt(tx,&session,&approved,candidate,true,false,0)?;
+                if candidate {
+                    attempt(tx,&session,&approved,candidate,true,false,1)?;
+                }
             }
         }
         Ok(())
     }).unwrap();
+    let chat = recorded_session(&*store, "ordinary-chat", false, 2, 1);
+    let mut managed = chat.clone();
+    managed.id = id("managed");
+    managed.conversation_id = id("managed-conversation");
+    managed.root_id = Some(RootId(id("root")));
+    managed.next_sequence = 1;
+    let managed_id = managed.id.clone();
+    let a = approval.clone();
+    write(&*store, move |tx| {
+        tx.sessions().insert_session(&managed)?;
+        attempt(tx, &chat.id, &a, true, false, false, 0)
+    })
+    .unwrap();
+    activation(&*store, ActivationPhase::Stopped);
+    assignment(
+        &*store,
+        managed_id.as_str(),
+        false,
+        AssignmentState::Completed,
+    );
+    let explicit = managed_id.clone();
+    let a = approval.clone();
+    write(&*store, move |tx| {
+        attempt(tx, &explicit, &a, true, false, true, 0)
+    })
+    .unwrap();
     h.advance(5);
     let supervisor = EvalSupervisor::new(
         store.clone(),
@@ -246,6 +289,12 @@ fn optimization_monitor_notifies_for_measured_harm_and_supersedes_it_on_missing_
         assert_eq!(summary["confounded"], false);
         assert_eq!(summary["coverage"]["baselineTasks"], 12);
         assert_eq!(summary["coverage"]["candidateTasks"], 12);
+        assert_eq!(summary["coverage"]["unknownSessions"], 0);
+        assert!(summary["coverage"]["excludedSessions"].as_u64().unwrap() >= 2);
+        assert_eq!(summary["strata"][0]["aboveResourceCap"], json!([0, 12]));
+        assert_eq!(summary["strata"][0]["resourceCapRegressed"], true);
+        assert_eq!(summary["strata"][0]["candidateMeanResource"], 2.);
+        assert!(summary["strata"][0]["resourceIncreaseLowerBound"].is_null());
         let notices = read(&*store, |s| {
             s.decisions().notifications(
                 &NotificationFilter {
@@ -265,9 +314,8 @@ fn optimization_monitor_notifies_for_measured_harm_and_supersedes_it_on_missing_
                 .iter()
                 .any(|n| n.source_id.starts_with("optimization-regression-"))
         );
-        let missed = recorded_session(&*store, "missing-delivery", false, 2, 1);
         write(&*store, move |tx| {
-            attempt(tx, &missed.id, &approval, true, false)
+            attempt(tx, &managed_id, &approval, true, false, false, 1)
         })
         .unwrap();
         supervisor.tick().await.unwrap();
@@ -275,5 +323,6 @@ fn optimization_monitor_notifies_for_measured_harm_and_supersedes_it_on_missing_
         assert_ne!(summary["identity"], incomplete["identity"]);
         assert_eq!(incomplete["regressed"], false);
         assert_eq!(incomplete["confounded"], true);
+        assert_eq!(incomplete["coverage"]["unknownSessions"], 1);
     });
 }

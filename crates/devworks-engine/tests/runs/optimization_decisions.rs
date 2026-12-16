@@ -204,8 +204,15 @@ fn controlled_review_activates_exact_revision_requires_override_and_restores_bas
         app.shutdown().await;
         drop(app);
         let app = boot(ports(&f, wire)).await.unwrap();
+        // A price refresh fences new spending without changing the installed baseline.
+        f.tx(|_, tx| {
+            let revision = tx.usage().price_revision()?;
+            tx.usage().advance_price_revision(revision)?;
+            Ok(())
+        });
         let reloaded = reviews(&f, &app).await;
         assert_eq!(reloaded[0]["status"], "active");
+        assert_eq!(reloaded[0]["canRollback"], true);
         let restored = app
             .optimize(&f.user, decide(&reloaded[0], ReviewAction::Rollback, false))
             .await

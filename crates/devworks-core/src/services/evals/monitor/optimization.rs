@@ -10,7 +10,7 @@ use crate::{
     protocol::{
         Id, ProjectId,
         provider::Digest,
-        records::{EvalOutcome, NotificationLink},
+        records::{EffortName, EvalOutcome, NotificationLink, RouteIntent},
         support::BoundedText,
     },
     services::{
@@ -21,6 +21,8 @@ use crate::{
             economics, production_scope, stored_report,
         },
         notifications::{self, NotificationDraft},
+        router::accounting::AttemptSelection,
+        usage::accounting::{self, AdmittedSnapshot},
     },
 };
 use serde::{Deserialize, Serialize};
@@ -215,25 +217,72 @@ fn compare_delivery(
         delivery.build,
         delivery.inputs,
         others,
-        eligible
+        eligible,
+        admitted_pricing(a, b.limits.resource)?
     ]))
     .map_err(|_| invalid("production context digest"))?;
     Ok((eligible, compatible, key))
 }
 
-/// Native auxiliary requests cannot independently apply an optimization. Their
-/// work and retries still belong to the whole task. Use the immutable admission
-/// to compare the auxiliary route, without treating it as a treatment receipt.
-fn auxiliary_context(a: &StoredInferenceAttempt) -> Result<Option<String>, StorageError> {
-    if !matches!(
-        a.purpose.as_str(),
-        "Compaction" | "Title" | "Embedding" | "Vision" | "TierClassification" | "Decision"
-    ) {
+/// Use the immutable quote for every attempt contributing to monetary totals.
+fn admitted_pricing(
+    a: &StoredInferenceAttempt,
+    metric: Resource,
+) -> Result<Option<String>, StorageError> {
+    if !matches!(metric, Resource::PricedMicroUsd) {
         return Ok(None);
     }
-    let admitted = crate::services::usage::accounting::snapshot(a)?;
+    pricing_binding(&accounting::snapshot(a)?).map(Some)
+}
+
+fn pricing_binding(admitted: &AdmittedSnapshot) -> Result<String, StorageError> {
+    canonical_digest(&json!([
+        admitted.quoted_provider_model_id,
+        admitted.quote,
+        admitted.override_revision,
+        admitted.pricing
+    ]))
+    .map_err(|_| invalid("production pricing digest"))
+}
+
+/// Ordinary chats, explicit assignment routes, and auxiliary calls cannot apply
+/// an optimization through the native send gate. Retain their costs and route
+/// context when they contribute to a task with eligible work.
+fn unwitnessed_context(
+    a: &StoredInferenceAttempt,
+    metric: Resource,
+) -> Result<Option<String>, StorageError> {
+    let auxiliary = matches!(
+        a.purpose.as_str(),
+        "Compaction" | "Title" | "Embedding" | "Vision" | "TierClassification" | "Decision"
+    );
+    if !auxiliary && a.purpose != "Conversation" {
+        return Ok(None);
+    }
+    let admitted = accounting::snapshot(a)?;
+    let selection = match &admitted.selection {
+        AttemptSelection::NativeGeneration { route, .. } => route.as_ref(),
+        selection => selection,
+    };
+    let explicit = matches!(
+        selection,
+        AttemptSelection::Conversation {
+            intent: RouteIntent::Model { .. },
+            ..
+        }
+    ) || matches!(
+        selection,
+        AttemptSelection::Conversation { effort, .. } if !matches!(effort, EffortName::Default)
+    );
+    let ordinary = a.assignment_id.is_none() && admitted.dispatch.is_none();
+    if !auxiliary && !ordinary && !explicit {
+        return Ok(None);
+    }
+    let price = matches!(metric, Resource::PricedMicroUsd)
+        .then(|| pricing_binding(&admitted))
+        .transpose()?;
     let key = canonical_digest(&json!([
-        "auxiliary",
+        "ineligible",
         a.purpose,
         a.role,
         a.catalog_model_id,
@@ -242,9 +291,14 @@ fn auxiliary_context(a: &StoredInferenceAttempt) -> Result<Option<String>, Stora
         admitted.quoted_provider_model_id,
         admitted.quote.connection_revision,
         admitted.selection.classifier_binding(),
-        admitted.selection.conversation_intent()
+        admitted.selection.conversation_intent(),
+        match selection {
+            AttemptSelection::Conversation { effort, .. } => Some(effort),
+            _ => None,
+        },
+        price
     ]))
-    .map_err(|_| invalid("auxiliary production context digest"))?;
+    .map_err(|_| invalid("ineligible production context digest"))?;
     Ok(Some(key))
 }
 
@@ -263,6 +317,7 @@ fn exposure(
     let mut contexts = BTreeSet::new();
     let mut cursor = None;
     let mut unknown = false;
+    let mut ineligible_incomplete = false;
     let mut seen = false;
     let mut session_eligible = false;
     let mut groups = Vec::new();
@@ -287,9 +342,9 @@ fn exposure(
                 read.evals()
                     .eval_evidence(project, &a.attempt_id, production_scope::SENT)?
             else {
-                if let Some(key) = auxiliary_context(&a)? {
+                if let Some(key) = unwitnessed_context(&a, b.limits.resource)? {
                     contexts.insert(key);
-                    unknown |= a.state != AttemptState::Settled
+                    ineligible_incomplete |= a.state != AttemptState::Settled
                         || !(from..until).contains(&a.created_at_ms);
                 } else {
                     unknown = true;
@@ -321,6 +376,9 @@ fn exposure(
     }
     if !seen || !session_eligible {
         return Ok(Exposure::Outside);
+    }
+    if ineligible_incomplete {
+        return Ok(Exposure::Unknown);
     }
     Ok(Exposure::Eligible {
         groups,
@@ -451,12 +509,9 @@ impl Population {
                     || usage["reportId"] != json!(id)
                     || usage["sourceWatermark"] != json!(report.source_watermark)
                     || attempts != physical
-                    || cost > u64::from(b.limits.max_resource)
                 {
-                    self.partial.push(partial(
-                        "Task binding or preregistered resource bound differs",
-                        Some(cost),
-                    ));
+                    self.partial
+                        .push(partial("Task binding differs", Some(cost)));
                     self.coverage.unknown_sessions += 1;
                     continue;
                 }
@@ -552,16 +607,25 @@ impl Population {
             let loss = p0 - p1;
             let increase = c1 - c0;
             let lower_loss = loss - half;
-            let lower_increase = increase - half * f64::from(limits.max_resource);
+            let cap = u64::from(limits.max_resource);
+            let above_cap = |group: &[&Case]| group.iter().filter(|c| c.resource > cap).count();
+            let cap_counts = [above_cap(&base), above_cap(&test)];
+            // The preregistered range supports the mean bound only when both
+            // cohorts stay within it. A new cap violation is directly observed.
+            let lower_increase =
+                (cap_counts == [0, 0]).then(|| increase - half * f64::from(limits.max_resource));
+            let cap_harm = cap_counts[0] == 0 && cap_counts[1] > 0;
             let weight = counts[0] as f64 / self.coverage.baseline_tasks as f64;
             weighted_loss += weight * loss;
             weighted_lower_loss += weight * lower_loss;
             let quality_harm = lower_loss > limits.subgroup_noninferiority;
-            let cost_harm = lower_increase > limits.max_mean_increase;
+            let cost_harm =
+                cap_harm || lower_increase.is_some_and(|n| n > limits.max_mean_increase);
             harmed |= quality_harm || cost_harm;
             strata.push(json!({"context":key,"groups":workflows,"priceBasis":basis,"counts":counts,"baselinePassRate":p0,"candidatePassRate":p1,
                 "qualityLoss":loss,"qualityLossLowerBound":lower_loss,"baselineMeanResource":c0,"candidateMeanResource":c1,
-                "resourceIncrease":increase,"resourceIncreaseLowerBound":lower_increase,"qualityRegressed":quality_harm,"costRegressed":cost_harm}));
+                "resourceIncrease":increase,"resourceIncreaseLowerBound":lower_increase,"aboveResourceCap":cap_counts,
+                "resourceCapRegressed":cap_harm,"qualityRegressed":quality_harm,"costRegressed":cost_harm}));
         }
         if self.gaps.is_empty() {
             let overall_harm = weighted_lower_loss > limits.quality_noninferiority;
@@ -785,6 +849,55 @@ mod tests {
         }
         assert!(!p.assess(&limits()).0);
     }
+    #[test]
+    fn resource_cap_violations_use_comparable_baselines_and_disable_the_mean_bound() {
+        let mut p = population();
+        for case in p.cases.values_mut() {
+            case.passed = true;
+            if case.candidate {
+                case.resource = 11;
+            }
+        }
+        let (harm, strata) = p.assess(&limits());
+        assert!(harm);
+        assert_eq!(strata[0]["aboveResourceCap"], json!([0, 64]));
+        assert_eq!(strata[0]["resourceCapRegressed"], true);
+        assert_eq!(strata[0]["candidateMeanResource"], 11.);
+        assert!(strata[0]["resourceIncreaseLowerBound"].is_null());
+
+        let mut p = population();
+        for case in p.cases.values_mut() {
+            case.passed = true;
+            case.resource = 11;
+        }
+        let (harm, strata) = p.assess(&limits());
+        assert!(!harm);
+        assert_eq!(strata[0]["aboveResourceCap"], json!([64, 64]));
+        assert!(strata[0]["resourceIncreaseLowerBound"].is_null());
+    }
+
+    #[test]
+    fn priced_context_changes_with_the_attempt_tariff_or_override() {
+        let mut admitted: AdmittedSnapshot = serde_json::from_value(json!({
+            "admission_key":"request","intent_digest":"a",
+            "quote":{"classification":"ConfiguredEstimate","currency":"USD","connection_revision":1,"rates":{"input_usd_per_million":"1","cache_writes":[]},"tariffs":[]},
+            "query":{"catalog_model_id":"model","connection_id":"conn","endpoint_profile":"CompatibleChat","required_modalities":["Text"]},
+            "price_generation":1,"override_revision":1,
+            "pricing":{"input_semantics":"Inclusive","cache_read_possible":false,"cache_write_possible":false},
+            "selection":{"Conversation":{"intent":{"kind":"DevWorksAuto"},"effort":"Default","required_capabilities":[]}},
+            "admitted_boot_id":"boot","cache_diagnostics":[]
+        }))
+        .unwrap();
+        let original = pricing_binding(&admitted).unwrap();
+        admitted.price_generation += 1;
+        assert_eq!(pricing_binding(&admitted).unwrap(), original);
+        admitted.quote.rates.as_mut().unwrap().input_usd_per_million = Some("2".into());
+        assert_ne!(pricing_binding(&admitted).unwrap(), original);
+        admitted.quote.rates.as_mut().unwrap().input_usd_per_million = Some("1".into());
+        admitted.override_revision += 1;
+        assert_ne!(pricing_binding(&admitted).unwrap(), original);
+    }
+
     #[test]
     fn unknown_and_mixed_price_do_not_supply_zero_cost() {
         let mut usage = json!({"totals":{"calls":2,"inputTokens":3,"outputTokens":2,"priceBasis":"Mixed","pricedMicroUsd":0},"attributionComplete":true});

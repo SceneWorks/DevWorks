@@ -258,12 +258,24 @@ struct Quote {
 
 impl Quote {
     fn recheck(&self, tx: &mut dyn WriteTransaction) -> Result<(), StorageError> {
+        self.recheck_price(tx)?;
+        self.recheck_route(tx)
+    }
+
+    fn recheck_price(&self, tx: &mut dyn WriteTransaction) -> Result<(), StorageError> {
         if tx.usage().price_revision()? != self.price_generation
             || tx.usage().price_override_revision(&self.model)? != self.price_override_revision
-            || tx
-                .router()
-                .route_model(&self.model)?
-                .is_none_or(|m| m.revision != self.model_revision)
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        Ok(())
+    }
+
+    fn recheck_route(&self, tx: &mut dyn WriteTransaction) -> Result<(), StorageError> {
+        if tx
+            .router()
+            .route_model(&self.model)?
+            .is_none_or(|m| m.revision != self.model_revision)
             || tx.router().connection(&self.connection)?.is_none_or(|c| {
                 c.revision != self.connection_revision
                     || c.account_revision != self.account_revision

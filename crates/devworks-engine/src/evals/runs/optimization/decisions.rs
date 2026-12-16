@@ -288,14 +288,15 @@ pub(super) async fn decide(
             adoption::check_optimization_control(tx,&actor)?;
             return put(tx,&project,&id,DECISION,receipt);
         }
-        c.funding.validate(tx,&actor)?;
-        let approval=reviewed.approval.ok_or(StorageError::ScopeDenied)?;
         if action==ReviewAction::Rollback {
             if row["canRollback"]!=true {return Err(StorageError::ScopeDenied);}
+            c.funding.validate_control(tx,&actor)?;
             active::append(tx,&project,&reviewed.source,reviewed.generation,None)?;
             return put(tx,&project,&id,REVERT,receipt);
         }
         if row["canApprove"]!=true {return Err(StorageError::ScopeDenied);}
+        c.funding.validate(tx,&actor)?;
+        let approval=reviewed.approval.ok_or(StorageError::ScopeDenied)?;
         let evaluation=&row["review"];
         let rationale=adoption::decision_reason(evaluation,&reason,accept_override).ok_or(StorageError::ScopeDenied)?;
         active::append(tx,&project,&reviewed.source,reviewed.generation,Some(&approval))?;
