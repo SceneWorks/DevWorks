@@ -24,6 +24,7 @@ use pages::{Entry, Page, Panel};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub mod archives;
+pub mod local_snapshots;
 pub mod pages;
 mod panels;
 pub(crate) mod retention;
@@ -66,6 +67,7 @@ pub struct SettingsScreen {
     pub(crate) servers: search::Servers,
     pub(crate) retention: retention::Panel,
     pub(crate) archives: archives::Panel,
+    pub(crate) local_snapshots: local_snapshots::Panel,
     /// Drafts restored from the previous launch, applied once the view loads.
     pub restored: BTreeMap<String, Value>,
     pub explained: BTreeSet<String>,
@@ -161,6 +163,7 @@ pub enum SettingsAction {
     OpenConnections,
     OpenHelp(String),
     Connection(ConnectionAction),
+    LocalSnapshot(local_snapshots::Action),
     /// A web search, fetch or activity load from Tools & web.
     Web(WebAction),
     Mcp(McpAction),
@@ -632,6 +635,9 @@ impl SettingsScreen {
         host: &mut dyn FnMut(&mut Ui, HostSection<'_>),
     ) {
         match panel {
+            Panel::LocalSnapshots => {
+                self.local_snapshots.ui(ui, online.is_ok(), actions);
+            }
             Panel::Router(view) => {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

@@ -176,6 +176,36 @@ pub struct AuxiliaryRoute {
     /// The session pin it reused, if any.
     pub pin_id: Option<Id>,
 }
+impl AuxiliaryRoute {
+    /// Carry the route's actual pin into durable admission, including a named local
+    /// override of a separately configured auxiliary pool.
+    pub fn selection(
+        &self,
+        read: &dyn RouterRead,
+        source: Option<&Id>,
+        fallback: RouteIntent,
+    ) -> Result<(RouteIntent, Option<accounting::PinFence>), StorageError> {
+        let Some(id) = &self.pin_id else {
+            return Ok((fallback, None));
+        };
+        let pin = read
+            .session_pin(source.ok_or(StorageError::ScopeDenied)?)?
+            .filter(|p| {
+                p.pin_id == *id
+                    && p.model_id == self.model_id
+                    && p.connection_id == self.connection_id
+            })
+            .ok_or(StorageError::ScopeDenied)?;
+        Ok((
+            intent_of(&pin.intent)?,
+            Some(accounting::PinFence {
+                id: id.clone(),
+                revision: pin.revision,
+            }),
+        ))
+    }
+}
+
 /// Why a route is unavailable, with the pool's block codes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteBlocked {
@@ -470,13 +500,38 @@ fn facts(snapshot: &dyn ReadSnapshot, now: i64) -> Result<Facts, StorageError> {
         now,
     )
 }
+fn routing_models(router: &dyn RouterRead) -> Result<Vec<StoredRouteModel>, StorageError> {
+    let mut rows = all_models(router)?;
+    // An older store could contain a user model whose ID is the exact identity of an
+    // installed snapshot. Preserve its configuration without offering that name for egress.
+    let conflicts = rows
+        .iter_mut()
+        .filter(|m| {
+            m.endpoint_profile != "EmbeddedLocal"
+                && crate::fingerprint::is_sha256_hex(m.id.as_str())
+        })
+        .collect::<Vec<_>>();
+    if !conflicts.is_empty() {
+        let registered = router.local_snapshots()?;
+        for model in conflicts {
+            if registered
+                .iter()
+                .any(|row| row.identity == model.id.as_str())
+            {
+                model.enabled = false;
+            }
+        }
+    }
+    Ok(rows)
+}
+
 fn facts_with(
     members: BTreeMap<&'static str, Vec<Id>>,
     router: &dyn RouterRead,
     history: &dyn HistoryRead,
     now: i64,
 ) -> Result<Facts, StorageError> {
-    let rows = all_models(router)?;
+    let rows = routing_models(router)?;
     let conns = collect_adapter_connections(&rows, router)?;
     let adapter_blocks = collect_adapter_blocks(&rows, &conns, history);
     let ordered = rows.iter().map(|m| m.id.clone()).collect();
@@ -500,7 +555,7 @@ fn facts_from_tx(
 ) -> Result<Facts, StorageError> {
     let (rows, conns, cooldowns) = {
         let router = tx.router();
-        let rows = all_models(router)?;
+        let rows = routing_models(router)?;
         let conns = collect_adapter_connections(&rows, router)?;
         let cooldowns = router.cooldowns()?;
         (rows, conns, cooldowns)
@@ -1027,7 +1082,7 @@ impl InferenceRouter {
         current: Option<StoredPin>,
         intent: &RouteIntent,
         need: &Need,
-        legacy_auto: bool,
+        revision: u32,
     ) -> Result<Resolution, Failure> {
         let now = tx.now_ms();
         let key = intent_key(intent);
@@ -1048,6 +1103,18 @@ impl InferenceRouter {
                     .into(),
             );
         };
+        if revision < 45
+            && current
+                .as_ref()
+                .is_some_and(|p| p.endpoint_profile.as_deref() == Some("EmbeddedLocal"))
+        {
+            return Err(Refusal::new(
+                DomainErrorCode::UnsupportedCapability,
+                "embedded_route_revision",
+                Some(session.id.clone()),
+            )
+            .into());
+        }
         let same_intent = current.as_ref().is_some_and(|p| p.intent == key);
         let same_effort = current
             .as_ref()
@@ -1057,7 +1124,14 @@ impl InferenceRouter {
             .filter(|_| same_intent)
             .map(|p| (&p.model_id, &p.connection_id));
         let mut pool = f.assess_pool(&effective, &connections, need, preferred);
-        if legacy_auto && matches!(intent, RouteIntent::OpenRouterAuto {}) {
+        if revision < 45 {
+            pool.retain(|a| {
+                a.model
+                    .as_ref()
+                    .is_none_or(|m| m.endpoint_profile != "EmbeddedLocal")
+            });
+        }
+        if revision < 3 && matches!(intent, RouteIntent::OpenRouterAuto {}) {
             pool.extend(f.assess_pool(
                 &RouteIntent::OpenRouterAutoBeta {},
                 &connections,
@@ -1116,6 +1190,19 @@ impl InferenceRouter {
                 keep_id,
             )?;
             return Ok(Resolution::Written(pin));
+        }
+        // Failure before first token, a disabled snapshot and a restart all retain the
+        // committed local boundary. A mixed tier can try another local member.
+        if same_intent
+            && current
+                .as_ref()
+                .is_some_and(|p| p.endpoint_profile.as_deref() == Some("EmbeddedLocal"))
+        {
+            pool.retain(|a| {
+                a.model
+                    .as_ref()
+                    .is_some_and(|m| m.endpoint_profile == "EmbeddedLocal")
+            });
         }
         let eligible: Vec<&Assessed> = pool.iter().filter(|a| a.eligible()).collect();
         if eligible.is_empty() {
@@ -1277,7 +1364,7 @@ impl InferenceRouter {
                 current,
                 &i.intent,
                 &need,
-                revision < 3,
+                revision,
             )? {
                 Resolution::Kept(p) => DomainDecision::NoChange {
                     result: OperationResult::RouterRoute {
@@ -1343,7 +1430,7 @@ impl InferenceRouter {
                 Some(current),
                 &i.intent,
                 &need,
-                revision < 3,
+                revision,
             )? {
                 Resolution::Kept(p) => DomainDecision::NoChange {
                     result: OperationResult::RouterPin {
@@ -1382,6 +1469,9 @@ impl InferenceRouter {
         let mut rows = Vec::new();
         for id in &f.ordered {
             let m = &f.models[id.as_str()];
+            if revision < 45 && m.endpoint_profile == "EmbeddedLocal" {
+                continue;
+            }
             let retired = is_retired_claude_subscription(&m.endpoint_profile);
             if !i.include_disabled && (!m.enabled || retired) {
                 continue;
@@ -1581,6 +1671,25 @@ impl InferenceRouter {
         (session_id, pin): (Option<&Id>, Option<&StoredPin>),
         legacy_auto: bool,
     ) -> Result<RouteAvailability, Failure> {
+        self.availability_at_revision(
+            snapshot,
+            intent,
+            effort,
+            capabilities,
+            (session_id, pin),
+            if legacy_auto { 2 } else { 45 },
+        )
+    }
+
+    fn availability_at_revision(
+        &self,
+        snapshot: &dyn ReadSnapshot,
+        intent: &RouteIntent,
+        effort: &EffortName,
+        capabilities: &[&str],
+        (session_id, pin): (Option<&Id>, Option<&StoredPin>),
+        revision: u32,
+    ) -> Result<RouteAvailability, Failure> {
         if let Some(pin) = pin
             && let Some(block) = historical_pin_block(snapshot.router(), pin)?
         {
@@ -1619,13 +1728,29 @@ impl InferenceRouter {
             });
         };
         let mut pool = f.assess_pool(&effective, &connections, &need, None);
-        if legacy_auto && matches!(intent, RouteIntent::OpenRouterAuto {}) {
+        if revision < 3 && matches!(intent, RouteIntent::OpenRouterAuto {}) {
             pool.extend(f.assess_pool(
                 &RouteIntent::OpenRouterAutoBeta {},
                 &connections,
                 &need,
                 None,
             ));
+        }
+        if revision < 45 {
+            pool.retain(|a| {
+                a.model
+                    .as_ref()
+                    .is_none_or(|m| m.endpoint_profile != "EmbeddedLocal")
+            });
+        }
+        if pin.is_some_and(|p| {
+            p.endpoint_profile.as_deref() == Some("EmbeddedLocal") && p.intent == intent_key(intent)
+        }) {
+            pool.retain(|a| {
+                a.model
+                    .as_ref()
+                    .is_some_and(|m| m.endpoint_profile == "EmbeddedLocal")
+            });
         }
         let mut eligible: Vec<Id> = pool
             .iter()
@@ -1685,19 +1810,31 @@ impl InferenceRouter {
             }
             None => None,
         };
+        if revision < 45
+            && pin
+                .as_ref()
+                .is_some_and(|p| p.endpoint_profile.as_deref() == Some("EmbeddedLocal"))
+        {
+            return Err(Refusal::new(
+                DomainErrorCode::UnsupportedCapability,
+                "embedded_route_revision",
+                i.session_id.clone(),
+            )
+            .into());
+        }
         let caps: Vec<&str> = i
             .required_capabilities
             .0
             .iter()
             .map(|l| l.0.as_str())
             .collect();
-        self.availability_of(
+        self.availability_at_revision(
             snapshot,
             &i.intent,
             &i.effort,
             &caps,
             (i.session_id.as_ref(), pin.as_ref()),
-            revision < 3,
+            revision,
         )
         .map(|value| OperationResult::RouterAvailability { value })
     }
@@ -1788,12 +1925,35 @@ impl InferenceRouter {
         snapshot: &dyn ReadSnapshot,
         request: &AuxiliaryRequest,
     ) -> Result<Result<AuxiliaryRoute, RouteBlocked>, StorageError> {
-        let pin = request
-            .session_id
-            .as_ref()
-            .map(|session| snapshot.router().session_pin(session))
+        self.route_auxiliary_for(snapshot, request, request.session_id.as_ref())
+    }
+
+    /// The source can carry a named local selection even when the caller requests an
+    /// independently configured auxiliary pool and intentionally omits a routing session.
+    pub fn route_auxiliary_for(
+        &self,
+        snapshot: &dyn ReadSnapshot,
+        request: &AuxiliaryRequest,
+        source: Option<&Id>,
+    ) -> Result<Result<AuxiliaryRoute, RouteBlocked>, StorageError> {
+        let source_pin = source
+            .map(|id| snapshot.router().session_pin(id))
             .transpose()?
             .flatten();
+        let named_local = source_pin.as_ref().is_some_and(|pin| {
+            pin.endpoint_profile.as_deref() == Some("EmbeddedLocal")
+                && matches!(intent_of(&pin.intent), Ok(RouteIntent::Model { .. }))
+        });
+        let pin = if named_local || source == request.session_id.as_ref() {
+            source_pin
+        } else {
+            request
+                .session_id
+                .as_ref()
+                .map(|id| snapshot.router().session_pin(id))
+                .transpose()?
+                .flatten()
+        };
         if let Some(pin) = &pin
             && let Some(block) = historical_pin_block(snapshot.router(), pin)?
         {
@@ -1848,6 +2008,13 @@ impl InferenceRouter {
                     requested_effort: need.effort.clone(),
                     effective_effort: need.effort,
                     pin_id: Some(pin.pin_id),
+                }));
+            }
+            if named_local {
+                let pool = [a];
+                return Ok(Err(RouteBlocked {
+                    unavailable: select::unavailable(&pool),
+                    codes: select::block_codes(&pool),
                 }));
             }
         }

@@ -260,6 +260,15 @@ impl ApprovalService {
             if p.restore_epoch != tx.store().restore_epoch {
                 return Err(conflict(id));
             }
+            if p.operation_kind == super::disclosure::OPERATION
+                && (ctx.ingress_namespace().as_str() != "desktop-ui"
+                    || !tx
+                        .decisions()
+                        .notification_users()?
+                        .contains(ctx.principal()))
+            {
+                return Err(denied("desktop_owner"));
+            }
             if approve {
                 match p.payload["content"]["kind"].as_str() {
                     None if p.operation_kind == crate::services::reviews::escalation::OPERATION => {
@@ -294,6 +303,9 @@ impl ApprovalService {
                         {
                             return Err(conflict(id));
                         }
+                    }
+                    None if p.operation_kind == super::disclosure::OPERATION => {
+                        super::disclosure::validate_approval(tx, &p)?;
                     }
                     None if p.operation_kind == super::hosted_permission::OPERATION => {
                         super::hosted_permission::validate_approval(tx, &p)?;

@@ -248,6 +248,8 @@ class Handler(BaseHTTPRequestHandler):
         ]})
 
     def do_POST(self):
+        if self.server.args.protected_routing_trace:
+            self.server.record("chat_request_received")
         if self.path != "/v1/chat/completions":
             self.refuse(404, "Unknown fixture route.")
             return
@@ -323,9 +325,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.check_peer(args.chunk_delay_ms / 1000 if index else 0)
                 self.chunk(fields, {"content": part}, None)
                 self.server.record("chunk", part=index, **fields)
-            self.chunk(fields, {}, "stop")
+            usage = None
+            metering = {}
+            if args.protected_routing_trace:
+                # This is the synthetic remote fixture's reported usage. Local measurements come from the runtime.
+                usage = {"prompt_tokens": 12, "completion_tokens": len(parts), "total_tokens": 12 + len(parts)}
+                metering = {"promptTokens": usage["prompt_tokens"], "completionTokens": usage["completion_tokens"]}
+            self.chunk(fields, {}, "stop", usage)
             self.write_event(b"[DONE]")
-            self.server.record("terminal", **fields)
+            self.server.record("terminal", **fields, **metering)
             outcome = "completed"
         except InterruptedError:
             pass
@@ -339,7 +347,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.server.settle(fields, outcome)
 
-    def chunk(self, fields, delta, finish_reason):
+    def chunk(self, fields, delta, finish_reason, usage=None):
         frame = {
             "id": f"dw496-{fields['request']}",
             "object": "chat.completion.chunk",
@@ -347,6 +355,8 @@ class Handler(BaseHTTPRequestHandler):
             "model": fields["model"],
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
         }
+        if usage is not None:
+            frame["usage"] = usage
         self.write_event(json.dumps(frame, separators=(",", ":")).encode("utf-8"))
 
 
@@ -355,6 +365,8 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--trace", required=True, type=Path)
+    parser.add_argument("--protected-routing-trace", action="store_true",
+                        help="Record a hashed loopback destination and all completion POSTs for DW-472")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--release-file", type=Path)
     parser.add_argument("--hold-timeout", type=int, default=30)
@@ -368,16 +380,21 @@ def main():
         parser.error("release file must be absent at startup")
     try:
         scripts, roots = frozen_inputs(args.directory, args.manifest_sha256)
-        with args.trace.open("x", encoding="utf-8") as trace, Fixture(args, scripts, roots, trace) as server:
-            endpoint = f"http://127.0.0.1:{server.server_port}/v1"
-            server.record("start", endpoint=endpoint, manifestSha256=args.manifest_sha256)
-            print(endpoint, flush=True)
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                pass
-            finally:
-                server.stopping.set()
+        with args.trace.open("x", encoding="utf-8") as trace:
+            with Fixture(args, scripts, roots, trace) as server:
+                endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+                destination = ({"endpointSha256": hashlib.sha256(endpoint.encode("ascii")).hexdigest(),
+                                "protectedRouting": True} if args.protected_routing_trace else {"endpoint": endpoint})
+                server.record("start", **destination, manifestSha256=args.manifest_sha256)
+                print(endpoint, flush=True)
+                try:
+                    server.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    server.stopping.set()
+            if args.protected_routing_trace:
+                server.record("stop")
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 

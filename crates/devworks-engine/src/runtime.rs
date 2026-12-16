@@ -3064,8 +3064,10 @@ impl Runtime {
     }
     /// Volatile Chat changes can wake the desktop without invalidating its durable views.
     pub fn live_text_changes(&self) -> impl Iterator<Item = watch::Receiver<u64>> {
-        std::iter::once(self.turn.hosted_chat_text.subscribe())
-            .chain(self.providers().map(|providers| providers.live.subscribe()))
+        std::iter::once(self.turn.hosted_chat_text.subscribe()).chain(
+            self.providers()
+                .map(|providers| providers.subscribe_text_previews()),
+        )
     }
     /// Cheap change check for the visible Chat. The host must authorize the actual text read.
     pub fn live_text_revisions(&self, session: &str) -> [u64; 2] {
@@ -3701,6 +3703,37 @@ impl Runtime {
         self.command(ctx, OPERATION, frame)
     }
 
+    /// The native Send may select per-reply controls only while its exact input epoch remains
+    /// quiet. Generic dispatch can resolve an already recorded receipt but cannot authorize
+    /// a new request with those options.
+    pub fn append_home_reply_received(
+        &self,
+        ctx: &InvocationContext,
+        frame: &[u8],
+        received: ControlEpoch,
+    ) -> CommandOutcome {
+        const OPERATION: &str = "sessions.append_message";
+        if self.control_quiet_since(received)
+            && let Ok(decoded) = devworks_core::admission::decode(
+                devworks_core::admission::Selection {
+                    operation: OPERATION,
+                    mode: devworks_core::registry::Mode::Command,
+                },
+                frame,
+            )
+            && let devworks_core::operations::OperationInput::Sessions(
+                devworks_core::operations::sessions::Input::AppendMessage(input),
+            ) = &decoded.input
+            && (input.reply_output_schema.is_some() || input.reply_thinking_off_model.is_some())
+            && let devworks_core::admission::CallerKey::Command(key) = &decoded.key
+            && let Some(bound) = devworks_core::context::HostIngress::new(&*self.store)
+                .home_reply_options_context(ctx, key, &decoded.fingerprint, received)
+        {
+            return self.command(&bound, OPERATION, frame);
+        }
+        self.command(ctx, OPERATION, frame)
+    }
+
     /// Dedicated native confirmation. Generic command/MCP dispatch never mints
     /// this proof; current authority and manifest freshness remain required.
     pub fn confirm_project_purge(&self, ctx: &InvocationContext, frame: &[u8]) -> CommandOutcome {
@@ -4003,6 +4036,7 @@ impl Runtime {
             .transpose();
         // Usage, evaluation, approval resumes, price refresh and notifications stop admitting.
         self.workers.stop_at(StopAt::Admission);
+        let local_accelerator_exit = self.providers().and_then(|p| p.stop_local_worker());
         // Preparation/admission/settlement are one drained unit: never orphan a blocking
         // readmission or let its outbox CAS write after shutdown has returned. Usage, price
         // refresh and notifications drain next.
@@ -4192,12 +4226,17 @@ impl Runtime {
             .containers
             .as_ref()
             .is_none_or(|r| r.read_error.is_none() && r.uncertain.is_empty());
+        if let Some(exit) = local_accelerator_exit {
+            stopped.local_accelerator_closed =
+                crate::providers::local::closed_by(exit, deadline).await;
+        }
         self.archive_shutdown_verified.store(
             self.workspace_archives.is_some()
                 && quiesced
                 && loops_stopped
                 && owners_closed
                 && inference_closed
+                && stopped.local_accelerator_closed
                 && runs_closed
                 && resources_closed
                 && local_processes_closed

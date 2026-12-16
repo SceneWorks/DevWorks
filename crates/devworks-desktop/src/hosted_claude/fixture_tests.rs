@@ -70,6 +70,7 @@ enum Review {
     WithdrawApproved,
     RevokeAuthority,
     StopBeforePrompt,
+    ProtectBeforePrompt,
     StopDuringPromptAdmission,
     StopDuringUsageCheck,
     UsageCheckTimeout,
@@ -511,9 +512,34 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
         let encoded = serde_json::to_value(&event).unwrap();
         let stop_before_prompt = matches!(review, Review::StopBeforePrompt)
             && matches!(&event, HostedEvent::ProcessStarted { .. });
+        let protect = matches!(review, Review::ProtectBeforePrompt)
+            && matches!(&event, HostedEvent::ProcessStarted { .. });
         run_write(&*store, WriteOptions::observed(), move |tx| {
             tx.sessions()
                 .append_hosted_event(ctx.session_id().unwrap(), &turn, &encoded)?;
+            if protect {
+                tx.router().put_session_pin(
+                    &devworks_core::ports::storage::StoredPin {
+                        session_id: ctx.session_id().unwrap().clone(),
+                        pin_id: id("local-pin"),
+                        model_id: id(&"f".repeat(64)),
+                        connection_id: id("embedded-local"),
+                        revision: 1,
+                        intent: serde_json::json!({"kind":"Model","modelId":"f".repeat(64)})
+                            .to_string(),
+                        requested_effort: "Default".into(),
+                        effective_effort: "Default".into(),
+                        required_capabilities: vec![],
+                        reason: "Initial".into(),
+                        replaced_pin_id: None,
+                        updated_at_ms: 0,
+                        upstream_model_id: Some("f".repeat(64)),
+                        endpoint_profile: Some("EmbeddedLocal".into()),
+                        identity_origin: "Resolved".into(),
+                    },
+                    None,
+                )?;
+            }
             if stop_before_prompt {
                 assert!(
                     tx.queue()
@@ -692,6 +718,7 @@ fn interaction(review: Review, uncertain: bool) -> (HostedTurnEnd, Vec<HostedEve
         false
     };
     let end = ActiveTurn {
+        disclosure: None,
         installation: &installation,
         context: &context,
         permission_turn: &permission_turn,
@@ -836,7 +863,11 @@ fn cancellation_and_stale_worktree_leave_no_approvable_request() {
 
 #[test]
 fn durable_stop_before_prompt_reaps_the_peer_without_sending() {
-    for review in [Review::StopBeforePrompt, Review::StopDuringPromptAdmission] {
+    for review in [
+        Review::StopBeforePrompt,
+        Review::StopDuringPromptAdmission,
+        Review::ProtectBeforePrompt,
+    ] {
         let (end, events) = interaction(review, false);
         assert!(matches!(end, HostedTurnEnd::Refused(_)), "{end:?}");
         assert!(matches!(

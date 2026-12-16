@@ -17,6 +17,7 @@ use devworks_core::protocol::helpers::ControlEpoch;
 use devworks_core::protocol::{Id, ProjectId, records::EvalSuiteRunEstimate};
 use devworks_core::settings::view::Health;
 use devworks_engine::evals::rubric::{DirectEvaluation, DirectJudgeApproval};
+use devworks_engine::providers::live::{LiveTurn, PreviewOutcome};
 use devworks_engine::trials::native::DreamingComparison;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,13 @@ use tokio::sync::watch;
 
 /// Wakes the frame loop from another thread (egui `request_repaint`).
 pub type Waker = Box<dyn Fn() + Send + Sync>;
+
+/// A preview lookup tied to the exact captured source revision and freshly authorized epoch.
+pub struct TextPreviewRead {
+    pub revisions: [u64; 2],
+    pub epoch: Option<i64>,
+    pub outcome: PreviewOutcome,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct BuildEvaluationInput {
@@ -216,6 +224,15 @@ pub trait Backend: Send + Sync {
     > {
         Ok(None)
     }
+    fn local_snapshot_settings(
+        &self,
+        _request: crate::settings_screen::local_snapshots::Request,
+        _cancellation: devworks_core::ports::storage::Cancellation,
+        _progress: Arc<std::sync::atomic::AtomicU64>,
+        _received: ControlEpoch,
+    ) -> Result<crate::settings_screen::local_snapshots::View, String> {
+        Ok(crate::settings_screen::local_snapshots::View::Unsupported)
+    }
     fn update_status(&self) -> Result<devworks_core::services::update::UpdateStatus, String> {
         Err("App updates are unavailable.".into())
     }
@@ -359,6 +376,10 @@ pub trait Backend: Send + Sync {
     }
     /// Trusted native user interaction only. Generic commands never select this ingress.
     /// `received` is the control state when the UI received the click.
+    fn append_home_reply(&self, frame: &[u8], _received: ControlEpoch) -> CommandOutcome {
+        self.command("sessions.append_message", frame)
+    }
+
     fn human_decision(&self, _frame: &[u8], _received: ControlEpoch) -> CommandOutcome {
         Err(devworks_core::gateway::GatewayFailure::NoUseCase(
             "trusted native human decision ingress".into(),
@@ -495,11 +516,19 @@ pub trait Backend: Send + Sync {
     }
     /// Volatile host-owned response text, authorized against the current session on each read.
     /// This is not a transcript entry or a generic tool operation.
-    fn text_preview(
-        &self,
-        _session: &Id,
-    ) -> Result<Option<devworks_engine::providers::live::LiveTurn>, String> {
+    fn text_preview(&self, _session: &Id) -> Result<Option<LiveTurn>, String> {
         Ok(None)
+    }
+    fn read_text_preview(
+        &self,
+        session: &Id,
+        revisions: [u64; 2],
+    ) -> Result<TextPreviewRead, String> {
+        self.text_preview(session).map(|preview| TextPreviewRead {
+            revisions,
+            epoch: preview.as_ref().map(|turn| turn.context_epoch),
+            outcome: PreviewOutcome::Current(preview),
+        })
     }
     /// In-memory revisions used to coalesce preview reads on the frame loop.
     fn text_preview_revisions(&self, _session: &str) -> [u64; 2] {
@@ -803,6 +832,7 @@ pub enum TaskOutput {
         value: serde_json::Value,
     },
     WorkspaceArchive(Box<crate::settings_screen::archives::Status>),
+    LocalSnapshots(crate::settings_screen::local_snapshots::View),
     AppUpdateStatus(Box<devworks_core::services::update::UpdateStatus>),
     BuildEvaluationEstimate(Box<((Id, BuildEvaluationInput), EvalSuiteRunEstimate)>),
     DreamingEvaluationEstimate(Box<(DreamingComparison, EvalSuiteRunEstimate)>),
@@ -839,8 +869,8 @@ pub enum TaskOutput {
     HostedChatStopRequested,
     HostedChatSteered(String),
     CurrentSummary(Box<crate::chat::current::Summary>),
-    /// An authorized, volatile provider response snapshot.
-    TextPreview(Option<devworks_engine::providers::live::LiveTurn>),
+    /// The result of an authorized volatile provider response lookup.
+    TextPreview(TextPreviewRead),
     /// Exact original document text or a completed local export.
     DocumentSource(Option<String>),
     /// Exact native document versions still visible in the panel scope.
@@ -938,6 +968,7 @@ fn resolve_dispatched(
         CommandDispatch::Generic => backend.command(operation, frame),
         CommandDispatch::Project(project) => backend.command_in_project(project, operation, frame),
         CommandDispatch::HumanDecision => backend.human_decision(frame, received),
+        CommandDispatch::HomeReplyOptions => backend.append_home_reply(frame, received),
         CommandDispatch::ProjectPurge => backend.confirm_project_purge(frame, received),
         CommandDispatch::HostedDelegation => backend.confirm_hosted_delegation(frame, received),
         CommandDispatch::WorkspaceArchive => {
@@ -1035,6 +1066,7 @@ pub enum CommandDispatch {
     Generic,
     Project(ProjectId),
     HumanDecision,
+    HomeReplyOptions,
     ProjectPurge,
     HostedDelegation,
     WorkspaceArchive,
@@ -1104,6 +1136,9 @@ impl Unresolved {
         {
             return None;
         }
+        if dispatch == CommandDispatch::HomeReplyOptions && operation != "sessions.append_message" {
+            return None;
+        }
         if dispatch == CommandDispatch::ProjectPurge && operation != "projects.purge" {
             return None;
         }
@@ -1133,7 +1168,8 @@ impl Unresolved {
         // another explicit review; a dispatch flag is never consent.
         let dispatch = if matches!(
             dispatch,
-            CommandDispatch::ProjectPurge
+            CommandDispatch::HomeReplyOptions
+                | CommandDispatch::ProjectPurge
                 | CommandDispatch::HostedDelegation
                 | CommandDispatch::WorkspaceArchive
                 | CommandDispatch::Release
@@ -1534,6 +1570,23 @@ impl Client {
         )
     }
 
+    pub(crate) fn append_home_reply(
+        &mut self,
+        slot: Slot,
+        label: &str,
+        frame: Vec<u8>,
+        received: ControlEpoch,
+    ) -> bool {
+        self.dispatched_command_received(
+            slot,
+            label,
+            "sessions.append_message",
+            frame,
+            CommandDispatch::HomeReplyOptions,
+            received,
+        )
+    }
+
     fn dispatched_command(
         &mut self,
         slot: Slot,
@@ -1541,6 +1594,20 @@ impl Client {
         operation: &'static str,
         frame: Vec<u8>,
         dispatch: CommandDispatch,
+    ) -> bool {
+        // Captured as the UI receives the interaction, before any worker runs it.
+        let received = self.backend.control_epoch();
+        self.dispatched_command_received(slot, label, operation, frame, dispatch, received)
+    }
+
+    fn dispatched_command_received(
+        &mut self,
+        slot: Slot,
+        label: &str,
+        operation: &'static str,
+        frame: Vec<u8>,
+        dispatch: CommandDispatch,
+        received: ControlEpoch,
     ) -> bool {
         if self.purge_reviewing && !matches!(operation, "projects.prepare_purge" | "projects.purge")
         {
@@ -1552,9 +1619,14 @@ impl Client {
             return false;
         }
         let kept = frame.clone();
-        // Captured as the UI receives the interaction, before any worker runs it.
-        let received = self.backend.control_epoch();
         let live_dispatch = dispatch.clone();
+        // A disk or manual retry never authorizes new protected options. Only this live job
+        // may resubmit its exact frame under the original Send epoch.
+        let dispatch = if dispatch == CommandDispatch::HomeReplyOptions {
+            CommandDispatch::Generic
+        } else {
+            dispatch
+        };
         let job: Job = Box::new(move |b| {
             Reply::Command(resolve_dispatched(
                 b,

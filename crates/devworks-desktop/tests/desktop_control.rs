@@ -594,6 +594,107 @@ fn release_control(backend: &Arc<dyn Backend>, held: &DesktopRecord, fence: i64)
     ));
 }
 
+#[test]
+fn home_reply_options_require_a_quiet_original_send_but_an_exact_receipt_can_replay() {
+    let _case = native_runtime_case();
+    let root = Root::new("home-reply-input-provenance");
+    let mut configuration = config(&root.0);
+    configuration.desktop_platform = Some(Arc::new(ScriptedDesktop::default()));
+    let engine = devworks_desktop::host::Engine::start(configuration).expect("runtime boot");
+    let backend = engine.backend();
+    let frame = json!({
+        "mode": "Command", "protocol": "1.0-draft.1", "requestKey": "start-home-for-options",
+        "body": {"kind":"sessions.start", "title":"Home", "scope":{"kind":"Workspace"}}
+    })
+    .to_string();
+    let session =
+        match ops::command_result(backend.command("sessions.start", frame.as_bytes())).unwrap() {
+            OperationResult::SessionsStart { value } => value,
+            other => panic!("{other:?}"),
+        };
+    let frame = json!({
+        "protocol":"1.0-draft.1", "schemaRevision":46, "requestKey":"quiet-home-send",
+        "sessionId":session.id, "expectedSessionRevision":session.revision,
+        "content":[{"kind":"Text", "text":"Use the reply schema."}],
+        "replyOutputSchema":devworks_core::providers::chat_reply::reference(),
+    })
+    .to_string();
+    let frame = frame.as_bytes();
+    assert!(ops::command_result(backend.command("sessions.append_message", frame)).is_err());
+
+    let before = backend.control_epoch();
+    let (held, fence) = hold_control(&backend, &engine);
+    let during = backend.control_epoch();
+    assert!(during.held());
+    assert!(ops::command_result(backend.append_home_reply(frame, during)).is_err());
+    release_control(&backend, &held, fence);
+    assert!(!backend.control_epoch().held());
+    assert!(ops::command_result(backend.append_home_reply(frame, during)).is_err());
+    assert!(ops::command_result(backend.append_home_reply(frame, before)).is_err());
+    assert!(matches!(
+        backend.append_home_reply(frame, backend.control_epoch()).unwrap(),
+        CommandReply::Recorded { replayed: false, receipt, .. }
+           if matches!(receipt.decision, DomainDecision::Applied { .. })
+    ));
+
+    let (_held, _fence) = hold_control(&backend, &engine);
+    assert!(matches!(
+        backend.command("sessions.append_message", frame).unwrap(),
+        CommandReply::Recorded { replayed: true, .. }
+    ));
+}
+
+#[test]
+fn home_reply_options_keep_the_first_send_epoch_when_chat_creation_is_delayed() {
+    use devworks_desktop::chat::SEND_LABEL;
+    use eframe::egui::accesskit::Role;
+
+    let _case = native_runtime_case();
+    let root = Root::new("home-reply-delayed-start");
+    let mut configuration = config(&root.0);
+    configuration.desktop_platform = Some(Arc::new(ScriptedDesktop::default()));
+    let engine = devworks_desktop::host::Engine::start(configuration).expect("runtime boot");
+    let backend = engine.backend();
+    let gate = Gate::holding_replies("sessions.start");
+    let mut ui = harness(
+        shell_with(
+            Ok(gate.over(backend.clone())),
+            &root,
+            Script::default(),
+            None,
+        ),
+        1440.0,
+        900.0,
+    );
+    settle(&mut ui);
+    assert!(ui.state().chat.selected_session().is_none());
+    let draft = ui.state_mut().chat.draft_mut();
+    draft.text = "Use the reply schema.".into();
+    draft.structured_reply = true;
+    settle(&mut ui);
+
+    gate.close();
+    ui.get_by_role_and_label(Role::Button, SEND_LABEL).click();
+    step_until(
+        &mut ui,
+        "first chat creation waits at the reply gate",
+        |_| gate.has_waiter(),
+    );
+    let (held, fence) = hold_control(&backend, &engine);
+    release_control(&backend, &held, fence);
+    gate.open();
+    settle(&mut ui);
+
+    assert!(ui.state().chat.selected_session().is_some());
+    assert_eq!(
+        ui.state().chat.draft().unwrap().text,
+        "Use the reply schema."
+    );
+    assert!(ui.state().chat.draft().unwrap().structured_reply);
+    click(&mut ui, Role::Button, SEND_LABEL);
+    assert!(ui.state().chat.draft().unwrap().is_empty());
+}
+
 // A desktop-control holder can queue native accessibility actions on the confirmation and
 // release control before the worker runs them. The confirmation is judged by the control state
 // when the click was received, so the deletion is refused; a click received with nobody holding

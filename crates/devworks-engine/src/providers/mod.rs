@@ -13,6 +13,7 @@
 //! claim that its caller assembled all currently active instructions.
 pub mod driver;
 pub mod live;
+pub(crate) mod local;
 pub mod managed_turn;
 pub mod qualified_adapter;
 pub mod schemas;

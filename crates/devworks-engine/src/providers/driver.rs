@@ -6,6 +6,7 @@ use super::{
 };
 use crate::usage::UsageRuntime;
 use devworks_core::locks::LockExt;
+use devworks_core::services::approvals::disclosure;
 use devworks_core::{
     context::{InvocationContext, PrincipalKind},
     fingerprint::sha256_hex,
@@ -26,16 +27,22 @@ use devworks_core::{
         usage::{
             accounting::{AttemptEnd, AttemptRequest},
             host::{
-                DriveOutcome, InferenceFrame, OwnedInferenceSink, OwnedInferenceSource, WriteFence,
+                CloseFailure, CloseReport, DriveOutcome, InferenceFrame, OwnedInferenceSink,
+                OwnedInferenceSource, WriteFence,
             },
         },
     },
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[cfg(feature = "test-support")]
+type FixtureSource = Arc<dyn Fn(&PreparedRequest) -> Box<dyn OwnedInferenceSource> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ProviderComposition {
     pub http: Arc<dyn StreamingHttp>,
+    local_runtime: Option<Arc<dyn devworks_core::providers::local::Runtime>>,
+    local_worker: Option<Arc<super::local::Worker>>,
     pub(crate) schema_validator: Option<Arc<dyn devworks_core::ports::packages::SchemaValidator>>,
     /// Advanced controls require exact host-qualified model/profile metadata. Basic tool/image
     /// flags and efforts are intersected with the CURRENT registered catalog model facts.
@@ -44,6 +51,8 @@ pub struct ProviderComposition {
     pub usage_semantics:
         std::collections::BTreeMap<String, devworks_core::services::usage::meter::InputSemantics>,
     pub(crate) instruction_guard: Option<Arc<crate::instruction_guard::InstructionGuard>>,
+    #[cfg(feature = "test-support")]
+    fixture_source: Option<FixtureSource>,
     /// Local runtime adapter isolation manager (required when dispatching qualified adapter routes).
     pub adapter_runtime: Option<Arc<super::qualified_adapter::AdapterRuntimeManager>>,
 }
@@ -60,14 +69,28 @@ impl ProviderComposition {
     pub fn new(http: Arc<dyn StreamingHttp>) -> Self {
         Self {
             http,
+            local_runtime: None,
+            local_worker: None,
             schema_validator: None,
             capabilities: Vec::new(),
             embedding_spaces: Vec::new(),
             usage_semantics: Default::default(),
             instruction_guard: None,
+            #[cfg(feature = "test-support")]
+            fixture_source: None,
             adapter_runtime: None,
         }
     }
+    /// Only trusted native composition can supply an embedded runtime.
+    pub fn with_local_runtime(
+        mut self,
+        runtime: Arc<dyn devworks_core::providers::local::Runtime>,
+    ) -> Self {
+        self.local_worker = Some(Arc::new(super::local::Worker::new(runtime.clone())));
+        self.local_runtime = Some(runtime);
+        self
+    }
+
     pub fn with_adapter_runtime(
         mut self,
         runtime: Arc<super::qualified_adapter::AdapterRuntimeManager>,
@@ -112,6 +135,15 @@ impl ProviderComposition {
         self.with_instruction_guard(Arc::new(
             crate::instruction_guard::InstructionGuard::new(store, None).with_skills(Some(skills)),
         ))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn with_fixture_source(
+        mut self,
+        source: impl Fn(&PreparedRequest) -> Box<dyn OwnedInferenceSource> + Send + Sync + 'static,
+    ) -> Self {
+        self.fixture_source = Some(Arc::new(source));
+        self
     }
 
     pub(crate) fn with_instruction_guard(
@@ -189,6 +221,7 @@ pub(crate) struct NativeProduction {
     pub cancellation: Option<Cancellation>,
 }
 pub(crate) struct NativePreparation {
+    disclosure: Option<(disclosure::Request, Arc<OnceLock<Option<Id>>>)>,
     owner: Arc<NativeProviders>,
     request: InferenceRequest,
 }
@@ -201,11 +234,13 @@ pub(crate) struct QuoteRefresh {
     pub recorded_selection: Option<devworks_core::services::router::accounting::AttemptSelection>,
 }
 impl NativePreparation {
+    /// `None` means the current protected route was refused before admission.
     pub(crate) fn prepare(
         &self,
         ctx: &InvocationContext,
         logical: &RequestAdmission,
         request: &AttemptRequest,
+        cancellation: Option<&Cancellation>,
     ) -> Result<Option<QuoteRefresh>, StorageError> {
         if ctx.principal() != &request.actor_id
             || logical.request_id != request.request_id
@@ -266,6 +301,22 @@ impl NativePreparation {
                 recorded_selection: Some(captured.selection),
             }));
         }
+        if let Some((scope, approval)) = &self.disclosure {
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_millis(u64::from(self.request.options.deadline_ms));
+            let id = match disclosure::await_owner(store, ctx, scope, || {
+                cancellation.is_some_and(Cancellation::is_cancelled)
+                    || self.owner.usage.accounting_fence().is_closed()
+                    || std::time::Instant::now() >= deadline
+            }) {
+                Ok(id) => id,
+                Err(StorageError::ScopeDenied | StorageError::Cancelled) => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            approval.set(id).map_err(|_| StorageError::ScopeDenied)?;
+        }
         let parameters = match &self.request.input {
             InferenceInput::Generation { context, .. } => {
                 let (bytes, _) = self
@@ -284,15 +335,28 @@ impl NativePreparation {
             }
             _ => None,
         };
-        self.owner
-            .connections
-            .access(&before.id, None)
-            .map_err(|_| {
-                StorageError::unavailable(
+        if before.profile == "EmbeddedLocal" {
+            if !before.local_free
+                || before.endpoint != "embedded-local"
+                || before.credential_ref.is_some()
+                || self.owner.composition.local_runtime.is_none()
+            {
+                return Err(StorageError::unavailable(
                     Unavailable::UnsupportedRuntime,
-                    "current provider access unavailable",
-                )
-            })?;
+                    "embedded local runtime unavailable",
+                ));
+            }
+        } else {
+            self.owner
+                .connections
+                .access(&before.id, None)
+                .map_err(|_| {
+                    StorageError::unavailable(
+                        Unavailable::UnsupportedRuntime,
+                        "current provider access unavailable",
+                    )
+                })?;
+        }
         use devworks_core::ports::usage::PriceResolver;
         read_snapshot(store, &ReadOptions::default(), |s| {
             let current = s
@@ -342,7 +406,9 @@ impl NativePreparation {
                         &self.request.options,
                         &caps,
                     )
-                    .map_err(|_| invalid("native effort is not qualified"))?,
+                    .map_err(|error| {
+                        invalid(format!("native effort is not qualified: {error:?}"))
+                    })?,
                 )
             } else {
                 None
@@ -370,6 +436,9 @@ impl NativeProviders {
         schemas: Arc<RegisteredSchemas>,
         composition: ProviderComposition,
     ) -> Arc<Self> {
+        if let Some(runtime) = composition.local_runtime.clone() {
+            connections.install_embedded_catalog(Arc::new(move |id| runtime.profile(id).is_ok()));
+        }
         Arc::new(Self {
             store,
             artifacts,
@@ -382,6 +451,41 @@ impl NativeProviders {
             managed_decisions: Default::default(),
         })
     }
+    fn local_worker(&self) -> Result<&Arc<super::local::Worker>, StorageError> {
+        self.composition.local_worker.as_ref().ok_or_else(|| {
+            StorageError::unavailable(
+                Unavailable::UnsupportedRuntime,
+                "embedded local runtime unavailable",
+            )
+        })
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn hold_fixture_local_slots(
+        &self,
+        count: usize,
+    ) -> Result<impl Send + use<>, StorageError> {
+        let worker = self.local_worker()?;
+        (0..count)
+            .map(|_| worker.reserve().map_err(|refusal| refusal.storage()))
+            .collect::<Result<Vec<_>, _>>()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn fixture_local_waiters(&self) -> usize {
+        self.composition
+            .local_worker
+            .as_ref()
+            .map_or(0, |worker| worker.waiting())
+    }
+
+    pub(crate) fn stop_local_worker(&self) -> Option<tokio::sync::watch::Receiver<Option<bool>>> {
+        self.composition
+            .local_worker
+            .as_ref()
+            .map(|worker| worker.stop())
+    }
+
     pub(crate) fn verify_instruction_material(
         &self,
         ctx: &InvocationContext,
@@ -427,48 +531,84 @@ impl NativeProviders {
     pub fn capability_registrations(&self) -> &[Capabilities] {
         &self.composition.capabilities
     }
+    /// Host-only change notifications for the live preview.
+    pub fn subscribe_text_previews(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.live.subscribe()
+    }
+
+    /// A fail-closed preview read for hosts that do not surface read errors.
+    pub fn text_preview(&self, session: &Id) -> Option<super::live::LiveTurn> {
+        self.try_text_preview(session).ok().flatten()
+    }
+
     /// Trusted native UI read only. The host must authorize the session under its current
     /// user context before serving this preview; generic gateway/tools cannot publish it.
-    pub fn text_preview(&self, session: &Id) -> Option<super::live::LiveTurn> {
+    /// A failed storage read leaves the candidate in memory so a later read can verify it.
+    pub fn try_text_preview(
+        &self,
+        session: &Id,
+    ) -> Result<Option<super::live::LiveTurn>, StorageError> {
+        self.read_text_preview(session)?.outcome.into_result()
+    }
+
+    /// Captures the revision together with the candidate, including when checking it fails.
+    pub fn read_text_preview(
+        &self,
+        session: &Id,
+    ) -> Result<super::live::PreviewRead, StorageError> {
+        use super::live::{PreviewHandover, PreviewOutcome, PreviewRead};
         if self.usage.accounting_fence().is_closed() {
             self.live.clear();
-            return None;
+            return Ok(PreviewRead {
+                revision: 0,
+                outcome: PreviewOutcome::Denied,
+            });
         }
-        self.usage
-            .accounting_fence()
-            .publication(|| {
-                let Some(preview) = self.live.snapshot(session) else {
-                    return Ok(None);
+        self.usage.accounting_fence().publication(|| {
+            let (revision, candidate) = self.live.capture(session);
+            let Some(preview) = candidate else {
+                return Ok(PreviewRead {
+                    revision,
+                    outcome: PreviewOutcome::Current(None),
+                });
+            };
+            let current = read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+                let Some(current) = read.sessions().session(session)? else {
+                    return Ok(false);
                 };
-                let current = read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
-                    let Some(current) = read.sessions().session(session)? else {
-                        return Ok(false);
-                    };
-                    let Some(attempt) = read.usage().inference_attempt(&preview.attempt_id.0)?
-                    else {
-                        return Ok(false);
-                    };
-                    Ok(!current.closed()
-                        && current.context_epoch == preview.context_epoch
-                        && attempt.session_id.as_ref() == Some(session)
-                        && if preview.finalized_through.is_some() {
-                            matches!(
-                                attempt.state,
-                                AttemptState::Dispatched | AttemptState::Settled
-                            )
-                        } else {
-                            attempt.state == AttemptState::Dispatched
-                        })
-                })
-                .unwrap_or(false);
-                if !current {
-                    self.live.discard(session, &preview.attempt_id);
-                    return Ok(None);
+                let Some(attempt) = read.usage().inference_attempt(&preview.attempt_id.0)? else {
+                    return Ok(false);
+                };
+                Ok(!current.closed()
+                    && current.context_epoch == preview.context_epoch
+                    && attempt.session_id.as_ref() == Some(session)
+                    && if preview.finalized_through.is_some() {
+                        matches!(
+                            attempt.state,
+                            AttemptState::Dispatched | AttemptState::Settled
+                        )
+                    } else {
+                        attempt.state == AttemptState::Dispatched
+                    })
+            });
+            let outcome = match current {
+                Ok(true) => PreviewOutcome::Current(Some(preview)),
+                Ok(false) => {
+                    self.live.discard_snapshot(&preview);
+                    PreviewOutcome::Denied
                 }
-                Ok(Some(preview))
-            })
-            .ok()
-            .flatten()
+                Err(error) => {
+                    let handover = match error {
+                        StorageError::Busy | StorageError::ViewUnavailable => {
+                            PreviewHandover::from_turn(&preview)
+                        }
+                        _ => None,
+                    };
+                    PreviewOutcome::Failed { error, handover }
+                }
+            };
+            Ok(PreviewRead { revision, outcome })
+        })
     }
     pub fn schemas(&self) -> &Arc<RegisteredSchemas> {
         &self.schemas
@@ -513,7 +653,7 @@ impl NativeProviders {
         cancellation: Option<Cancellation>,
         intermediate: bool,
     ) -> Result<ProviderInvocation, StorageError> {
-        self.produce_with_private_dreaming(invocation, cancellation, None, None, intermediate)
+        self.produce_with_private_dreaming(invocation, cancellation, None, None, Some(intermediate))
             .await
     }
 
@@ -523,7 +663,7 @@ impl NativeProviders {
         cancellation: Option<Cancellation>,
         custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     ) -> Result<ProviderInvocation, StorageError> {
-        self.produce_with_private_dreaming(invocation, cancellation, None, custody, false)
+        self.produce_with_private_dreaming(invocation, cancellation, None, custody, None)
             .await
     }
 
@@ -533,7 +673,7 @@ impl NativeProviders {
         cancellation: Cancellation,
         lease: devworks_core::services::dreaming::SweepLease,
     ) -> Result<ProviderInvocation, StorageError> {
-        self.produce_with_private_dreaming(invocation, Some(cancellation), Some(lease), None, false)
+        self.produce_with_private_dreaming(invocation, Some(cancellation), Some(lease), None, None)
             .await
     }
 
@@ -543,7 +683,7 @@ impl NativeProviders {
         cancellation: Option<Cancellation>,
         dream_lease: Option<devworks_core::services::dreaming::SweepLease>,
         custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
-        intermediate: bool,
+        agent_tool_window: Option<bool>,
     ) -> Result<ProviderInvocation, StorageError> {
         let dreaming = dream_lease.is_some();
         let NativeInvocation {
@@ -984,22 +1124,55 @@ impl NativeProviders {
                 "Embedding"
                 | "OpenAiResponses"
                 | "CodexSubscriptionResponses"
-                | "OpenRouterChat" => InputSemantics::Inclusive,
+                | "OpenRouterChat"
+                | "EmbeddedLocal" => InputSemantics::Inclusive,
                 _ => InputSemantics::Unknown,
             });
+        if attempt.query.endpoint_profile == "EmbeddedLocal" {
+            attempt.pricing.cache_read_possible = true;
+            attempt.pricing.cache_write_possible = false;
+        }
         let shared = Arc::new(Mutex::new(None));
         let result = Arc::new(Mutex::new(ProviderResult::default()));
+        let disclosure = context
+            .session_id()
+            .or(logical.session_id.as_ref())
+            .map(|session| {
+                (
+                    disclosure::Request {
+                        session: session.clone(),
+                        destination: disclosure::Destination::Provider {
+                            connection: logical.connection_id.clone(),
+                            model: logical.model_id.clone(),
+                        },
+                        purpose: logical.purpose.as_str().into(),
+                        conversation_intent: attempt.selection.conversation_intent().cloned(),
+                        input_digest: devworks_core::fingerprint::canonical_digest_or_text(
+                            &serde_json::json!([
+                                request.input,
+                                request.options,
+                                request.attribution
+                            ]),
+                        ),
+                        intent: serde_json::json!({"request":logical.request_id,"selection":attempt.selection}),
+                    },
+                    Arc::new(OnceLock::new()),
+                )
+            });
         let source = LazySource {
+            disclosure: disclosure.clone(),
             custody: custody.clone(),
             owner: self.clone(),
             context: context.clone(),
             request: request.clone(),
             shared: shared.clone(),
+            result: result.clone(),
             inner: None,
             adapter_lease: None,
             source_fences: source_fences.clone(),
             context_head_fence,
             instruction_targets: instruction_targets.clone(),
+            agent_turn: agent_tool_window.is_some(),
             dream_reserve_input: dreaming.then_some(attempt.input_tokens),
             dream_lease,
         };
@@ -1025,7 +1198,7 @@ impl NativeProviders {
             turn_start_sequence,
             managed_tools,
             private_route_health: custody.is_some(),
-            intermediate,
+            intermediate: agent_tool_window.unwrap_or(false),
             detached,
             inner: None,
         };
@@ -1044,13 +1217,18 @@ impl NativeProviders {
                 source: Box::new(source),
                 sink: Box::new(sink),
                 preparation: NativePreparation {
+                    disclosure,
                     owner: self.clone(),
                     request,
                 },
             })
             .await?;
         let result = if matches!(accounting, DriveOutcome::AlreadyDispatched) {
-            self.recorded_result(&request_id, &admission_key)?
+            let result = self.recorded_result(&request_id, &admission_key)?;
+            if let Some(error) = result.local_refusal() {
+                return Err(error);
+            }
+            result
         } else {
             result.locked().clone()
         };
@@ -1184,6 +1362,10 @@ impl NativeProviders {
                 faults: serde_json::from_value(body["faults"].clone())
                     .map_err(|_| invalid("stored provider fault"))?,
                 retry_at_ms: body["retryAtMs"].as_i64(),
+                effective_output_reservation_tokens: serde_json::from_value(
+                    body["effectiveOutputReservationTokens"].clone(),
+                )
+                .map_err(|_| invalid("stored local output reservation"))?,
                 sampler_observation: None,
                 sampler_capture_error: None,
             });
@@ -1335,6 +1517,66 @@ impl NativeProviders {
             },
         ))
     }
+    fn registered_capabilities(&self, binding: &NativeBinding) -> Option<&Capabilities> {
+        self.composition.capabilities.iter().find(|c| {
+            c.binding.connection_id == binding.connection_id
+                && c.binding.account_revision == binding.account_revision
+                && c.binding.model_id == binding.model_id
+                && c.binding.endpoint_profile == binding.endpoint_profile
+        })
+    }
+
+    fn local_profile(
+        &self,
+        model_id: &Id,
+    ) -> Result<devworks_core::providers::local::Profile, StorageError> {
+        self.composition
+            .local_runtime
+            .as_ref()
+            .ok_or_else(|| {
+                StorageError::unavailable(
+                    Unavailable::UnsupportedRuntime,
+                    "embedded local runtime unavailable",
+                )
+            })?
+            .profile(model_id)
+    }
+
+    /// Refuse before reserving an attempt if the current Home pin cannot honor the reply options.
+    /// Provider preparation still qualifies the binding and capability before dispatch.
+    pub(crate) fn require_chat_reply_options(
+        &self,
+        binding: &NativeBinding,
+        structured: bool,
+        thinking_off_model: Option<&Id>,
+    ) -> Result<(), StorageError> {
+        let local = (binding.endpoint_profile == EndpointProfile::EmbeddedLocal)
+            .then(|| self.local_profile(&binding.model_id))
+            .transpose()?;
+        if let Some(expected) = thinking_off_model
+            && (expected != &binding.model_id
+                || !local.as_ref().is_some_and(|profile| profile.thinking))
+        {
+            return Err(invalid(
+                "Thinking off requires the selected embedded model to support it.",
+            ));
+        }
+        if structured {
+            let supported = match local {
+                Some(profile) => profile.structured_output,
+                None => self
+                    .registered_capabilities(binding)
+                    .is_some_and(|capabilities| capabilities.structured_output.supported()),
+            };
+            if !supported {
+                return Err(invalid(
+                    "The selected model does not support JSON schema replies.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn capabilities(
         &self,
         request: &InferenceRequest,
@@ -1345,15 +1587,7 @@ impl NativeProviders {
         selection: &devworks_core::services::router::accounting::AttemptSelection,
     ) -> Result<Capabilities, StorageError> {
         let mut capabilities = self
-            .composition
-            .capabilities
-            .iter()
-            .find(|c| {
-                c.binding.connection_id == binding.connection_id
-                    && c.binding.account_revision == binding.account_revision
-                    && c.binding.model_id == binding.model_id
-                    && c.binding.endpoint_profile == binding.endpoint_profile
-            })
+            .registered_capabilities(binding)
             .cloned()
             .unwrap_or_else(|| Capabilities::unknown(binding.clone()));
         match &request.input {
@@ -1404,6 +1638,52 @@ impl NativeProviders {
                 } else {
                     Support::Unsupported
                 };
+                if binding.endpoint_profile == EndpointProfile::EmbeddedLocal {
+                    if !connection.local_free
+                        || model.connection_id.as_ref() != Some(&connection.id)
+                    {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    let profile = self.local_profile(&binding.model_id)?;
+                    if profile.snapshot != binding.model_id.as_str()
+                        || model.context_tokens != Some(i64::from(profile.context_tokens))
+                        || profile.efforts != model.efforts
+                        || profile.images != model.image_input
+                        || profile.tools != model.tools
+                    {
+                        return Err(StorageError::unavailable(
+                            Unavailable::UnsupportedRuntime,
+                            "LocalSnapshotMismatch",
+                        ));
+                    }
+                    capabilities.parallel_tools = Support::Unsupported;
+                    capabilities.images = if profile.images {
+                        Support::Supported
+                    } else {
+                        Support::Unsupported
+                    };
+                    capabilities.tools = if profile.tools {
+                        Support::Supported
+                    } else {
+                        Support::Unsupported
+                    };
+                    capabilities.thinking = if profile.thinking {
+                        Support::Supported
+                    } else {
+                        Support::Unsupported
+                    };
+                    capabilities.structured_output = if profile.structured_output {
+                        Support::Supported
+                    } else {
+                        Support::Unsupported
+                    };
+                    capabilities.sampling = Support::Supported;
+                    capabilities.top_k = Support::Supported;
+                    capabilities.stop = Support::Supported;
+                    capabilities.efforts = model.efforts;
+                    capabilities.binding = binding.clone();
+                    return Ok(capabilities);
+                }
                 let declared = model
                     .efforts
                     .iter()
@@ -1454,14 +1734,7 @@ impl NativeProviders {
         request: &InferenceRequest,
         attempt: &StoredInferenceAttempt,
         targets: Option<&[(Id, Vec<String>)]>,
-    ) -> Result<
-        (
-            PreparedRequest,
-            StoredConnection,
-            Option<super::qualified_adapter::ActiveDispatchLease>,
-        ),
-        StorageError,
-    > {
+    ) -> Result<(PreparedRequest, StoredConnection, Option<i64>), StorageError> {
         let bound = devworks_core::services::usage::accounting::snapshot(attempt)?;
         let (connection, model) =
             read_snapshot(self.store.as_ref(), &ReadOptions::default(), |s| {
@@ -1516,6 +1789,20 @@ impl NativeProviders {
             model_id: attempt.catalog_model_id.clone(),
             context_epoch,
         };
+        if matches!(request.purpose, InferencePurpose::Conversation)
+            && let Some(expected) = context
+                .workspace_reply()
+                .and_then(|reply| reply.thinking_off_model.as_ref())
+            && (binding.endpoint_profile != EndpointProfile::EmbeddedLocal
+                || &binding.model_id != expected
+                || !request
+                    .options
+                    .effort
+                    .as_ref()
+                    .is_some_and(|effort| effort.required && effort.value.as_str() == "none"))
+        {
+            return Err(StorageError::ScopeDenied);
+        }
         use devworks_core::services::evals::adoption::routing as eval_routing;
         let mut persistent_routes = vec![(
             connection.id.clone(),
@@ -1572,7 +1859,15 @@ impl NativeProviders {
                 request_bytes: 32 * 1024 * 1024,
             },
         )
-        .map_err(|_| invalid("provider request materialization refused"))?;
+        .map_err(|error| {
+            if connection.profile == "EmbeddedLocal" {
+                invalid(format!(
+                    "embedded local request materialization refused: {error:?}"
+                ))
+            } else {
+                invalid("provider request materialization refused")
+            }
+        })?;
         if matches!(
             request.purpose,
             InferencePurpose::Vision | InferencePurpose::Dreaming
@@ -1686,46 +1981,7 @@ impl NativeProviders {
             });
         }
         prepared.skill_eligibility = skill_eligibility;
-        let session_key = attempt
-            .session_id
-            .as_ref()
-            .map(|id| id.as_str().to_owned())
-            .unwrap_or_else(|| attempt.request_id.as_str().to_owned());
-        let epoch_val = prepared.identity.binding.context_epoch.get();
-        let adapter_lease =
-            if devworks_core::services::router::qualified_adapter::is_qualified_adapter_upstream(
-                &prepared.identity.upstream_model,
-            ) {
-                let Some(runtime) = self.composition.adapter_runtime.as_ref() else {
-                    return Err(StorageError::unavailable(
-                        Unavailable::UnsupportedRuntime,
-                        "qualified adapter runtime is not installed",
-                    ));
-                };
-                let lease = runtime.prepare_adapted_dispatch(
-                    self.store.as_ref(),
-                    &prepared.identity.attempt_id,
-                    &attempt.catalog_model_id,
-                    &session_key,
-                    epoch_val,
-                )?;
-                prepared.headers.extend(lease.wire_headers.clone());
-                Some(lease)
-            } else if let Some(runtime) = self.composition.adapter_runtime.as_ref() {
-                let lease = runtime.prepare_base_dispatch(
-                    &prepared.identity.attempt_id,
-                    &attempt.catalog_model_id,
-                    &session_key,
-                    epoch_val,
-                )?;
-                if let Some(ref active) = lease {
-                    prepared.headers.extend(active.wire_headers.clone());
-                }
-                lease
-            } else {
-                None
-            };
-        Ok((prepared, connection, adapter_lease))
+        Ok((prepared, connection, model_revision))
     }
 }
 struct DreamMaterialSchemas;
@@ -1750,16 +2006,19 @@ impl devworks_core::providers::materialize::SchemaDocuments for DreamMaterialSch
 
 type SharedPrepared = Arc<Mutex<Option<PreparedRequest>>>;
 struct LazySource {
+    disclosure: Option<(disclosure::Request, Arc<OnceLock<Option<Id>>>)>,
     custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     owner: Arc<NativeProviders>,
     context: InvocationContext,
     request: InferenceRequest,
     shared: SharedPrepared,
-    inner: Option<NativeProviderSource>,
+    result: ResultChannel,
+    inner: Option<Box<dyn OwnedInferenceSource>>,
     adapter_lease: Option<super::qualified_adapter::ActiveDispatchLease>,
     source_fences: Vec<devworks_core::ports::AuthorityFence>,
     context_head_fence: Option<crate::tool_turn::ContextHeadFence>,
     instruction_targets: Option<InstructionTargets>,
+    agent_turn: bool,
     dream_lease: Option<devworks_core::services::dreaming::SweepLease>,
     dream_reserve_input: Option<i64>,
 }
@@ -1772,12 +2031,104 @@ impl OwnedInferenceSource for LazySource {
         attempt: &StoredInferenceAttempt,
         cancellation: &Cancellation,
     ) -> Result<(), StorageError> {
-        let (mut prepared, connection, adapter_lease) = self.owner.prepare(
+        // Admit only attempts that reached their actual source. Replays bypass this slot, and
+        // new attempts hold it before any prompt/artifact materialization.
+        let local_slot = if attempt.endpoint_profile == "EmbeddedLocal"
+            && !cancellation.is_cancelled()
+        {
+            match self.owner.local_worker()?.reserve() {
+                Ok(slot) => Some(slot),
+                Err(_) if cancellation.is_cancelled() => None,
+                Err(refusal) => return Err(self.result.locked().refuse_local(attempt, refusal)),
+            }
+        } else {
+            None
+        };
+        if let Some((scope, approval)) = &self.disclosure {
+            if approval.get().is_none() {
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(u64::from(self.request.options.deadline_ms));
+                let id = disclosure::await_owner(
+                    self.owner.store.as_ref(),
+                    &self.context,
+                    scope,
+                    || {
+                        std::time::Instant::now() >= deadline
+                            || cancellation.is_cancelled()
+                            || self.owner.usage.accounting_fence().is_closed()
+                    },
+                )?;
+                approval.set(id).map_err(|_| StorageError::ScopeDenied)?;
+            }
+            let scope = scope.clone();
+            let expected = approval.get().cloned().ok_or(StorageError::ScopeDenied)?;
+            self.owner
+                .usage
+                .accounting_fence()
+                .write(self.owner.store.as_ref(), move |tx| {
+                    disclosure::check_prepared(tx, &scope, expected.as_ref())
+                })?;
+        }
+        let (mut prepared, connection, model_revision) = self.owner.prepare(
             &self.context,
             &self.request,
             attempt,
             self.instruction_targets.as_deref(),
         )?;
+        if self.agent_turn
+            && let Some(local) = &prepared.local
+        {
+            crate::agent_turns::verify_native_window_material(&local.tools)?;
+        }
+        if self.agent_turn
+            && self.request.options.deadline_ms == 120_000
+            && let Some(local) = &mut prepared.local
+        {
+            // An installed model can spend several minutes loading and prefilling before
+            // the first token. Keep the journaled request and disclosure digest stable.
+            Arc::get_mut(local)
+                .ok_or_else(|| invalid("prepared local request already shared"))?
+                .deadline_ms = 900_000;
+        }
+        let adapted =
+            devworks_core::services::router::qualified_adapter::is_qualified_adapter_upstream(
+                &prepared.identity.upstream_model,
+            );
+        let adapter_lease = if prepared.profile == EndpointProfile::EmbeddedLocal {
+            None
+        } else if let Some(runtime) = &self.owner.composition.adapter_runtime {
+            let session_key = attempt
+                .session_id
+                .as_ref()
+                .map_or_else(|| attempt.request_id.as_str(), |id| id.as_str());
+            let context_epoch = prepared.identity.binding.context_epoch.get();
+            if adapted {
+                Some(runtime.prepare_adapted_dispatch(
+                    self.owner.store.as_ref(),
+                    &prepared.identity.attempt_id,
+                    &attempt.catalog_model_id,
+                    session_key,
+                    context_epoch,
+                )?)
+            } else {
+                runtime.prepare_base_dispatch(
+                    &prepared.identity.attempt_id,
+                    &attempt.catalog_model_id,
+                    session_key,
+                    context_epoch,
+                )?
+            }
+        } else if adapted {
+            return Err(StorageError::unavailable(
+                Unavailable::UnsupportedRuntime,
+                "qualified adapter runtime is not installed",
+            ));
+        } else {
+            None
+        };
+        if let Some(lease) = &adapter_lease {
+            prepared.headers.extend(lease.wire_headers.clone());
+        }
         let leased_adapter_pin =
             adapter_lease
                 .as_ref()
@@ -1795,35 +2146,6 @@ impl OwnedInferenceSource for LazySource {
         }) {
             return Err(invalid("encoded Dreaming input exceeds its reserved frame"));
         }
-        let limits = StreamLimits {
-            max_request_bytes: 32 * 1024 * 1024,
-            deadline_ms: u64::from(self.request.options.deadline_ms),
-            idle_timeout_ms: u64::from(self.request.options.deadline_ms).min(60_000),
-            max_response_bytes: 32 * 1024 * 1024,
-            max_header_bytes: 65536,
-            max_headers: 128,
-        };
-        let codec = match self
-            .owner
-            .package_codecs
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-        {
-            Some(host) => host.select_codec(&self.context, &prepared)?,
-            None => None,
-        };
-        if let Some(codec) = &codec {
-            prepared.body = codec.encode(&prepared, cancellation)?;
-        }
-        let mut source = NativeProviderSource::new(
-            prepared.clone(),
-            self.owner.connections.clone(),
-            self.owner.composition.http.clone(),
-            limits,
-            connection.endpoint,
-            connection.credential_revision,
-        )
-        .with_package_codec(codec);
         let owner = self.owner.clone();
         let context = self.context.clone();
         let captured = attempt.clone();
@@ -1835,7 +2157,9 @@ impl OwnedInferenceSource for LazySource {
         let instruction_request = self.request.clone();
         let instruction_targets = self.instruction_targets.clone();
         let dream_lease = self.dream_lease.clone();
-        source = source.with_send_gate(Box::new(move || {
+        let disclosure = self.disclosure.clone();
+        let cancelled = cancellation.clone();
+        let gate = move |local_publication: Option<u64>| {
             use devworks_core::providers::materialize::SchemaDocuments;
             owner.verify_instruction_context(
                 &context,
@@ -1858,6 +2182,8 @@ impl OwnedInferenceSource for LazySource {
             }
             let mcp_selection = registered_schemas.mcp_selection_fence();
             let dream_lease = dream_lease.clone();
+            let disclosure = disclosure.clone();
+            let cancelled = cancelled.clone();
             let context = context.clone();
             let captured = captured.clone();
             let publication = publication.clone();
@@ -1922,6 +2248,24 @@ impl OwnedInferenceSource for LazySource {
                     {
                         return Err(StorageError::ScopeDenied);
                     }
+                    if publication.profile == EndpointProfile::EmbeddedLocal
+                        && (!connection.local_free
+                            || connection.credential_ref.is_some()
+                            || connection.endpoint != "embedded-local"
+                            || !tx
+                                .router()
+                                .route_model(&captured.catalog_model_id)?
+                                .is_some_and(|model| {
+                                    model.enabled
+                                        && Some(model.revision) == model_revision
+                                        && model.connection_id.as_ref() == Some(&connection.id)
+                                        && model.endpoint_profile == connection.profile
+                                        && model.upstream_model_id
+                                            == publication.identity.upstream_model
+                                }))
+                    {
+                        return Err(StorageError::ScopeDenied);
+                    }
                     if connection.revision != expected_revision
                         || connection.account_revision
                             != publication.identity.binding.account_revision.get()
@@ -1970,6 +2314,19 @@ impl OwnedInferenceSource for LazySource {
                             return Err(StorageError::ScopeDenied);
                         }
                     }
+                    if let Some(expected) = local_publication
+                        && !tx.router().local_snapshots()?.into_iter().any(|row| {
+                            row.identity == captured.catalog_model_id.as_str()
+                                && row.enabled
+                                && row.state == LocalSnapshotState::Ready
+                                && row.publication == expected
+                        })
+                    {
+                        return Err(StorageError::unavailable(
+                            Unavailable::UnsupportedRuntime,
+                            "LocalSnapshotChanged: the snapshot publication changed during dispatch",
+                        ));
+                    }
                     if let Some(lease) = dream_lease {
                         lease.before_send(
                             tx,
@@ -2004,9 +2361,73 @@ impl OwnedInferenceSource for LazySource {
                             )?;
                         }
                     }
+                    if cancelled.is_cancelled() { return Err(StorageError::Cancelled); }
+                    if let Some((request, approval)) = &disclosure {
+                        let expected = approval.get().ok_or(StorageError::ScopeDenied)?;
+                        disclosure::dispatch(tx, request, expected.as_ref())?;
+                        if let Some(stamp) =
+                            disclosure::publication_stamp(tx.router(), &request.session)?
+                        {
+                            tx.router()
+                                .record_protected_attempt(&captured.attempt_id, &stamp)?;
+                        }
+                    }
                     Ok(())
                 })
-        }));
+        };
+        #[cfg(feature = "test-support")]
+        if let Some(fixture) = &self.owner.composition.fixture_source {
+            gate(None)?;
+            let mut source = fixture(&prepared);
+            *self.shared.locked() = Some(prepared);
+            let result = source.start_cancellable(attempt, cancellation);
+            self.inner = Some(source);
+            return result;
+        }
+        let mut source: Box<dyn OwnedInferenceSource> =
+            if prepared.profile == EndpointProfile::EmbeddedLocal {
+                Box::new(super::local::Source {
+                    snapshot: attempt.catalog_model_id.as_str().into(),
+                    prepared: prepared.clone(),
+                    worker: self.owner.local_worker()?.clone(),
+                    slot: local_slot,
+                    result: self.result.clone(),
+                    gate: Some(Box::new(move |publication| gate(Some(publication)))),
+                    state: None,
+                })
+            } else {
+                let limits = StreamLimits {
+                    max_request_bytes: 32 * 1024 * 1024,
+                    deadline_ms: u64::from(self.request.options.deadline_ms),
+                    idle_timeout_ms: u64::from(self.request.options.deadline_ms).min(60_000),
+                    max_response_bytes: 32 * 1024 * 1024,
+                    max_header_bytes: 65536,
+                    max_headers: 128,
+                };
+                let codec = match self
+                    .owner
+                    .package_codecs
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                {
+                    Some(host) => host.select_codec(&self.context, &prepared)?,
+                    None => None,
+                };
+                if let Some(codec) = &codec {
+                    prepared.body = codec.encode(&prepared, cancellation)?;
+                }
+                let source = NativeProviderSource::new(
+                    prepared.clone(),
+                    self.owner.connections.clone(),
+                    self.owner.composition.http.clone(),
+                    limits,
+                    connection.endpoint,
+                    connection.credential_revision,
+                )
+                .with_package_codec(codec);
+
+                Box::new(source.with_send_gate(Box::new(move || gate(None))))
+            };
         *self.shared.locked() = Some(prepared);
         let result = source.start_cancellable(attempt, cancellation);
         self.inner = Some(source);
@@ -2028,9 +2449,16 @@ impl OwnedInferenceSource for LazySource {
             Some(s) => s.close(),
             None => Ok(()),
         };
-        // Release the isolated weight/KV-cache lease cleanly on finish or cancellation.
         self.adapter_lease.take();
         res
+    }
+    fn close_with_report(&mut self) -> Result<Option<CloseReport>, CloseFailure> {
+        let report = match self.inner.as_mut() {
+            Some(source) => source.close_with_report(),
+            None => Ok(None),
+        };
+        self.adapter_lease.take();
+        report
     }
 }
 struct LazySink {
@@ -2110,6 +2538,25 @@ impl LazySink {
         }
         Ok(self.inner.as_mut())
     }
+
+    fn finish_unprepared(
+        &self,
+        attempt: &StoredInferenceAttempt,
+        fence: &WriteFence,
+    ) -> Result<(), StorageError> {
+        let result = self.result.locked().clone();
+        if result.local_refusal().is_none() {
+            return Ok(());
+        }
+        let context = self.context.clone();
+        let attempt = attempt.clone();
+        fence.write(self.owner.store.as_ref(), move |tx| {
+            super::sink::validate(tx, &context, &attempt)?;
+            let payload = result.receipt_payload(&attempt);
+            super::sink::append_provider_receipt(tx, &attempt, payload)?;
+            Ok(())
+        })
+    }
 }
 impl OwnedInferenceSink for LazySink {
     fn response_head(
@@ -2139,11 +2586,13 @@ impl OwnedInferenceSink for LazySink {
         a: &StoredInferenceAttempt,
         f: devworks_core::providers::decode::DecodedFrame,
         w: &WriteFence,
+        cancellation: &Cancellation,
     ) -> Result<(), StorageError> {
         self.get()?
             .ok_or(StorageError::ScopeDenied)?
-            .accept(a, f, w)
+            .accept(a, f, w, cancellation)
     }
+
     fn finish(
         &mut self,
         a: &StoredInferenceAttempt,
@@ -2152,7 +2601,40 @@ impl OwnedInferenceSink for LazySink {
     ) -> Result<(), StorageError> {
         match self.get()? {
             Some(s) => s.finish(a, o, w),
-            None => Ok(()),
+            None => self.finish_unprepared(a, w),
+        }
+    }
+    fn record_unclosed(
+        &mut self,
+        tx: &mut dyn WriteTransaction,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError> {
+        let result = self.result.locked();
+        if result.outcome == Some(AttemptEnd::UnknownTail)
+            && result
+                .attempt_id
+                .as_ref()
+                .is_some_and(|id| id.0 == attempt.attempt_id)
+            && result.local_refusal().is_some()
+        {
+            super::sink::append_provider_receipt(tx, attempt, result.receipt_payload(attempt))?;
+        }
+        Ok(())
+    }
+
+    fn finish_accepted(
+        &mut self,
+        attempt: &StoredInferenceAttempt,
+        outcome: AttemptEnd,
+        fence: &WriteFence,
+        cancellation: &Cancellation,
+    ) -> Result<AttemptEnd, StorageError> {
+        match self.get()? {
+            Some(sink) => sink.finish_accepted(attempt, outcome, fence, cancellation),
+            None => {
+                self.finish_unprepared(attempt, fence)?;
+                Ok(outcome)
+            }
         }
     }
 }

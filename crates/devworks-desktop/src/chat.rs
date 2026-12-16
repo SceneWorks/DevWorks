@@ -18,11 +18,11 @@ use crate::theme;
 use crate::virtual_list::{self, Blocks, Scrolls};
 use crate::widgets::{self, Tone, ViewState, chip};
 use devworks_core::ports::storage::SessionPosition;
-use devworks_core::protocol::helpers::WATCHER_NOTICE_MEDIA_TYPE;
+use devworks_core::protocol::helpers::{ControlEpoch, WATCHER_NOTICE_MEDIA_TYPE};
 use devworks_core::protocol::provider::{
     ArtifactRef, TranscriptBody, TranscriptEntry, TranscriptPage, UserContent,
 };
-use devworks_core::protocol::records::{HostedAgentSelection, SessionRecord};
+use devworks_core::protocol::records::{HostedAgentSelection, RouteIntent, SessionRecord};
 use devworks_core::protocol::{Id, ProjectId};
 use devworks_engine::hosted_agent::{ChatState, ChatStop};
 use eframe::egui::{self, Align, Key, Layout, Modifiers, RichText, TextureHandle, Ui};
@@ -132,6 +132,8 @@ impl Attachment {}
 #[derive(Default)]
 pub struct Draft {
     pub text: String,
+    pub structured_reply: bool,
+    pub thinking_off_model: Option<Id>,
     pub attachments: Vec<Attachment>,
 }
 
@@ -143,7 +145,56 @@ pub struct Submitted {
     pub locals: Vec<u64>,
 }
 
+/// Kept only while the original Send waits for its first Home session. No disk state can
+/// restore this witness, and edits while the session starts require another Send.
+pub(crate) struct NativeSend {
+    pub received: ControlEpoch,
+    text: String,
+    attachments: Vec<u64>,
+    structured_reply: bool,
+    thinking_off_model: Option<Id>,
+    selection: Selection,
+}
+
+impl NativeSend {
+    pub fn capture(received: ControlEpoch, draft: &Draft, selection: Selection) -> Self {
+        Self {
+            received,
+            text: draft.text.clone(),
+            attachments: draft
+                .attachments
+                .iter()
+                .map(|attachment| attachment.local)
+                .collect(),
+            structured_reply: draft.structured_reply,
+            thinking_off_model: draft.thinking_off_model.clone(),
+            selection,
+        }
+    }
+
+    pub fn matches(&self, draft: &Draft, selection: &Selection) -> bool {
+        self.text == draft.text
+            && self
+                .attachments
+                .iter()
+                .copied()
+                .eq(draft.attachments.iter().map(|attachment| attachment.local))
+            && self.structured_reply == draft.structured_reply
+            && self.thinking_off_model == draft.thinking_off_model
+            && &self.selection == selection
+    }
+}
+
+pub(crate) enum DeferredSend {
+    Plain,
+    Native(NativeSend),
+}
+
 impl Draft {
+    pub(crate) fn has_reply_options(&self) -> bool {
+        self.structured_reply || self.thinking_off_model.is_some()
+    }
+
     /// What sending the draft now would submit.
     pub fn submission(&self) -> Submitted {
         Submitted {
@@ -160,6 +211,8 @@ impl Draft {
     /// added since stay, and text typed after the submitted text stays. Text that no longer
     /// starts with the submitted text was rewritten by the user and is kept whole.
     pub fn settle_sent(&mut self, sent: &Submitted) {
+        self.structured_reply = false;
+        self.thinking_off_model = None;
         self.attachments.retain(|a| !sent.locals.contains(&a.local));
         if let Some(rest) = self.text.strip_prefix(sent.text.as_str()) {
             self.text = rest.trim_start().to_owned();
@@ -198,6 +251,8 @@ impl Draft {
     pub fn memory(&self) -> DraftMemory {
         DraftMemory {
             text: self.text.clone(),
+            structured_reply: self.structured_reply,
+            thinking_off_model: self.thinking_off_model.clone(),
             attachments: self
                 .attachments
                 .iter()
@@ -313,6 +368,13 @@ pub(crate) struct HostedChatMenu {
     pub next: Option<SessionPosition>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewRetry {
+    None,
+    Available,
+    Pending,
+}
+
 pub struct Chat {
     /// Verified visible text of host notices, keyed by exact artifact version.
     pub notice_texts: HashMap<String, String>,
@@ -340,7 +402,7 @@ pub struct Chat {
     pub text_preview: Option<devworks_engine::providers::live::LiveTurn>,
     pub starting: Option<StartReason>,
     /// Send once the started session exists.
-    pub send_after_start: bool,
+    pub(crate) send_after_start: Option<DeferredSend>,
     pub sending: Option<String>,
     /// What the in-flight append submitted (cleared from the draft only on success).
     pub submitted: Option<Submitted>,
@@ -372,6 +434,7 @@ pub struct Chat {
     /// Last screen context attempted for one selected conversation while the sidebar is open.
     pub(crate) last_coordinator_notice: Option<(String, String)>,
     pub(crate) preview_revisions: [u64; 2],
+    pub(crate) preview_retry: PreviewRetry,
     pub(crate) preview_target: Option<String>,
     pub(crate) preview_generation: u64,
     /// The conversation selected at the last close, chosen once the list arrives.
@@ -407,7 +470,7 @@ impl Chat {
             markdown: CommonMarkCache::default(),
             text_preview: None,
             starting: None,
-            send_after_start: false,
+            send_after_start: None,
             sending: None,
             submitted: None,
             removed_while_sending: Vec::new(),
@@ -425,6 +488,7 @@ impl Chat {
             coordinator_open: false,
             last_coordinator_notice: None,
             preview_revisions: [0; 2],
+            preview_retry: PreviewRetry::None,
             preview_target: None,
             preview_generation: 0,
             restored_selection: None,
@@ -793,6 +857,38 @@ impl Chat {
             .cloned()
             .unwrap_or_default()
     }
+    fn thinking_off_model(&self) -> Option<Id> {
+        use devworks_adapters::local_inference::catalog::{Backend, official_snapshots};
+        let RouteIntent::Model { model_id } = self.selection().intent else {
+            return None;
+        };
+        let route = self
+            .routing
+            .catalog
+            .items
+            .iter()
+            .find(|route| route.id == model_id)?;
+        if !route.enabled
+            || devworks_core::protocol::wire_name(&route.endpoint_profile) != "EmbeddedLocal"
+        {
+            return None;
+        }
+        official_snapshots(Backend::for_current_target()?)
+            .ok()?
+            .iter()
+            .any(|snapshot| {
+                snapshot.identity.as_str() == model_id.as_str()
+                    && snapshot.capabilities.thinking_can_be_disabled
+            })
+            .then_some(model_id)
+    }
+
+    pub(crate) fn thinking_off_matches_selection(&self) -> bool {
+        self.draft()
+            .and_then(|draft| draft.thinking_off_model.as_ref())
+            .is_none_or(|expected| self.thinking_off_model().as_ref() == Some(expected))
+    }
+
     /// A saved reply carries the exact route selected when its message was submitted.
     pub(crate) fn route_selection_locked(&self, key: &str) -> bool {
         self.sending.as_deref() == Some(key) || self.routing.selection_locked(key)
@@ -815,6 +911,10 @@ impl Chat {
                 target.text = d.text;
             } else if !d.text.trim().is_empty() {
                 target.text = format!("{}\n\n{}", target.text, d.text);
+            }
+            target.structured_reply |= d.structured_reply;
+            if target.thinking_off_model.is_none() {
+                target.thinking_off_model = d.thinking_off_model;
             }
             target.attachments.extend(d.attachments);
         }
@@ -1200,8 +1300,19 @@ fn transcript_state(
                     .fill(theme::PANEL)
                     .inner_margin(12.0)
                     .show(ui, |ui| {
-                        widgets::caption(ui, "Streaming response");
-                        assistant_markdown(ui, markdown, &preview.text);
+                        if !preview.reasoning.is_empty() {
+                            egui::CollapsingHeader::new(
+                                RichText::new("Reasoning").color(theme::MUTED),
+                            )
+                            .id_salt((surface.salt(), &id, preview.attempt_id.0.as_str()))
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(&preview.reasoning).selectable(true));
+                            });
+                        }
+                        if !preview.text.is_empty() {
+                            widgets::caption(ui, "Streaming response");
+                            assistant_markdown(ui, markdown, &preview.text);
+                        }
                     });
             }
         },
@@ -1516,6 +1627,9 @@ fn composer(
         online.is_ok() && (input_block.is_none() || chat.selected.is_none() || steer.is_some());
     let route_ready = chat.managed_route_ready();
     let enabled = accepts_input && route_ready && chat.sending.is_none();
+    let thinking_matches = chat.thinking_off_matches_selection();
+    let send_enabled = enabled && thinking_matches;
+    let thinking_off_model = chat.thinking_off_model();
     let managed = chat.managed();
     let native_routing = chat.native_routing();
     if let Some(state) = chat
@@ -1543,7 +1657,7 @@ fn composer(
     let input_id = egui::Id::unique(("composer", surface.salt()));
     // The send shortcut is taken before the multiline input can turn it into a newline.
     let focused = ui.ctx().memory(|m| m.has_focus(input_id));
-    if enabled && focused && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+    if send_enabled && focused && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
         actions.push(ChatAction::Send);
     }
     egui::Frame::new()
@@ -1626,6 +1740,68 @@ fn composer(
                 })
                 .inner_rect
                 .height();
+            // Anchor the sidebar Send controls at the left of their own row so the wrapped
+            // route selections cannot push the buttons past the edge of the window.
+            let send_layout = match surface {
+                Surface::Home => Layout::right_to_left(Align::Center),
+                Surface::Sidebar => Layout::left_to_right(Align::Center),
+            };
+            let render_send = |ui: &mut Ui, chat: &Chat, actions: &mut Vec<ChatAction>| {
+                ui.with_layout(send_layout, |ui| {
+                    let draft = chat.draft();
+                    let ready = draft.is_some_and(|d| !d.is_empty() && !d.busy());
+                    let why = if online.is_err() {
+                        "The runtime is offline."
+                    } else if let Some(reason) = input_block {
+                        reason
+                    } else if chat.sending.is_some() {
+                        "Saving the previous message…"
+                    } else if let Some(guidance) = chat.route_replacement_guidance(&chat.draft_key()) {
+                        guidance
+                    } else if !route_ready {
+                        "Choose a confirmed route before sending."
+                    } else if !thinking_matches {
+                        "Select the original embedded model or clear Thinking off."
+                    } else if draft.is_some_and(Draft::busy) {
+                        "Waiting for attachments to be stored."
+                    } else {
+                        "Write a message or attach a file first."
+                    };
+                    let send = ui
+                        .add_enabled(send_enabled && ready, egui::Button::new("Send"))
+                        .on_disabled_hover_text(why)
+                        .widget_info_labeled(SEND_LABEL);
+                    if send.clicked() {
+                        actions.push(ChatAction::Send);
+                    }
+                    if let Some(steer) = steer.as_ref()
+                        && ui
+                            .add_enabled(
+                                online.is_ok()
+                                    && draft.is_some_and(|draft| {
+                                        !draft.text.trim().is_empty()
+                                            && draft.text.len() <= devworks_engine::hosted_agent::MAX_STEERING_BYTES
+                                            && draft.attachments.is_empty()
+                                    }),
+                                egui::Button::new("Send now"),
+                            )
+                            .on_hover_text("Steers the running reply or sends a follow-up in this chat if it has finished.")
+                            .on_disabled_hover_text(
+                                "Write a text instruction of up to 8 KiB to steer the active reply.",
+                            )
+                            .clicked()
+                    {
+                        actions.push(ChatAction::SteerHosted(steer.clone()));
+                    }
+                    if let Some(stop) = stop.as_ref()
+                        && ui
+                            .add_enabled(online.is_ok(), egui::Button::new("Stop reply"))
+                            .clicked()
+                    {
+                        actions.push(ChatAction::StopHosted(stop.clone()));
+                    }
+                });
+            };
             ui.horizontal_wrapped(|ui| {
                 if let Some(state) = chat
                     .selected
@@ -1658,6 +1834,24 @@ fn composer(
                 {
                     actions.push(ChatAction::AttachDialog);
                 }
+                if !managed && native_routing {
+                    ui.add_enabled(
+                        enabled,
+                        egui::Checkbox::new(&mut chat.draft_mut().structured_reply, "JSON reply"),
+                    )
+                    .on_hover_text("Request one JSON object with a reply field. Requires a model that supports JSON schema.");
+                    let draft = chat.draft_mut();
+                    if thinking_matches && let Some(model) = &thinking_off_model {
+                        let mut thinking_off = draft.thinking_off_model.is_some();
+                        if ui.add_enabled(enabled, egui::Checkbox::new(&mut thinking_off, "Thinking off")).changed() {
+                            draft.thinking_off_model = thinking_off.then(|| model.clone());
+                        }
+                    } else if draft.thinking_off_model.is_some()
+                        && ui.add_enabled(enabled, egui::Button::new("Clear Thinking off")).clicked()
+                    {
+                        draft.thinking_off_model = None;
+                    }
+                }
                 // A conversation's selection may be its durable pin: it is changed only once
                 // the router said what it is pinned to (never over an unknown pin).
                 let key = chat.draft_key();
@@ -1679,59 +1873,15 @@ fn composer(
                         actions,
                     );
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let draft = chat.draft();
-                    let ready = draft.is_some_and(|d| !d.is_empty() && !d.busy());
-                    let why = if online.is_err() {
-                        "The runtime is offline."
-                    } else if let Some(reason) = input_block {
-                        reason
-                    } else if chat.sending.is_some() {
-                        "Saving the previous message…"
-                    } else if let Some(guidance) = chat.route_replacement_guidance(&chat.draft_key()) {
-                        guidance
-                    } else if !route_ready {
-                        "Choose a confirmed route before sending."
-                    } else if draft.is_some_and(Draft::busy) {
-                        "Waiting for attachments to be stored."
-                    } else {
-                        "Write a message or attach a file first."
-                    };
-                    let send = ui
-                        .add_enabled(enabled && ready, egui::Button::new("Send"))
-                        .on_disabled_hover_text(why)
-                        .widget_info_labeled(SEND_LABEL);
-                    if send.clicked() {
-                        actions.push(ChatAction::Send);
-                    }
-                    if let Some(steer) = steer
-                        && ui
-                            .add_enabled(
-                                online.is_ok()
-                                    && draft.is_some_and(|draft| {
-                                        !draft.text.trim().is_empty()
-                                            && draft.text.len() <= devworks_engine::hosted_agent::MAX_STEERING_BYTES
-                                            && draft.attachments.is_empty()
-                                    }),
-                                egui::Button::new("Send now"),
-                            )
-                            .on_hover_text("Steers the running reply or sends a follow-up in this chat if it has finished.")
-                            .on_disabled_hover_text(
-                                "Write a text instruction of up to 8 KiB to steer the active reply.",
-                            )
-                            .clicked()
-                    {
-                        actions.push(ChatAction::SteerHosted(steer));
-                    }
-                    if let Some(stop) = stop
-                        && ui
-                            .add_enabled(online.is_ok(), egui::Button::new("Stop reply"))
-                            .clicked()
-                    {
-                        actions.push(ChatAction::StopHosted(stop));
-                    }
-                });
+                if surface == Surface::Home {
+                    render_send(ui, chat, actions);
+                }
             });
+            if surface == Surface::Sidebar {
+                // Measure one row of controls. A layout using all remaining height would
+                // increase the composer's height estimate and shrink the transcript each frame.
+                ui.horizontal(|ui| render_send(ui, chat, actions));
+            }
         });
     ui.horizontal_wrapped(|ui| {
         if !managed {
@@ -2277,4 +2427,71 @@ impl Named for egui::Response {
 /// Converts a failure to the notice the chat surfaces show.
 pub fn failure_notice(what: &str, f: &Failure) -> (Tone, String) {
     (Tone::Bad, format!("{what}: {}", f.describe()))
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use devworks_core::protocol::{AttemptId, Id};
+    use devworks_engine::providers::live::LiveTurn;
+    use egui_kittest::kittest::Queryable;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn chat_renders_reasoning_separately_and_clears_it_on_finalization() {
+        let session = Id::new("reasoning-chat").unwrap();
+        let mut chat = Chat::new();
+        chat.selected = Some(session.as_str().into());
+        chat.transcripts
+            .entry(session.as_str().into())
+            .or_default()
+            .loaded = true;
+        let mut turn = LiveTurn {
+            session_id: session,
+            attempt_id: AttemptId(Id::new("attempt").unwrap()),
+            context_epoch: 0,
+            revision: 1,
+            text: String::new(),
+            reasoning: "First consider the fixture.".into(),
+            finalized_through: None,
+        };
+        chat.apply_text_preview(Some(turn.clone()));
+        let state = Rc::new(RefCell::new(chat));
+        let ui_state = state.clone();
+        let mut harness = egui_kittest::Harness::new_ui(move |ui| {
+            transcript_state(
+                ui,
+                &mut ui_state.borrow_mut(),
+                Surface::Home,
+                Ok(()),
+                &mut Vec::new(),
+            );
+        });
+        harness.run();
+        assert!(harness.query_by_label("Streaming response").is_none());
+        harness.get_by_label("Reasoning").click();
+        harness.run();
+        harness.get_by_label("First consider the fixture.");
+
+        turn.revision += 1;
+        turn.text = "The answer is ready.".into();
+        state.borrow_mut().apply_text_preview(Some(turn.clone()));
+        harness.run();
+        harness.get_by_label("First consider the fixture.");
+        harness.get_by_label("Streaming response");
+        harness.get_by_label("The answer is ready.");
+
+        turn.revision += 1;
+        turn.reasoning.clear();
+        turn.finalized_through = Some(5);
+        state.borrow_mut().apply_text_preview(Some(turn));
+        harness.run();
+        assert!(harness.query_by_label("Reasoning").is_none());
+        assert!(
+            harness
+                .query_by_label("First consider the fixture.")
+                .is_none()
+        );
+        harness.get_by_label("The answer is ready.");
+    }
 }

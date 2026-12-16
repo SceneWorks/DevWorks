@@ -26,8 +26,7 @@ use devworks_core::{
         prices::CatalogPriceResolver,
         router::{
             AuxiliaryRequest, AuxiliaryRoute, InferenceRouter, Purpose, RequestAdmission,
-            accounting::{AttemptSelection, PinFence, ReportCategory},
-            choice_of,
+            accounting::{AttemptSelection, ReportCategory},
         },
         usage::{
             accounting::{self, AttemptEnd, AttemptRequest},
@@ -87,7 +86,7 @@ impl NativeVision {
                 .collect()
         };
         for intent in intents {
-            let result = self.router.route_auxiliary(
+            let result = self.router.route_auxiliary_for(
                 read,
                 &AuxiliaryRequest {
                     purpose: Purpose::Vision,
@@ -96,6 +95,7 @@ impl NativeVision {
                     effort: EffortName::Default,
                     required_capabilities: vec!["vision".to_owned()],
                 },
+                ctx.session_id(),
             )?;
             if let Ok(route) = result {
                 return Ok(Some((intent, route)));
@@ -111,7 +111,7 @@ impl NativeVision {
     ) -> Result<Option<NativeInvocation>, StorageError> {
         let info = self.store.info();
         read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
-            let Some((mut intent, route)) = self.route(ctx, read)? else {
+            let Some((intent, route)) = self.route(ctx, read)? else {
                 return Ok(None);
             };
             let required_capabilities = vec!["vision".to_owned()];
@@ -120,24 +120,7 @@ impl NativeVision {
                 Err(auxiliary::AuxiliaryError::Unavailable(_)) => return Ok(None),
                 Err(auxiliary::AuxiliaryError::Storage(error)) => return Err(error),
             };
-            let pin = match route.pin_id {
-                Some(id) => {
-                    let Some(session) = ctx.session_id() else {
-                        return Err(StorageError::ScopeDenied);
-                    };
-                    let current = read
-                        .router()
-                        .session_pin(session)?
-                        .filter(|pin| pin.pin_id == id)
-                        .ok_or(StorageError::ScopeDenied)?;
-                    intent = choice_of(&current)?.intent;
-                    Some(PinFence {
-                        id,
-                        revision: current.revision,
-                    })
-                }
-                None => None,
-            };
+            let (intent, pin) = route.selection(read.router(), ctx.session_id(), intent)?;
             let control = ctx
                 .root_id()
                 .map(|root| read.runs().root_control(root))

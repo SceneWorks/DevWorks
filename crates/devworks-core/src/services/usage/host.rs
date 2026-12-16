@@ -25,9 +25,32 @@ pub trait OwnedInferenceSource: Send {
     fn next(&mut self, cancellation: &Cancellation)
     -> Result<Option<InferenceFrame>, StorageError>;
     fn close(&mut self) -> Result<(), StorageError>;
+    /// Embedded execution can return final measurements after cancellation stops output polling.
+    /// These reports cannot publish content or tool calls. An error may carry measurements
+    /// while leaving physical custody outstanding.
+    fn close_with_report(&mut self) -> Result<Option<CloseReport>, CloseFailure> {
+        self.close()?;
+        Ok(None)
+    }
     /// A qualified source may prove no request was sent; unknown send boundaries stay unknown.
     fn start_failure_outcome(&self) -> AttemptEnd {
         AttemptEnd::UnknownTail
+    }
+}
+pub struct CloseReport {
+    pub outcome: AttemptEnd,
+    pub usage: Option<Observation>,
+    /// An execution refusal can survive physical closure without claiming an uncertain owner.
+    pub failure: Option<StorageError>,
+}
+#[derive(Debug)]
+pub struct CloseFailure {
+    pub error: StorageError,
+    pub usage: Option<Box<Observation>>,
+}
+impl From<StorageError> for CloseFailure {
+    fn from(error: StorageError) -> Self {
+        Self { error, usage: None }
     }
 }
 #[derive(Clone, Debug)]
@@ -66,7 +89,9 @@ pub trait OwnedInferenceSink: Send {
         attempt: &StoredInferenceAttempt,
         frame: crate::providers::decode::DecodedFrame,
         fence: &WriteFence,
+        cancellation: &Cancellation,
     ) -> Result<(), StorageError>;
+
     /// Called only after physical source closure, including an interrupted/error tail.
     fn finish(
         &mut self,
@@ -74,6 +99,28 @@ pub trait OwnedInferenceSink: Send {
         outcome: AttemptEnd,
         fence: &WriteFence,
     ) -> Result<(), StorageError>;
+
+    /// Records host-owned failure evidence without releasing custody or publishing content.
+    /// This runs inside the same writer as the unclosed-owner record and must not run I/O.
+    fn record_unclosed(
+        &mut self,
+        _tx: &mut dyn WriteTransaction,
+        _attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Returns the outcome actually accepted at the terminal publication boundary.
+    fn finish_accepted(
+        &mut self,
+        attempt: &StoredInferenceAttempt,
+        outcome: AttemptEnd,
+        fence: &WriteFence,
+        _cancellation: &Cancellation,
+    ) -> Result<AttemptEnd, StorageError> {
+        self.finish(attempt, outcome, fence)?;
+        Ok(outcome)
+    }
 }
 #[derive(Clone, Debug)]
 pub enum DriveOutcome {
@@ -340,6 +387,7 @@ impl AttemptHost {
         let bound = accounting::snapshot(&attempt)?;
         let mut outcome = AttemptEnd::UnknownTail;
         let mut failure = source.start_cancellable(&attempt, &cancellation).err();
+        let mut output_denied = false;
         if failure.is_some() {
             outcome = source.start_failure_outcome();
         }
@@ -404,15 +452,31 @@ impl AttemptHost {
                         }
                     }
                     Ok(Some(InferenceFrame::Output(frame))) => {
+                        // A producer may already have pulled a delta when cancellation won the
+                        // race. Keep any previously accepted partial answer, but reject this delta.
+                        if cancellation.is_cancelled()
+                            && matches!(
+                                frame,
+                                crate::providers::decode::DecodedFrame::TextDelta { .. }
+                                    | crate::providers::decode::DecodedFrame::ReasoningDelta { .. }
+                            )
+                        {
+                            break;
+                        }
                         let result = match sink.as_mut() {
-                            Some(sink) => sink.accept(&attempt, frame, &self.fence),
+                            Some(sink) => sink.accept(&attempt, frame, &self.fence, &cancellation),
                             None => Err(StorageError::InvalidRecord(
                                 "provider output has no trusted sink".into(),
                             )),
                         };
                         if let Err(error) = result {
-                            failure = Some(error);
-                            cancellation.cancel();
+                            if !matches!(error, StorageError::Cancelled)
+                                || !cancellation.is_cancelled()
+                            {
+                                output_denied = matches!(error, StorageError::ScopeDenied);
+                                failure = Some(error);
+                                cancellation.cancel();
+                            }
                             break;
                         }
                     }
@@ -429,33 +493,111 @@ impl AttemptHost {
                 }
             }
         }
-        if cancellation.is_cancelled() {
-            let current = attempt.clone();
-            if let Err(error) =
-                self.write(move |tx| accounting::note_cancellation_requested(tx, &current))
-            {
-                failure = Some(error);
-            }
+        let cancelled_before_close = cancellation.is_cancelled();
+        if cancelled_before_close && let Err(error) = self.note_cancellation_requested(&attempt) {
+            output_denied = false;
+            failure = Some(error);
+        }
+        // Keep the ownership lease until physical closure. A terminal outcome already observed
+        // remains the provider's outcome even if cancellation arrives during close.
+        let closed = source.close_with_report();
+        let cancelled_after_close = cancellation.is_cancelled();
+        if !cancelled_before_close
+            && cancelled_after_close
+            && let Err(error) = self.note_cancellation_requested(&attempt)
+        {
+            output_denied = false;
+            failure = Some(error);
         }
         // A failed close leaves the reservation and inference quiescence guard in place.
         // A host restart can reconcile it once this process's exclusive data-root owner exits.
-        if let Err(error) = source.close() {
+        let report = closed.map_err(|CloseFailure { error, usage }| {
             let current = attempt.clone();
+            let control = self.control.clone();
+            let unclosed_sink = sink.take();
             let _ = self.write(move |tx| {
                 accounting::note_unclosed_owner(
                     tx,
                     &current,
                     "local inference transport closure failed",
                     outcome == AttemptEnd::UnknownTail,
-                )
+                )?;
+                if let Some(usage) = usage {
+                    let observed = tx.savepoint()?;
+                    if accounting::observe(tx, &control, &current.attempt_id, &usage).is_ok() {
+                        tx.release(observed)?;
+                    } else {
+                        tx.rollback_to(observed)?;
+                    }
+                }
+                if let Some(mut sink) = unclosed_sink {
+                    let receipt = tx.savepoint()?;
+                    if sink.record_unclosed(tx, &current).is_ok() {
+                        tx.release(receipt)?;
+                    } else {
+                        tx.rollback_to(receipt)?;
+                    }
+                }
+                Ok(())
             });
-            return Err(error);
+            error
+        })?;
+        let closed_local_with_cancellation = attempt.endpoint_profile == "EmbeddedLocal"
+            && report
+                .as_ref()
+                .is_some_and(|report| report.outcome == AttemptEnd::Cancelled)
+            && cancelled_after_close;
+        let closed_after_output_denial = closed_local_with_cancellation && output_denied;
+        let mut closed_failure = None;
+        if let Some(report) = report {
+            closed_failure = report.failure;
+            outcome =
+                if closed_failure.is_some() || (failure.is_some() && !closed_after_output_denial) {
+                    AttemptEnd::Failed
+                } else if cancellation.is_cancelled() {
+                    AttemptEnd::Cancelled
+                } else {
+                    report.outcome
+                };
+            if let Some(observation) = report.usage {
+                let control = self.control.clone();
+                let id = id.clone();
+                if let Err(error) =
+                    self.write(move |tx| accounting::observe(tx, &control, &id, &observation))
+                {
+                    failure = Some(error);
+                    outcome = AttemptEnd::Failed;
+                }
+            }
+            if cancellation.is_cancelled() && closed_failure.is_none() && failure.is_none() {
+                outcome = AttemptEnd::Cancelled;
+            }
         }
-        if let Some(sink) = sink.as_mut()
-            && let Err(error) = sink.finish(&attempt, outcome, &self.fence)
+        if let Some(sink) = sink.as_mut() {
+            match sink.finish_accepted(&attempt, outcome, &self.fence, &cancellation) {
+                Ok(accepted) => outcome = accepted,
+                Err(error) if closed_failure.is_none() => {
+                    // A stopped Work turn loses publication authority. Keep that refusal
+                    // while recording the cancellation the local transport already closed.
+                    if !(closed_local_with_cancellation
+                        && (failure.is_none() || closed_after_output_denial)
+                        && outcome == AttemptEnd::Cancelled
+                        && matches!(error, StorageError::ScopeDenied))
+                    {
+                        outcome = AttemptEnd::UnknownTail;
+                    }
+                    failure = Some(error);
+                }
+                // Authority can also refuse result publication after refusing final dispatch.
+                // Return the original typed refusal after settling the known closed attempt.
+                Err(_) => {}
+            }
+        }
+        if outcome == AttemptEnd::Cancelled
+            && cancellation.is_cancelled()
+            && !cancelled_after_close
+            && let Err(error) = self.note_cancellation_requested(&attempt)
         {
-            // Publication failure cannot erase usage or claim a successful result.
-            outcome = AttemptEnd::UnknownTail;
             failure = Some(error);
         }
         let proof = LocalQuiescence {
@@ -464,11 +606,19 @@ impl AttemptHost {
         };
         let control = self.control.clone();
         let balance = self.write(move |tx| accounting::settle(tx, &control, &proof, outcome))?;
-        if let Some(error) = failure {
+        if let Some(error) = closed_failure.or(failure) {
             return Err(error);
         }
         Ok(DriveOutcome::Settled(balance))
     }
+    fn note_cancellation_requested(
+        &self,
+        attempt: &StoredInferenceAttempt,
+    ) -> Result<(), StorageError> {
+        let current = attempt.clone();
+        self.write(move |tx| accounting::note_cancellation_requested(tx, &current))
+    }
+
     /// Advisory cancellation for the runtime's independently polled owned transport registry.
     /// A failed/panicking driver cannot certify physical closure. Persist that fact through
     /// the same fence, so another call in the same managed turn cannot silently retry it.

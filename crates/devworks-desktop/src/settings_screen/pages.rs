@@ -31,6 +31,7 @@ pub enum Panel {
     Updates,
     Notifications,
     Router(ConnectionsView),
+    LocalSnapshots,
     AutoRubric,
     RolesAndSkills,
     Web,
@@ -254,7 +255,13 @@ impl Page {
                 A
             }
             Self::Models => {
-                const A: &[Section] = &[section("", &[P(Panel::Router(ConnectionsView::Models))])];
+                const A: &[Section] = &[
+                    section("Local models", &[P(Panel::LocalSnapshots)]),
+                    section(
+                        "Provider models",
+                        &[P(Panel::Router(ConnectionsView::Models))],
+                    ),
+                ];
                 A
             }
             Self::Tiers => {
@@ -514,7 +521,13 @@ mod tests {
         for (i, panel) in panels.iter().enumerate() {
             assert!(!panels[..i].contains(panel), "{panel:?} is on two pages");
         }
-        assert_eq!(panels.len(), 17);
+        assert_eq!(panels.len(), 18);
+        assert!(
+            Page::Models
+                .sections()
+                .iter()
+                .any(|section| section.entries.contains(&P(Panel::LocalSnapshots)))
+        );
     }
 
     #[test]

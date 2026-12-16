@@ -61,6 +61,7 @@ pub trait SavedOperationOwners: Send + Sync {
         preview: &OwnerPreview,
     ) -> Result<(), Failure>;
 }
+pub mod disclosure;
 pub mod held;
 pub mod hosted_permission;
 mod replay;

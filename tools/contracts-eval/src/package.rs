@@ -193,7 +193,7 @@ pub enum Contribution {
     Provider {
         meta: ContributionMeta,
         #[schemars(length(min = 1, max = 16))]
-        profiles: Vec<EndpointProfile>,
+        profiles: Vec<CodecEndpointProfile>,
         #[schemars(length(max = 32))]
         endpoint_ids: Vec<Id>,
     },

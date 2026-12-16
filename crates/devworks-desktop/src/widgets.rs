@@ -3,6 +3,7 @@
 //! into the body, secondary panes that start alongside that header, inline summary strips,
 //! chips, and designed empty / loading / offline / unavailable / failed / stale states (UI-06).
 use crate::theme;
+use eframe::egui::accesskit::Action;
 use eframe::egui::{
     self, Align, Color32, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2,
 };
@@ -370,10 +371,29 @@ impl Row<'_> {
                         });
                     },
                     |ui| {
-                        if let Some(open) = open
-                            && disclosure(ui, shown, !self.pinned, self.title).clicked()
-                        {
-                            *open = !shown;
+                        if let Some(open) = open {
+                            let response = disclosure(ui, shown, !self.pinned, self.title);
+                            if !self.pinned && response.enabled() {
+                                if response.clicked() {
+                                    *open = !shown;
+                                }
+                                ui.ctx().input_mut(|input| {
+                                    input.consume_accesskit_action_requests(
+                                        response.id,
+                                        |request| {
+                                            *open = match request.action {
+                                                Action::Expand => true,
+                                                Action::Collapse => false,
+                                                _ => return false,
+                                            };
+                                            true
+                                        },
+                                    );
+                                });
+                                if *open != shown {
+                                    ui.ctx().request_repaint();
+                                }
+                            }
                         }
                         if beside { draw(ui, st) } else { 0.0 }
                     },
@@ -493,6 +513,7 @@ pub fn facts<N: Into<String>>(ui: &mut Ui, facts: impl IntoIterator<Item = (N, S
 
 /// The arrow that shows or hides the details of `title`.
 pub fn disclosure(ui: &mut Ui, open: bool, enabled: bool, title: &str) -> egui::Response {
+    let enabled = enabled && ui.is_enabled();
     let size = egui::Vec2::splat(ui.spacing().interact_size.y);
     let sense = if enabled {
         egui::Sense::click()
@@ -906,5 +927,86 @@ mod time_tests {
                 ),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod disclosure_tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    #[test]
+    fn details_rows_honor_native_expand_and_collapse_actions() {
+        let mut harness = Harness::new_ui_state(
+            |ui, open: &mut [bool; 3]| {
+                for (index, title) in ["Connection", "Pinned", "Disabled"].into_iter().enumerate() {
+                    ui.add_enabled_ui(index != 2, |ui| {
+                        Row {
+                            title,
+                            pinned: index == 1,
+                            ..Default::default()
+                        }
+                        .show(
+                            ui,
+                            Some(&mut open[index]),
+                            &mut (),
+                            |_, _| {},
+                            |ui, _| {
+                                ui.label(format!("{title} details"));
+                            },
+                        );
+                    });
+                }
+            },
+            [false, true, false],
+        );
+        harness.run_steps(2);
+
+        for (title, action, open) in [
+            ("Connection", Action::Collapse, false),
+            ("Connection", Action::Expand, true),
+            ("Connection", Action::Expand, true),
+            ("Pinned", Action::Collapse, true),
+            ("Disabled", Action::Expand, true),
+            ("Connection", Action::Collapse, false),
+            ("Connection", Action::Collapse, false),
+        ] {
+            let label = format!("Details of {title}");
+            let node = harness.get_by_label(&label).accesskit_node();
+            assert_eq!(node.is_disabled(), title != "Connection");
+            let (target_node, target_tree) = node.locate();
+            harness
+                .input_mut()
+                .events
+                .push(egui::Event::AccessKitActionRequest(
+                    egui::accesskit::ActionRequest {
+                        action,
+                        target_node,
+                        target_tree,
+                        data: None,
+                    },
+                ));
+            harness.run_steps(2);
+            assert_eq!(*harness.state(), [open, true, false]);
+            assert_eq!(harness.query_by_label("Connection details").is_some(), open);
+            assert!(harness.query_by_label("Pinned details").is_some());
+            assert!(harness.query_by_label("Disabled details").is_none());
+        }
+
+        let disclosure = harness.get_by_label("Details of Connection");
+        assert_eq!(
+            disclosure.accesskit_node().data().is_expanded(),
+            Some(false)
+        );
+        disclosure.click();
+        harness.run_steps(2);
+        let disclosure = harness.get_by_label("Details of Connection");
+        assert_eq!(disclosure.accesskit_node().data().is_expanded(), Some(true));
+        disclosure.focus();
+        harness.run_steps(2);
+        harness.key_press(egui::Key::Space);
+        harness.run_steps(2);
+        assert_eq!(*harness.state(), [false, true, false]);
     }
 }

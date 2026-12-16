@@ -222,6 +222,8 @@ fn exercise_workspace_compaction(refuse_once: bool) {
             )
             .with_session(session.clone())
             .with_workspace_reply(WorkspaceReply {
+                thinking_off_model: None,
+                output_schema: None,
                 user_sequence: session_record.last_durable_sequence(),
                 preference: None,
             });

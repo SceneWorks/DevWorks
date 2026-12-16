@@ -84,6 +84,13 @@ pub enum AttemptSelection {
 }
 
 impl AttemptSelection {
+    pub fn conversation_intent(&self) -> Option<&RouteIntent> {
+        match self.route() {
+            Self::Conversation { intent, .. } => Some(intent),
+            _ => None,
+        }
+    }
+
     pub fn session_pin(&self) -> Option<&PinFence> {
         match self.route() {
             Self::Conversation { pin, .. } => pin.as_ref(),

@@ -18,11 +18,16 @@ struct Authority {
     holds_saved_session: bool,
     funding: Mutex<Option<SubscriptionAccess>>,
     revoke_on_funding_check: bool,
+    prompt_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 #[cfg(unix)]
 impl SessionAuthority for Authority {
     fn current_generation(&self) -> Option<String> {
         (!self.revoked.load(Ordering::SeqCst)).then(|| "generation-1".into())
+    }
+    fn authorize_prompt(&self, generation: &str) -> bool {
+        self.current_generation().as_deref() == Some(generation)
+            && self.prompt_gate.as_ref().is_none_or(|gate| gate())
     }
     fn resume_binding(&self) -> Option<String> {
         Some("account-project-chat".into())
@@ -341,7 +346,7 @@ async fn owned_stdio_reports_startup_crash_and_settles_on_close_and_host_shutdow
         Revision::new(1).unwrap(),
     );
     let supervisor = Arc::new(ProcessSupervisor::new(
-        store,
+        store.clone(),
         Arc::new(NativeProcessHost),
         Arc::new(ResourceService::new(ids, clock)),
     ));
@@ -505,6 +510,87 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":%s}}\n' "$id" '{result}'
         Err(RuntimeFault::StaleScope)
     );
     assert_eq!(scoped.close().await, Err(RuntimeFault::StaleScope));
+    // The ACP transport must honor the final prompt gate even with a current session
+    // and a verified paid subscription. The peer records any unexpected prompt.
+    let marker = cwd.join("unapproved-prompt");
+    let protected_script = format!(
+        "{}{}read -r unexpected && case \"$unexpected\" in *session/prompt*) touch '{}' ;; esac\n",
+        step("initialize", "", advertised()),
+        step("session/new", "", json!({"sessionId":"s","models":models})),
+        marker.display()
+    );
+    let session_id = Id::new("local-session").unwrap();
+    let local_ctx = context.clone().with_session(session_id.clone());
+    run_write(&*store, WriteOptions::fixture(), move |tx| {
+        use devworks_core::ports::storage::{StoredPin, StoredSession};
+        let model = Id::new("a".repeat(64)).unwrap();
+        let agent = ActorId(Id::new("local-agent").unwrap());
+        tx.actors()
+            .register(&agent, PrincipalKind::Agent, "Local agent")?;
+        tx.sessions().insert_session(&StoredSession {
+            id: session_id.clone(),
+            conversation_id: session_id.clone(),
+            agent_id: agent.clone(),
+            project_id: None,
+            root_id: None,
+            title: "Protected".into(),
+            context_epoch: 0,
+            revision: 1,
+            created_by: agent,
+            created_at_ms: 1,
+            closed_at_ms: None,
+            closed_by: None,
+            next_sequence: 1,
+            checkpoint_sequence: 0,
+        })?;
+        tx.router().put_session_pin(
+            &StoredPin {
+                session_id,
+                pin_id: Id::new("local").unwrap(),
+                revision: 1,
+                model_id: model.clone(),
+                connection_id: Id::new("embedded-local").unwrap(),
+                intent: json!({"kind":"Model","modelId":model}).to_string(),
+                requested_effort: "Default".into(),
+                effective_effort: "Default".into(),
+                required_capabilities: vec![],
+                replaced_pin_id: None,
+                reason: "Initial".into(),
+                updated_at_ms: 1,
+                upstream_model_id: Some(model.as_str().into()),
+                endpoint_profile: Some("EmbeddedLocal".into()),
+                identity_origin: "Resolved".into(),
+            },
+            None,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let db = store.clone();
+    let protected = scoped_open(
+        bind(&protected_script),
+        SessionOpen::default(),
+        Arc::new(Authority {
+            prompt_gate: Some(Arc::new(move || {
+                let ctx = local_ctx.clone();
+                run_write(&*db, WriteOptions::observed(), move |tx| {
+                    devworks_core::services::approvals::disclosure::hosted_prompt(tx, &ctx, None)
+                })
+                .is_ok()
+            })),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        protected
+            .prompt(vec![json!({"type":"text","text":"protected assignment"})])
+            .await,
+        Err(RuntimeFault::StaleScope)
+    );
+    let _ = protected.close().await;
+    assert!(!marker.exists());
     // A syntactically valid handle passed by an unrelated owner cannot reopen
     // history, even with the identical cwd, provider version and account label.
     let blocked = scoped_open(

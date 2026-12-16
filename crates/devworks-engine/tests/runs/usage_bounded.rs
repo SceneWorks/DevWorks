@@ -4,13 +4,27 @@ use super::*;
 use devworks_core::providers::decode::DecodedFrame;
 use devworks_core::services::usage::{
     accounting::{Admission, AttemptEnd},
-    host::{AttemptHost, OwnedInferenceSink, WriteFence, recovery_candidates},
+    host::{
+        AttemptHost, CloseFailure, CloseReport, OwnedInferenceSink, WriteFence, recovery_candidates,
+    },
 };
 
 /// A Host attempt request with its own logical request; `n` keeps admissions distinct.
 fn host_attempt(
     f: &Fx,
     n: usize,
+) -> (
+    devworks_core::context::InvocationContext,
+    RequestAdmission,
+    AttemptRequest,
+) {
+    host_attempt_for_model(f, n, "usage-model")
+}
+
+fn host_attempt_for_model(
+    f: &Fx,
+    n: usize,
+    model: &str,
 ) -> (
     devworks_core::context::InvocationContext,
     RequestAdmission,
@@ -31,7 +45,7 @@ fn host_attempt(
         session_id: None,
         project_id: None,
         root_id: None,
-        model_id: id("usage-model"),
+        model_id: id(model),
         connection_id: id("usage-connection"),
         pin_id: None,
         args_digest: "a".repeat(64),
@@ -44,7 +58,7 @@ fn host_attempt(
         job_run_id: None,
         role: "Host".into(),
         query: PriceQuery {
-            catalog_model_id: id("usage-model"),
+            catalog_model_id: id(model),
             provider_model_id: Some("native-metadata-source".into()),
             connection_id: id("usage-connection"),
             endpoint_profile: "CompatibleChat".into(),
@@ -76,7 +90,7 @@ fn host_attempt(
         },
         selection: AttemptSelection::Conversation {
             intent: RouteIntent::Model {
-                model_id: id("usage-model"),
+                model_id: id(model),
             },
             effort: EffortName::Default,
             required_capabilities: vec![],
@@ -122,6 +136,7 @@ impl OwnedInferenceSink for DiscardingSink {
         _: &StoredInferenceAttempt,
         _: DecodedFrame,
         _: &WriteFence,
+        _: &Cancellation,
     ) -> Result<(), StorageError> {
         Ok(())
     }
@@ -132,6 +147,181 @@ impl OwnedInferenceSink for DiscardingSink {
         _: &WriteFence,
     ) -> Result<(), StorageError> {
         Ok(())
+    }
+}
+
+#[test]
+fn denied_publication_preserves_a_closed_local_owner_cancellation() {
+    struct ClosedSource {
+        cancel: bool,
+        deliver_output: bool,
+        reported_outcome: Option<AttemptEnd>,
+    }
+
+    impl OwnedInferenceSource for ClosedSource {
+        fn start(&mut self, _: &StoredInferenceAttempt) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn next(
+            &mut self,
+            cancellation: &Cancellation,
+        ) -> Result<Option<InferenceFrame>, StorageError> {
+            if std::mem::take(&mut self.deliver_output) {
+                return Ok(Some(InferenceFrame::Output(DecodedFrame::TextDelta {
+                    block_index: 0,
+                    content_index: 0,
+                    text: "revoked output".into(),
+                })));
+            }
+            if self.cancel {
+                cancellation.cancel();
+            }
+            Ok(None)
+        }
+
+        fn close(&mut self) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn close_with_report(&mut self) -> Result<Option<CloseReport>, CloseFailure> {
+            Ok(self.reported_outcome.map(|outcome| CloseReport {
+                outcome,
+                usage: None,
+                failure: None,
+            }))
+        }
+    }
+
+    struct RevokedSink {
+        deny_output: bool,
+    }
+
+    impl OwnedInferenceSink for RevokedSink {
+        fn accept(
+            &mut self,
+            _: &StoredInferenceAttempt,
+            _: DecodedFrame,
+            _: &WriteFence,
+            _: &Cancellation,
+        ) -> Result<(), StorageError> {
+            assert!(
+                self.deny_output,
+                "cancelled source must not publish content"
+            );
+            Err(StorageError::ScopeDenied)
+        }
+
+        fn finish(
+            &mut self,
+            _: &StoredInferenceAttempt,
+            _: AttemptEnd,
+            _: &WriteFence,
+        ) -> Result<(), StorageError> {
+            Err(StorageError::ScopeDenied)
+        }
+    }
+
+    let _native_case = native_runtime_case();
+    for (number, profile, cancel, deny_output, reported_outcome, outcome) in [
+        (
+            1,
+            "EmbeddedLocal",
+            true,
+            false,
+            Some(AttemptEnd::Cancelled),
+            AttemptEnd::Cancelled,
+        ),
+        (
+            2,
+            "EmbeddedLocal",
+            false,
+            false,
+            Some(AttemptEnd::Cancelled),
+            AttemptEnd::UnknownTail,
+        ),
+        (
+            3,
+            "EmbeddedLocal",
+            true,
+            false,
+            None,
+            AttemptEnd::UnknownTail,
+        ),
+        (
+            4,
+            "CompatibleChat",
+            true,
+            false,
+            None,
+            AttemptEnd::UnknownTail,
+        ),
+        (
+            5,
+            "EmbeddedLocal",
+            true,
+            false,
+            Some(AttemptEnd::Failed),
+            AttemptEnd::UnknownTail,
+        ),
+        (
+            6,
+            "EmbeddedLocal",
+            false,
+            true,
+            Some(AttemptEnd::Cancelled),
+            AttemptEnd::Cancelled,
+        ),
+        (
+            7,
+            "CompatibleChat",
+            false,
+            true,
+            None,
+            AttemptEnd::UnknownTail,
+        ),
+    ] {
+        let f = Fx::new();
+        let (router, model) = if profile == "EmbeddedLocal" {
+            let model = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            (
+                router_with_fixture(&f, profile, "embedded-local", model),
+                model,
+            )
+        } else {
+            (router(&f), "usage-model")
+        };
+        let host = AttemptHost::new(f.store.clone(), f.service.clone(), router);
+        let (context, logical, mut request) = host_attempt_for_model(&f, number, model);
+        request.query.endpoint_profile = profile.into();
+        let admission = host
+            .admit(context, logical, ReportCategory::Other, request)
+            .unwrap();
+        let Admission::Admitted { attempt, .. } = admission else {
+            panic!("expected admitted {profile} attempt: {admission:?}");
+        };
+        assert!(matches!(
+            host.drive_with_sink(
+                attempt.attempt_id.clone(),
+                Box::new(ClosedSource {
+                    cancel,
+                    deliver_output: deny_output,
+                    reported_outcome
+                }),
+                Some(Box::new(RevokedSink { deny_output })),
+                Cancellation::new(),
+            ),
+            Err(StorageError::ScopeDenied)
+        ));
+        let balance = read(&*f.store, |snapshot| {
+            snapshot.usage().attempt_balance(&attempt.attempt_id)
+        })
+        .unwrap();
+        let summary = devworks_core::services::usage::accounting::summary(&balance).unwrap();
+        assert!(balance.local_quiescent);
+        assert_eq!(summary.cancellation_requested, cancel || deny_output);
+        assert_eq!(summary.outcome.as_deref(), Some(outcome.label()));
+        assert_eq!(balance.unknown_tail, outcome == AttemptEnd::UnknownTail);
     }
 }
 

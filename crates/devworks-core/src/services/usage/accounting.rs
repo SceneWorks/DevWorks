@@ -697,17 +697,28 @@ pub(crate) fn admit_attempt(
         .router()
         .connection(&request.query.connection_id)?
         .ok_or_else(|| invalid("serving connection disappeared"))?;
-    let profile = crate::services::router::connections::profiles::profile(&connection.profile)
-        .ok_or_else(|| invalid("unsupported serving profile"))?;
-    let access_mode = if profile.subscription {
-        "Subscription"
+    let access_mode = if connection.profile == "EmbeddedLocal" {
+        if !connection.local_free
+            || connection.endpoint != "embedded-local"
+            || connection.credential_ref.is_some()
+            || request.quote.classification != CostClassification::LocalFree
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        "Local"
     } else {
-        match profile.auth {
-            crate::services::router::connections::profiles::Auth::ApiKey { required: true } => {
-                "ApiKey"
+        let profile = crate::services::router::connections::profiles::profile(&connection.profile)
+            .ok_or_else(|| invalid("unsupported serving profile"))?;
+        if profile.subscription {
+            "Subscription"
+        } else {
+            match profile.auth {
+                crate::services::router::connections::profiles::Auth::ApiKey { required: true } => {
+                    "ApiKey"
+                }
+                _ if connection.local_free => "Local",
+                _ => "Custom",
             }
-            _ if connection.local_free => "Local",
-            _ => "Custom",
         }
     }
     .to_owned();
@@ -766,6 +777,15 @@ pub(crate) fn admit_attempt(
         created_at_ms: tx.now_ms(),
     };
     tx.usage().insert_inference_attempt(&attempt)?;
+    // Queue refusals, cancellation and failures before the first send still settle this
+    // exact attempt. A later pin or protected transition invalidates its callbacks.
+    if let Some(session) = ctx.session_id().or(attempt.session_id.as_ref())
+        && let Some(stamp) =
+            crate::services::approvals::disclosure::publication_stamp(tx.router(), session)?
+    {
+        tx.router()
+            .record_protected_attempt(&attempt.attempt_id, &stamp)?;
+    }
     let state = BalanceSummary {
         unknown_components: reserved.unknown_components,
         ..Default::default()

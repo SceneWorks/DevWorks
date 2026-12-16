@@ -86,16 +86,87 @@ function Assert-UnsignedTestPe([string]$Path, [UInt16]$Machine) {
     }
 }
 
-function New-TestLauncher([string]$Root, [string]$Payload, [ValidateSet('x64','arm64')][string]$Architecture = 'x64') {
+function New-TestLauncher([string]$Root, [string]$Payload, [ValidateSet('x64','arm64')][string]$Architecture = 'x64',
+    [switch]$CudaQualification) {
     # MSVC can emit side files. Stage only the executable in the sealed payload.
     $build = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'launcher-build')
     $launcher = Join-Path $build.FullName 'devworks-test-launcher.exe'
     $target = Get-TestInstallerTarget $Architecture
-    rustc --edition 2024 --target $target.rust -D warnings -O -C strip=symbols `
+    $options = if ($CudaQualification) { @('--cfg', 'cuda_qualification') } else { @() }
+    rustc --edition 2024 --target $target.rust -D warnings -O -C strip=symbols @options `
         (Join-Path $Root 'packaging/windows/devworks-test-launcher.rs') -o $launcher
     if ($LASTEXITCODE -ne 0) { throw 'Windows Start launcher build failed' }
     Assert-UnsignedTestPe $launcher $target.machine
     Copy-Item -LiteralPath $launcher -Destination $Payload
+}
+
+function Assert-TestInteractiveDesktop {
+    $session = (Get-Process -Id $PID).SessionId
+    if ($session -eq 0 -or -not [Environment]::UserInteractive) {
+        throw "The runner process is in Windows session $session and cannot launch an interactive DevWorks window. Run its listener in an interactive desktop session."
+    }
+    Write-Host "DevWorks qualification is running in interactive Windows session $session"
+}
+
+function Write-TestShortcutDiagnostics([string]$Profile) {
+    foreach ($name in @('shortcut-launch.log', 'shortcut-desktop.stderr')) {
+        $path = Join-Path $Profile $name
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            Write-Host "--- $name ---"
+            Get-Content -LiteralPath $path -Tail 40 -ErrorAction Continue | Write-Host
+        } else {
+            Write-Host "Start shortcut did not create $name"
+        }
+    }
+}
+
+function Start-TestShortcutWindow(
+    [string]$Shortcut, [string]$Desktop, [string]$Title, [int]$WaitSeconds, [string]$DiagnosticProfile
+) {
+    Start-Process -FilePath $Shortcut
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $name = [IO.Path]::GetFileNameWithoutExtension($Desktop)
+    while ($clock.Elapsed.TotalSeconds -lt $WaitSeconds) {
+        $window = Get-Process -Name $name -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $Desktop -and $_.MainWindowTitle -eq $Title } | Select-Object -First 1
+        if ($window) { return $window }
+        if ($DiagnosticProfile) {
+            $log = Join-Path $DiagnosticProfile 'shortcut-launch.log'
+            if ((Test-Path -LiteralPath $log -PathType Leaf) -and
+                (Select-String -LiteralPath $log -Pattern '^launcher: (desktop exited|could not start)' -Quiet)) {
+                Write-TestShortcutDiagnostics $DiagnosticProfile
+                throw 'The Start shortcut launcher or desktop exited before opening its window'
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($DiagnosticProfile) {
+        Write-TestShortcutDiagnostics $DiagnosticProfile
+        Get-Process -Name $name -ErrorAction SilentlyContinue |
+            Where-Object Path -eq $Desktop | ForEach-Object {
+                Write-Host "Desktop PID $($_.Id) in session $($_.SessionId), window title '$($_.MainWindowTitle)'"
+            }
+    }
+    throw "The Start shortcut did not open '$Title' on the runner desktop"
+}
+
+function Invoke-TestDesktopRelease([string]$Desktop, [string]$Output, [string]$Stderr) {
+    $process = Start-Process -FilePath $Desktop -ArgumentList '--release-evidence' -PassThru `
+        -RedirectStandardOutput $Output -RedirectStandardError $Stderr
+    if (-not $process.WaitForExit(25000)) {
+        $process.Kill()
+        $null = $process.WaitForExit(5000)
+        Get-Content -LiteralPath $Stderr -Tail 40 -ErrorAction Continue | Write-Host
+        throw 'The desktop did not answer the release-evidence probe'
+    }
+    if ($process.ExitCode -ne 0) {
+        Get-Content -LiteralPath $Stderr -Tail 40 -ErrorAction Continue | Write-Host
+        $status = '{0:X8}' -f $process.ExitCode
+        if ($status -eq 'C0000135') {
+            throw 'Windows could not load a required native desktop DLL (0xC0000135)'
+        }
+        throw "Desktop release-evidence process exited with 0x$status"
+    }
 }
 
 function Get-TestSignTool([ValidateSet('x64','arm64')][string]$Architecture = 'x64') {
@@ -151,11 +222,104 @@ function Assert-TestMsiArchitecture($Database, [string]$Architecture) {
     }
 }
 
-function New-TestInstaller([string]$Root, [string]$Payload, [string]$Installer, [ValidateSet('x64','arm64')][string]$Architecture = 'x64', [switch]$ManagedRelease) {
+function Get-CudaQualificationIdentity([string]$RunId = $env:GITHUB_RUN_ID, [string]$RunAttempt = $env:GITHUB_RUN_ATTEMPT) {
+    if ($RunId -cnotmatch '\A[1-9][0-9]{0,19}\z' -or $RunAttempt -cnotmatch '\A[1-9][0-9]{0,19}\z') {
+        throw 'CUDA qualification requires a GitHub run ID and attempt'
+    }
+    $identity = @{ runId = $RunId; runAttempt = $RunAttempt; name = "DevWorks CUDA Qualification $RunId-$RunAttempt" }
+    # Windows Installer tracks components independently of products. Give each scoped
+    # component its own GUID so the shared test installation never owns these resources.
+    foreach ($key in @('productCode', 'upgradeCode', 'payloadComponent', 'shortcutComponent')) {
+        $bytes = [Text.Encoding]::ASCII.GetBytes("SceneWorks/DevWorks/cuda-qualification/$RunId/$RunAttempt/$key")
+        $digest = [Security.Cryptography.SHA256]::HashData($bytes)
+        $guidBytes = [byte[]]$digest[0..15]
+        # Set the UUID version (custom version 8) and RFC variant in .NET's byte order.
+        $guidBytes[7] = ($guidBytes[7] -band 0x0f) -bor 0x80
+        $guidBytes[8] = ($guidBytes[8] -band 0x3f) -bor 0x80
+        $identity[$key] = [guid]::new($guidBytes).ToString('B').ToUpperInvariant()
+    }
+    $identity
+}
+
+function Assert-CudaQualificationRun([System.Collections.IDictionary]$Receipt, [hashtable]$Identity) {
+    if ($Receipt['runId'] -cne $Identity.runId -or $Receipt['runAttempt'] -cne $Identity.runAttempt -or
+        $Receipt['workflowRevision'] -cne $env:GITHUB_SHA) {
+        throw 'The CUDA qualification receipt comes from a different workflow run, attempt, or revision'
+    }
+}
+
+function Get-TestMsiRow($Database, [string]$Query, [int]$FieldCount) {
+    $view = $Database.OpenView($Query)
+    try {
+        $null = $view.Execute()
+        $record = $view.Fetch()
+        if (-not $record) { return }
+        for ($field = 1; $field -le $FieldCount; $field++) {
+            $record.StringData($field)
+        }
+        if ($view.Fetch()) { throw "Unexpected MSI table rows for $Query" }
+    } finally {
+        $null = $view.Close()
+    }
+}
+
+function Assert-CudaQualificationMsi($Database, [hashtable]$Identity) {
+    $checks = @{
+        'SELECT `Value` FROM `Property` WHERE `Property`=''ProductCode''' = $Identity.productCode
+        'SELECT `Value` FROM `Property` WHERE `Property`=''UpgradeCode''' = $Identity.upgradeCode
+        'SELECT `Value` FROM `Property` WHERE `Property`=''ProductName''' = $Identity.name
+        'SELECT `ComponentId` FROM `Component` WHERE `Component`=''TestPayload''' = $Identity.payloadComponent
+        'SELECT `ComponentId` FROM `Component` WHERE `Component`=''TestShortcut''' = $Identity.shortcutComponent
+        'SELECT `Root`, `Key`, `Component_` FROM `Registry` WHERE `Name`=''Installed''' =
+            @('1', "Software\SceneWorks\$($Identity.name)", 'TestPayload')
+        'SELECT `Root`, `Key`, `Component_` FROM `Registry` WHERE `Name`=''Shortcut''' =
+            @('1', "Software\SceneWorks\$($Identity.name)", 'TestShortcut')
+    }
+    foreach ($query in $checks.Keys) {
+        $expected = @($checks[$query])
+        $actual = @(Get-TestMsiRow $Database $query $expected.Count)
+        if ($actual.Count -ne $expected.Count) { throw "Missing CUDA MSI metadata for $query" }
+        for ($index = 0; $index -lt $expected.Count; $index++) {
+            if ($actual[$index] -cne $expected[$index]) { throw "Unexpected CUDA MSI metadata for $query" }
+        }
+    }
+    $directory = @(Get-TestMsiRow $Database 'SELECT `Directory_Parent`, `DefaultDir` FROM `Directory` WHERE `Directory`=''INSTALLFOLDER''' 2)
+    if ($directory.Count -ne 2 -or $directory[0] -cne 'LocalAppDataFolder' -or
+        ($directory[1] -split '\|')[-1] -cne $Identity.name) {
+        throw 'Unexpected CUDA MSI install directory'
+    }
+    $shortcut = @(Get-TestMsiRow $Database 'SELECT `Directory_`, `Name`, `Target`, `WkDir`, `Arguments` FROM `Shortcut` WHERE `Shortcut`=''StartMenu''' 5)
+    if ($shortcut.Count -ne 5 -or $shortcut[0] -cne 'ProgramMenuFolder' -or
+        ($shortcut[1] -split '\|')[-1] -cne $Identity.name -or
+        $shortcut[2] -cne '[INSTALLFOLDER]devworks-test-launcher.exe' -or $shortcut[3] -cne 'INSTALLFOLDER' -or
+        $shortcut[4] -cne ('--data-dir "[LocalAppDataFolder]{0} Data"' -f $Identity.name)) {
+        throw 'Unexpected CUDA MSI Start shortcut or profile'
+    }
+    if ((Get-TestMsiRow $Database 'SELECT `Name` FROM `_Tables` WHERE `Name`=''Upgrade''' 1) -and
+        (Get-TestMsiRow $Database 'SELECT `UpgradeCode` FROM `Upgrade`' 1)) {
+        throw 'The isolated CUDA MSI must have no upgrade targets'
+    }
+}
+
+function New-TestInstaller(
+    [string]$Root, [string]$Payload, [string]$Installer,
+    [ValidateSet('x64','arm64')][string]$Architecture = 'x64', [switch]$ManagedRelease,
+    [hashtable]$CudaQualification
+) {
     Assert-ExactFiles $Payload $script:payloadNames
     $recipe = Join-Path $Root 'packaging\windows\devworks-test.wxs'
     $namesExpected = $script:payloadNames
     $definitions = @("-dPayload=$Payload")
+    if ($CudaQualification) {
+        if ($ManagedRelease -or $Architecture -cne 'x64') { throw 'Expected an x64 CUDA test installer' }
+        $definitions += @(
+            "-dQualificationName=$($CudaQualification.name)"
+            "-dTestProductCode=$($CudaQualification.productCode)"
+            "-dTestUpgradeCode=$($CudaQualification.upgradeCode)"
+            "-dTestPayloadComponent=$($CudaQualification.payloadComponent)"
+            "-dTestShortcutComponent=$($CudaQualification.shortcutComponent)"
+        )
+    }
     if ($ManagedRelease) {
         $recipe = Join-Path $Root 'packaging\windows\devworks-release.wxs'
         $namesExpected = @('DevWorks.exe', 'current', 'devworks-desktop.exe', 'devworks-pdf-worker.exe', 'pdf-notices.zip')
@@ -173,6 +337,7 @@ function New-TestInstaller([string]$Root, [string]$Payload, [string]$Installer, 
     $installerApi = New-Object -ComObject WindowsInstaller.Installer
     $database = $installerApi.OpenDatabase($Installer, 0)
     Assert-TestMsiArchitecture $database $Architecture
+    if ($CudaQualification) { Assert-CudaQualificationMsi $database $CudaQualification }
     $files = $database.OpenView('SELECT FileName FROM File')
     $null = $files.Execute()
     $names = @()
@@ -202,13 +367,15 @@ function New-TestInstaller([string]$Root, [string]$Payload, [string]$Installer, 
     $cabinetCount
 }
 
-function Get-TestInstallLayout([switch]$ManagedRelease) {
-    $product = if ($ManagedRelease) { 'DevWorks' } else { 'DevWorks Test' }
+function Get-TestInstallLayout([switch]$ManagedRelease, [hashtable]$CudaQualification) {
+    $product = if ($ManagedRelease) { 'DevWorks' } elseif ($CudaQualification) {
+        $CudaQualification.name
+    } else { 'DevWorks Test' }
     $installed = if ($ManagedRelease) {
         Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\DevWorks'
     } else { Join-Path $env:LOCALAPPDATA $product }
     $profile = if ($ManagedRelease) { Join-Path $env:APPDATA $product } else {
-        Join-Path $env:LOCALAPPDATA 'DevWorks Test Data'
+        Join-Path $env:LOCALAPPDATA "$product Data"
     }
     @{
         managed = $ManagedRelease.IsPresent
@@ -223,6 +390,39 @@ function Get-TestInstallLayout([switch]$ManagedRelease) {
             "HKLM:\Software\WOW6432Node\SceneWorks\$product"
         )
     }
+}
+
+function Assert-CleanCudaQualification([hashtable]$Identity, [hashtable]$Layout) {
+    $paths = $Layout.machine + $Layout.installed + $Layout.shortcut + $Layout.profile + $Layout.currentUser
+    if ((Test-Path -LiteralPath $paths) -contains $true -or @(Get-TestProductContexts $Identity.productCode).Count) {
+        throw "The CUDA runner already has state for $($Identity.name)"
+    }
+}
+
+function Get-CudaQualificationMutexName([string]$UserSid, [guid]$ProductCode) {
+    "Global\DevWorks-CudaQualification-$UserSid-$($ProductCode.ToString('N'))"
+}
+
+function Remove-CudaQualificationInstall([string]$Installer, [hashtable]$Identity, [hashtable]$Layout,
+                                        [string]$Log, [switch]$ProfileOwnedByProcedure) {
+    try {
+        $desktop = Join-Path $Layout.installed 'devworks-desktop.exe'
+        $launcher = Join-Path $Layout.installed $Layout.launcher
+        $processes = @(Get-Process -Name 'devworks-desktop', 'devworks-test-launcher' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -in @($desktop, $launcher) })
+        if ($processes.Count) {
+            $processes | Stop-Process -ErrorAction SilentlyContinue
+            $processes | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
+        }
+        if (@(Get-TestProductContexts $Identity.productCode).Count) {
+            Invoke-TestMsi $Installer '/x' $Log
+        }
+    } finally {
+        if (!$ProfileOwnedByProcedure -and (Test-Path -LiteralPath $Layout.profile)) {
+            Remove-Item -LiteralPath $Layout.profile -Recurse -Force
+        }
+    }
+    if (!$ProfileOwnedByProcedure) { Assert-CleanCudaQualification $Identity $Layout }
 }
 
 function Invoke-TestMsi([string]$Installer, [string]$Action, [string]$Log, [int]$ExpectedExitCode = 0, [string[]]$Properties = @()) {

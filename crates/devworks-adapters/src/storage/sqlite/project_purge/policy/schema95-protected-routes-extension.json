@@ -1,0 +1,9 @@
+{
+  "schema": 95,
+  "policy": "protected-context-dispatch",
+  "additionalTables": [
+    {"table": "protected_model_routes", "class": "session_lineage", "selector": "session_id in ownedSessions", "disposition": "owned_lineage"},
+    {"table": "protected_route_dispatches", "class": "approval_lineage", "selector": "approval_id in ownedDecisionApprovals", "disposition": "owned_lineage"},
+    {"table": "protected_attempt_routes", "class": "usage_lineage", "selector": "attempt_id in ownedUsageAttempts", "disposition": "owned_lineage"}
+  ]
+}

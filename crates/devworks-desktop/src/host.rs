@@ -8,7 +8,7 @@
 //! The shell never sees the store: it receives [`DesktopBackend`], which admits queries and
 //! commands through [`Runtime::query`] / [`Runtime::command`] with the host-bound human
 //! [`InvocationContext`], exactly as an agent tool reaches the same use cases (ARCH-02).
-use crate::backend::{Backend, Waker};
+use crate::backend::{Backend, TextPreviewRead, Waker};
 use crate::platform::{HostIds, StoreAuthority, SystemClock, user_display_name};
 use devworks_adapters::browser::NativeBrowserPlatform;
 use devworks_adapters::diagnostics::DiagnosticExports;
@@ -401,6 +401,7 @@ pub struct Host {
     /// The provider connection service: its host intake (API keys, pasted sign-in codes) is
     /// reached only from the user's native UI; everything else goes through the gateway.
     connections: Arc<ConnectionService>,
+    local_snapshots: Option<Arc<devworks_adapters::local_inference::snapshots::SnapshotManager>>,
     /// The OS secret facility, when the production one is used (switchable to session-only).
     switchable: Option<Arc<SwitchableSecrets>>,
     /// The web tools, stopped first at shutdown so no fetch holds a request thread.
@@ -419,6 +420,12 @@ enum Restart {
 }
 
 impl Host {
+    pub fn local_snapshots(
+        &self,
+    ) -> Option<&Arc<devworks_adapters::local_inference::snapshots::SnapshotManager>> {
+        self.local_snapshots.as_ref()
+    }
+
     /// Qualify the official runtime and model options for the user's selected worktree.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub fn antigravity_models_for_worktree(
@@ -880,19 +887,50 @@ async fn compose(
             native
         }),
     });
-    runtime_config.providers = Some(
-        (match config.providers.clone() {
-            Some(providers) => providers,
-            None => devworks_engine::providers::driver::ProviderComposition::new(Arc::new(
+    let local_snapshots = if cfg!(feature = "local-inference") {
+        devworks_adapters::local_inference::catalog::Backend::for_current_target()
+            .map(|backend| {
+                devworks_adapters::local_inference::snapshots::SnapshotManager::new(
+                    &config.data_root,
+                    store.clone(),
+                    backend,
+                )
+                .map(Arc::new)
+            })
+            .transpose()
+            .map_err(|error| StartError::Thread(error.to_string()))?
+    } else {
+        None
+    };
+    let providers = match config.providers.clone() {
+        Some(providers) => providers,
+        None => {
+            let http =
                 devworks_adapters::provider_stream::NativeStreamingHttp::new().map_err(|_| {
                     StartError::Thread(
                         "native inference HTTP client could not be initialized".into(),
                     )
-                })?,
-            )),
-        })
-        .with_systemone_validator(Arc::new(JsonSchemaValidator)),
-    );
+                })?;
+            let providers =
+                devworks_engine::providers::driver::ProviderComposition::new(Arc::new(http));
+            #[cfg(all(
+                feature = "local-inference",
+                any(
+                    all(target_os = "macos", target_arch = "aarch64"),
+                    all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"),
+                )
+            ))]
+            let providers = match &local_snapshots {
+                Some(manager) => providers.with_local_runtime(Arc::new(
+                    devworks_adapters::local_inference::generation::Runtime::new(manager.clone()),
+                )),
+                None => providers,
+            };
+            providers
+        }
+    };
+    runtime_config.providers =
+        Some(providers.with_systemone_validator(Arc::new(JsonSchemaValidator)));
     runtime_config.price_refresh = Some(devworks_engine::prices::PriceComposition::new(Arc::new(
         devworks_adapters::prices::OfficialPriceSource::new(http.clone()),
     )));
@@ -1131,6 +1169,7 @@ async fn compose(
         waker: Arc::new(Mutex::new(None)),
         authority,
         connections,
+        local_snapshots,
         switchable,
         web,
         mcp_clients,
@@ -1385,6 +1424,9 @@ impl Engine {
         // Web requests in flight stop at their next bounded wait; new ones are refused.
         self.host.incoming_mcp.close();
         self.host.web.shutdown();
+        if let Some(snapshots) = self.host.local_snapshots() {
+            snapshots.shutdown();
+        }
         self.host.updates.stop_polls();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -1543,6 +1585,51 @@ fn antigravity_sign_in_command() -> Option<String> {
 }
 
 impl Backend for DesktopBackend {
+    fn local_snapshot_settings(
+        &self,
+        request: crate::settings_screen::local_snapshots::Request,
+        cancellation: devworks_core::ports::storage::Cancellation,
+        progress: Arc<std::sync::atomic::AtomicU64>,
+        received: ControlEpoch,
+    ) -> Result<crate::settings_screen::local_snapshots::View, String> {
+        use crate::settings_screen::local_snapshots::{Request, View};
+        use devworks_adapters::local_inference::snapshots::{self, SnapshotError};
+
+        let Some(manager) = self.host.local_snapshots() else {
+            return Ok(View::Unsupported);
+        };
+        if !matches!(request, Request::Read) && !self.host.runtime.control_quiet_since(received) {
+            return Err("Local snapshot changes require direct desktop input.".into());
+        }
+        let outcome = match request {
+            Request::Read => Ok(()),
+            Request::Check(identity) => manager.check(&identity, &cancellation),
+            Request::Acquire(identity, origin) => manager.acquire(
+                &self.host.ctx,
+                &identity,
+                origin,
+                &cancellation,
+                &mut |bytes| {
+                    progress.store(bytes, std::sync::atomic::Ordering::Relaxed);
+                },
+            ),
+            Request::Enable(identity, enabled) => {
+                manager.set_enabled(&self.host.ctx, &identity, enabled)
+            }
+        };
+        let message = outcome.err().map(|error| match error {
+            SnapshotError::Cancelled => "Snapshot installation canceled.".into(),
+            error => error.to_string(),
+        });
+        let rows = manager.registered().map_err(|error| error.to_string())?;
+        Ok(View::Available {
+            rows,
+            directory: manager.directory().to_path_buf(),
+            capacity: snapshots::memory_capacity(),
+            message,
+        })
+    }
+
     fn hosted_provider_account(
         &self,
         provider: crate::backend::HostedProvider,
@@ -2250,6 +2337,11 @@ impl Backend for DesktopBackend {
     fn workspace_restore_epoch(&self) -> i64 {
         self.host.ctx.restore_epoch().get()
     }
+    fn append_home_reply(&self, frame: &[u8], received: ControlEpoch) -> CommandOutcome {
+        self.host
+            .runtime
+            .append_home_reply_received(&self.host.ctx, frame, received)
+    }
     fn human_decision(&self, frame: &[u8], received: ControlEpoch) -> CommandOutcome {
         self.host
             .runtime
@@ -2574,26 +2666,70 @@ impl Backend for DesktopBackend {
         &self,
         session: &Id,
     ) -> Result<Option<devworks_engine::providers::live::LiveTurn>, String> {
+        self.read_text_preview(session, [0; 2])?
+            .outcome
+            .into_result()
+            .map_err(|error| error.to_string())
+    }
+
+    fn read_text_preview(
+        &self,
+        session: &Id,
+        mut revisions: [u64; 2],
+    ) -> Result<TextPreviewRead, String> {
+        use devworks_engine::providers::live::PreviewOutcome;
+
         let record = crate::ops::session_record(self.query(
             "sessions.get",
             &crate::ops::session_get(self, session.as_str()),
         ))
         .map_err(|e| e.describe())?;
-        if record.root_id.is_none()
+        if record.closed || record.id != *session {
+            return Ok(TextPreviewRead {
+                revisions,
+                epoch: None,
+                outcome: PreviewOutcome::Denied,
+            });
+        }
+        let epoch = record.context_epoch.get();
+        let runtime = &self.host.runtime;
+        let mut outcome = if record.root_id.is_none()
             && record.project_id.is_some()
-            && let Some(preview) = self
-                .host
-                .runtime
-                .hosted_chat_preview(&self.host.ctx, session)
+            && let Some(read) = runtime
+                .read_hosted_chat_preview(&self.host.ctx, session)
                 .map_err(|error| error.to_string())?
         {
-            return Ok(preview);
+            revisions[0] = read.revision;
+            read.outcome
+        } else if let Some(providers) = runtime.providers() {
+            let read = providers
+                .read_text_preview(session)
+                .map_err(|error| error.to_string())?;
+            revisions[1] = read.revision;
+            read.outcome
+        } else {
+            PreviewOutcome::Current(None)
+        };
+        match &mut outcome {
+            PreviewOutcome::Current(Some(turn))
+                if turn.session_id != record.id || turn.context_epoch != epoch =>
+            {
+                outcome = PreviewOutcome::Denied;
+            }
+            PreviewOutcome::Failed { handover, .. }
+                if handover
+                    .as_ref()
+                    .is_some_and(|candidate| !candidate.matches_scope(session, epoch)) =>
+            {
+                *handover = None;
+            }
+            _ => {}
         }
-        Ok(self.host.runtime.providers().and_then(|providers| {
-            providers.text_preview(session).filter(|turn| {
-                turn.session_id == record.id && turn.context_epoch == record.context_epoch.get()
-            })
-        }))
+        Ok(TextPreviewRead {
+            revisions,
+            epoch: Some(epoch),
+            outcome,
+        })
     }
     fn text_preview_revisions(&self, session: &str) -> [u64; 2] {
         self.host.runtime.live_text_revisions(session)

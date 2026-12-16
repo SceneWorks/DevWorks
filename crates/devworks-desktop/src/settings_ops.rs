@@ -7,6 +7,7 @@ use crate::backend::screen_slot;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SettingsSlot {
     SettingsRead,
+    LocalSnapshots,
     RetentionPreview,
     RetentionApply(String),
     RetentionInspect,

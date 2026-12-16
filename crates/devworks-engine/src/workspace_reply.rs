@@ -628,6 +628,8 @@ fn invocation(
         .with_session(intent.session_id.clone())
         .with_workspace_reply(WorkspaceReply {
             user_sequence: intent.user_sequence,
+            output_schema: intent.output_schema.clone(),
+            thinking_off_model: intent.thinking_off_model.clone(),
             preference: intent
                 .route
                 .as_ref()

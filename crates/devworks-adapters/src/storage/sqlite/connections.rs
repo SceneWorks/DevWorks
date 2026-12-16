@@ -36,7 +36,7 @@ fn next_revision(
     }
 }
 
-const PROFILES: [&str; 8] = [
+const PROFILES: [&str; 9] = [
     "OpenAiResponses",
     "CodexSubscriptionResponses",
     "AnthropicMessages",
@@ -45,6 +45,7 @@ const PROFILES: [&str; 8] = [
     "CompatibleChat",
     "Embedding",
     "SystemOne",
+    "EmbeddedLocal",
 ];
 const QUESTION_TYPES: [&str; 4] = ["choice", "noul", "score", "box"];
 
@@ -256,7 +257,20 @@ fn validate_connection(c: &StoredConnection) -> Result<(), StorageError> {
     if c.name.is_empty() || c.name.chars().count() > 256 {
         return Err(invalid("connection name must be 1..=256 characters"));
     }
-    if !(c.endpoint.starts_with("https://") || c.endpoint.starts_with("http://")) {
+    if c.profile == "EmbeddedLocal" {
+        if c.endpoint != "embedded-local"
+            || !c.local_free
+            || c.credential_ref.is_some()
+            || c.credential_revision != 0
+            || c.refresh_operation_id.is_some()
+            || c.account_digest.is_some()
+            || c.access_expires_at_ms.is_some()
+        {
+            return Err(invalid(
+                "embedded local connections are host-owned and credential-free",
+            ));
+        }
+    } else if !(c.endpoint.starts_with("https://") || c.endpoint.starts_with("http://")) {
         return Err(invalid("endpoint must be an http(s) URL"));
     }
     if c.credential_ref.is_some() != c.credential_epoch.is_some() {

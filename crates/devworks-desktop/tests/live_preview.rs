@@ -72,6 +72,12 @@ impl Drop for Release {
         self.0.release(StreamPoint::Close);
     }
 }
+struct OpenPreviewReads(common::Gate);
+impl Drop for OpenPreviewReads {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
 struct Http(Arc<Gate>);
 struct Stream {
     gate: Arc<Gate>,
@@ -433,13 +439,25 @@ fn native_stream_is_visible_before_close_and_replaced_once_by_canonical_history(
     let other = ops::started(b.command("sessions.start", &ops::session_start(&*b, "Other chat")))
         .unwrap()
         .id;
-    let mut s = shell(&engine, &root, Script::default());
+    let preview_reads = common::Gate::new("text_preview");
+    let mut s = shell_with(
+        Ok(preview_reads.over(b.clone())),
+        &root,
+        Script::default(),
+        None,
+    );
     s.chat.selected = Some(session.as_str().into());
     let mut h = harness(s, 1200.0, 900.0);
     settle(&mut h);
+    preview_reads.fail_next_query();
     let producer = start_producer(&engine, session.clone());
     gate.wait_until(StreamPoint::AfterFirstChunk);
     until(&mut h, |h| has_text(h, "Visible"));
+    assert_eq!(
+        preview_reads.calls(),
+        2,
+        "one retry of the paused first chunk"
+    );
     assert!(has_text(&h, "Streaming response"));
     gate.release(StreamPoint::AfterFirstChunk);
     gate.wait_until(StreamPoint::Close);
@@ -488,4 +506,67 @@ fn native_stream_is_visible_before_close_and_replaced_once_by_canonical_history(
     );
     assert!(h.state().chat.text_preview.is_none());
     let _ = h.get_by_label("Visible before physical close");
+}
+
+#[test]
+fn retry_that_captures_a_newer_paused_revision_counts_as_its_first_read() {
+    let root = Root::new("live-preview-revision");
+    let gate = Arc::new(Gate::default());
+    let mut cfg = config(&root.0);
+    cfg.connection_tick = None;
+    cfg.providers = Some(ProviderComposition::new(Arc::new(Http(gate.clone()))));
+    let engine = Engine::start(cfg).unwrap();
+    let _release = Release(gate.clone());
+    let session = agent_session(&engine);
+    let backend = engine.backend();
+    let preview_reads = common::Gate::new("text_preview").refusing_queries();
+    let mut shell = shell_with(
+        Ok(preview_reads.over(backend.clone())),
+        &root,
+        Script::default(),
+        None,
+    );
+    shell.chat.selected = Some(session.as_str().into());
+    let mut h = harness(shell, 1200.0, 900.0);
+    settle(&mut h);
+    let _open_reads = OpenPreviewReads(preview_reads.clone());
+    let producer = start_producer(&engine, session.clone());
+    gate.wait_until(StreamPoint::AfterFirstChunk);
+    let first = backend.text_preview_revisions(session.as_str());
+    assert_ne!(first, [0; 2]);
+    h.step();
+    assert!(
+        h.state().wait_idle(),
+        "the read of the first revision fails"
+    );
+    assert_eq!(preview_reads.calls(), 1);
+
+    // Keep the failed reply queued so the next frame starts its retry behind the gate.
+    preview_reads.close();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !preview_reads.has_waiter() {
+        h.step();
+        assert!(
+            Instant::now() < deadline,
+            "retry waits before capturing a revision"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(preview_reads.calls(), 2);
+
+    gate.release(StreamPoint::AfterFirstChunk);
+    gate.wait_until(StreamPoint::Close);
+    assert_ne!(backend.text_preview_revisions(session.as_str()), first);
+    preview_reads.open();
+    settle(&mut h);
+    assert_eq!(
+        preview_reads.calls(),
+        3,
+        "one failed read of the first revision and two reads of the paused newer revision"
+    );
+    assert!(h.state().chat.text_preview.is_none());
+    assert!(!has_text(&h, "Streaming response"));
+
+    gate.release(StreamPoint::Close);
+    producer.join().unwrap();
 }

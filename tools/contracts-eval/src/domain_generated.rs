@@ -546,9 +546,21 @@ pub enum EndpointKind {
     CompatibleChat,
     Embedding,
     SystemOne,
+    #[schemars(extend("x-since" = 45))]
+    EmbeddedLocal,
 }
 impl Check for EndpointKind {
     fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl Revisioned for EndpointKind {
+    fn retain_revision(&mut self, _revision: u32) {}
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        if revision < 45 && matches!(self, Self::EmbeddedLocal) {
+            return Err("enum variant predates its introduction: EmbeddedLocal".into());
+        }
         Ok(())
     }
 }
@@ -8109,12 +8121,17 @@ impl Check for RouteModel {
 
 impl Revisioned for RouteModel {
     fn retain_revision(&mut self, revision: u32) {
+        self.endpoint_profile.retain_revision(revision);
         if revision < 2 {
             self.context_tokens = None;
         }
         if revision < 2 {
             self.connection_id = None;
         }
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        self.endpoint_profile.check_revision(revision)?;
+        Ok(())
     }
 }
 
@@ -8272,6 +8289,7 @@ impl Check for ConnectionRecord {
 
 impl Revisioned for ConnectionRecord {
     fn retain_revision(&mut self, revision: u32) {
+        self.profile.retain_revision(revision);
         if revision < 2 {
             self.endpoint = None;
         }
@@ -8317,6 +8335,10 @@ impl Revisioned for ConnectionRecord {
         if revision < 4 {
             self.removal_preview = None;
         }
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        self.profile.check_revision(revision)?;
+        Ok(())
     }
 }
 
@@ -8403,6 +8425,8 @@ impl Revisioned for RouteChoice {
         }
         if revision < 3 {
             self.resolved_endpoint_profile = None;
+        } else {
+            self.resolved_endpoint_profile.retain_revision(revision);
         }
         if revision < 3 {
             self.resolved_identity_origin = None;
@@ -8410,6 +8434,7 @@ impl Revisioned for RouteChoice {
     }
     fn check_revision(&self, revision: u32) -> Result<(), String> {
         self.intent.check_revision(revision)?;
+        self.resolved_endpoint_profile.check_revision(revision)?;
         Ok(())
     }
 }
@@ -10892,11 +10917,13 @@ impl Revisioned for RouterConfigAction {
     fn retain_revision(&mut self, revision: u32) {
         match self {
             Self::Connection {
+                profile,
                 enabled,
                 open_router,
                 local_free,
                 ..
             } => {
+                profile.retain_revision(revision);
                 if revision < 2 {
                     *enabled = None;
                 }
@@ -10937,6 +10964,12 @@ impl Revisioned for RouterConfigAction {
                     "union variant predates its introduction: RemoveConnectionWithDiscoveredModels"
                         .into(),
                 );
+            }
+            Self::Connection { profile, .. } => {
+                profile.check_revision(revision)?;
+            }
+            Self::Model { model, .. } => {
+                model.check_revision(revision)?;
             }
             _ => {}
         }
@@ -15719,6 +15752,7 @@ impl Check for RouteCatalogModel {
 
 impl Revisioned for RouteCatalogModel {
     fn retain_revision(&mut self, revision: u32) {
+        self.endpoint_profile.retain_revision(revision);
         if revision < 2 {
             self.context_tokens = None;
         }
@@ -15740,6 +15774,10 @@ impl Revisioned for RouteCatalogModel {
         if revision < 4 {
             self.offered_efforts = None;
         }
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        self.endpoint_profile.check_revision(revision)?;
+        Ok(())
     }
 }
 
@@ -16792,6 +16830,10 @@ impl Revisioned for PriceCatalogView {
             self.override_history.retain_revision(revision);
         }
     }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        self.models.check_revision(revision)?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -17677,7 +17719,13 @@ impl Revisioned for ModelPriceView {
         }
         if revision < 3 {
             self.endpoint_profile = None;
+        } else {
+            self.endpoint_profile.retain_revision(revision);
         }
+    }
+    fn check_revision(&self, revision: u32) -> Result<(), String> {
+        self.endpoint_profile.check_revision(revision)?;
+        Ok(())
     }
 }
 
@@ -34903,6 +34951,8 @@ impl Revisioned for OperationResult {
             Self::JobsDisable { value } => value.check_revision(revision),
             Self::JobsDelete { value } => value.check_revision(revision),
             Self::JobsInspect { value } => value.check_revision(revision),
+            Self::RouterCatalog { value } => value.check_revision(revision),
+            Self::RouterConnections { value } => value.check_revision(revision),
             Self::RouterRoute { value } => value.check_revision(revision),
             Self::RouterPin { value } => value.check_revision(revision),
             Self::RouterAvailability { value } => value.check_revision(revision),

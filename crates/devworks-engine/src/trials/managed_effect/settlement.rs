@@ -134,7 +134,14 @@ pub(super) fn publish(
             ManagedResponse::Uncertain
         }
         AttemptState::Settled if balance.local_quiescent && !balance.unknown_tail => {
-            match profile.authorize_effect(tx) {
+            let authority = profile.authorize_effect(tx).and_then(|()| {
+                devworks_core::services::approvals::disclosure::validate_publication(
+                    tx.router(),
+                    attempt.session_id.as_ref(),
+                    &attempt.attempt_id,
+                )
+            });
+            match authority {
                 Ok(()) if identity_matches => match hint {
                     Some(ManagedResponse::Cancelled) => ManagedResponse::Cancelled,
                     other => match native {

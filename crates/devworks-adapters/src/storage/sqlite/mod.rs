@@ -34,7 +34,7 @@ mod conn;
 mod connections;
 mod conventions;
 mod decisions;
-mod diagnostics;
+pub(crate) mod diagnostics;
 mod documents;
 mod dreaming;
 mod embedding;
@@ -89,7 +89,7 @@ pub use migrations::{
     MIGRATION_0033_SHA256, MIGRATION_0034_SHA256, MIGRATION_0035_SHA256, MIGRATIONS, Migration,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use seed::seed_migrated_store;
+pub use seed::{migrated_fixture_at_version, seed_migrated_store};
 
 use conn::{Role, db};
 use devworks_core::context::PrincipalKind;

@@ -45,7 +45,7 @@ impl eframe::App for App {
         if let Some(at) = self.close_at {
             if Instant::now() >= at {
                 self.close_at = None;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.shell.request_close();
             } else {
                 ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
             }
@@ -249,19 +249,18 @@ fn main() -> eframe::Result {
             .with_min_inner_size(devworks_desktop::theme::MIN_WINDOW),
         ..Default::default()
     };
-    let shell = Shell::new(ShellInit {
-        backend,
-        dialogs: Box::new(NativeDialogs),
-        memory_path,
-        control,
-        version: VERSION.to_owned(),
-    });
     let result = eframe::run_native(
         "DevWorks",
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
             Ok(Box::new(App {
-                shell,
+                shell: Shell::new(ShellInit {
+                    backend,
+                    dialogs: Box::new(NativeDialogs::new(cc)),
+                    memory_path,
+                    control,
+                    version: VERSION.to_owned(),
+                }),
                 launched: Instant::now(),
                 close_at,
                 screenshot,

@@ -63,6 +63,7 @@ pub fn release_evidence() -> serde_json::Value {
         "target": devworks_adapters::packages::host_target_triple(),
         "helpDigest": bundled_help_digest(),
         "migrations": devworks_adapters::storage::sqlite::update::shipped_witness(),
+        "localInference": devworks_adapters::local_inference::catalog_evidence(),
     })
 }
 

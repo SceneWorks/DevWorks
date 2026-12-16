@@ -20,7 +20,7 @@ use devworks_core::ports::storage::{
 use devworks_core::protocol::provider::{ArtifactRef, TranscriptBody, UserContent};
 use devworks_core::protocol::records::HostedAgentSelection;
 use devworks_core::protocol::{AttemptId, Id, ProjectId};
-use devworks_core::services::approvals::hosted_permission;
+use devworks_core::services::approvals::{disclosure, hosted_permission};
 use devworks_core::services::runs::substrate::{ActivationFailure, Admission, DispatchRequest};
 use devworks_core::services::runs::{ControlService, Target, root_assignments};
 use devworks_core::services::sessions::{
@@ -77,6 +77,7 @@ pub trait HostedAgentConnector: HostedAgentCatalog + std::fmt::Debug {
 }
 
 pub struct HostedTurn {
+    pub disclosure: Option<disclosure::HostedClearance>,
     pub id: Id,
     pub selection: HostedAgentSelection,
     pub prompt: String,
@@ -344,6 +345,7 @@ struct Owner {
     ctx: InvocationContext,
     turn: Id,
     admission: Option<Admission>,
+    publication: Option<Option<String>>,
 }
 
 pub(super) fn steering_text(text: &str) -> bool {
@@ -365,6 +367,11 @@ impl Owner {
         self.ctx.session_id().expect("constructed from a session")
     }
     fn current(&self, tx: &mut dyn WriteTransaction) -> Result<StoredSession, StorageError> {
+        if let Some(expected) = &self.publication
+            && disclosure::publication_stamp(tx.router(), self.session())? != *expected
+        {
+            return Err(StorageError::ScopeDenied);
+        }
         let session = tx
             .sessions()
             .session(self.session())?
@@ -510,9 +517,45 @@ fn native_uuid(domain: &str, ctx: &InvocationContext, id: &Id) -> String {
     )
 }
 
+async fn prepare_disclosure(
+    engine: &TurnEngine,
+    owner: &Owner,
+    selection: &HostedAgentSelection,
+    prompt: &HostedPrompt,
+    stop: &watch::Receiver<bool>,
+) -> Result<Option<disclosure::HostedClearance>, StorageError> {
+    let Some(assignment) = owner.ctx.assignment_id() else {
+        return Ok(None);
+    };
+    let request = disclosure::Request {
+        session: owner.session().clone(),
+        purpose: "HostedDelegation".into(),
+        conversation_intent: None,
+        input_digest: devworks_core::fingerprint::canonical_digest_or_text(&serde_json::json!([
+            prompt.text,
+            prompt.attachments
+        ])),
+        destination: disclosure::Destination::Delegation {
+            assignment: assignment.clone(),
+            connector: selection.clone(),
+        },
+        intent: serde_json::json!({"turn":owner.turn,"selection":selection}),
+    };
+    let context = owner.ctx.clone();
+    let app = engine.store().clone();
+    let cancelled = stop.clone();
+    store::blocking(move || {
+        let approval = disclosure::await_owner(&*app, &context, &request, || {
+            *cancelled.borrow() || cancelled.has_changed().is_err()
+        })?;
+        Ok::<_, StorageError>(Some(disclosure::HostedClearance { request, approval }))
+    })
+    .await
+}
+
 async fn drive(
     engine: &TurnEngine,
-    owner: Owner,
+    mut owner: Owner,
     prepared: Begin,
     prompt: HostedPrompt,
     stop: watch::Receiver<bool>,
@@ -547,12 +590,30 @@ async fn drive(
                             retained.as_ref(),
                         )
                     });
-            match prompt
-                .exact_attachments(engine, &selection, attachment_capabilities)
+            let prepared = async {
+                let clearance = prepare_disclosure(engine, &owner, &selection, &prompt, &stop)
+                    .await
+                    .map_err(|_| "Protected assignment disclosure was refused.")?;
+                let session = owner.session().clone();
+                let stamp = store::read(engine.store(), move |r| {
+                    disclosure::publication_stamp(r.router(), &session)
+                })
                 .await
-            {
-                Ok(attachments) => {
+                .map_err(|_| "The hosted session is unavailable.")?;
+                if stamp.is_some() && clearance.is_none() {
+                    return Err("Protected sessions cannot open hosted chat.");
+                }
+                let attachments = prompt
+                    .exact_attachments(engine, &selection, attachment_capabilities)
+                    .await?;
+                Ok((clearance, stamp, attachments))
+            }
+            .await;
+            match prepared {
+                Ok((disclosure, stamp, attachments)) => {
+                    owner.publication = Some(stamp);
                     let turn = HostedTurn {
+                        disclosure,
                         native_session_id: native_uuid(
                             "hosted-session",
                             &owner.ctx,
@@ -823,6 +884,7 @@ async fn refuse_child(
             )?
             .map_err(|fence| invalid(&format!("Hosted child refusal fenced: {fence:?}")))?;
         let owner = Owner {
+            publication: None,
             ctx,
             turn: assignment.0,
             admission: Some(admission),

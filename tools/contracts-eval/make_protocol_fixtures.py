@@ -42,6 +42,7 @@ add('transcript-query','session-query-request',{'protocol':P,'queryId':'q-a','se
 add('transcript-query-too-large','session-query-request',{'protocol':P,'queryId':'q-a','sessionId':'session-a','limit':501},False)
 # Revision 8 reads carry the tool dispatch fence and accepted-operation outcomes.
 add('transcript-query-r8','session-query-request',{'protocol':P,'queryId':'q-a','sessionId':'session-a','limit':100,'schemaRevision':8})
+add('transcript-query-r45','session-query-request',{'protocol':P,'queryId':'q-a','sessionId':'session-a','limit':100,'schemaRevision':45})
 def batch(bid,entries,expected='1',epoch='0'):return {'protocol':P,'batchId':bid,'sessionId':'session-a','contextEpoch':epoch,'expectedNextSequence':expected,'entries':entries}
 def entry(eid,seq,body):return {'entryId':eid,'sequence':str(seq),'body':body}
 entries=[entry('entry-call',1,{'kind':'ToolCallRecorded','toolCall':call}),entry('entry-response',2,{'kind':'ToolResponseRecorded','call':call['call'],'outcome':{'kind':'ApprovalRequired','approvalId':'approval-a','operationId':'op-a'}})]
@@ -123,7 +124,22 @@ envelope={'protocol':P,'route':route,'options':options,'requestArtifact':artifac
 add('durable-attempt-with-native-binding','attempt-envelope',envelope)
 mut('reject-foreign-attempt-native-item','attempt-envelope',envelope,lambda v:v['nativeContinuation'][0]['binding'].update({'accountRevision':'2'}),schema=True)
 mut('reject-persisted-authorization-header','attempt-envelope',envelope,lambda v:v.update({'authorization':'Bearer forbidden'}))
-add('capability-unknown-is-explicit','capability-snapshot',{'binding':binding,'revision':'1','tools':'Supported','parallelTools':'Unknown','inputImages':'Supported','structuredOutput':'Unknown','embeddings':'Unsupported','cancellation':'Unknown','requestObservation':'Unsupported','cacheMetrics':'Unknown','contextTokens':'128000','outputTokens':'16000'})
+capability={'binding':binding,'revision':'1','tools':'Supported','parallelTools':'Unknown','inputImages':'Supported','structuredOutput':'Unknown','embeddings':'Unsupported','cancellation':'Unknown','requestObservation':'Unsupported','cacheMetrics':'Unknown','contextTokens':'128000','outputTokens':'16000'}
+add('capability-unknown-is-explicit','capability-snapshot',capability)
+# Embedded bindings belong to revision 45, including those in opaque transcript items.
+local_binding = {**binding, 'endpointProfile': 'EmbeddedLocal'}
+local_entry = entry('entry-local', 3, {'kind': 'NativeItem', 'binding': local_binding, 'artifact': artifact})
+for name, value in [
+    ('provider-event', {**event, 'binding': local_binding, 'event': {'kind': 'Heartbeat'}}),
+    ('route-decision', {**route, 'binding': local_binding}),
+    ('attempt-envelope', {**envelope, 'route': {**route, 'binding': local_binding},
+                          'nativeContinuation': [{'binding': local_binding, 'artifact': artifact}]}),
+    ('capability-snapshot', {**capability, 'binding': local_binding}),
+    ('transcript-batch', {**b, 'entries': [*entries, local_entry]}),
+    ('transcript-page', {**page, 'entries': [*entries, local_entry]}),
+]:
+    add('reject-early-embedded-' + name, name, value, False)
+    add('accept-embedded-' + name, name + '.r45', value)
 OUT.joinpath('provider-package-fixtures.json').write_text(json.dumps(CASES,ensure_ascii=False,indent=2)+'\n')
 # Native state-model traces, including failure atomicity and unchanged prior state after rejection.
 SCENARIOS=[]

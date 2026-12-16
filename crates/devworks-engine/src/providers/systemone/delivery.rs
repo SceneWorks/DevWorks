@@ -135,6 +135,13 @@ impl SystemOne {
                         .map_err(|_| StorageError::ScopeDenied)?,
                 ),
         );
+        let protected = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+            context
+                .session_id()
+                .map(|id| read.router().protected_routes(id).map(|r| !r.is_empty()))
+                .transpose()
+                .map(|v| v.unwrap_or(false))
+        })?;
         let material = OwnedMaterials {
             store: managed.map_or(&*self.store, |m| m.profile.store().as_ref()),
             artifacts: managed.map_or(&*self.artifacts, |m| m.profile.artifacts().as_ref()),
@@ -182,6 +189,7 @@ impl SystemOne {
             &context,
             materialized.len(),
             managed.map(|m| &m.candidate),
+            !protected,
         )?;
         let candidates = if let Some(m) = managed {
             if !verified.contains(&m.candidate) {
@@ -274,6 +282,36 @@ impl SystemOne {
             if quote.connection_revision != Some(connection.revision) {
                 continue;
             }
+            let disclosure = context.session_id().map(|session| {
+                use devworks_core::services::approvals::disclosure::{Destination, Request};
+                Request {
+                    session: session.clone(),
+                    destination: Destination::Provider {
+                        connection: model.connection_id.clone(),
+                        model: model.id.clone(),
+                    },
+                    purpose: "Decision".into(),
+                    conversation_intent: None,
+                    input_digest: devworks_core::fingerprint::sha256_hex(&body),
+                    intent: json!([
+                        intent.input.model_id,
+                        intent.input.use_pool,
+                        intent.automatic_tier
+                    ]),
+                }
+            });
+            let authorized = disclosure
+                .as_ref()
+                .map(|scope| {
+                    devworks_core::services::approvals::disclosure::await_owner(
+                        &*self.store,
+                        &context,
+                        scope,
+                        || cancel.is_cancelled() || deadline.remaining(clock).is_zero(),
+                    )
+                })
+                .transpose()?
+                .flatten();
             let access = match self.connections.access(&model.connection_id, None) {
                 Ok(access)
                     if access.profile == "SystemOne"
@@ -321,14 +359,15 @@ impl SystemOne {
                 timeout,
                 reply.clone(),
             );
-            if let Some(managed) = managed {
+            {
                 let access_owner = self.connections.clone();
                 let store = self.store.clone();
                 let fence = self.usage.accounting_fence();
-                let custody = managed.custody.clone();
+                let custody = managed.map(|m| m.custody.clone());
                 let ctx = context.clone();
                 let connection = connection.clone();
                 let expected = fences.clone();
+                let stopped = cancel.clone();
                 source.before_open = Some(Box::new(move |attempt| {
                     let access = access_owner
                         .access(&attempt.connection_id, None)
@@ -347,7 +386,23 @@ impl SystemOne {
                         )? {
                             return Err(StorageError::ScopeDenied);
                         }
-                        custody.before_send(tx, &attempt)
+                        if let Some(custody) = &custody {
+                            custody.before_send(tx, &attempt)?;
+                        }
+                        if stopped.is_cancelled() {
+                            return Err(StorageError::Cancelled);
+                        }
+                        if let Some(scope) = &disclosure {
+                            use devworks_core::services::approvals::disclosure;
+                            disclosure::dispatch(tx, scope, authorized.as_ref())?;
+                            if let Some(stamp) =
+                                disclosure::publication_stamp(tx.router(), &scope.session)?
+                            {
+                                tx.router()
+                                    .record_protected_attempt(&attempt.attempt_id, &stamp)?;
+                            }
+                        }
+                        Ok(())
                     })
                 }));
             }
@@ -429,7 +484,11 @@ impl SystemOne {
                         let operation = operation.id.clone();
                         let model_id = model.id.clone();
                         let digest = devworks_core::fingerprint::sha256_hex(&raw);
+                        let session = context.session_id().cloned();
+                        let attempt_id = balance.attempt_id;
                         self.usage.accounting_fence().write(&*self.store, move |tx| {
+                            devworks_core::services::approvals::disclosure::validate_publication(
+                                tx.router(), session.as_ref(), &attempt_id)?;
                             let record = tx.operations().operation(&operation)?.ok_or(StorageError::ScopeDenied)?;
                             let attempt = record.latest_attempt().ok_or(StorageError::ScopeDenied)?;
                             tx.operations().observe(&operation, attempt.attempt_no, json!({
@@ -447,6 +506,7 @@ impl SystemOne {
                         &intent,
                         &context,
                         CompletedDecision {
+                            attempt_id: balance.attempt_id,
                             request_id,
                             model_id: model.id,
                             schema: result_schema,
@@ -525,6 +585,7 @@ impl SystemOne {
         context: &InvocationContext,
         size: usize,
         selected: Option<&devworks_core::services::router::decisions::Candidate>,
+        check_access: bool,
     ) -> Result<Vec<devworks_core::services::router::decisions::Candidate>, StorageError> {
         let pooled = intent.input.use_pool == Some(true);
         let schemas = self.schemas.get().ok_or(StorageError::ViewUnavailable)?;
@@ -556,7 +617,7 @@ impl SystemOne {
             if check_body_size(&model, intent, input_bytes)?
                 && input_bytes <= systemone::MAX_REQUEST_BYTES
                 && schema_document(schemas.as_ref(), context, &schema).is_ok()
-                && self.connections.access(&model.connection_id, None).is_ok()
+                && (!check_access || self.connections.access(&model.connection_id, None).is_ok())
             {
                 verified.push(candidate);
             }
@@ -588,7 +649,13 @@ impl SystemOne {
             &mut |_, _, _, _| Err(devworks_core::providers::ProviderError::MaterialUnavailable),
         )
         .map_err(|_| StorageError::ScopeDenied)?;
-        let verified = self.verified_candidates(&intent, ctx, body.len(), None)?;
+        let protected = read_snapshot(&*self.store, &ReadOptions::default(), |r| {
+            ctx.session_id()
+                .map(|session| r.router().protected_routes(session))
+                .transpose()
+                .map(|routes| routes.is_some_and(|lineage| !lineage.is_empty()))
+        })?;
+        let verified = self.verified_candidates(&intent, ctx, body.len(), None, !protected)?;
         let router = DecisionService::new(Arc::new(profile.local_router()));
         run_write(
             profile.store().as_ref(),
@@ -690,6 +757,15 @@ impl SystemOne {
                 if delivery.cancel_requested || delivery.operation_id.as_ref() != Some(&operation.id) {
                     return Err(StorageError::Cancelled);
                 }
+                let inference = tx.usage().inference_attempt(&complete.attempt_id)?.ok_or(StorageError::ScopeDenied)?;
+                if inference.state != AttemptState::Settled || inference.request_id != complete.request_id
+                    || inference.catalog_model_id != complete.model_id || inference.purpose != "Decision"
+                    || inference.actor_id != *context.principal() || inference.session_id.as_ref() != context.session_id()
+                {
+                    return Err(StorageError::ScopeDenied);
+                }
+                devworks_core::services::approvals::disclosure::validate_publication(
+                    tx.router(), context.session_id(), &inference.attempt_id)?;
                 let version = service.commit_host_bytes_in_scope(tx, &pending, HostArtifactPublication {
                     title: "SystemOne response", media_type: "application/json",
                     provenance: json!({"kind":"SystemOneDecision", "trust":"Untrusted", "requestId":complete.request_id, "operationId":operation.id}),
@@ -713,6 +789,7 @@ impl SystemOne {
 }
 
 struct CompletedDecision {
+    attempt_id: Id,
     request_id: Id,
     model_id: Id,
     schema: SchemaRef,

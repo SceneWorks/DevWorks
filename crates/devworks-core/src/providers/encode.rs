@@ -58,6 +58,7 @@ pub fn prepare(
     };
     let mut required_betas = Vec::new();
     let mut recorded_context = None;
+    let mut local = None;
     let (body, tools, response_mode, embedding_dimensions) = match &request.input {
         InferenceInput::Embedding {
             dimensions, inputs, ..
@@ -122,22 +123,40 @@ pub fn prepare(
                 &mut context,
                 matches!(request.purpose, InferencePurpose::Compaction),
             )?;
-            let body = encoder.generation(
-                &context,
-                request,
-                &tools,
-                response_headroom_tokens.get(),
-                constraints,
-                capabilities,
-            )?;
             let response_mode = context
                 .parameters
                 .response_mode
                 .unwrap_or(ResponseMode::Streaming);
+            let body = if profile == EndpointProfile::EmbeddedLocal {
+                local = Some(std::sync::Arc::new(
+                    encoder.local_generation(
+                        context,
+                        request,
+                        tools.clone(),
+                        u32::try_from(response_headroom_tokens.get())
+                            .map_err(|_| ProviderError::InvalidInput("local_response_headroom"))?,
+                        capabilities,
+                    )?,
+                ));
+                Value::Null
+            } else {
+                encoder.generation(
+                    &context,
+                    request,
+                    &tools,
+                    response_headroom_tokens.get(),
+                    constraints,
+                    capabilities,
+                )?
+            };
             (body, tools, response_mode, None)
         }
     };
-    let bytes = bounded_json(&body, limits.request_bytes)?;
+    let bytes = if local.is_some() {
+        Vec::new()
+    } else {
+        bounded_json(&body, limits.request_bytes)?
+    };
     let path = match profile {
         EndpointProfile::AnthropicMessages | EndpointProfile::ClaudeSubscriptionMessages => {
             "/v1/messages"
@@ -147,6 +166,7 @@ pub fn prepare(
         }
         EndpointProfile::OpenRouterChat | EndpointProfile::CompatibleChat => "/chat/completions",
         EndpointProfile::Embedding => "/embeddings",
+        EndpointProfile::EmbeddedLocal => "",
     };
     let mut headers = vec![
         ("Content-Type".into(), "application/json".into()),
@@ -189,10 +209,15 @@ pub fn prepare(
     }
     Ok(PreparedRequest {
         identity,
-        profile,
+        profile: profile.clone(),
         path,
         body: bytes,
-        headers,
+        local,
+        headers: if profile == EndpointProfile::EmbeddedLocal {
+            Vec::new()
+        } else {
+            headers
+        },
         response_mode,
         tools,
         embedding_dimensions,
@@ -200,7 +225,11 @@ pub fn prepare(
         skill_eligibility: None,
         recorded_revisions: None,
         evaluation_sources: None,
-        session_key,
+        session_key: if profile == EndpointProfile::EmbeddedLocal {
+            None
+        } else {
+            session_key
+        },
         artifact_refs: tracked.references.into_inner(),
     })
 }
@@ -388,6 +417,11 @@ fn check(
                 return Err(ProviderError::Unsupported("chat_parameter"));
             }
         }
+        EndpointProfile::EmbeddedLocal => {
+            if p.user_id.is_some() {
+                return Err(ProviderError::Unsupported("local_user_id"));
+            }
+        }
         EndpointProfile::Embedding => return Err(ProviderError::Unsupported("generation")),
     }
     Ok(())
@@ -443,6 +477,144 @@ fn bounded_json(body: &Value, max: usize) -> Result<Vec<u8>, ProviderError> {
 }
 
 impl Encoder<'_> {
+    fn local_generation(
+        &self,
+        context: ProviderContext,
+        request: &InferenceRequest,
+        mut tools: Vec<PreparedTool>,
+        response_headroom: u32,
+        caps: &Capabilities,
+    ) -> Result<local::Request, ProviderError> {
+        use local::{Content, Message, Role, ToolCall};
+        let parameters = context.parameters;
+        match parameters.tool_choice {
+            Some(ToolChoice::Any | ToolChoice::Tool { .. }) => {
+                return Err(ProviderError::Unsupported("local_forced_tool_choice"));
+            }
+            Some(ToolChoice::None) => tools.clear(),
+            _ => {}
+        }
+        let mut messages = Vec::new();
+        for instruction in context.instructions {
+            self.charge_json(&instruction.text)?;
+            messages.push(Message {
+                role: Role::System,
+                content: vec![Content::Text(instruction.text)],
+                tools: Vec::new(),
+                thinking: None,
+            });
+        }
+        for message in context.messages {
+            let role = match message.role {
+                MessageRole::User => Role::User,
+                MessageRole::Assistant => Role::Assistant,
+            };
+            let mut turn = Message {
+                role,
+                content: Vec::new(),
+                tools: Vec::new(),
+                thinking: None,
+            };
+            for block in message.content {
+                match block {
+                    ContentBlock::Text { text, .. } => {
+                        self.charge_json(&text)?;
+                        turn.content.push(Content::Text(text));
+                    }
+                    ContentBlock::Image { artifact, .. } => {
+                        turn.content.push(self.local_image(&artifact)?);
+                    }
+                    ContentBlock::ToolCall {
+                        wire_name,
+                        arguments,
+                        ..
+                    } => {
+                        let arguments = self.json(&arguments)?;
+                        turn.tools.push(ToolCall {
+                            name: wire_name,
+                            arguments: arguments
+                                .as_object()
+                                .cloned()
+                                .ok_or(ProviderError::InvalidInput("tool_arguments"))?,
+                        });
+                    }
+                    ContentBlock::ToolResult {
+                        content, is_error, ..
+                    } => {
+                        flush_local(&mut messages, &mut turn);
+                        let mut content = content
+                            .into_iter()
+                            .map(|block| match block {
+                                ResultBlock::Text { text } => {
+                                    self.charge_json(&text)?;
+                                    Ok(Content::Text(text))
+                                }
+                                ResultBlock::Image { artifact, .. } => self.local_image(&artifact),
+                                ResultBlock::DocumentEvidence { .. } => {
+                                    Err(ProviderError::InvalidInput(
+                                        "document_evidence_not_materialized",
+                                    ))
+                                }
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        if is_error {
+                            let notice = "The tool returned an error.";
+                            self.charge_json(&notice)?;
+                            content.insert(0, Content::Text(notice.into()));
+                        }
+                        messages.push(Message {
+                            role: Role::Tool,
+                            content,
+                            tools: Vec::new(),
+                            thinking: None,
+                        });
+                    }
+                    ContentBlock::Native { binding, artifact } => {
+                        let value = self.native(&binding, &artifact)?;
+                        let item = value.as_object().ok_or(ProviderError::ForeignNative)?;
+                        if item.len() != 1
+                            || turn.thinking.is_some()
+                            || !matches!(role, Role::Assistant)
+                        {
+                            return Err(ProviderError::ForeignNative);
+                        }
+                        let text = item
+                            .get("localThinking")
+                            .and_then(Value::as_str)
+                            .ok_or(ProviderError::ForeignNative)?;
+                        turn.thinking = Some(text.to_owned());
+                    }
+                }
+            }
+            flush_local(&mut messages, &mut turn);
+        }
+        let schema = request
+            .options
+            .output_schema
+            .as_ref()
+            .map(|schema| materialize::schema(self.materials, schema))
+            .transpose()?;
+        self.charge_json(&schema)?;
+        let effort = effort::normalize_effort(&parameters, &request.options, caps)?.effective;
+        Ok(local::Request {
+            messages,
+            tools,
+            max_new_tokens: parameters
+                .max_output_tokens
+                .unwrap_or(response_headroom)
+                .min(response_headroom),
+            parameters,
+            effort,
+            schema,
+            deadline_ms: request.options.deadline_ms,
+        })
+    }
+
+    fn local_image(&self, reference: &ArtifactRef) -> Result<local::Content, ProviderError> {
+        let (media_type, bytes) = self.image_bytes(reference, false)?;
+        Ok(local::Content::Image { media_type, bytes })
+    }
+
     fn charge_json<T: serde::Serialize + ?Sized>(&self, value: &T) -> Result<(), ProviderError> {
         struct Size {
             bytes: usize,
@@ -532,6 +704,19 @@ impl Encoder<'_> {
         Ok(value)
     }
     fn image(&self, r: &ArtifactRef) -> Result<(String, String), ProviderError> {
+        use base64::Engine as _;
+        let (media_type, bytes) = self.image_bytes(r, true)?;
+        Ok((
+            media_type,
+            base64::engine::general_purpose::STANDARD.encode(&bytes),
+        ))
+    }
+
+    fn image_bytes(
+        &self,
+        r: &ArtifactRef,
+        base64: bool,
+    ) -> Result<(String, Vec<u8>), ProviderError> {
         if !matches!(
             r.media_type.as_str(),
             "image/png" | "image/jpeg" | "image/gif" | "image/webp"
@@ -539,17 +724,20 @@ impl Encoder<'_> {
             return Err(ProviderError::Unsupported("image_media_type"));
         }
         let raw = u64::try_from(r.byte_length.get()).map_err(|_| ProviderError::TooLarge)?;
-        let encoded = raw
-            .checked_add(2)
-            .and_then(|n| (n / 3).checked_mul(4))
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or(ProviderError::TooLarge)?;
+        let charged = if base64 {
+            raw.checked_add(2)
+                .and_then(|n| (n / 3).checked_mul(4))
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(ProviderError::TooLarge)?
+        } else {
+            usize::try_from(raw).map_err(|_| ProviderError::TooLarge)?
+        };
         // Charge every occurrence, even repeated refs to the same authorized blob.
         // The final bounded writer accounts for all profile-specific JSON overhead.
         let expanded = self
             .expanded_artifact_bytes
             .get()
-            .checked_add(encoded)
+            .checked_add(charged)
             .and_then(|n| n.checked_add(r.media_type.len() + 32))
             .filter(|n| *n <= self.limits.request_bytes)
             .ok_or(ProviderError::TooLarge)?;
@@ -560,11 +748,7 @@ impl Encoder<'_> {
         if bytes.len() as u64 != raw {
             return Err(ProviderError::InvalidInput("artifact_length"));
         }
-        use base64::Engine as _;
-        Ok((
-            r.media_type.clone(),
-            base64::engine::general_purpose::STANDARD.encode(&bytes),
-        ))
+        Ok((r.media_type.clone(), bytes))
     }
 
     fn native(
@@ -846,7 +1030,9 @@ impl Encoder<'_> {
                     });
                 }
             }
-            EndpointProfile::Embedding => unreachable!("generation checked"),
+            EndpointProfile::Embedding | EndpointProfile::EmbeddedLocal => {
+                unreachable!("HTTP generation only")
+            }
         }
         if let Some(v) = &p.prompt_cache_key {
             body["prompt_cache_key"] = json!(v);
@@ -1154,6 +1340,16 @@ fn flush_chat(
 fn flush_responses(m: &Message, parts: &mut Vec<Value>, out: &mut Vec<Value>) {
     if !parts.is_empty() {
         out.push(json!({"role":role(&m.role),"content":std::mem::take(parts)}));
+    }
+}
+fn flush_local(messages: &mut Vec<local::Message>, turn: &mut local::Message) {
+    if !turn.content.is_empty() || !turn.tools.is_empty() || turn.thinking.is_some() {
+        messages.push(local::Message {
+            role: turn.role,
+            content: std::mem::take(&mut turn.content),
+            tools: std::mem::take(&mut turn.tools),
+            thinking: turn.thinking.take(),
+        });
     }
 }
 fn role(r: &MessageRole) -> &'static str {

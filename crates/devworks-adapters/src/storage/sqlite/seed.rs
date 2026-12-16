@@ -23,6 +23,26 @@ fn open_seed_writer(path: &Path) -> Connection {
         .expect("open seed store")
 }
 
+/// Builds an empty in-memory store using the shipped migrations through the requested version.
+pub fn migrated_fixture_at_version(version: i64) -> Connection {
+    let last = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == version)
+        .expect("fixture version in shipped migrations");
+    let conn = Connection::open_in_memory().expect("open fixture store");
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    conn::register_vec(&conn).expect("register fixture SQLite extensions");
+    migrations::prepare(
+        &conn,
+        &MIGRATIONS[..=last],
+        || "fixture".into(),
+        0,
+        "fixture",
+    )
+    .expect("migrate fixture store");
+    conn
+}
+
 /// The migrated database file, built on first use.
 fn template() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();

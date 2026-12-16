@@ -107,6 +107,7 @@ pub(crate) async fn chat(
         .with_lineage(Some(project.clone()), None, None)
         .with_session(intent.session_id.clone());
     let owner = Owner {
+        publication: None,
         ctx,
         turn: operation.id.0.clone(),
         admission: None,

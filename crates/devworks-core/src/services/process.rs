@@ -249,6 +249,8 @@ pub struct ShutdownReport {
     /// Actual inference attempts whose local transport closure was not verified. The process
     /// supervisor alone supplies none; the composed runtime fills this after bounded draining.
     pub unclosed_inference_attempts: Vec<Id>,
+    /// Whether the composed local accelerator worker acknowledged release before the deadline.
+    pub local_accelerator_closed: bool,
 }
 
 impl ShutdownReport {
@@ -265,7 +267,7 @@ impl ShutdownReport {
             return Err(StorageError::Busy);
         }
         self.reconciliation?;
-        if !self.unclosed_inference_attempts.is_empty() {
+        if !self.unclosed_inference_attempts.is_empty() || !self.local_accelerator_closed {
             return Err(StorageError::Busy);
         }
         Ok(stopped)
@@ -1170,6 +1172,7 @@ impl ProcessSupervisor {
             containers: None,
             reconciliation,
             unclosed_inference_attempts: Vec::new(),
+            local_accelerator_closed: true,
         }
     }
 

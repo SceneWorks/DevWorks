@@ -912,6 +912,20 @@ impl SchemaDocuments for RegisteredSchemas {
             self.selected_native_alias(ctx, alias, reference)?;
             return Ok(alias.document());
         }
+        use devworks_core::providers::chat_reply;
+        if reference.schema_id.as_str() == chat_reply::SCHEMA_ID {
+            return if ctx.ingress_namespace().as_str() == "workspace-replies"
+                && ctx
+                    .workspace_reply()
+                    .and_then(|reply| reply.output_schema.as_ref())
+                    == Some(reference)
+                && reference == &chat_reply::reference()
+            {
+                Ok(chat_reply::document())
+            } else {
+                Err(ProviderError::MaterialUnavailable)
+            };
+        }
         let decision = devworks_core::providers::systemone::result_reference();
         if reference.schema_id == decision.schema_id {
             return if equal(reference, &decision) {

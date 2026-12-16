@@ -202,6 +202,22 @@ impl ControlEpoch {
         grants: i64::MAX,
         held: true,
     };
+    /// Reads the same lease fence in either the admission writer or an ordinary snapshot.
+    pub(crate) fn read(resources: &dyn ResourceRead) -> Result<Self, StorageError> {
+        let key = canonical_key(
+            ResourceScopeKind::Machine,
+            None,
+            crate::services::resources::DESKTOP,
+        );
+        let Some(resource) = resources.resource_by_key(&key)? else {
+            return Ok(Self::QUIET);
+        };
+        Ok(Self {
+            grants: resource.fence_seq,
+            held: !resources.holders(&resource.id, 0, 1)?.is_empty(),
+        })
+    }
+
     /// Whether someone holds desktop control.
     pub fn held(&self) -> bool {
         self.held
@@ -267,18 +283,7 @@ impl DesktopService {
     /// The desktop control state now ([`ControlEpoch`]); unreadable state is held.
     pub fn control_epoch(&self) -> ControlEpoch {
         read_snapshot(&*self.store, &ReadOptions::default(), |snapshot| {
-            let key = canonical_key(
-                ResourceScopeKind::Machine,
-                None,
-                crate::services::resources::DESKTOP,
-            );
-            let Some(resource) = snapshot.resources().resource_by_key(&key)? else {
-                return Ok(ControlEpoch::QUIET);
-            };
-            Ok(ControlEpoch {
-                grants: resource.fence_seq,
-                held: !snapshot.resources().holders(&resource.id, 0, 1)?.is_empty(),
-            })
+            ControlEpoch::read(snapshot.resources())
         })
         .unwrap_or(ControlEpoch::UNKNOWN)
     }

@@ -211,12 +211,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "provider-event" => serde_json::from_str::<ProviderEvent>(&raw)
                             .map_err(|e| e.to_string())
                             .and_then(|v| {
+                                v.binding.check_endpoint_revision(revision)?;
                                 v.validate().map_err(str::to_owned)?;
                                 serde_json::to_value(v).map_err(|e| e.to_string())
                             }),
                         "transcript-batch" => serde_json::from_str::<TranscriptBatch>(&raw)
                             .map_err(|e| e.to_string())
                             .and_then(|v| {
+                                v.check_endpoint_revision(revision)?;
                                 v.validate().map_err(str::to_owned)?;
                                 serde_json::to_value(v).map_err(|e| e.to_string())
                             }),
@@ -240,6 +242,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "transcript-page" => serde_json::from_str::<TranscriptPage>(&raw)
                             .map_err(|e| e.to_string())
                             .and_then(|v| {
+                                at_revision(&v, revision)?;
                                 v.validate().map_err(str::to_owned)?;
                                 serde_json::to_value(v).map_err(|e| e.to_string())
                             }),
@@ -309,15 +312,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "attempt-envelope" => serde_json::from_str::<AttemptEnvelope>(&raw)
                             .map_err(|e| e.to_string())
                             .and_then(|v| {
+                                v.route.binding.check_endpoint_revision(revision)?;
                                 v.validate().map_err(str::to_owned)?;
                                 serde_json::to_value(v).map_err(|e| e.to_string())
                             }),
                         "route-decision" => serde_json::from_str::<RouteDecision>(&raw)
                             .map_err(|e| e.to_string())
-                            .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
+                            .and_then(|v| {
+                                v.binding.check_endpoint_revision(revision)?;
+                                serde_json::to_value(v).map_err(|e| e.to_string())
+                            }),
                         "capability-snapshot" => serde_json::from_str::<CapabilitySnapshot>(&raw)
                             .map_err(|e| e.to_string())
-                            .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
+                            .and_then(|v| {
+                                v.binding.check_endpoint_revision(revision)?;
+                                serde_json::to_value(v).map_err(|e| e.to_string())
+                            }),
                         "graph-read-request" => serde_json::from_str::<GraphReadRequest>(&raw)
                             .map_err(|e| e.to_string())
                             .and_then(|v| {
@@ -690,6 +700,18 @@ mod revision {
     fn strip(v: &mut Value, revision: u32) {
         match v {
             Value::Object(m) => {
+                if let Some(Value::Object(variants)) = m.remove("x-enum-since") {
+                    let values = m
+                        .get_mut("enum")
+                        .and_then(Value::as_array_mut)
+                        .expect("revisioned string enum");
+                    values.retain(|value| {
+                        !value
+                            .as_str()
+                            .and_then(|name| variants.get(name))
+                            .is_some_and(|variant| later(variant, revision))
+                    });
+                }
                 let mut gone = Vec::new();
                 if let Some(Value::Object(props)) = m.get_mut("properties") {
                     gone = props

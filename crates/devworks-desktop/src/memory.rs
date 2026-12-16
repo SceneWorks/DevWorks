@@ -49,6 +49,10 @@ pub struct UnconfirmedAttachment {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DraftMemory {
     pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_reply: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_off_model: Option<devworks_core::protocol::Id>,
     /// Attachments already stored as artifacts (uploads still running are not restored).
     pub attachments: Vec<StoredAttachment>,
     #[serde(default)]
@@ -353,6 +357,8 @@ mod tests {
             "s-1".into(),
             DraftMemory {
                 text: "draft".into(),
+                structured_reply: true,
+                thinking_off_model: Some(devworks_core::protocol::Id::new("model-a").unwrap()),
                 attachments: Vec::new(),
                 unconfirmed: Vec::new(),
                 uploads: Vec::new(),

@@ -1,5 +1,5 @@
 //! Native-only readback and exact cancellation for human-owned hosted project Chat.
-use crate::providers::live::LiveTurn;
+use crate::providers::live::{LiveTurn, PreviewOutcome, PreviewRead};
 use crate::runtime::Runtime;
 use devworks_core::context::{InvocationContext, PrincipalKind};
 use devworks_core::ports::storage::{
@@ -262,9 +262,20 @@ impl Runtime {
         ctx: &InvocationContext,
         id: &Id,
     ) -> Result<Option<Option<LiveTurn>>, StorageError> {
+        self.read_hosted_chat_preview(ctx, id)?
+            .map(|read| read.outcome.into_result())
+            .transpose()
+    }
+
+    pub fn read_hosted_chat_preview(
+        &self,
+        ctx: &InvocationContext,
+        id: &Id,
+    ) -> Result<Option<PreviewRead>, StorageError> {
         let store = &**self.store();
         human(&store.info(), ctx)?;
-        read_snapshot(store, &Default::default(), |read| {
+        let (revision, candidate) = self.turn_engine().hosted_chat_text.capture(id);
+        let checked = read_snapshot(store, &Default::default(), |read| {
             let Some((session, _)) = owner(read, ctx, id)? else {
                 return Ok(None);
             };
@@ -278,21 +289,27 @@ impl Runtime {
                     .project(project)?
                     .is_some_and(|p| p.lifecycle == ACTIVE)
             {
-                return Ok(Some(None));
+                return Ok(Some(PreviewOutcome::Denied));
             }
-            let mut preview = self
-                .turn_engine()
-                .hosted_chat_text
-                .snapshot(id)
-                .filter(|turn| turn.context_epoch == session.context_epoch);
-            if let Some(turn) = &preview
-                && turn.finalized_through.is_none()
-                && !super::chat::live_reply_current(read.queue(), id, &turn.attempt_id.0)?
+            if let Some(turn) = &candidate
+                && (turn.context_epoch != session.context_epoch
+                    || (turn.finalized_through.is_none()
+                        && !super::chat::live_reply_current(read.queue(), id, &turn.attempt_id.0)?))
             {
-                preview = None;
+                return Ok(Some(PreviewOutcome::Denied));
             }
-            Ok(Some(preview))
-        })
+            Ok(Some(PreviewOutcome::Current(candidate)))
+        });
+        match checked {
+            Ok(outcome) => Ok(outcome.map(|outcome| PreviewRead { revision, outcome })),
+            Err(error) => Ok(Some(PreviewRead {
+                revision,
+                outcome: PreviewOutcome::Failed {
+                    error,
+                    handover: None,
+                },
+            })),
+        }
     }
 
     pub fn steer_hosted_chat_received(

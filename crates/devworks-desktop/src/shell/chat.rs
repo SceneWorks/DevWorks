@@ -5,7 +5,8 @@
 use crate::attachments;
 use crate::backend::{Reply, TaskOutput, Unresolved, is_unknown};
 use crate::chat::{
-    self, AttachState, Attachment, Chat, ChatAction, ChatSlot, StartReason, Surface,
+    self, AttachState, Attachment, Chat, ChatAction, ChatSlot, DeferredSend, NativeSend,
+    PreviewRetry, StartReason, Surface,
 };
 use crate::memory::{ChatPendingMemory, Memory, RemovedMemory, RouteMemory, SubmittedMemory};
 use crate::ops::{self, Failure};
@@ -21,6 +22,7 @@ use devworks_core::protocol::provider::ArtifactRef;
 use devworks_core::protocol::records::SessionRecord;
 use devworks_core::protocol::{DomainErrorCode, Id, ProjectId};
 use devworks_engine::hosted_agent::ChatStop;
+use devworks_engine::providers::live::{PreviewHandover, PreviewOutcome};
 use eframe::egui::{self, Align, Event, Frame, Layout, Panel, RichText, Ui};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -227,6 +229,8 @@ impl Chat {
         for (key, d) in &memory.drafts {
             let mut draft = chat::Draft {
                 text: d.text.clone(),
+                structured_reply: d.structured_reply,
+                thinking_off_model: d.thinking_off_model.clone(),
                 attachments: Vec::new(),
             };
             for a in &d.attachments {
@@ -341,6 +345,8 @@ impl Chat {
             .map(|(k, d)| (k.clone(), d.memory()))
             .filter(|(_, d)| {
                 !d.text.is_empty()
+                    || d.structured_reply
+                    || d.thinking_off_model.is_some()
                     || !d.attachments.is_empty()
                     || !d.unconfirmed.is_empty()
                     || !d.uploads.is_empty()
@@ -1220,34 +1226,54 @@ impl ChatCtl<'_, '_> {
 
     fn send(&mut self) {
         if self.chat.input_block().is_some()
+            || !self.chat.thinking_off_matches_selection()
             || !self.chat.managed_route_ready()
             || self.chat.sending.is_some()
             || self.chat.selected.is_none() && self.chat.starting == Some(StartReason::HostedChat)
         {
             return;
         }
+        let Some(draft) = self.chat.draft() else {
+            return;
+        };
+        let received = if draft.has_reply_options() {
+            let Some(client) = self.client.as_ref() else {
+                return;
+            };
+            Some(client.control_epoch())
+        } else {
+            None
+        };
         let Some(session) = self.chat.selected_session().cloned() else {
-            // The first message starts the conversation, then is sent (never before a pasted
-            // image is written).
-            if self
-                .chat
-                .draft()
-                .is_some_and(|d| !d.is_empty() && !d.pasting())
-            {
-                self.chat.send_after_start = true;
+            // Preserving the original click matters even if opening a session or saving
+            // an attachment delays the append. A busy attachment still needs a later Send.
+            if !draft.is_empty() && !draft.pasting() {
+                self.chat.send_after_start = Some(match received {
+                    Some(received) => DeferredSend::Native(NativeSend::capture(
+                        received,
+                        draft,
+                        self.chat.selection(),
+                    )),
+                    None => DeferredSend::Plain,
+                });
                 self.start_session(StartReason::ForDraft);
             }
             return;
         };
-        self.send_existing(session);
+        self.send_existing(session, received);
     }
 
-    fn send_existing(&mut self, session: SessionRecord) {
+    fn send_existing(
+        &mut self,
+        session: SessionRecord,
+        received: Option<devworks_core::protocol::helpers::ControlEpoch>,
+    ) {
         let id = session.id.as_str().to_owned();
         let Some(draft) = self.chat.drafts.get(&id) else {
             return;
         };
         if self.chat.sending.is_some()
+            || !self.chat.thinking_off_matches_selection()
             || self.chat.route_replacement_guidance(&id).is_some()
             || draft.is_empty()
             || draft.busy()
@@ -1255,7 +1281,13 @@ impl ChatCtl<'_, '_> {
             return;
         }
         let hosted = self.chat.hosted_state(&id);
+        if draft.has_reply_options()
+            && (received.is_none() || hosted.is_some() || session.project_id.is_some())
+        {
+            return;
+        }
         let (text, refs) = (draft.text.clone(), draft.stored());
+        let reply_options = (draft.structured_reply, draft.thinking_off_model.clone());
         if hosted.is_some()
             && self.cx.selected_project() != session.project_id.as_ref().map(|p| p.0.as_str())
         {
@@ -1323,20 +1355,48 @@ impl ChatCtl<'_, '_> {
             },
         );
         let revision = session.revision.get();
-        self.chat.sending = Some(id.clone());
-        self.chat.submitted = Some(submitted);
+        let uses_options = draft.has_reply_options();
+        let slot = ChatSlot::Append(id.clone());
         let sid = id.clone();
-        self.command(
-            ChatSlot::Append(id),
-            "Saving your message",
-            "sessions.append_message",
-            move |b| match route {
-                Some(route) => {
-                    ops::append_message_with_route(b, &sid, revision, &text, &refs, Some(route))
-                }
-                None => ops::append_managed_message(b, &sid, revision, &text, &refs),
-            },
-        );
+        let frame = move |b: &dyn crate::backend::Backend| match route {
+            Some(route) => ops::append_message_with_reply(
+                b,
+                &sid,
+                revision,
+                &text,
+                &refs,
+                Some(route),
+                reply_options,
+            ),
+            None => ops::append_managed_message(b, &sid, revision, &text, &refs),
+        };
+        let submitted_now = if uses_options {
+            self.cx.append_home_reply(
+                slot,
+                "Saving your message",
+                received.expect("native options require original input"),
+                frame,
+            )
+        } else {
+            self.command(
+                slot,
+                "Saving your message",
+                "sessions.append_message",
+                frame,
+            )
+        };
+        if !uses_options
+            || submitted_now
+            || self.client.as_ref().is_some_and(|client| {
+                client
+                    .unresolved()
+                    .iter()
+                    .any(|pending| pending.slot == ChatSlot::Append(id.clone()).into())
+            })
+        {
+            self.chat.sending = Some(id);
+            self.chat.submitted = Some(submitted);
+        }
     }
 
     /// Attaches the user's files to the active conversation's draft (dialog, drop and pasted
@@ -1810,8 +1870,9 @@ impl ChatCtl<'_, '_> {
                 }
                 ChatAction::Send => self.send(),
                 ChatAction::AttachDialog => {
-                    let picked = self.dialogs.pick_files();
-                    self.attach(picked);
+                    self.cx
+                        .effects
+                        .push(Effect::PickChatAttachments(self.chat.draft_key()));
                 }
                 ChatAction::Attach(paths) => self.attach(paths),
                 ChatAction::Remove(local) => self.remove_attachment(local),
@@ -2141,14 +2202,21 @@ impl ChatCtl<'_, '_> {
         }
     }
 
+    fn live_text_target(&self) -> Option<&str> {
+        if self.route == Route::Chat || self.chat.coordinator_open {
+            self.chat.selected.as_deref()
+        } else {
+            None
+        }
+    }
+
     fn refresh_live_text(&mut self) {
-        let target = (self.route == Route::Chat || self.chat.coordinator_open)
-            .then(|| self.chat.selected.clone())
-            .flatten();
+        let target = self.live_text_target().map(str::to_owned);
         if target != self.chat.preview_target {
             self.chat.preview_target = target.clone();
             self.chat.preview_generation = self.chat.preview_generation.wrapping_add(1);
             self.chat.preview_revisions = [0; 2];
+            self.chat.preview_retry = PreviewRetry::None;
             self.chat.text_preview = None;
         }
         self.chat.reconcile_text_preview();
@@ -2161,27 +2229,61 @@ impl ChatCtl<'_, '_> {
             return;
         };
         let revisions = backend.text_preview_revisions(&id);
-        // The runtime wakes the frame loop on changes. One read gets all text received so far.
-        if revisions != self.chat.preview_revisions
+        let changed = revisions != self.chat.preview_revisions;
+        // Read the newest revision first. A failed older read cannot spend its retry.
+        if (changed || self.chat.preview_retry == PreviewRetry::Pending)
             && self.cx.task(slot, "Reading the live response", move |b| {
-                b.text_preview(&devworks_core::protocol::Id::try_from(id).map_err(str::to_owned)?)
+                b.read_text_preview(&Id::try_from(id).map_err(str::to_owned)?, revisions)
                     .map(TaskOutput::TextPreview)
             })
         {
             self.chat.preview_revisions = revisions;
+            self.chat.preview_retry = if changed {
+                PreviewRetry::Available
+            } else {
+                PreviewRetry::None
+            };
         }
     }
 
     fn apply_live_text(&mut self, id: &str, generation: u64, result: Result<TaskOutput, String>) {
         if generation != self.chat.preview_generation
             || self.chat.preview_target.as_deref() != Some(id)
-            || self.chat.selected.as_deref() != Some(id)
+            || self.live_text_target() != Some(id)
         {
             return;
         }
         match result {
-            Ok(TaskOutput::TextPreview(turn)) => self.chat.apply_text_preview(turn),
-            _ => self.chat.text_preview = None,
+            Ok(TaskOutput::TextPreview(read)) => {
+                if read.revisions != self.chat.preview_revisions {
+                    // A queued read can capture a newer revision. That read spends the
+                    // newer revision's initial attempt, even if its authority lookup fails.
+                    self.chat.preview_revisions = read.revisions;
+                    self.chat.preview_retry = PreviewRetry::Available;
+                }
+                if self
+                    .chat
+                    .text_preview
+                    .as_ref()
+                    .is_some_and(|turn| read.epoch != Some(turn.context_epoch))
+                {
+                    self.chat.text_preview = None;
+                }
+                match read.outcome {
+                    PreviewOutcome::Current(turn) => {
+                        self.chat.preview_retry = PreviewRetry::None;
+                        self.chat.apply_text_preview(turn);
+                    }
+                    PreviewOutcome::Denied => {
+                        self.chat.preview_retry = PreviewRetry::None;
+                        self.chat.text_preview = None;
+                    }
+                    PreviewOutcome::Failed { handover, .. } => {
+                        self.fail_live_text(handover.as_ref());
+                    }
+                }
+            }
+            _ => self.fail_live_text(None),
         }
         if self
             .chat
@@ -2191,6 +2293,20 @@ impl ChatCtl<'_, '_> {
             && !self.pending(&ChatSlot::Transcript(id.to_owned()))
         {
             self.load_transcript(id);
+        }
+    }
+
+    fn fail_live_text(&mut self, handover: Option<&PreviewHandover>) {
+        // Never display active text after a failed check. A matching finalized preview can
+        // finish its existing handover after the host has verified current session authority.
+        if !handover
+            .zip(self.chat.text_preview.as_ref())
+            .is_some_and(|(handover, turn)| handover.matches(turn))
+        {
+            self.chat.text_preview = None;
+        }
+        if self.chat.preview_retry == PreviewRetry::Available {
+            self.chat.preview_retry = PreviewRetry::Pending;
         }
     }
 
@@ -2452,13 +2568,36 @@ impl ChatCtl<'_, '_> {
                             self.chat.select_workspace(Some(id.clone()));
                         }
                         self.chat.adopt_new_draft(&id);
+                        if reason == Some(StartReason::ForDraft) && self.chat.draft_key() == id {
+                            self.cx
+                                .effects
+                                .push(Effect::AdoptChatAttachmentDraft(id.clone()));
+                        }
                         self.load_transcript(&id);
                         self.store_waiting(&id);
                         if reason == Some(StartReason::NewChat) {
                             self.announce("New conversation started.");
                         }
-                        if std::mem::take(&mut self.chat.send_after_start) {
-                            self.send_existing(record);
+                        match self.chat.send_after_start.take() {
+                            Some(DeferredSend::Plain) => self.send_existing(record, None),
+                            Some(DeferredSend::Native(send)) => {
+                                let selection = self
+                                    .chat
+                                    .routing
+                                    .selections
+                                    .get(&id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                if self
+                                    .chat
+                                    .drafts
+                                    .get(&id)
+                                    .is_some_and(|draft| send.matches(draft, &selection))
+                                {
+                                    self.send_existing(record, Some(send.received));
+                                }
+                            }
+                            None => {}
                         }
                     }
                     Err(e) => {
@@ -2467,7 +2606,7 @@ impl ChatCtl<'_, '_> {
                                 Some(chat::failure_notice("Starting a project conversation", &e));
                             return None;
                         }
-                        self.chat.send_after_start = false;
+                        self.chat.send_after_start = None;
                         if let Some(draft) = self.chat.drafts.get_mut(chat::NEW_DRAFT) {
                             for a in &mut draft.attachments {
                                 if matches!(a.state, AttachState::WaitingForConversation) {
@@ -2829,6 +2968,7 @@ impl ChatCtl<'_, '_> {
                         | TaskOutput::RepositoryDeletionPreview(_)
                         | TaskOutput::RepositoryDeleted(_)
                         | TaskOutput::WorkspaceArchive(_)
+                        | TaskOutput::LocalSnapshots(_)
                         | TaskOutput::AppUpdateStatus(_)
                         | TaskOutput::BuildEvaluationEstimate(_)
                         | TaskOutput::DreamingEvaluationEstimate(_)
@@ -2936,6 +3076,7 @@ impl ChatCtl<'_, '_> {
                             | TaskOutput::RepositoryDeletionPreview(_)
                             | TaskOutput::RepositoryDeleted(_)
                             | TaskOutput::WorkspaceArchive(_)
+                            | TaskOutput::LocalSnapshots(_)
                             | TaskOutput::AppUpdateStatus(_)
                             | TaskOutput::BuildEvaluationEstimate(_)
                             | TaskOutput::DreamingEvaluationEstimate(_)
@@ -2989,7 +3130,9 @@ impl ChatCtl<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::TextPreviewRead;
     use crate::shell::{NativeDialogs, Shell, ShellInit};
+    use devworks_core::ports::storage::StorageError;
     use devworks_core::protocol::{
         AttemptId, Id, Revision,
         provider::{TranscriptBody, TranscriptEntry},
@@ -3022,6 +3165,11 @@ mod tests {
             context_epoch: 0,
             revision,
             text: format!("response {revision}"),
+            reasoning: if finalized_through.is_none() {
+                format!("reasoning {revision}")
+            } else {
+                String::new()
+            },
             finalized_through,
         }
     }
@@ -3031,86 +3179,149 @@ mod tests {
             ChatCtl { chat: c, cx }.apply_live_text(id, generation, result)
         });
     }
-    #[test]
-    fn live_text_reply_cannot_replace_a_newer_selection_or_clear_it_from_an_old_generation() {
+    fn preview_shell() -> Shell {
         let mut shell = Shell::new(ShellInit {
             backend: Err("offline".into()),
-            dialogs: Box::new(NativeDialogs),
+            dialogs: Box::new(NativeDialogs::default()),
             memory_path: None,
             control: None,
             version: "test".into(),
         });
+        shell.navigate(Route::Chat);
         shell.chat.preview_target = Some("current".into());
         shell.chat.selected = Some("current".into());
         shell.chat.preview_generation = 3;
+        shell
+    }
+    fn preview(turn: Option<LiveTurn>) -> TaskOutput {
+        TaskOutput::TextPreview(TextPreviewRead {
+            revisions: [0, turn.as_ref().map_or(0, |turn| turn.revision)],
+            epoch: Some(0),
+            outcome: PreviewOutcome::Current(turn),
+        })
+    }
+    #[test]
+    fn live_text_reply_cannot_replace_a_newer_selection_or_clear_it_from_an_old_generation() {
+        let mut shell = preview_shell();
+        live(&mut shell, "current", 3, Ok(preview(Some(turn(2, None)))));
+        live(&mut shell, "current", 2, Ok(preview(Some(turn(3, None)))));
+        live(&mut shell, "other", 3, Ok(preview(None)));
+        let shown = shell.chat.text_preview.as_ref().unwrap();
+        assert_eq!(shown.revision, 2);
+        assert_eq!(shown.reasoning, "reasoning 2");
+        live(&mut shell, "current", 3, Ok(preview(Some(turn(1, None)))));
+        assert_eq!(shell.chat.text_preview.as_ref().unwrap().revision, 2);
+        shell.chat.preview_retry = PreviewRetry::Available;
+        live(&mut shell, "current", 2, Err("superseded read".into()));
+        assert_eq!(shell.chat.text_preview.as_ref().unwrap().revision, 2);
+        assert_eq!(shell.chat.preview_retry, PreviewRetry::Available);
+        shell.navigate(Route::Portfolio);
+        live(&mut shell, "current", 3, Err("hidden view's read".into()));
+        assert_eq!(shell.chat.text_preview.as_ref().unwrap().revision, 2);
+        assert_eq!(shell.chat.preview_retry, PreviewRetry::Available);
+        shell.navigate(Route::Chat);
         live(
             &mut shell,
             "current",
             3,
-            Ok(TaskOutput::TextPreview(Some(turn(2, None)))),
+            Err("authorization refused".into()),
         );
-        live(
-            &mut shell,
-            "current",
-            2,
-            Ok(TaskOutput::TextPreview(Some(turn(3, None)))),
-        );
-        live(&mut shell, "other", 3, Ok(TaskOutput::TextPreview(None)));
-        live(
-            &mut shell,
-            "current",
-            2,
-            Err("old authorization refusal".into()),
-        );
-        assert_eq!(shell.chat.text_preview.as_ref().unwrap().revision, 2);
-        live(
-            &mut shell,
-            "current",
-            3,
-            Ok(TaskOutput::TextPreview(Some(turn(1, None)))),
-        );
-        assert_eq!(shell.chat.text_preview.as_ref().unwrap().revision, 2);
+        assert!(shell.chat.text_preview.is_none());
+        assert_eq!(shell.chat.preview_retry, PreviewRetry::Pending);
         shell.chat.selected = Some("other".into());
-        live(
-            &mut shell,
-            "current",
-            3,
-            Ok(TaskOutput::TextPreview(Some(turn(4, None)))),
-        );
+        live(&mut shell, "current", 3, Ok(preview(Some(turn(4, None)))));
         shell.chat.reconcile_text_preview();
         assert!(shell.chat.text_preview.is_none());
     }
     #[test]
-    fn final_preview_survives_registry_eviction_until_the_canonical_sequence_arrives() {
-        let mut chat = Chat::new();
-        chat.selected = Some("current".into());
-        chat.apply_text_preview(Some(turn(1, None)));
-        chat.apply_text_preview(None);
+    fn final_preview_handover_survives_an_inconclusive_read_until_canonical_arrives() {
+        let mut shell = preview_shell();
+        live(&mut shell, "current", 3, Ok(preview(Some(turn(1, None)))));
+        live(&mut shell, "current", 3, Ok(preview(None)));
         assert!(
-            chat.text_preview.is_none(),
+            shell.chat.text_preview.is_none(),
             "dropped unfinished output is cleared"
         );
-        chat.apply_text_preview(Some(turn(2, Some(5))));
-        chat.apply_text_preview(None);
+        let finalized = turn(2, Some(5));
+        live(
+            &mut shell,
+            "current",
+            3,
+            Ok(preview(Some(finalized.clone()))),
+        );
+        live(&mut shell, "current", 3, Ok(preview(None)));
         assert!(
-            chat.text_preview.is_some(),
+            shell.chat.text_preview.is_some(),
             "final canonical handover cannot blank the response"
         );
-        chat.transcripts
+        let failed = |epoch| {
+            TaskOutput::TextPreview(TextPreviewRead {
+                revisions: [0, 2],
+                epoch: Some(epoch),
+                outcome: PreviewOutcome::Failed {
+                    error: StorageError::Busy,
+                    handover: PreviewHandover::from_turn(&finalized),
+                },
+            })
+        };
+        live(&mut shell, "current", 3, Ok(failed(0)));
+        assert_eq!(shell.chat.text_preview.as_ref().unwrap().text, "response 2");
+        let canonical = &mut shell
+            .chat
+            .transcripts
             .entry("current".into())
             .or_default()
-            .entries
-            .push(TranscriptEntry {
-                entry_id: id("entry"),
-                sequence: Revision::new(5).unwrap(),
-                body: TranscriptBody::AssistantAttempt {
-                    request_id: id("request"),
-                    attempt_id: AttemptId(id("attempt")),
-                    visible_text: "response 2".into(),
-                    interrupted: false,
-                },
-            });
-        chat.reconcile_text_preview();
-        assert!(chat.text_preview.is_none());
+            .entries;
+        assert!(
+            canonical.is_empty(),
+            "the canonical reply has not arrived yet"
+        );
+        canonical.push(TranscriptEntry {
+            entry_id: id("entry"),
+            sequence: Revision::new(5).unwrap(),
+            body: TranscriptBody::AssistantAttempt {
+                request_id: id("request"),
+                attempt_id: AttemptId(id("attempt")),
+                visible_text: "response 2".into(),
+                interrupted: false,
+            },
+        });
+        shell.chat.reconcile_text_preview();
+        assert!(shell.chat.text_preview.is_none());
+        live(&mut shell, "current", 3, Ok(failed(0)));
+        assert!(
+            shell.chat.text_preview.is_none(),
+            "the failure cannot resurrect the preview"
+        );
+        assert_eq!(shell.chat.transcripts["current"].entries.len(), 1);
+
+        let mut shell = preview_shell();
+        live(
+            &mut shell,
+            "current",
+            3,
+            Ok(preview(Some(finalized.clone()))),
+        );
+        live(&mut shell, "current", 3, Ok(failed(1)));
+        assert!(
+            shell.chat.text_preview.is_none(),
+            "a newer epoch ends the handover"
+        );
+        live(
+            &mut shell,
+            "current",
+            3,
+            Ok(preview(Some(finalized.clone()))),
+        );
+        live(
+            &mut shell,
+            "current",
+            3,
+            Err("host authorization failed".into()),
+        );
+        assert!(
+            shell.chat.text_preview.is_none(),
+            "host denial ends the handover"
+        );
     }
 }

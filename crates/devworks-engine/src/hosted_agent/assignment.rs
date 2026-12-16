@@ -287,6 +287,7 @@ pub(crate) async fn child(
             .0
             .clone();
         let owner = Owner {
+            publication: None,
             ctx: context,
             turn,
             admission: Some(admission),

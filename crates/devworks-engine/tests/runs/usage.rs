@@ -18,12 +18,12 @@ use devworks_core::services::{
     },
 };
 use devworks_engine::usage::UsageRuntime;
-struct Directory;
+struct Directory(&'static str);
 impl ConnectionDirectory for Directory {
     fn connections(&self, _: &dyn RouterRead) -> Result<Vec<ConnectionStatus>, StorageError> {
         Ok(vec![ConnectionStatus {
             id: id("usage-connection"),
-            profile: "CompatibleChat".into(),
+            profile: self.0.into(),
             state: ConnectionState::Connected,
             discovered: Some(["native-metadata-source".into()].into_iter().collect()),
             allowed: vec![],
@@ -75,13 +75,22 @@ impl OwnedInferenceSource for Source {
     }
 }
 fn router(f: &Fx) -> Arc<InferenceRouter> {
-    write(&*f.store, |tx| {
+    router_with_fixture(f, "CompatibleChat", "https://example.test", "usage-model")
+}
+
+fn router_with_fixture(
+    f: &Fx,
+    profile: &'static str,
+    endpoint: &'static str,
+    model_id: &'static str,
+) -> Arc<InferenceRouter> {
+    write(&*f.store, move |tx| {
         tx.router().put_connection(
             &StoredConnection {
                 id: id("usage-connection"),
                 name: "Explicit free metadata fixture".into(),
-                profile: "CompatibleChat".into(),
-                endpoint: "https://example.test".into(),
+                profile: profile.into(),
+                endpoint: endpoint.into(),
                 enabled: true,
                 local_free: true,
                 open_router: None,
@@ -107,9 +116,9 @@ fn router(f: &Fx) -> Arc<InferenceRouter> {
         )?;
         tx.router().put_route_model(
             &StoredRouteModel {
-                id: id("usage-model"),
+                id: id(model_id),
                 display_name: "Native metadata source".into(),
-                endpoint_profile: "CompatibleChat".into(),
+                endpoint_profile: profile.into(),
                 upstream_model_id: "native-metadata-source".into(),
                 enabled: true,
                 efforts: vec!["Low".into(), "High".into()],
@@ -128,7 +137,7 @@ fn router(f: &Fx) -> Arc<InferenceRouter> {
     Arc::new(InferenceRouter::new(
         f.h.ids.clone(),
         f.h.clock.clone(),
-        Arc::new(Directory),
+        Arc::new(Directory(profile)),
     ))
 }
 fn seed_usage_prices(f: &Fx) {
@@ -382,7 +391,7 @@ fn actual_coordinator_and_worker_transports_hold_quiescence_until_owned_close() 
                     );
                     composed.application = devworks_engine::ApplicationComposition {
                         router: Some(devworks_engine::RouterPorts {
-                            directory: Some(Arc::new(Directory)),
+                            directory: Some(Arc::new(Directory("CompatibleChat"))),
                         }),
                         ..Default::default()
                     };

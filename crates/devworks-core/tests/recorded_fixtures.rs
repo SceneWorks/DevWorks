@@ -48,9 +48,6 @@ fn dto<T: DeserializeOwned>(
     let typed: T = serde_json::from_value(value).map_err(|e| e.to_string())?;
     check(&typed)
 }
-fn ok<T>(_: &T) -> Result<(), String> {
-    Ok(())
-}
 /// `<schema>.rN` is schema revision N's document of `<schema>`; a plain name is revision 1.
 fn entry_revision(entry: &str) -> (&str, u32) {
     if let Some((base, alias)) = entry.rsplit_once(".compat")
@@ -235,6 +232,15 @@ fn request(case: &Fixture) -> Result<(), String> {
     outcomes.remove(0).map(|_| ())
 }
 
+fn binding_at_revision(binding: &NativeBinding, revision: u32) -> Result<(), String> {
+    if !binding.endpoint_profile.supports_revision(revision) {
+        return Err(format!(
+            "endpoint profile requires a later revision than {revision}"
+        ));
+    }
+    Ok(())
+}
+
 fn check(case: &Fixture) -> Result<(), String> {
     let raw = case.raw.as_str();
     let (entry, revision) = entry_revision(&case.entry);
@@ -294,13 +300,33 @@ fn check(case: &Fixture) -> Result<(), String> {
         "query-reply" => dto::<QueryReply>(raw, |v| s(v.validate())),
         "event" => dto::<Event>(raw, |v| s(v.validate())),
         "inference-request" => dto::<InferenceRequest>(raw, |v| s(v.validate())),
-        "provider-event" => dto::<ProviderEvent>(raw, |v| s(v.validate())),
-        "transcript-batch" => dto::<TranscriptBatch>(raw, |v| s(v.validate())),
-        "transcript-page" => dto::<TranscriptPage>(raw, |v| s(v.validate())),
+        "provider-event" => dto::<ProviderEvent>(raw, |v| {
+            binding_at_revision(&v.binding, revision)?;
+            s(v.validate())
+        }),
+        "transcript-batch" => dto::<TranscriptBatch>(raw, |v| {
+            for entry in &v.entries {
+                if let TranscriptBody::NativeItem { binding, .. } = &entry.body {
+                    binding_at_revision(binding, revision)?;
+                }
+            }
+            s(v.validate())
+        }),
+        "transcript-page" => dto::<TranscriptPage>(raw, |v| {
+            at_revision(v, revision)?;
+            s(v.validate())
+        }),
         "inference-spec" => dto::<InferenceSpec>(raw, |v| s(v.validate())),
-        "attempt-envelope" => dto::<AttemptEnvelope>(raw, |v| s(v.validate())),
-        "route-decision" => dto::<RouteDecision>(raw, ok),
-        "capability-snapshot" => dto::<CapabilitySnapshot>(raw, ok),
+        "attempt-envelope" => dto::<AttemptEnvelope>(raw, |v| {
+            binding_at_revision(&v.route.binding, revision)?;
+            s(v.validate())
+        }),
+        "route-decision" => {
+            dto::<RouteDecision>(raw, |v| binding_at_revision(&v.binding, revision))
+        }
+        "capability-snapshot" => {
+            dto::<CapabilitySnapshot>(raw, |v| binding_at_revision(&v.binding, revision))
+        }
         "session-command-reply" => dto::<SessionCommandReply>(raw, |v| {
             s(v.validate_revision(revision))?;
             s(validate_domain_reply(v))
@@ -365,7 +391,7 @@ fn shared_operation_fixtures_match_recorded_outcomes() {
 
 #[test]
 fn domain_fixtures_match_recorded_outcomes() {
-    assert_eq!(run("domain-fixtures.json", 2593), 2593);
+    assert_eq!(run("domain-fixtures.json", 2607), 2607);
 }
 
 #[test]
@@ -376,7 +402,7 @@ fn data_delivery_fixtures_match_recorded_outcomes() {
 #[test]
 fn provider_and_package_fixtures_match_recorded_outcomes() {
     // 66 package/codec cases are asserted by devworks-extension-protocol's tests.
-    assert_eq!(run("provider-package-fixtures.json", 121), 55);
+    assert_eq!(run("provider-package-fixtures.json", 134), 68);
 }
 
 /// Every (operation, mode, schema revision) binding is admitted for at least one recorded message.
@@ -493,7 +519,10 @@ fn every_catalog_input_has_a_positive_recorded_fixture_admitted_natively() {
     // DW-F24 adds sessions.start and agents.delegate at revision 42.
     // DW-F25 adds the revision-43 hosted selection schema to sessions.start and agents.delegate.
     // DW-578 adds skills.draft at revision 44.
-    assert_eq!(admitted.len(), 890);
+    // DW-471 adds seven router bindings at revision 45.
+    // DW-589 adds sessions.append_message at revision 46.
+    // Revision 45 also exposes embedded local continuation references in sessions.transcript.
+    assert_eq!(admitted.len(), 899);
 }
 
 #[test]
@@ -647,7 +676,9 @@ fn every_gated_envelope_member_is_refused_before_its_revision() {
             "index-command-request/unitKey",
             "query-request/newestFirst",
             "query-request/projectId",
-            "session-command-request/replyRoute"
+            "session-command-request/replyOutputSchema",
+            "session-command-request/replyRoute",
+            "session-command-request/replyThinkingOffModel"
         ]
     );
 }

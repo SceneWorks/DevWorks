@@ -5,7 +5,7 @@ use crate::ports::IdKind;
 use crate::ports::storage::{
     NewOperation, NewQueueEntry, StorageError, StoredSession, WriteTransaction,
 };
-use crate::protocol::provider::ConversationRoutePreference;
+use crate::protocol::provider::{ConversationRoutePreference, SchemaRef};
 use crate::protocol::{ActorId, Id, OperationId};
 use crate::settings::catalog::AgentRole;
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,10 @@ pub struct ReplyIntent {
     pub context_epoch: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<ConversationRoutePreference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<SchemaRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_off_model: Option<Id>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watcher_source: Option<Id>,
 }
@@ -76,6 +80,7 @@ pub(super) fn record(
     entry_id: Id,
     sequence: i64,
     route: Option<ConversationRoutePreference>,
+    (output_schema, thinking_off_model): (Option<SchemaRef>, Option<Id>),
 ) -> Result<OperationId, StorageError> {
     record_input(
         tx,
@@ -90,6 +95,8 @@ pub(super) fn record(
             hosted_project: session.project_id.clone(),
             context_epoch: session.context_epoch,
             route,
+            output_schema,
+            thinking_off_model,
             watcher_source: None,
         },
     )
@@ -133,6 +140,8 @@ pub(crate) fn record_watcher(
             user_sequence: sequence,
             context_epoch: session.context_epoch,
             route: None,
+            output_schema: None,
+            thinking_off_model: None,
             watcher_source: Some(source),
             hosted_project: None,
         },

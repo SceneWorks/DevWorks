@@ -27,6 +27,10 @@ pub enum DecodedFrame {
         content_index: u64,
         text: String,
     },
+    /// Ephemeral reasoning emitted by a trusted local generation source.
+    ReasoningDelta {
+        text: String,
+    },
     ToolCallComplete {
         call: DecodedToolCall,
     },
@@ -278,6 +282,11 @@ impl Decoder {
                 self.chat_event(&value, data, false, &mut out)
             }
             EndpointProfile::Embedding => self.embedding(&value, data, &mut out),
+            EndpointProfile::EmbeddedLocal => self.error(
+                DecodeErrorKind::Protocol,
+                "embedded_local_uses_typed_events",
+                &mut out,
+            ),
         }
         out
     }
@@ -320,6 +329,11 @@ impl Decoder {
                 self.ended = true;
             }
             EndpointProfile::Embedding => self.embedding(&value, raw, &mut out),
+            EndpointProfile::EmbeddedLocal => self.error(
+                DecodeErrorKind::Protocol,
+                "embedded_local_uses_typed_events",
+                &mut out,
+            ),
         }
         out.extend(self.finish());
         out

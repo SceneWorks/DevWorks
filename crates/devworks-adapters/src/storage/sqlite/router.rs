@@ -358,9 +358,94 @@ fn auto_route(conn: &Connection, session: &Id) -> Result<Option<StoredAutoRoute>
     .transpose()
 }
 
+fn protected_routes(conn: &Connection, session: &Id) -> Result<Vec<ProtectedRoute>, StorageError> {
+    let mut stmt = db(conn.prepare_cached(
+                    "WITH RECURSIVE lineage(id) AS (
+                        VALUES(?1) UNION SELECT p.session_id FROM lineage l
+                        JOIN assignments c ON c.session_id=l.id JOIN assignments p ON p.id=c.parent_id
+                     ) SELECT l.id,coalesce(r.revision,0),r.destination_json,r.local_pin_json FROM lineage l
+                         LEFT JOIN protected_model_routes r ON r.session_id=l.id
+                         WHERE EXISTS(SELECT 1 FROM lineage a JOIN protected_model_routes b ON b.session_id=a.id)
+                         ORDER BY l.id"
+                ))?;
+    let rows = db(stmt
+        .query_map([session.as_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>()))?;
+    rows.into_iter()
+        .map(|(id, revision, destination, local_pin)| {
+            Ok(ProtectedRoute {
+                session: id_of(id)?,
+                revision,
+                local_pin: local_pin
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|_| corrupt("protected local pin"))?,
+                destination: destination
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|_| corrupt("protected destination"))?,
+            })
+        })
+        .collect()
+}
+
 macro_rules! router_reads {
     ($t:ty) => {
         impl RouterRead for $t {
+            fn disclosure_consumed(&self, approval: &Id) -> Result<bool, StorageError> {
+                db(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM protected_route_dispatches WHERE approval_id=?1)",
+                    [approval.as_str()], |row| row.get(0)))
+            }
+            fn protected_attempt_stamp(&self, id: &Id) -> Result<Option<String>, StorageError> {
+                db(self.conn.query_row(
+                    "SELECT lineage_sha256 FROM protected_attempt_routes WHERE attempt_id=?1",
+                    [id.as_str()], |row| row.get(0),
+                ).optional())
+            }
+            fn protected_routes(&self, session: &Id) -> Result<Vec<ProtectedRoute>, StorageError> {
+                protected_routes(self.conn, session)
+            }
+            fn local_snapshots(&self) -> Result<Vec<StoredLocalSnapshot>, StorageError> {
+                let mut statement = db(self.conn.prepare(
+                    "SELECT identity, enabled, state, pin_json, capabilities_json, publication FROM local_snapshots ORDER BY identity",
+                ))?;
+                let rows = db(statement.query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                }))?;
+                rows.map(|row| {
+                    let (identity, enabled, state, pin, capabilities, publication) = db(row)?;
+                    Ok(StoredLocalSnapshot {
+                        identity, enabled,
+                        publication: u64::try_from(publication).map_err(|_| corrupt("local snapshot publication"))?,
+                        state: match state.as_str() {
+                            "missing" => LocalSnapshotState::Missing,
+                            "invalid" => LocalSnapshotState::Invalid,
+                            "ready" => LocalSnapshotState::Ready,
+                            _ => return Err(corrupt("local snapshot state")),
+                        },
+                        pin: serde_json::from_str(&pin)
+                            .map_err(|_| corrupt("local snapshot pin"))?,
+                        capabilities: serde_json::from_str(&capabilities)
+                            .map_err(|_| corrupt("local snapshot capabilities"))?,
+                    })
+                }).collect()
+            }
             fn route_model(&self, id: &Id) -> Result<Option<StoredRouteModel>, StorageError> {
                 model(self.conn, id)
             }
@@ -454,6 +539,77 @@ router_reads!(Snapshot<'_>);
 router_reads!(Unit<'_>);
 
 impl RouterRepository for Unit<'_> {
+    fn record_protected_attempt(&mut self, id: &Id, stamp: &str) -> Result<(), StorageError> {
+        db(self.conn.execute(
+            "INSERT INTO protected_attempt_routes(attempt_id,lineage_sha256) VALUES(?1,?2)
+             ON CONFLICT(attempt_id) DO UPDATE SET lineage_sha256=excluded.lineage_sha256
+             WHERE lineage_sha256!=excluded.lineage_sha256",
+            params![id.as_str(), stamp],
+        ))?;
+        Ok(())
+    }
+    fn consume_disclosure(
+        &mut self,
+        approval: &Id,
+        session: &Id,
+        destination: Option<&serde_json::Value>,
+    ) -> Result<(), StorageError> {
+        let consumed = db(self.conn.execute("INSERT INTO protected_route_dispatches(approval_id)
+            SELECT id FROM decision_approvals WHERE id=?1 AND operation_kind='router.disclose_context'
+              AND state='Approved' ON CONFLICT(approval_id) DO NOTHING", [approval.as_str()]))?;
+        if consumed != 1 {
+            return Err(StorageError::ScopeDenied);
+        }
+        if let Some(destination) = destination {
+            db(self.conn.execute(
+                "INSERT INTO protected_model_routes(session_id,revision,destination_json)
+                VALUES(?1,1,?2) ON CONFLICT(session_id) DO UPDATE SET revision=revision+1,
+                destination_json=excluded.destination_json",
+                params![session.as_str(), destination.to_string()],
+            ))?;
+        }
+        Ok(())
+    }
+
+    fn put_local_snapshot(&mut self, snapshot: &StoredLocalSnapshot) -> Result<(), StorageError> {
+        if snapshot.enabled && snapshot.state == LocalSnapshotState::Ready && db(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM router_models WHERE id=?1 AND endpoint_profile!='EmbeddedLocal')",
+            [&snapshot.identity], |row| row.get::<_,bool>(0),
+        ))? {
+            return Err(invalid("an external catalog model already uses the local manifest identity"));
+        }
+        let state = match snapshot.state {
+            LocalSnapshotState::Missing => "missing",
+            LocalSnapshotState::Invalid => "invalid",
+            LocalSnapshotState::Ready => "ready",
+        };
+        let pin = devworks_core::jcs::canonicalize(&snapshot.pin)
+            .map_err(|_| invalid("local snapshot pin"))?;
+        let changed = db(self.conn.execute(
+            "INSERT INTO local_snapshots(identity,enabled,state,pin_json,capabilities_json,publication)
+             VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(identity) DO UPDATE SET
+                 enabled=excluded.enabled,state=excluded.state,capabilities_json=excluded.capabilities_json,
+                 publication=excluded.publication
+             WHERE local_snapshots.pin_json=excluded.pin_json
+               AND local_snapshots.publication<=excluded.publication",
+            params![
+                snapshot.identity,
+                snapshot.enabled,
+                state,
+                pin,
+                snapshot.capabilities.to_string(),
+                i64::try_from(snapshot.publication).map_err(|_| invalid("local snapshot publication"))?,
+            ],
+        ))?;
+        if changed == 0 {
+            return Err(invalid(
+                "local snapshot pin or publication conflicts with an existing identity",
+            ));
+        }
+        Ok(())
+    }
+
     fn begin_auto_route(
         &mut self,
         session: &Id,
