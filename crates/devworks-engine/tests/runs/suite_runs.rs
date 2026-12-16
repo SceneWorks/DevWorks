@@ -570,6 +570,9 @@ fn proposal_trial_receipts_bind_the_case_check_separately_from_the_rubric_target
             &f, &app, "mixed-check-suite-proposal", "Return the answer using the approved fixture.",
         );
         let run = wait_proposal_run(&f, &proposal, "2").await;
+        let operation = read(&*f.store, |db| db.operations().operation(&OperationId(run.clone())))
+            .unwrap();
+        assert!(operation.payload.get("proposalSeed").is_some());
         let completed = wait_eval(&f, &app, &run).await;
         assert_eq!(completed["state"], "Complete", "{completed}");
         assert_eq!(completed["trialIds"].as_array().unwrap().len(), 2, "{completed}");

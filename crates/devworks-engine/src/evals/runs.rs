@@ -784,7 +784,9 @@ pub(crate) fn owns_isolated_suite_trial(
     }) else {
         return Ok(false);
     };
-    let run = Run::from_operation(&record)?;
+    let Some(run) = runs::load_run_for_operation(read, &record)? else {
+        return Ok(false);
+    };
     Ok(run.proposal.is_none()
         && &run.runner == ctx.principal()
         && &run.plan.request.project_id == project
