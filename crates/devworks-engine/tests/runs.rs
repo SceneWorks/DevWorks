@@ -8984,6 +8984,47 @@ fn boot_binds_configured_workspace_coordinator_before_opening_the_human_chat() {
 #[path = "runs/auxiliary.rs"]
 mod auxiliary_tests;
 
+/// Claims the root's current activation and binds the primary agent's context to it (after a
+/// restart the earlier boot's activation is no longer the one that may run a turn).
+fn bind_primary_agent(
+    fx: &Fx,
+    owner: &str,
+) -> (
+    InvocationContext,
+    devworks_core::protocol::records::AgentRecord,
+) {
+    let activation = fx.launch(owner);
+    let host = principal(&*fx.store, "watch-host", PrincipalKind::Host);
+    let agents = AgentService::new(fx.h.ids.clone(), fx.service.clone());
+    let execution_id = activation.id.clone();
+    let epoch = activation.owner_epoch;
+    let primary = fx.tx(move |_, tx| {
+        agents
+            .materialize_primary(tx, &host, &execution_id, epoch)
+            .map_err(|error| StorageError::InvalidRecord(format!("primary: {error:?}")))
+    });
+    let assignment = read(&*fx.store, |s| s.runs().assignment(&primary.assignment_id)).unwrap();
+    let session = read(&*fx.store, |s| s.sessions().session(&assignment.session_id)).unwrap();
+    assert_eq!(session.project_id, Some(ProjectId(id("project-a"))));
+    let context = devworks_core::context::HostIngress::new(&*fx.store)
+        .context(
+            session.agent_id.clone(),
+            PrincipalKind::Agent,
+            id("watch-invocation"),
+            id("watch-ingress"),
+            devworks_core::protocol::Counter::new(fx.store.info().restore_epoch).unwrap(),
+            Revision::new(1).unwrap(),
+        )
+        .with_session(session.id.clone())
+        .with_lineage(
+            session.project_id.clone(),
+            session.root_id.clone(),
+            Some(primary.assignment_id.clone()),
+        )
+        .with_activation(activation.id.clone(), epoch);
+    (context, primary)
+}
+
 #[path = "runs/watch.rs"]
 mod watch_tests;
 

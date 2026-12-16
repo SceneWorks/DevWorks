@@ -1153,7 +1153,7 @@ fn scoped_skill_delivers_exact_candidate_and_revokes_issued_artifact_versions() 
         let app=boot(ports(&f,Arc::new(SkillWire::default()))).await.unwrap();
         let skill=approve_installed_skill(&f,&app);
         applied(&f.start(&f.user,"root-i",1,1));
-        let (ctx,_)=crate::watch_tests::bind(&f,"scoped-skill-test");
+        let (ctx,_)=crate::bind_primary_agent(&f,"scoped-skill-test");
         let actor=ctx.clone();
         let source=skill.instruction_id.clone();
         let approval=f.tx(move |service,tx|{

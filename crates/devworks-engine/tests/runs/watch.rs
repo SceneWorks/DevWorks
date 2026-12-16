@@ -9,6 +9,7 @@ mod github;
 #[path = "watch_turns.rs"]
 mod turns;
 
+use super::bind_primary_agent as bind;
 use super::*;
 use devworks_core::protocol::results::OperationResult;
 use devworks_core::services::process::tools::{
@@ -158,47 +159,6 @@ pub(super) fn agent_context(
     applied(&fx.start(&fx.user, "root-i", 1, 1));
     let (context, primary) = bind(fx, "coordinator-watch");
     route(fx, context.session_id().unwrap());
-    (context, primary)
-}
-
-/// Claims the root's current activation and binds the primary agent's context to it (after a
-/// restart the earlier boot's activation is no longer the one that may run a turn).
-pub(super) fn bind(
-    fx: &Fx,
-    owner: &str,
-) -> (
-    InvocationContext,
-    devworks_core::protocol::records::AgentRecord,
-) {
-    let activation = fx.launch(owner);
-    let host = principal(&*fx.store, "watch-host", PrincipalKind::Host);
-    let agents = AgentService::new(fx.h.ids.clone(), fx.service.clone());
-    let execution_id = activation.id.clone();
-    let epoch = activation.owner_epoch;
-    let primary = fx.tx(move |_, tx| {
-        agents
-            .materialize_primary(tx, &host, &execution_id, epoch)
-            .map_err(|error| StorageError::InvalidRecord(format!("primary: {error:?}")))
-    });
-    let assignment = read(&*fx.store, |s| s.runs().assignment(&primary.assignment_id)).unwrap();
-    let session = read(&*fx.store, |s| s.sessions().session(&assignment.session_id)).unwrap();
-    assert_eq!(session.project_id, Some(ProjectId(id("project-a"))));
-    let context = devworks_core::context::HostIngress::new(&*fx.store)
-        .context(
-            session.agent_id.clone(),
-            PrincipalKind::Agent,
-            id("watch-invocation"),
-            id("watch-ingress"),
-            devworks_core::protocol::Counter::new(fx.store.info().restore_epoch).unwrap(),
-            Revision::new(1).unwrap(),
-        )
-        .with_session(session.id.clone())
-        .with_lineage(
-            session.project_id.clone(),
-            session.root_id.clone(),
-            Some(primary.assignment_id.clone()),
-        )
-        .with_activation(activation.id.clone(), epoch);
     (context, primary)
 }
 
