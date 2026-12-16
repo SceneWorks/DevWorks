@@ -37,6 +37,7 @@ pub struct Delivery {
     pub dream_run: Option<Id>,
     pub decision: DecisionContext,
     pub build: Digest,
+    pub inputs: Digest,
     pub route: RouteBinding,
     pub sources: Vec<Source>,
 }
@@ -75,6 +76,7 @@ pub fn record(
     purpose: &InferencePurpose,
     material: Option<&RecordedProviderContext>,
     fences: &[AuthorityFence],
+    tools: &[crate::providers::PreparedTool],
 ) -> Result<(), StorageError> {
     let Some(project) = ctx.project_id().filter(|p| {
         attempt.project_id.as_ref() == Some(*p) && &attempt.actor_id == ctx.principal()
@@ -209,7 +211,27 @@ pub fn record(
         // Historical tool output and the current catalog can carry different revisions.
         return Ok(());
     }
+    let schemas: Vec<_> = tools
+        .iter()
+        .map(|tool| {
+            (
+                &tool.wire_name,
+                &tool.capability_id,
+                &tool.input_schema,
+                &tool.schema,
+                &tool.description,
+            )
+        })
+        .collect();
+    let inputs = Digest(
+        crate::fingerprint::canonical_digest(&json!([
+            schemas,
+            material.map(|m| &m.repository_revisions)
+        ]))
+        .map_err(|_| StorageError::ViewUnavailable)?,
+    );
     let body = json!(Delivery {
+        inputs,
         dream_run,
         decision: d.context,
         build,
@@ -244,7 +266,9 @@ fn baseline_sources(
     let project = &decision.project;
     if let Some(role) = AgentRole::parse(decision.role.as_str())
         && let Ok(current) = role_instructions(tx.configuration(), role, Some(project))
-        && input.first_instruction_digest.as_ref() == Some(&sha256_hex(current.text.as_bytes()))
+        && (input.first_instruction_digest.as_ref() == Some(&sha256_hex(current.text.as_bytes()))
+            || input.reviewer_rubric
+                && matches!(role, AgentRole::PlanReviewer | AgentRole::CodeReviewer))
     {
         let id = instructions::role_item_id(role, &ConfigScope::from(&current.source.source_scope));
         if !sources.iter().any(|s| s.id == id) {

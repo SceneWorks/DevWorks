@@ -86,6 +86,9 @@ pub struct RecordedProviderContext {
     pub role_instruction_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_instruction_digest: Option<String>,
+    /// Set by the native reviewer driver when its fixed first block is present.
+    #[serde(skip)]
+    pub reviewer_rubric: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lessons: Vec<super::instructions::LessonStampEntry>,
     #[serde(default)]
@@ -197,6 +200,7 @@ impl RecordedProviderContext {
                 .iter()
                 .map(|block| (block.text.len() as u64).div_ceil(4))
                 .sum(),
+            reviewer_rubric: false,
             first_instruction_digest: prefix
                 .first()
                 .map(|s| crate::fingerprint::sha256_hex(s.as_bytes())),

@@ -173,7 +173,8 @@ impl Reviews {
 
     fn command(&self, action: ReviewAction) -> Option<Command> {
         let row = self.selected.as_ref()?;
-        if self.reason.trim().is_empty() || !self.current(row) {
+        let reason = self.reason.trim();
+        if reason.is_empty() || reason.len() > 4096 || !self.current(row) {
             return None;
         }
         let override_required = row
@@ -197,7 +198,7 @@ impl Reviews {
             run: crate::frame::id(row["run"].as_str()?)?,
             binding: Digest::try_from(row["binding"].as_str()?.to_owned()).ok()?,
             action,
-            reason: self.reason.trim().to_owned(),
+            reason: reason.to_owned(),
             accept_override,
         })
     }
@@ -313,8 +314,11 @@ impl Reviews {
             );
         }
         let label = ui.label("Decision reason");
-        ui.add(egui::TextEdit::multiline(&mut self.reason).char_limit(4000))
+        ui.add(egui::TextEdit::multiline(&mut self.reason).char_limit(4096))
             .labelled_by(label.id);
+        if self.reason.trim().len() > 4096 {
+            ui.label("Shorten the decision reason to 4,096 UTF-8 bytes or fewer.");
+        }
         for (action, caption, visible) in [
             (ReviewAction::Approve, "Approve reviewed revision", pending),
             (ReviewAction::Reject, "Reject proposal", pending),
@@ -364,6 +368,8 @@ mod tests {
     #[test]
     fn pending_decisions_require_reason_and_bind_override_to_approval_only() {
         let mut state = loaded(review("pending", 'a'));
+        assert!(state.command(ReviewAction::Reject).is_none());
+        state.reason = "é".repeat(2049);
         assert!(state.command(ReviewAction::Reject).is_none());
         state.reason = "Observed behavior is acceptable in this scope".into();
         assert!(state.command(ReviewAction::Approve).is_none());

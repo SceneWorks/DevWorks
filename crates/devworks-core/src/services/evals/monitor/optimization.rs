@@ -15,7 +15,7 @@ use crate::{
     },
     services::{
         evals::{
-            applicability::{self, FrozenScope, RouteBinding},
+            applicability::{self, DecisionContext, FrozenScope, RouteBinding},
             automatic,
             comparison::rsi::{Limits, Resource},
             economics, production_scope, stored_report,
@@ -66,7 +66,28 @@ pub fn latest_optimization(
     project: &ProjectId,
     run: &Id,
 ) -> Result<Option<Value>, StorageError> {
-    Ok(applicability::evidence_head(|i| read.eval_evidence(project, run, &summary_key(i)))?.1)
+    let (index, summary) =
+        applicability::evidence_head(|i| read.eval_evidence(project, run, &summary_key(i)))?;
+    let Some(mut body) = summary else {
+        return Ok(None);
+    };
+    if let Some(pages) = body.as_object_mut().and_then(|m| m.remove("detailPages")) {
+        for (field, count) in pages.as_object().ok_or(StorageError::ViewUnavailable)? {
+            let mut rows = vec![];
+            for page in 0..count.as_u64().ok_or(StorageError::ViewUnavailable)? {
+                let mut part = read
+                    .eval_evidence(
+                        project,
+                        run,
+                        &format!("{}/{field}/{page}", summary_key(index)),
+                    )?
+                    .ok_or(StorageError::ViewUnavailable)?;
+                rows.append(part.as_array_mut().ok_or(StorageError::ViewUnavailable)?);
+            }
+            body[field] = Value::Array(rows);
+        }
+    }
+    Ok(Some(body))
 }
 
 pub struct Sample {
@@ -90,6 +111,9 @@ struct Coverage {
 #[serde(rename_all = "camelCase")]
 struct Case {
     task: String,
+    quality_measure: &'static str,
+    #[serde(skip)]
+    groups: Vec<DecisionContext>,
     candidate: bool,
     stratum: String,
     reports: Vec<Id>,
@@ -103,6 +127,7 @@ struct Case {
 #[derive(Default)]
 struct Population {
     cases: BTreeMap<String, Case>,
+    partial: Vec<Value>,
     coverage: Coverage,
     ungraded: Vec<Id>,
     gaps: BTreeSet<&'static str>,
@@ -140,6 +165,7 @@ enum Exposure {
     Outside,
     Unknown,
     Eligible {
+        groups: Vec<DecisionContext>,
         stratum: String,
         attempts: BTreeSet<String>,
     },
@@ -187,11 +213,39 @@ fn compare_delivery(
         delivery.decision,
         delivery.route,
         delivery.build,
+        delivery.inputs,
         others,
         eligible
     ]))
     .map_err(|_| invalid("production context digest"))?;
     Ok((eligible, compatible, key))
+}
+
+/// Native auxiliary requests cannot independently apply an optimization. Their
+/// work and retries still belong to the whole task. Use the immutable admission
+/// to compare the auxiliary route, without treating it as a treatment receipt.
+fn auxiliary_context(a: &StoredInferenceAttempt) -> Result<Option<String>, StorageError> {
+    if !matches!(
+        a.purpose.as_str(),
+        "Compaction" | "Title" | "Embedding" | "Vision" | "TierClassification" | "Decision"
+    ) {
+        return Ok(None);
+    }
+    let admitted = crate::services::usage::accounting::snapshot(a)?;
+    let key = canonical_digest(&json!([
+        "auxiliary",
+        a.purpose,
+        a.role,
+        a.catalog_model_id,
+        a.connection_id,
+        a.provider_model_id,
+        admitted.quoted_provider_model_id,
+        admitted.quote.connection_revision,
+        admitted.selection.classifier_binding(),
+        admitted.selection.conversation_intent()
+    ]))
+    .map_err(|_| invalid("auxiliary production context digest"))?;
+    Ok(Some(key))
 }
 
 /// Check the paid attempts on this task, including siblings and retries. Match on
@@ -211,6 +265,7 @@ fn exposure(
     let mut unknown = false;
     let mut seen = false;
     let mut session_eligible = false;
+    let mut groups = Vec::new();
     loop {
         let page = read.usage().task_attempts(
             session.root_id.as_ref(),
@@ -232,7 +287,13 @@ fn exposure(
                 read.evals()
                     .eval_evidence(project, &a.attempt_id, production_scope::SENT)?
             else {
-                unknown = true;
+                if let Some(key) = auxiliary_context(&a)? {
+                    contexts.insert(key);
+                    unknown |= a.state != AttemptState::Settled
+                        || !(from..until).contains(&a.created_at_ms);
+                } else {
+                    unknown = true;
+                }
                 continue;
             };
             let delivery: production_scope::Delivery = serde_json::from_value(v)
@@ -242,6 +303,9 @@ fn exposure(
             if delivery.dream_run.is_some() {
                 unknown = true;
                 continue;
+            }
+            if eligible && !groups.contains(&delivery.decision) {
+                groups.push(delivery.decision.clone());
             }
             seen |= eligible;
             session_eligible |= eligible && a.session_id.as_ref() == Some(&session.id);
@@ -259,6 +323,7 @@ fn exposure(
         return Ok(Exposure::Outside);
     }
     Ok(Exposure::Eligible {
+        groups,
         stratum: canonical_digest(&json!(contexts))
             .map_err(|_| invalid("production stratum digest"))?,
         attempts,
@@ -313,7 +378,7 @@ impl Population {
                     self.coverage.truncated = true;
                     return Ok(());
                 }
-                let (stratum, attempts) =
+                let (stratum, attempts, groups) =
                     match exposure(read, project, b, &session, candidate, from, until)? {
                         Exposure::Outside => {
                             self.coverage.excluded_sessions += 1;
@@ -323,10 +388,15 @@ impl Population {
                             self.coverage.unknown_sessions += 1;
                             continue;
                         }
-                        Exposure::Eligible { stratum, attempts } => (stratum, attempts),
+                        Exposure::Eligible {
+                            stratum,
+                            attempts,
+                            groups,
+                        } => (stratum, attempts, groups),
                     };
                 let Some(id) = row.report else {
                     self.coverage.ungraded_sessions += 1;
+                    self.partial.push(json!({"session":session.id,"candidate":candidate,"reason":"Awaiting terminal grade"}));
                     self.ungraded.push(session.id);
                     continue;
                 };
@@ -343,14 +413,19 @@ impl Population {
                     EvalOutcome::Failed | EvalOutcome::BudgetExhausted => false,
                     _ => {
                         self.coverage.ungraded_sessions += 1;
+                        self.partial.push(json!({"session":session.id,"report":id,"outcome":report.outcome,"candidate":candidate}));
                         continue;
                     }
                 };
                 if report.coverage.ungraded.get() != 0 {
+                    self.partial.push(json!({"session":session.id,"report":id,"outcome":report.outcome,"candidate":candidate,"reason":"Incomplete grade coverage"}));
                     self.coverage.ungraded_sessions += 1;
                     continue;
                 }
+                let partial = |reason: &str, resource: Option<u64>| json!({"session":session.id,"candidate":candidate,"report":id,"passed":passed,"resource":resource,"reason":reason});
                 let Some(usage) = read.evals().eval_evidence(project, &id, economics::KEY)? else {
+                    self.partial
+                        .push(partial("Task economics unavailable", None));
                     self.coverage.unknown_sessions += 1;
                     continue;
                 };
@@ -367,6 +442,8 @@ impl Population {
                     .filter_map(|a| a["attemptId"].as_str().map(str::to_owned))
                     .collect();
                 let Some((cost, basis)) = resource(&usage, b.limits.resource) else {
+                    self.partial
+                        .push(partial("Resource unavailable or incomparable", None));
                     self.coverage.unknown_sessions += 1;
                     continue;
                 };
@@ -376,11 +453,17 @@ impl Population {
                     || attempts != physical
                     || cost > u64::from(b.limits.max_resource)
                 {
+                    self.partial.push(partial(
+                        "Task binding or preregistered resource bound differs",
+                        Some(cost),
+                    ));
                     self.coverage.unknown_sessions += 1;
                     continue;
                 }
                 let case = self.cases.entry(task.to_owned()).or_insert_with(|| Case {
                     task: task.into(),
+                    groups,
+                    quality_measure: "Approved production suite",
                     candidate,
                     stratum: stratum.clone(),
                     reports: vec![],
@@ -439,14 +522,19 @@ impl Population {
         }
         let mut strata = Vec::new();
         let mut harmed = false;
+        let mut weighted_loss = 0.0;
+        let mut weighted_lower_loss = 0.0;
         // Simultaneous one-sided bounds for the two outcomes in each observed stratum.
         let alpha = (1. - limits.confidence) / (2 * groups.len().max(1)) as f64;
         for ((key, basis), [base, test]) in groups {
             let counts = [base.len(), test.len()];
+            let workflows = base.first().or(test.first()).map(|c| &c.groups);
             if counts.iter().any(|n| *n < limits.min_pairs) {
                 self.gaps
                     .insert("Too few independent tasks in a matching context");
-                strata.push(json!({"context":key,"priceBasis":basis,"counts":counts}));
+                strata.push(
+                    json!({"context":key,"groups":workflows,"priceBasis":basis,"counts":counts}),
+                );
                 continue;
             }
             let means = |group: &[&Case]| {
@@ -465,12 +553,21 @@ impl Population {
             let increase = c1 - c0;
             let lower_loss = loss - half;
             let lower_increase = increase - half * f64::from(limits.max_resource);
+            let weight = counts[0] as f64 / self.coverage.baseline_tasks as f64;
+            weighted_loss += weight * loss;
+            weighted_lower_loss += weight * lower_loss;
             let quality_harm = lower_loss > limits.subgroup_noninferiority;
             let cost_harm = lower_increase > limits.max_mean_increase;
             harmed |= quality_harm || cost_harm;
-            strata.push(json!({"context":key,"priceBasis":basis,"counts":counts,"baselinePassRate":p0,"candidatePassRate":p1,
+            strata.push(json!({"context":key,"groups":workflows,"priceBasis":basis,"counts":counts,"baselinePassRate":p0,"candidatePassRate":p1,
                 "qualityLoss":loss,"qualityLossLowerBound":lower_loss,"baselineMeanResource":c0,"candidateMeanResource":c1,
                 "resourceIncrease":increase,"resourceIncreaseLowerBound":lower_increase,"qualityRegressed":quality_harm,"costRegressed":cost_harm}));
+        }
+        if self.gaps.is_empty() {
+            let overall_harm = weighted_lower_loss > limits.quality_noninferiority;
+            strata.push(json!({"context":"overall","weighting":"baseline task mix","qualityLoss":weighted_loss,
+                "qualityLossLowerBound":weighted_lower_loss,"qualityRegressed":overall_harm}));
+            harmed |= overall_harm;
         }
         (harmed && self.gaps.is_empty(), strata)
     }
@@ -483,14 +580,12 @@ pub fn observe(read: &dyn ReadSnapshot, a: &Adoption) -> Result<Option<Sample>, 
     if !b.active(read.evals(), project)? {
         return Ok(None);
     }
-    let duration = read
+    let mut duration = read
         .stamp()
         .now_ms
         .saturating_sub(a.event.created_at_ms)
         .clamp(0, WEEK)
         .min(a.event.created_at_ms);
-    let before = a.event.created_at_ms.saturating_sub(duration);
-    let after = read.stamp().now_ms.saturating_sub(duration);
     let mut suite = None;
     for current in applicable_suites(read, &a.scope, &a.subject.subject)? {
         if current.measurement.binding()? == b.measurement {
@@ -498,42 +593,62 @@ pub fn observe(read: &dyn ReadSnapshot, a: &Adoption) -> Result<Option<Sample>, 
             break;
         }
     }
-    let mut pop = Population::default();
-    if read.running_image().as_ref() != Some(&b.build) {
-        pop.gaps
-            .insert("The running build differs from the adopted build");
-    }
-    if suite.is_some() {
-        for (candidate, from, until) in [
-            (false, before, a.event.created_at_ms),
-            (true, after, read.stamp().now_ms),
-        ] {
-            if b.scope
-                .groups
-                .iter()
-                .any(|g| g.phase.as_str() != "dreaming")
-            {
-                pop.load(read, project, &b, candidate, from, until)?;
-            }
-            if b.scope
-                .groups
-                .iter()
-                .any(|g| g.phase.as_str() == "dreaming")
-            {
-                pop.dream_runs(read, project, &b, candidate, from, until)?;
-            }
+    let (mut pop, before, after) = loop {
+        let before = a.event.created_at_ms.saturating_sub(duration);
+        let after = read.stamp().now_ms.saturating_sub(duration);
+        let mut pop = Population::default();
+        if read.running_image().as_ref() != Some(&b.build) {
+            pop.gaps
+                .insert("The running build differs from the adopted build");
         }
-    } else {
-        pop.gaps
-            .insert("The approved measurement is no longer active");
-    }
+        if suite.is_some() {
+            for (candidate, from, until) in [
+                (false, before, a.event.created_at_ms),
+                (true, after, read.stamp().now_ms),
+            ] {
+                if b.scope
+                    .groups
+                    .iter()
+                    .any(|g| g.phase.as_str() != "dreaming")
+                {
+                    pop.load(read, project, &b, candidate, from, until)?;
+                }
+                if b.scope
+                    .groups
+                    .iter()
+                    .any(|g| g.phase.as_str() == "dreaming")
+                {
+                    pop.dream_runs(read, project, &b, candidate, from, until)?;
+                }
+            }
+        } else {
+            pop.gaps
+                .insert("The approved measurement is no longer active");
+        }
+        if !pop.coverage.truncated || duration <= 1 {
+            break (pop, before, after);
+        }
+        duration /= 2;
+    };
+    let incompatible = !pop.gaps.is_empty();
     let (regressed, strata) = pop.assess(&b.limits);
+    let has_observations = !pop.cases.is_empty()
+        || pop.coverage.unknown_sessions > 0
+        || pop.coverage.ungraded_sessions > 0
+        || pop.coverage.truncated;
+    let confounded = incompatible || (has_observations && !pop.gaps.is_empty());
     let mut body = json!({"adoption":a.event.id,"project":project,"run":b.run,"source":b.source,"revision":b.revision,"scope":b.scope,
         "route":b.route,"build":b.build,"baseline":b.baseline,"measurement":b.measurement,"resource":b.limits.resource,"limits":b.limits,
-        "coverage":pop.coverage,"confounded":!pop.gaps.is_empty(),"regressed":regressed,
-        "limitations":pop.gaps,"strata":strata,"cases":pop.cases.values().collect::<Vec<_>>()});
+        "coverage":pop.coverage,"hasObservations":has_observations,"confounded":confounded,"regressed":regressed,
+        "limitations":pop.gaps,"partialCases":pop.partial,"strata":strata,"cases":pop.cases.values().collect::<Vec<_>>()});
     let identity =
         canonical_digest(&body).map_err(|_| invalid("production optimization evidence digest"))?;
+    if pop.ungraded.is_empty()
+        && latest_optimization(read.evals(), project, &b.run)?
+            .is_some_and(|p| p["identity"] == identity)
+    {
+        return Ok(None);
+    }
     body["identity"] = json!(identity);
     body["windows"] =
         json!({"baseline":[before,a.event.created_at_ms],"candidate":[after,read.stamp().now_ms]});
@@ -565,11 +680,35 @@ pub fn publish(
         return Ok(());
     }
     let next = index.checked_add(1).ok_or(StorageError::ViewUnavailable)?;
+    let mut retained = sample.body.clone();
+    if retained.to_string().len() > MAX_EVAL_REPORT_BYTES {
+        let mut pages = json!({});
+        for field in ["cases", "partialCases", "strata"] {
+            let rows = retained
+                .as_object_mut()
+                .and_then(|m| m.remove(field))
+                .ok_or(StorageError::ViewUnavailable)?;
+            let rows = rows.as_array().ok_or(StorageError::ViewUnavailable)?;
+            // At most 1,000 session report IDs appear in an arm. Keeping 32 rows
+            // together fits the evidence-row limit even at maximum ID length.
+            for (page, group) in rows.chunks(32).enumerate() {
+                tx.evals().insert_eval_evidence(&EvalEvidence {
+                    run_id: b.run.clone(),
+                    project_id: project.clone(),
+                    key: format!("{}/{field}/{page}", summary_key(next)),
+                    body: json!(group),
+                    calibration: None,
+                })?;
+            }
+            pages[field] = json!(rows.len().div_ceil(32));
+        }
+        retained["detailPages"] = pages;
+    }
     tx.evals().insert_eval_evidence(&EvalEvidence {
         run_id: b.run.clone(),
         project_id: project.clone(),
         key: summary_key(next),
-        body: sample.body.clone(),
+        body: retained,
         calibration: None,
     })?;
     if sample.body["regressed"] == true && sample.body["confounded"] == false {
@@ -617,6 +756,8 @@ mod tests {
                 task.clone(),
                 Case {
                     task,
+                    groups: vec![],
+                    quality_measure: "Approved production suite",
                     candidate,
                     stratum: "same".into(),
                     reports: vec![],

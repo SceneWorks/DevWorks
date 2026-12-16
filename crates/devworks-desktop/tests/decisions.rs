@@ -1339,10 +1339,10 @@ fn native_optimization_reviews_and_notification_open_only_the_reviewed_project_a
         settle(h);
     }
     fn reason(h: &mut Ui, text: &str) {
-        h.get_by_role_and_label(Role::TextInput, "Decision reason")
+        h.get_by_role_and_label(Role::MultilineTextInput, "Decision reason")
             .focus();
         h.step();
-        h.get_by_role_and_label(Role::TextInput, "Decision reason")
+        h.get_by_role_and_label(Role::MultilineTextInput, "Decision reason")
             .type_text(text);
         settle(h);
     }
@@ -1367,7 +1367,7 @@ fn native_optimization_reviews_and_notification_open_only_the_reviewed_project_a
         let mut rows = traced.optimizations.lock().unwrap();
         rows[1]["canRollback"] = json!(true);
         rows[1]["binding"] = json!("b".repeat(64));
-        rows[1]["monitor"] = json!({"regression":true});
+        rows[1]["monitor"] = json!({"regressed":true,"confounded":false});
     }
     let notice = StoredNotification {
         id: Id::new("optimization-harm").unwrap(),

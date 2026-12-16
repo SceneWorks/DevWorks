@@ -52,6 +52,7 @@ impl Population {
                 let mut physical = Vec::new();
                 let mut contexts = BTreeSet::new();
                 let mut eligible = false;
+                let mut groups = Vec::new();
                 let mut unknown = end >= until || run.continued_from.is_some();
                 loop {
                     let rows =
@@ -79,6 +80,9 @@ impl Population {
                         }
                         let (matched, compatible, key) =
                             compare_delivery(&d, &a, project, b, candidate)?;
+                        if matched && !groups.contains(&d.decision) {
+                            groups.push(d.decision.clone());
+                        }
                         eligible |= matched;
                         unknown |= !compatible;
                         contexts.insert(key);
@@ -155,6 +159,8 @@ impl Population {
                     format!("dream/{task}"),
                     Case {
                         task,
+                        groups,
+                        quality_measure: "Dreaming completion without reverted actions",
                         candidate,
                         stratum,
                         reports: vec![],

@@ -1395,7 +1395,7 @@ fn optimization_role_plans_exact_input_and_fences_rollback_before_send() {
                 created_at_ms: tx.now_ms(),
             };
             for _ in 0..2 {
-                production_scope::record(tx, &actor, &attempt, &purpose, Some(&delivered), &fences)?;
+                production_scope::record(tx, &actor, &attempt, &purpose, Some(&delivered), &fences, &[])?;
             }
             let receipt: Delivery = serde_json::from_value(
                 tx.evals()
