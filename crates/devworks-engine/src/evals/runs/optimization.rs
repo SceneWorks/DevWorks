@@ -519,6 +519,16 @@ impl crate::Runtime {
         ctx: &InvocationContext,
         command: Command,
     ) -> Result<Value, StorageError> {
+        // Keep the native trial state machine off the caller's stack, including
+        // callers that issue several commands in one desktop or recovery task.
+        Box::pin(self.optimize_inner(ctx, command)).await
+    }
+
+    async fn optimize_inner(
+        &self,
+        ctx: &InvocationContext,
+        command: Command,
+    ) -> Result<Value, StorageError> {
         let w = &self.suite_worker;
         let project = match &command {
             Command::Sample(sample) => &sample.project,
