@@ -885,3 +885,6 @@ pub(super) mod monitor;
 
 #[path = "opportunities.rs"]
 mod opportunities;
+
+#[path = "comparison/rsi.rs"]
+mod rsi_cases;

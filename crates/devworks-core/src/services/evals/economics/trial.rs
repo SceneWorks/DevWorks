@@ -236,7 +236,10 @@ struct TrialEconomics {
     managed_tools: Option<u64>,
 }
 
-fn arm(read: &dyn ReadSnapshot, receipt: &trial::TrialReceipt) -> Result<Value, StorageError> {
+pub(in crate::services::evals) fn arm(
+    read: &dyn ReadSnapshot,
+    receipt: &trial::TrialReceipt,
+) -> Result<Value, StorageError> {
     let measured = read
         .evals()
         .eval_evidence(&receipt.project, &receipt.id, "trial/economics-v1")?

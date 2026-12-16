@@ -1,0 +1,472 @@
+//! Host-owned confirmation of a frozen harness selection. Reserve the lineages and the
+//! exact executions in a committed transaction before dispatching any sealed trial.
+//! This module neither proposes revisions nor changes approval or adapter admission.
+mod assess;
+use super::{SubjectComparison, SubjectRevision, TrialSettings, digest, invalid, native};
+use crate::ports::storage::{
+    ApplicationStore, EvalEvidence, ReadOptions, StorageError, WriteOptions, WriteTransaction,
+    read_snapshot, run_write,
+};
+use crate::protocol::{ActorId, Id, ProjectId, provider::Digest};
+use crate::services::evals::{economics, sealed_comparison as sealed, trial};
+pub use assess::{CaseResult, Contrast, Interval, Path, Report};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashSet};
+
+const PLAN: &str = "rsi/preregistration-v1";
+const REPORT: &str = "rsi/confirmation-v1";
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum Resource {
+    Calls,
+    Tokens,
+    ElapsedMs,
+    LocalInferenceMs,
+    PricedMicroUsd,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Limits {
+    pub resource: Resource,
+    /// Maximum per-task resource under either arm. Also bounds the uncertainty calculation.
+    pub max_resource: u32,
+    pub max_mean_increase: f64,
+    pub min_saving: f64,
+    pub min_quality_gain: f64,
+    pub quality_noninferiority: f64,
+    pub subgroup_noninferiority: f64,
+    pub confidence: f64,
+    pub min_pairs: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Case {
+    pub identity: Digest,
+    pub lineage: Digest,
+    pub snapshot: Digest,
+    pub fixture: Digest,
+    pub measurement: Digest,
+    pub check: Id,
+    pub critical: bool,
+    pub workflow: Id,
+    /// Native repetition index, identical across arms.
+    pub repetition: u16,
+    /// Original baseline, current incumbent, selected candidate, in that order.
+    pub runs: [Id; 3],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Plan {
+    pub owner: ActorId,
+    pub producer: Digest,
+    pub model: Id,
+    pub temperature: Option<f64>,
+    pub max_output_tokens: u32,
+    pub max_turns: u8,
+    /// The native route currently exposes no provider RNG seed; a required seed refuses registration.
+    pub required_provider_seed: Option<u64>,
+    /// The campaign owner's training-frozen candidate, scope, and analysis chosen on validation.
+    pub selection: Digest,
+    pub scope: Digest,
+    pub policy: Digest,
+    pub training_lineages: Vec<Digest>,
+    pub validation_lineages: Vec<Digest>,
+    pub sealed_manifest: Digest,
+    /// Baseline field is the incumbent. The original revision stays fixed across generations.
+    pub subject: SubjectComparison,
+    pub original: SubjectRevision,
+    pub settings: TrialSettings,
+    pub measurement_binding: Digest,
+    pub cases: Vec<Case>,
+    pub limits: Limits,
+}
+
+fn validate(plan: &Plan) -> Result<(), StorageError> {
+    plan.subject.check()?;
+    if plan.required_provider_seed.is_some() {
+        return Err(invalid(
+            "native sampling cannot attest a required provider seed",
+        ));
+    }
+    let l = &plan.limits;
+    if plan.max_turns == 0
+        || plan.max_output_tokens == 0
+        || plan.temperature.is_some_and(|t| !(0.0..=2.0).contains(&t))
+        || plan.original == plan.subject.candidate
+        || plan.cases.is_empty()
+        || plan.cases.len() > super::MAX_RUNS_PER_ARM
+        || plan.training_lineages.is_empty()
+        || plan.validation_lineages.is_empty()
+        || l.min_pairs < 2
+        || l.max_resource == 0
+        || !(0.5..1.).contains(&l.confidence)
+        || !(0.0..=1.).contains(&l.min_quality_gain)
+        || l.min_quality_gain == 0.
+        || !(0.0..1.).contains(&l.quality_noninferiority)
+        || !(0.0..1.).contains(&l.subgroup_noninferiority)
+        || !(0.0..=f64::from(l.max_resource)).contains(&l.max_mean_increase)
+        || !(0.0..=f64::from(l.max_resource)).contains(&l.min_saving)
+        || l.min_saving == 0.
+    {
+        return Err(invalid("invalid harness comparison design or limits"));
+    }
+    let mut lineages = HashSet::new();
+    let mut identities = HashSet::new();
+    let mut runs = HashSet::new();
+    for lineage in plan
+        .training_lineages
+        .iter()
+        .chain(&plan.validation_lineages)
+    {
+        if !lineages.insert(lineage.as_str()) {
+            return Err(invalid("development splits overlap"));
+        }
+    }
+    for c in &plan.cases {
+        if c.repetition == 0
+            || !lineages.insert(c.lineage.as_str())
+            || !identities.insert(c.identity.as_str())
+            || !c.runs.iter().all(|r| runs.insert(r))
+        {
+            return Err(invalid(
+                "duplicate trial, case or related lineage in design",
+            ));
+        }
+    }
+    // Each report repeats its case bindings, three compact observations, two changes and
+    // two workflow summaries. Allow for maximal integer and finite-f64 JSON lengths.
+    let size = serde_json::to_vec(plan)
+        .map_err(|_| invalid("invalid sealed plan"))?
+        .len();
+    let groups = plan
+        .cases
+        .iter()
+        .map(|c| &c.workflow)
+        .collect::<HashSet<_>>()
+        .len();
+    if size.saturating_add(plan.cases.len() * 1024 + groups * 1536 + 4096)
+        > crate::ports::storage::MAX_EVAL_REPORT_BYTES
+    {
+        return Err(invalid(
+            "plan and bounded confirmation must fit retained evidence",
+        ));
+    }
+    Ok(())
+}
+
+fn put(
+    tx: &mut dyn WriteTransaction,
+    p: &ProjectId,
+    run: &Id,
+    key: &str,
+    value: &impl Serialize,
+) -> Result<(), StorageError> {
+    let body = serde_json::to_value(value).map_err(|_| invalid("invalid harness evidence"))?;
+    tx.evals().insert_eval_evidence(&EvalEvidence {
+        project_id: p.clone(),
+        run_id: run.clone(),
+        key: key.into(),
+        body,
+        calibration: None,
+    })
+}
+
+const START: &str = "trial/start-v1";
+const RESUMED: &str = "trial/resumed-v1";
+
+/// Native producer writes this before any trial effect. Absence of a sealed claim is
+/// durably recorded as an unreserved start. A later registration cannot adopt that run.
+pub fn start_trial(
+    tx: &mut dyn WriteTransaction,
+    p: &ProjectId,
+    run: &Id,
+    manifest: &Id,
+) -> Result<(), StorageError> {
+    let ledger = sealed::spent_split_ledger_run_id();
+    let claim = tx
+        .evals()
+        .eval_evidence(p, &ledger, &format!("rsi/trial/{}", run.as_str()))?;
+    let legacy = tx
+        .evals()
+        .eval_evidence(p, manifest, "trial/start-tracking-v1")?
+        .is_none();
+    if legacy && claim.is_some() {
+        return Err(invalid("cannot attest the start of a legacy native trial"));
+    }
+    let witness = serde_json::json!({"registration":claim});
+    if let Some(previous) = tx.evals().eval_evidence(p, run, START)? {
+        if previous != witness {
+            return Err(invalid("trial reservation changed after start"));
+        }
+        if tx.evals().eval_evidence(p, run, RESUMED)?.is_none() {
+            put(tx, p, run, RESUMED, &true)?;
+        }
+    } else {
+        put(tx, p, run, START, &witness)?;
+        if legacy {
+            put(tx, p, run, RESUMED, &true)?;
+        }
+    }
+    Ok(())
+}
+
+/// An execution resumed without a terminal receipt cannot attest total elapsed time.
+pub fn trial_resumed(
+    read: &dyn crate::ports::storage::EvalRead,
+    p: &ProjectId,
+    run: &Id,
+) -> Result<bool, StorageError> {
+    Ok(read.eval_evidence(p, run, RESUMED)?.is_some())
+}
+
+/// Caller has verified project owner authority and resolved the selection from the campaign.
+/// An identical retry is safe. A new selection cannot reserve a previously opened lineage.
+pub fn preregister(
+    tx: &mut dyn WriteTransaction,
+    project: &ProjectId,
+    run: &Id,
+    plan: &Plan,
+) -> Result<(), StorageError> {
+    validate(plan)?;
+    let binding = digest(PLAN, plan)?;
+    if let Some(existing) = tx.evals().eval_evidence(project, run, PLAN)? {
+        let prior: Plan = serde_json::from_value(existing)
+            .map_err(|_| invalid("corrupt harness registration"))?;
+        return if digest(PLAN, &prior)? == binding {
+            Ok(())
+        } else {
+            Err(invalid("harness registration is frozen"))
+        };
+    }
+    if sealed::find_spent_sealed_split_in_tx(tx, project, &[], plan.sealed_manifest.as_str())?
+        .is_some()
+    {
+        return Err(invalid("sealed manifest already spent"));
+    }
+    let ledger = sealed::spent_split_ledger_run_id();
+    let mut keys = BTreeSet::new();
+    sealed::reserve_manifest(
+        tx,
+        project,
+        run,
+        plan.sealed_manifest.as_str(),
+        "harness",
+        binding.as_str(),
+    )?;
+    for c in &plan.cases {
+        keys.insert(format!("rsi/lineage/{}", c.lineage.as_str()));
+        keys.insert(format!("rsi/case/{}", c.identity.as_str()));
+        for id in &c.runs {
+            if trial::load_receipt(tx.evals(), project, id)?.is_some()
+                || tx.evals().eval_evidence(project, id, START)?.is_some()
+            {
+                return Err(invalid("sealed trial predates registration"));
+            }
+            keys.insert(format!("rsi/trial/{}", id.as_str()));
+        }
+    }
+    let development: Vec<_> = plan
+        .training_lineages
+        .iter()
+        .chain(&plan.validation_lineages)
+        .map(|d| format!("rsi/lineage/{}", d.as_str()))
+        .collect();
+    let mut projects = sealed::list_all_store_project_ids(tx.projects())?;
+    if !projects.contains(project) {
+        projects.push(project.clone());
+    }
+    for p in projects {
+        for c in &plan.cases {
+            if tx
+                .evals()
+                .eval_evidence(
+                    &p,
+                    &ledger,
+                    &format!("rsi/development/{}", c.lineage.as_str()),
+                )?
+                .is_some()
+            {
+                return Err(invalid("sealed lineage used during development"));
+            }
+        }
+        for key in keys.iter().chain(&development) {
+            if tx.evals().eval_evidence(&p, &ledger, key)?.is_some() {
+                return Err(invalid("sealed split, case or trial already reserved"));
+            }
+        }
+    }
+    for d in plan
+        .training_lineages
+        .iter()
+        .chain(&plan.validation_lineages)
+    {
+        let key = format!("rsi/development/{}", d.as_str());
+        if tx.evals().eval_evidence(project, &ledger, &key)?.is_none() {
+            put(tx, project, &ledger, &key, &true)?;
+        }
+    }
+    for key in keys {
+        put(tx, project, &ledger, &key, &binding)?;
+    }
+    put(tx, project, run, PLAN, plan)
+}
+
+/// Read host-owned trial evidence in one snapshot. Finalization is idempotent, including
+/// re-opening an inconclusive result after restart. Invoke once sealed execution is terminal.
+pub fn confirm(
+    store: &dyn ApplicationStore,
+    project: &ProjectId,
+    run: &Id,
+) -> Result<Report, StorageError> {
+    let report = read_snapshot(store, &ReadOptions::default(), |read| {
+        if let Some(row) = read.evals().eval_evidence(project, run, REPORT)? {
+            return serde_json::from_value(row).map_err(|_| invalid("corrupt harness report"));
+        }
+        let value = read
+            .evals()
+            .eval_evidence(project, run, PLAN)?
+            .ok_or_else(|| invalid("missing preregistration"))?;
+        let plan: Plan =
+            serde_json::from_value(value).map_err(|_| invalid("corrupt preregistration"))?;
+        let binding = digest(PLAN, &plan)?;
+        let mut cases = Vec::new();
+        let mut attempts = HashSet::new();
+        let mut original = plan.subject.clone();
+        original.baseline = plan.original.clone();
+        for c in &plan.cases {
+            let mut arms = Vec::new();
+            let mut receipts = Vec::new();
+            for (index, id) in c.runs.iter().enumerate() {
+                if read.evals().eval_evidence(project, id, START)?
+                    != Some(serde_json::json!({"registration":binding}))
+                {
+                    return Err(invalid(
+                        "sealed trial did not start under this registration",
+                    ));
+                }
+                let receipt = trial::load_receipt(read.evals(), project, id)?
+                    .ok_or_else(|| invalid("sealed trial has no terminal receipt"))?;
+                let candidate = index == 2;
+                let subject = if index == 0 { &original } else { &plan.subject };
+                let lost = receipt
+                    .outcome
+                    .as_ref()
+                    .is_some_and(|o| o.is_infrastructure_failure() || o.is_cancelled());
+                // Environment and provider bindings may be unavailable during setup. A
+                // typed loss never contributes a score or saving, but still belongs in coverage.
+                let expected = if candidate {
+                    &subject.candidate
+                } else {
+                    &subject.baseline
+                };
+                if read
+                    .evals()
+                    .eval_evidence(project, id, "trial/producer-v1")?
+                    != Some(serde_json::json!(plan.producer))
+                    || receipt.configuration.temperature != plan.temperature
+                    || receipt.configuration.max_output_tokens != plan.max_output_tokens
+                    || receipt.configuration.max_turns != plan.max_turns
+                    || receipt.configuration.requested_model != plan.model
+                    || receipt
+                        .configuration
+                        .effective_models
+                        .iter()
+                        .any(|m| m != &plan.model)
+                    || (!lost && receipt.configuration.effective_models.is_empty())
+                    || receipt.owner != plan.owner
+                    || receipt.subject != subject.source_id
+                    || &receipt.subject_revision != expected
+                    || receipt.snapshot != c.snapshot
+                    || receipt.fixture != c.fixture
+                    || receipt.settings.tools != plan.settings.tools
+                    || receipt.settings.budgets != plan.settings.budgets
+                    || receipt.settings.other != plan.settings.other
+                    || (!lost
+                        && (!receipt.isolation_verified
+                            || !native::setup_matches(
+                                &receipt,
+                                subject,
+                                candidate,
+                                &c.snapshot,
+                                Some(&c.fixture),
+                                &plan.settings,
+                            )))
+                    || receipt.repetition != c.repetition
+                    || receipt.check_id != c.check
+                    || receipt.measurement != c.measurement
+                    || receipt.measurement_binding.as_ref() != Some(&plan.measurement_binding)
+                    || receipt.case_identity.as_ref() != Some(&c.identity)
+                    || (!lost
+                        && receipt.build.is_none()
+                        && !receipt.verified_subject.as_ref().is_some_and(|s| {
+                            std::mem::discriminant(&s.kind)
+                                == std::mem::discriminant(&subject.subject.kind)
+                                && s.name.0 == subject.subject.name.0
+                        }))
+                {
+                    return Err(invalid("sealed trial differs from preregistered controls"));
+                }
+                let usage = economics::trial::arm(read, &receipt)?;
+                for a in usage["attempts"]
+                    .as_array()
+                    .ok_or_else(|| invalid("missing attempt accounting"))?
+                {
+                    let attempt = a["attemptId"]
+                        .as_str()
+                        .ok_or_else(|| invalid("missing physical attempt identity"))?;
+                    if !attempts.insert(attempt.to_owned()) {
+                        return Err(invalid("physical attempt reused in sealed executions"));
+                    }
+                }
+                arms.push(assess::observation(&receipt, &usage, plan.limits.resource)?);
+                if !lost {
+                    receipts.push((index, receipt));
+                }
+            }
+            if let Some((_, first)) = receipts.first()
+                && receipts.iter().skip(1).any(|(_, r)| {
+                    let baseline = &first.configuration;
+                    let cfg = &r.configuration;
+                    cfg.read_only != baseline.read_only
+                        || cfg.git_version != baseline.git_version
+                        || cfg.operating_system != baseline.operating_system
+                        || cfg.architecture != baseline.architecture
+                        || (r.subject_field != trial::TrialSubjectField::Instructions
+                            && cfg.instructions_digest != baseline.instructions_digest)
+                })
+            {
+                return Err(invalid("native execution controls differ across arms"));
+            }
+            if let Some((_, candidate)) = receipts.iter().find(|(index, _)| *index == 2)
+                && crate::services::evals::managed_profile::measures_managed_auto(
+                    &plan.subject.subject,
+                )
+            {
+                for (_, baseline) in receipts.iter().filter(|(index, _)| *index != 2) {
+                    if !crate::services::evals::managed_profile::evidence::matched_pair(
+                        read, baseline, candidate,
+                    )? {
+                        return Err(invalid("managed trial evidence is unmatched"));
+                    }
+                }
+            }
+            cases.push(CaseResult::new(
+                c.clone(),
+                arms.try_into()
+                    .map_err(|_| invalid("missing comparison arm"))?,
+            ));
+        }
+        assess::report(&plan, cases)
+    })?;
+    let (project, run) = (project.clone(), run.clone());
+    run_write(store, WriteOptions::observed(), move |tx| {
+        if let Some(existing) = tx.evals().eval_evidence(&project, &run, REPORT)? {
+            return serde_json::from_value(existing).map_err(|_| invalid("corrupt harness report"));
+        }
+        put(tx, &project, &run, REPORT, &report)?;
+        Ok(report)
+    })
+}

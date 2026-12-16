@@ -169,6 +169,7 @@ fn aggregate(
         _ => "Mixed",
     };
     json!({
+        "attributionComplete":complete,
         "totals":{"priceBasis":basis,"calls":sent().count(),"tools":tools,"elapsedMs":elapsed_ms,
             "localInferenceMs":known(sum(sent().filter(|r|r.usage.is_local),|a|a.local_inference_ms)),
             "inputTokens":known(sum(sent(),|a|a.input_tokens)),"outputTokens":known(sum(sent(),|a|a.output_tokens)),
