@@ -147,7 +147,11 @@ fn aggregate(
         price,
     )
     .filter(|_| complete);
-    let by_kind = |kind| sum(sent().filter(|r| r.expense == kind), price).filter(|_| complete);
+    let by_kind = |kind| {
+        let mut matches = sent().filter(|r| r.expense == kind).peekable();
+        matches.peek()?;
+        sum(matches, price).filter(|_| complete)
+    };
     let actor = by_kind(Expense::Actor);
     let cost_per_success =
         actor.filter(|_| passed == Some(true) && sent().any(|r| r.expense == Expense::Actor));
@@ -204,7 +208,7 @@ pub fn tool_count(
 }
 
 /// Bind a session grade to its entire execution root. The outcome still belongs to
-/// the selected grade. Regrading is necessary when the observed task has advanced.
+/// the selected grade. Never reprice a historical grade from a later balance.
 pub fn recorded(
     read: &dyn ReadSnapshot,
     ctx: &InvocationContext,
@@ -214,7 +218,13 @@ pub fn recorded(
         .evals()
         .eval_run(id)?
         .ok_or(StorageError::ScopeDenied)?;
-    let report = stored_report(row.report)?;
+    let mut body = row.report;
+    let snapshot = match row.project_id.as_ref() {
+        Some(project) => read.evals().eval_evidence(project, id, KEY)?,
+        None => body.as_object_mut().and_then(|m| m.remove(KEY)),
+    }
+    .ok_or_else(|| invalid("This grade has no retained task cost snapshot"))?;
+    let report = stored_report(body)?;
     let source = visible_session(read.sessions(), ctx, &row.session_id)
         .map_err(|_| StorageError::ScopeDenied)?;
     if report.id != *id
@@ -226,13 +236,37 @@ pub fn recorded(
     {
         return Err(StorageError::ScopeDenied);
     }
-    if source.revision != report.session_revision.get()
-        || source.last_durable_sequence() != report.session_sequence.get()
+    if snapshot["reportId"] != json!(id)
+        || snapshot["sourceWatermark"] != json!(report.source_watermark)
     {
-        return Err(invalid(
-            "The graded session has changed. Grade again to inspect current costs.",
-        ));
+        return Err(StorageError::ScopeDenied);
     }
+    for member in snapshot["sessions"]
+        .as_array()
+        .ok_or(StorageError::ScopeDenied)?
+    {
+        let session_id: Id =
+            serde_json::from_value(member.clone()).map_err(|_| StorageError::ScopeDenied)?;
+        let session = visible_session(read.sessions(), ctx, &session_id)
+            .map_err(|_| StorageError::ScopeDenied)?;
+        if session.project_id != source.project_id || session.root_id != source.root_id {
+            return Err(StorageError::ScopeDenied);
+        }
+    }
+    Ok(snapshot)
+}
+
+pub(super) const KEY: &str = "task/economics-v1";
+
+/// Read all task membership and balances at the exact grading watermark before
+/// leaving its read transaction, even if a worker settles before persistence.
+pub(super) fn capture(
+    read: &dyn ReadSnapshot,
+    source: &crate::ports::storage::StoredSession,
+    report: &crate::protocol::records::EvalReport,
+) -> Result<Value, StorageError> {
+    let id = &report.id;
+    let created = report.created_at_ms.get();
     let mut sessions = HashSet::from([source.id.clone()]);
     let mut gaps = Vec::new();
     let mut start = source.created_at_ms;
@@ -247,7 +281,7 @@ pub fn recorded(
             cursor = page.last().map(|a| a.id.clone());
             sessions.extend(
                 page.iter()
-                    .filter(|a| a.created_at_ms <= row.created_at_ms)
+                    .filter(|a| a.created_at_ms <= created)
                     .map(|a| a.session_id.clone()),
             );
             if page.len() < usize::from(PAGE) {
@@ -262,9 +296,9 @@ pub fn recorded(
                 PAGE,
             )?;
             cursor = page.last().map(|a| a.id.clone());
-            for a in page.iter().filter(|a| a.created_at_ms <= row.created_at_ms) {
+            for a in page.iter().filter(|a| a.created_at_ms <= created) {
                 start = start.min(a.created_at_ms);
-                if let Some(stop) = a.stopped_at_ms.filter(|t| *t <= row.created_at_ms) {
+                if let Some(stop) = a.stopped_at_ms.filter(|t| *t <= created) {
                     end = Some(end.map_or(stop, |e| e.max(stop)));
                 } else {
                     gaps.push("Task was still running at the grading boundary".into())
@@ -280,16 +314,18 @@ pub fn recorded(
     let mut session_ids = sessions.into_iter().collect::<Vec<_>>();
     session_ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     for session_id in &session_ids {
-        let session = visible_session(read.sessions(), ctx, session_id)
-            .map_err(|_| StorageError::ScopeDenied)?;
+        let session = read
+            .sessions()
+            .session(session_id)?
+            .ok_or(StorageError::ScopeDenied)?;
         if session.project_id != source.project_id || session.root_id != source.root_id {
             return Err(StorageError::ScopeDenied);
         }
         start = start.min(session.created_at_ms);
-        if let Some(t) = session.closed_at_ms.filter(|t| *t <= row.created_at_ms) {
+        if let Some(t) = session.closed_at_ms.filter(|t| *t <= created) {
             end = Some(end.map_or(t, |e| e.max(t)))
         }
-        tools += tool_count(read, session_id, row.created_at_ms.saturating_add(1))?;
+        tools += tool_count(read, session_id, created.saturating_add(1))?;
         let mut cursor = None;
         loop {
             let page = read.usage().task_attempts(
@@ -301,7 +337,7 @@ pub fn recorded(
             cursor = page.last().map(|a| a.attempt_id.clone());
             let more = page.len() == usize::from(PAGE);
             for a in page {
-                if a.created_at_ms > row.created_at_ms {
+                if a.created_at_ms > created {
                     continue;
                 }
                 if a.project_id != source.project_id
@@ -324,7 +360,7 @@ pub fn recorded(
         _ => None,
     };
     let elapsed = end
-        .filter(|t| *t >= start && *t <= row.created_at_ms && gaps.is_empty())
+        .filter(|t| *t >= start && *t <= created && gaps.is_empty())
         .map(|t| t - start);
     let mut summary = summarize(read, attempts, Some(tools), elapsed, passed, gaps)?;
     let mixed = report
@@ -336,6 +372,7 @@ pub fn recorded(
     summary["taskId"] = json!(root.map_or(&source.id, |r| &r.0));
     summary["sessions"] = json!(session_ids);
     summary["reportId"] = json!(id);
+    summary["sourceWatermark"] = json!(report.source_watermark);
     summary["outcome"] = json!(report.outcome);
     summary["coverage"] = json!(report.coverage);
     summary["revision"] = json!({"session":report.session_revision,"suite":report.suite.revision,"measurement":report.measurement_digest,"mixed":mixed});

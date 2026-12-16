@@ -39,7 +39,11 @@ pub fn for_evidence(
         EvalSuiteEvidenceKind::Rubric => {
             let (manifest, index) = suite_run_evidence::rubric_manifest(read.evals(), &run, input)
                 .map_err(Failure::into_storage)?;
-            judges(read, &manifest, index)
+            judges(
+                read,
+                &manifest,
+                input.instance_index.as_ref().map(|_| index),
+            )
         }
         EvalSuiteEvidenceKind::RecordedSession => Err(invalid("expected a trial or rubric")),
     }?;
@@ -307,32 +311,37 @@ fn arm(read: &dyn ReadSnapshot, receipt: &trial::TrialReceipt) -> Result<Value, 
 fn judges(
     read: &dyn ReadSnapshot,
     manifest: &rubric::Manifest,
-    index: usize,
+    selected: Option<usize>,
 ) -> Result<Value, StorageError> {
     let run = &manifest.run;
     let mut attribution = Attribution::new(read, &run.project, &manifest.owner);
-    let mut votes = Vec::new();
-    for ordinal in 0..run.rubric.judge.votes {
-        let request = manifest.request(index, ordinal)?;
-        let retained = rubric::recorded::<rubric::Vote>(
-            read.evals(),
-            &run.project,
-            &run.id,
-            &rubric::vote_key(index, ordinal),
-        )?;
-        if retained
-            .as_ref()
-            .is_some_and(|vote| vote.request != request)
-        {
-            return Err(StorageError::ScopeDenied);
+    let mut instances = Vec::new();
+    for index in (0..run.sample.len()).filter(|i| selected.is_none_or(|s| *i == s)) {
+        let mut votes = Vec::new();
+        for ordinal in 0..run.rubric.judge.votes {
+            let request = manifest.request(index, ordinal)?;
+            let retained = rubric::recorded::<rubric::Vote>(
+                read.evals(),
+                &run.project,
+                &run.id,
+                &rubric::vote_key(index, ordinal),
+            )?;
+            if retained
+                .as_ref()
+                .is_some_and(|vote| vote.request != request)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            let ids = attribution.request(&request, retained.as_ref().map(|vote| &vote.attempt))?;
+            votes.push(json!({"ordinal":ordinal,"requestId":request,"attemptIds":ids}));
         }
-        let ids = attribution.request(&request, retained.as_ref().map(|vote| &vote.attempt))?;
-        votes.push(json!({"ordinal":ordinal,"requestId":request,"attemptIds":ids}));
+        instances
+            .push(json!({"index":index,"instanceId":manifest.instance(index)?.id,"votes":votes}));
     }
     let mut report = attribution.finish(Expense::Judge, None, None, None)?;
     report["rubric"] = json!({
         "id":run.rubric.id,"revision":run.rubric.revision,"runId":run.id,
-        "instanceId":manifest.instance(index)?.id,"votes":votes,
+        "instances":instances,
     });
     Ok(report)
 }

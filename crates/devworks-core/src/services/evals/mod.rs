@@ -230,9 +230,10 @@ impl EvalService {
                 binding.as_ref(),
                 selected.package.as_ref(),
             )?;
-            Ok(Some((report, binding)))
+            let costs = economics::capture(snapshot, &session, &report)?;
+            Ok(Some((report, binding, costs)))
         })?;
-        let Some((report, binding)) = report else {
+        let Some((report, binding, costs)) = report else {
             return Ok(None);
         };
         if stopped() {
@@ -241,7 +242,7 @@ impl EvalService {
         let run = run.clone();
         run_write(store, WriteOptions::observed(), move |tx| {
             run.validate(tx)?;
-            persist(tx, &report, true, binding.as_ref()).map(Some)
+            persist(tx, &report, true, binding.as_ref(), costs).map(Some)
         })
     }
 
@@ -306,12 +307,13 @@ impl EvalService {
                 binding.as_ref(),
                 None,
             )?;
+            let costs = economics::capture(snapshot, &session, &report)?;
             Ok(prior
                 .as_ref()
                 .is_none_or(|prior| prior.evidence_digest == report.evidence_digest)
-                .then_some((report, binding)))
+                .then_some((report, binding, costs)))
         })?;
-        let Some((report, selected)) = report else {
+        let Some((report, selected, costs)) = report else {
             return Ok(None);
         };
         // Interrupted automatic work remains retryable after restart. Persisting a cancelled
@@ -335,7 +337,7 @@ impl EvalService {
             {
                 return Err(StorageError::Busy);
             }
-            persist(tx, &report, true, selected.as_ref()).map(Some)
+            persist(tx, &report, true, selected.as_ref(), costs).map(Some)
         })
     }
 }
@@ -397,6 +399,9 @@ fn take_grading_receipt(body: &mut serde_json::Value) -> Result<Option<Digest>, 
 }
 
 fn stored_report(mut value: serde_json::Value) -> Result<EvalReport, StorageError> {
+    if let Some(body) = value.as_object_mut() {
+        body.remove(economics::KEY);
+    }
     take_grading_receipt(&mut value)?;
     let report: EvalReport =
         serde_json::from_value(value).map_err(|_| invalid("stored eval report"))?;
@@ -1080,6 +1085,7 @@ fn persist(
     report: &EvalReport,
     automatic: bool,
     binding: Option<&Digest>,
+    costs: serde_json::Value,
 ) -> Result<EvalReport, StorageError> {
     let session = tx
         .sessions()
@@ -1113,6 +1119,30 @@ fn persist(
         return stored_report(existing.report);
     }
     let created_at_ms = tx.now_ms();
+    let mut body = encode_report(report, binding)?;
+    if let Some(project) = &report.project_id {
+        tx.evals()
+            .insert_eval_evidence(&crate::ports::storage::EvalEvidence {
+                project_id: project.clone(),
+                run_id: report.id.clone(),
+                key: economics::KEY.into(),
+                body: costs,
+                calibration: None,
+            })?;
+    } else {
+        // Home reports have no project evidence store. Keep within the existing
+        // row budget and retain totals even when the attempt list cannot fit.
+        body[economics::KEY] = costs;
+        if serde_json::to_vec(&body)
+            .map_err(|_| invalid("cost report"))?
+            .len()
+            > crate::ports::storage::MAX_EVAL_REPORT_BYTES
+        {
+            body[economics::KEY]["attempts"] = serde_json::Value::Null;
+            body[economics::KEY]["gaps"] =
+                serde_json::json!(["Attempt details exceed Home report storage limit"]);
+        }
+    }
     tx.evals().insert_eval_run(&StoredEvalRun {
         id: report.id.clone(),
         suite_id: report.suite.id.clone(),
@@ -1124,7 +1154,7 @@ fn persist(
         measurement_digest: report.measurement_digest.as_str().into(),
         created_at_ms,
         source_watermark: report.source_watermark.get(),
-        report: encode_report(report, binding)?,
+        report: body,
     })?;
     if let (Some(binding), Some(project)) = (binding, report.project_id.as_ref()) {
         let source = comparison::WorkSource::Session {
@@ -1188,7 +1218,10 @@ impl CommandHandler for EvalService {
                 None,
                 None,
             )
-            .map(Ok)
+            .and_then(|report| {
+                let costs = economics::capture(snapshot, &session, &report)?;
+                Ok(Ok((report, costs)))
+            })
         })?;
         Ok(Some(Prepared::new(prepared)))
     }
@@ -1227,10 +1260,10 @@ impl CommandHandler for EvalService {
             };
             visible_session(tx.sessions(), ctx, &input.session_id)?;
             let prepared = command
-                .prepared::<Result<EvalReport, Refusal>>()
+                .prepared::<Result<(EvalReport, serde_json::Value), Refusal>>()
                 .ok_or_else(|| invalid("missing prepared eval"))?;
-            let report = prepared.clone().map_err(Failure::from)?;
-            let persisted = persist(tx, &report, false, None)?;
+            let (report, costs) = prepared.clone().map_err(Failure::from)?;
+            let persisted = persist(tx, &report, false, None, costs)?;
             Ok(DomainDecision::Applied {
                 result: OperationResult::EvalsGrade { value: persisted },
             })

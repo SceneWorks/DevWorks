@@ -280,6 +280,10 @@ fn stopped_activation_grades_open_coordinator_and_worker_and_live_activation_doe
             "cost-reviewer",
             devworks_core::context::PrincipalKind::Human,
         );
+        // This later assignment shares the same test timestamp. Only membership
+        // captured in the original read snapshot belongs to either stored grade.
+        session(&*store, "late-child", true, Some("root"));
+        assignment(&*store, "late-child", true, AssignmentState::Completed);
         for name in ["coordinator", "worker-session"] {
             let report = reports(&*store, name).remove(0);
             let summary = evals.task_economics(&ctx, report.id.clone()).await.unwrap();

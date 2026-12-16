@@ -572,8 +572,13 @@ fn proposal_trial_receipts_bind_the_case_check_separately_from_the_rubric_target
             "projectId":"project-a","runId":run,"evidenceKind":"Rubric","evidenceId":completed["rubricRunIds"][0]
         })).unwrap()).await.unwrap();
         assert_eq!(judges["totals"]["calls"], 3, "{judges}");
-        assert_eq!(judges["economics"]["actorMicroUsd"], 0, "{judges}");
-        assert!(judges["economics"]["judgingMicroUsd"].as_u64().is_some_and(|v|v>0), "{judges}");
+        assert!(judges["economics"]["actorMicroUsd"].is_null());
+        assert!(judges["economics"]["optimizationMicroUsd"].is_null());
+        assert_eq!(judges["rubric"]["instances"][0]["votes"].as_array().unwrap().len(),3);
+        assert_eq!(judges["totals"]["priceBasis"], "LocalFree", "{judges}");
+        assert_eq!(judges["economics"]["judgingMicroUsd"], 0, "{judges}");
+        assert!(judges["attempts"].as_array().unwrap().iter().all(|a| a["expense"]=="judge" && a["isLocal"]==true));
+        assert!(judges["totals"]["inputTokens"].is_null());
 
         let inspect = json!({
             "protocol":PROTOCOL,"mode":"Query","queryId":"mixed-check-suite-review",
