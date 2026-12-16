@@ -1,8 +1,12 @@
 //! Controlled qualification fixture for the Decisions lifecycle. The native two-case
 //! confirmation is inconclusive. No result here establishes a measured improvement.
 use super::*;
+use devworks_core::protocol::provider::CompleteToolCall;
 use devworks_core::services::evals::applicability::{self, ApprovedRevision, Treatment};
 use devworks_engine::evals::runs::optimization::ReviewAction;
+
+#[path = "../common/optimization_exposure.rs"]
+mod optimization_exposure;
 
 const SCOPED_CASES: &[(&str, &str, &str)] = &[
     (
@@ -48,6 +52,7 @@ async fn controlled_review(f: &Fx, app: &Runtime) -> (Id, Value) {
     split_suite_with_cases(f, None, false, SCOPED_CASES);
     let mut req = request_for_installed_skill(f, app, source.clone());
     req.generations = 1;
+    req.limits.max_resource = 4;
     let run = start(f, app, req).await;
     let advance = || Command::Advance {
         project: project(),
@@ -136,6 +141,93 @@ fn head(f: &Fx, source: &Id) -> (usize, Option<ApprovedRevision>) {
     })
 }
 
+// These closed sessions and physical receipts are controlled monitor inputs. Their
+// approval, suite, route, source and exposure generation come from the native run.
+fn production_cohort(
+    f: &Fx,
+    app: &Runtime,
+    source: &Id,
+    approval: &ApprovedRevision,
+    generation: usize,
+) {
+    let source = source.clone();
+    let approval = approval.clone();
+    let args = evidence(f, app, b"{}", json!({"kind":"ControlledMonitorArguments"}));
+    f.tx(move |_, tx| {
+        tx.decisions().bind_notification_user(&ActorId(id("user-a")))?;
+        let time = tx.now_ms() - if generation == 0 { 5 } else { 0 };
+        let host = ActorId(id("host"));
+        let calls = if generation == 0 { 1 } else { 5 };
+        for case in 0..12 {
+            let session = id(&format!("controlled-monitor-{generation}-{case}"));
+            tx.sessions().insert_session(&StoredSession {
+                id: session.clone(),
+                conversation_id: id(&format!("conversation-{generation}-{case}")),
+                agent_id: host.clone(),
+                project_id: Some(project()),
+                root_id: None,
+                title: "Controlled optimization monitoring".into(),
+                context_epoch: 0,
+                revision: 1,
+                created_by: host.clone(),
+                created_at_ms: time,
+                closed_at_ms: Some(time),
+                closed_by: Some(host.clone()),
+                next_sequence: 3,
+                checkpoint_sequence: 0,
+            })?;
+            let mut first = None;
+            for ordinal in 0..calls {
+                let attempt = optimization_exposure::attempt(
+                    tx, &session, &approval, (&source, generation), true, false, ordinal,
+                )?;
+                if ordinal == 0 {
+                    first = Some(attempt);
+                }
+            }
+            let attempt = first.unwrap();
+            let key = json!({"attemptId":attempt,"nativeCallId":"skill-read","ordinal":"0"});
+            let request: CompleteToolCall = serde_json::from_value(json!({
+                "call":key,"capabilityId":SKILL_READ_CAPABILITY,"inputSchema":{
+                "schemaId":"test/query","revision":"1","sha256":"a".repeat(64)},"arguments":args,"nativeItem":args}
+            )).unwrap();
+            for (index, (kind, body)) in [
+                ("ToolCallRecorded", json!({"kind":"ToolCallRecorded","toolCall":request})),
+                ("ToolResponseRecorded", json!({"kind":"ToolResponseRecorded","call":key,
+                    "outcome":{"kind":"Completed","artifacts":[]}})),
+            ].into_iter().enumerate() {
+                tx.sessions().insert_entry(&StoredEntry {
+                    session_id: session.clone(),
+                    sequence: index as i64 + 1,
+                    entry_id: id(&format!("entry-{}-{index}", session.as_str())),
+                    batch_id: id("monitor-batch"),
+                    context_epoch: 0,
+                    actor: host.clone(),
+                    kind: kind.into(),
+                    created_at_ms: time,
+                    body,
+                })?;
+            }
+            let mut call = StoredToolCall {
+                session_id: session,
+                attempt_id: attempt,
+                native_call_id: "skill-read".into(),
+                ordinal: 0,
+                capability_id: SKILL_READ_CAPABILITY.into(),
+                call_sequence: 1,
+                response_sequence: None,
+                outcome: None,
+                operation_id: None,
+            };
+            tx.sessions().insert_tool_call(&call)?;
+            call.response_sequence = Some(2);
+            call.outcome = Some("Completed".into());
+            tx.sessions().record_response(&call)?;
+        }
+        Ok(())
+    });
+}
+
 #[test]
 fn controlled_review_activates_exact_revision_requires_override_and_restores_baseline() {
     let _case = native_runtime_case();
@@ -167,6 +259,8 @@ fn controlled_review_activates_exact_revision_requires_override_and_restores_bas
                 .is_err()
         );
         assert_eq!(head(&f, &source).0, 0);
+        // The measured production windows are on either side of the owner decision.
+        f.h.advance(10);
         let active = app
             .optimize(&f.user, decide(&pending, ReviewAction::Approve, true))
             .await
@@ -195,6 +289,59 @@ fn controlled_review_activates_exact_revision_requires_override_and_restores_bas
             panic!("the approved skill must apply in its exact scope")
         };
         assert_eq!(json!(text), pending["candidate"]["replacement"]);
+        let mut outside = approved.scope.groups[0].clone();
+        outside.phase = id("review");
+        assert!(
+            read(&*f.store, |s| {
+                applicability::resolve(
+                    s,
+                    &source,
+                    Some(&outside),
+                    &approved.route.connection,
+                    &approved.baseline,
+                    false,
+                )
+            })
+            .is_none()
+        );
+        // Backfill fixture receipts at exact pre- and post-adoption times. The monitor
+        // itself reads and grades these sessions and publishes the actual notification.
+        production_cohort(&f, &app, &source, &approved, 0);
+        f.h.advance(5);
+        production_cohort(&f, &app, &source, &approved, sequence);
+        f.h.advance(7);
+        app.evals().tick().await.unwrap();
+        let measured = reviews(&f, &app).await;
+        assert_eq!(measured[0]["monitor"]["run"], pending["run"], "{measured}");
+        assert_eq!(measured[0]["monitor"]["regressed"], true, "{measured}");
+        assert_eq!(measured[0]["monitor"]["confounded"], false);
+        assert_eq!(measured[0]["monitor"]["coverage"]["baselineTasks"], 12);
+        assert_eq!(measured[0]["monitor"]["coverage"]["candidateTasks"], 12);
+        assert_eq!(
+            measured[0]["monitor"]["strata"][0]["aboveResourceCap"],
+            json!([0, 12])
+        );
+        read(&*f.store, |s| {
+            let notices = s.decisions().notifications(
+                &NotificationFilter {
+                    user_id: f.user.principal().clone(),
+                    scope: ConfigScope::Project(project()),
+                    categories: vec![],
+                    read: None,
+                    unacknowledged_only: false,
+                    completion_only: false,
+                },
+                None,
+                64,
+            )?;
+            let notice = notices
+                .iter()
+                .find(|notice| notice.source_id.starts_with("optimization-regression-"))
+                .expect("the monitor notified the owner");
+            assert!(notice.requires_input);
+            assert_eq!(notice.links[0]["targetId"], pending["run"]);
+            Ok(())
+        });
         assert!(
             app.optimize(&f.user, decide(&pending, ReviewAction::Rollback, false))
                 .await
