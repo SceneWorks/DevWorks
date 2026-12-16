@@ -21,7 +21,9 @@ use devworks_engine::{
 };
 use std::path::PathBuf;
 
-include!("../common/embedded_adapter.rs");
+#[path = "../common/embedded_adapter.rs"]
+mod embedded_adapter;
+use embedded_adapter::*;
 
 fn install_embedded_base(f: &Fx) -> Id {
     let snapshot = id(&"a".repeat(64));

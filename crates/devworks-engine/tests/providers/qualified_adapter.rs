@@ -54,7 +54,9 @@ use devworks_engine::providers::qualified_adapter::{
 use std::path::PathBuf;
 use std::sync::Barrier;
 
-include!("../common/embedded_adapter.rs");
+#[path = "../common/embedded_adapter.rs"]
+mod embedded_adapter;
+use embedded_adapter::*;
 
 fn admit_embedded_qwen4_adapter(f: &Fx, disk: &DiskAdapterFixture) -> QualifiedAdapterRouteRecord {
     admit_embedded_adapter(f.store.as_ref(), &f.context, &f.model, disk)

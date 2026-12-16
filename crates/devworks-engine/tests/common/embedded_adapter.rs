@@ -1,16 +1,21 @@
 // Shared by provider lifecycle tests and the four-condition optimization experiment.
-fn digest_ref(ch: char) -> String {
+use super::*;
+
+pub(super) fn digest_ref(ch: char) -> String {
     format!("sha256:{}", ch.to_string().repeat(64))
 }
 
-struct DiskAdapterFixture {
-    base_config_path: PathBuf,
-    peft_dir: PathBuf,
-    base_config_sha256: String,
-    adapter_digest: String,
+pub(super) struct DiskAdapterFixture {
+    pub(super) base_config_path: PathBuf,
+    pub(super) peft_dir: PathBuf,
+    pub(super) base_config_sha256: String,
+    pub(super) adapter_digest: String,
 }
 
-fn create_disk_adapter_fixture(root: &std::path::Path, label: &str) -> DiskAdapterFixture {
+pub(super) fn create_disk_adapter_fixture(
+    root: &std::path::Path,
+    label: &str,
+) -> DiskAdapterFixture {
     // Canonicalize the test temp root so OS-level temp symlinks (e.g. macOS `/var -> /private/var`)
     // do not trip strict ancestor-symlink checks; dedicated symlink tests create symlinks explicitly
     // beneath this canonical root.
@@ -47,7 +52,7 @@ fn create_disk_adapter_fixture(root: &std::path::Path, label: &str) -> DiskAdapt
     }
 }
 
-fn build_live_build() -> InstalledBuildIdentity {
+pub(super) fn build_live_build() -> InstalledBuildIdentity {
     InstalledBuildIdentity {
         installed_build_digest: digest_ref('8'),
         platform: "macos-arm64".into(),
@@ -56,7 +61,7 @@ fn build_live_build() -> InstalledBuildIdentity {
     }
 }
 
-fn qwen4_base_binding(config_sha256: &str) -> BaseModelBinding {
+pub(super) fn qwen4_base_binding(config_sha256: &str) -> BaseModelBinding {
     BaseModelBinding {
         family: BaseModelFamily::Qwen4Moe,
         repo_id: QWEN4_OFFICIAL_BASE_REPO.into(),
@@ -65,7 +70,7 @@ fn qwen4_base_binding(config_sha256: &str) -> BaseModelBinding {
     }
 }
 
-fn build_d5_report(
+pub(super) fn build_d5_report(
     base: BaseModelBinding,
     adapter_digest: &str,
     evaluated_tier: BuildQuantizationTier,
@@ -273,7 +278,7 @@ fn build_d5_report(
     .unwrap()
 }
 
-fn build_receipt(accepted: bool) -> InstalledBuildQualificationReceipt {
+pub(super) fn build_receipt(accepted: bool) -> InstalledBuildQualificationReceipt {
     InstalledBuildQualificationReceipt::build(
         digest_ref('8'),
         "macos-arm64",
@@ -285,7 +290,7 @@ fn build_receipt(accepted: bool) -> InstalledBuildQualificationReceipt {
     .unwrap()
 }
 
-fn build_witnesses(
+pub(super) fn build_witnesses(
     base: BaseModelBinding,
     tier: BuildQuantizationTier,
     adapter_digest: &str,
@@ -316,21 +321,21 @@ fn build_witnesses(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct EmbeddedLoadEvent {
-    snapshot: String,
-    adapter: Option<devworks_core::providers::local::AdapterLoadTarget>,
+pub(super) struct EmbeddedLoadEvent {
+    pub(super) snapshot: String,
+    pub(super) adapter: Option<devworks_core::providers::local::AdapterLoadTarget>,
 }
 
 #[derive(Clone)]
-struct ScriptedEmbeddedAdapterRuntime {
+pub(super) struct ScriptedEmbeddedAdapterRuntime {
     expected_snapshot: String,
-    loads: Arc<Mutex<Vec<EmbeddedLoadEvent>>>,
-    reply: Option<Arc<EmbeddedReply>>,
-    fail_adapted_mismatch: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) loads: Arc<Mutex<Vec<EmbeddedLoadEvent>>>,
+    pub(super) reply: Option<Arc<EmbeddedReply>>,
+    pub(super) fail_adapted_mismatch: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ScriptedEmbeddedAdapterRuntime {
-    fn new(expected_snapshot: impl Into<String>) -> Self {
+    pub(super) fn new(expected_snapshot: impl Into<String>) -> Self {
         Self {
             expected_snapshot: expected_snapshot.into(),
             reply: None,
@@ -339,7 +344,7 @@ impl ScriptedEmbeddedAdapterRuntime {
         }
     }
 
-    fn base_load_count(&self) -> usize {
+    pub(super) fn base_load_count(&self) -> usize {
         self.loads
             .lock()
             .unwrap()
@@ -348,7 +353,7 @@ impl ScriptedEmbeddedAdapterRuntime {
             .count()
     }
 
-    fn adapted_load_count(&self) -> usize {
+    pub(super) fn adapted_load_count(&self) -> usize {
         self.loads
             .lock()
             .unwrap()
@@ -358,7 +363,7 @@ impl ScriptedEmbeddedAdapterRuntime {
     }
 }
 
-type EmbeddedReply =
+pub(super) type EmbeddedReply =
     dyn Fn(&devworks_core::providers::local::Request, bool) -> String + Send + Sync;
 
 struct ScriptedEmbeddedLoaded {
@@ -507,7 +512,7 @@ impl devworks_core::providers::local::Runtime for ScriptedEmbeddedAdapterRuntime
     }
 }
 
-fn admit_embedded_adapter(
+pub(super) fn admit_embedded_adapter(
     store: &dyn ApplicationStore,
     owner: &InvocationContext,
     model: &Id,

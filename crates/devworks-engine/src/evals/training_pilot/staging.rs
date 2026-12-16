@@ -19,7 +19,7 @@ impl PilotStage {
         reject_parent_dir_components(destination, "artifact_root")?;
         fs::create_dir_all(destination).map_err(|e| io(destination, e))?;
         let root = unique_engine_staging_path(destination, ".pilot-pending");
-        let mut dir = fs::DirBuilder::new();
+        let dir = &mut fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
