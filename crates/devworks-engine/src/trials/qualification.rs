@@ -44,9 +44,13 @@ impl<F: Fn(QualificationTurn) -> Result<Value, &'static str> + Sync> Qualificati
     }
 }
 
-struct PolicyAdapter<'a>(&'a dyn QualificationPolicy);
+use devworks_core::services::evals::policy::Policy;
+struct PolicyAdapter<'a>(&'a dyn QualificationPolicy, Policy);
 
 impl TrialInference for PolicyAdapter<'_> {
+    fn context_policy(&self) -> devworks_core::providers::context_policy::ContextPolicy {
+        self.1.context
+    }
     async fn generate(
         &self,
         turn: TrialTurn,
@@ -118,7 +122,7 @@ pub async fn execute_isolated_trial(
         config.repetition,
         config.max_turns,
         workspace,
-        &PolicyAdapter(policy),
+        &PolicyAdapter(policy, Policy::default()),
         &config.cancel,
         None,
     )
@@ -306,7 +310,7 @@ pub async fn qualify_frozen_task(
     qualify_with_workspace(
         campaign,
         snapshot,
-        workspace,
+        (workspace, Policy::default()),
         max_turns,
         arms,
         cancel,
@@ -318,7 +322,7 @@ pub async fn qualify_frozen_task(
 pub(super) async fn qualify_with_workspace<F, E>(
     campaign: &Id,
     snapshot: &FrozenTrial,
-    workspace: Workspace,
+    (workspace, execution): (Workspace, Policy),
     max_turns: u8,
     arms: QualificationControlArms<'_>,
     cancel: Cancellation,
@@ -354,7 +358,7 @@ where
             reset_ordinal,
             max_turns,
             workspace.clone(),
-            &PolicyAdapter(policy),
+            &PolicyAdapter(policy, execution),
             &cancel,
             open_worker().await?,
         )
@@ -536,7 +540,7 @@ mod tests {
         let q = qualify_with_workspace(
             &Id::new("worker-replay").unwrap(),
             &build::public_case().unwrap(),
-            workspace,
+            (workspace, Policy::default()),
             MAX_TURNS,
             QualificationControlArms {
                 reference: &policy,

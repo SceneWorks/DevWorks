@@ -15,6 +15,7 @@ use crate::trials::{
     MAX_TURNS,
     native::{self, optimization::ActiveBaseline},
 };
+use devworks_core::services::evals::policy::Policy;
 use devworks_core::{
     context::HostIngress,
     protocol::{ActorId, Revision, records::EvalSubjectRef},
@@ -45,6 +46,8 @@ pub struct Request {
     pub minutes: u32,
     pub limit_micro_usd: i64,
     pub limits: rsi::Limits,
+    #[serde(default, skip_serializing_if = "Policy::unchanged")]
+    pub policy: Policy,
 }
 pub enum Command {
     Estimate(Box<Request>),
@@ -106,6 +109,8 @@ struct Variant {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     groups: Vec<applicability::GroupEvidence>,
     replacement: Option<String>,
+    #[serde(default, skip_serializing_if = "Policy::unchanged")]
+    policy: Policy,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct History {
@@ -119,6 +124,8 @@ struct History {
 #[derive(Clone, Serialize, Deserialize)]
 struct Score {
     trials: Vec<Id>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    economics: Vec<Value>,
     passed: Vec<bool>,
     resource: Vec<u64>,
     basis: Option<String>,
@@ -398,6 +405,13 @@ impl Worker {
         {
             return Err(unavailable("Check optimization limits"));
         }
+        if req.policy.context.version != 1
+            || (!req.policy.unchanged() && matches!(req.subject.kind, EvalSubjectKind::Build))
+        {
+            return Err(unavailable(
+                "Choose a supported policy and a non-build subject. Signed builds run their own harness.",
+            ));
+        }
         rsi::validate_limits(&req.limits)?;
         let viewer = ctx.clone();
         let files = self.artifacts.clone();
@@ -426,11 +440,16 @@ impl Worker {
         } else {
             u32::from(req.generations)
         };
-        let max_calls = (count(Split::Train) * rounds * 3
+        let train_arms = if req.policy.unchanged() {
+            3
+        } else {
+            1 + req.policy.competitors(Policy::default()).len() as u32
+        };
+        let max_calls = (count(Split::Train) * rounds * train_arms
             + count(Split::Validation) * (1 + 2 * rounds)
             + count(Split::Sealed) * 3)
             * u32::from(MAX_TURNS)
-            + rounds;
+            + if req.policy.unchanged() { rounds } else { 0 };
         let funding = funding::quote(self, ctx, req.suite_request(), max_calls).await?;
         let scope = hash((
             "fixed-project-model-subject-v1",

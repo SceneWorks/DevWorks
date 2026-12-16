@@ -24,6 +24,7 @@ struct Draft {
     max_tokens: u32,
     spend: i64,
     limits: Limits,
+    policy: devworks_core::services::evals::policy::Policy,
 }
 
 impl Draft {
@@ -38,6 +39,7 @@ impl Draft {
             minutes: 30,
             max_tokens: 1024,
             spend: 0,
+            policy: Default::default(),
             limits: Limits {
                 resource: Resource::Calls,
                 max_resource: 100,
@@ -176,6 +178,10 @@ impl Draft {
             number(ui, "Max output tokens", &mut self.max_tokens);
             number(ui, "Spending limit (USD millionths)", &mut self.spend);
         });
+        ui.collapsing("Compare execution policies", |ui| {
+            ui.label("Select strategies to test individually and together with the active instructions. Leave all off to propose text changes or test a managed build.");
+            for (name,enabled) in self.policy.options() {ui.checkbox(enabled,name);}
+        });
         ui.collapsing("Qualification criteria", |ui| {
             criteria(ui, &mut self.limits)
         });
@@ -193,6 +199,7 @@ impl Draft {
             minutes: self.minutes,
             limit_micro_usd: self.spend,
             limits: self.limits.clone(),
+            policy: self.policy,
         })
     }
 }

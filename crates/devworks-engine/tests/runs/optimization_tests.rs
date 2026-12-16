@@ -138,6 +138,10 @@ fn split_suite(f: &Fx, private_skill: Option<&Id>, separate_graders: bool) {
 }
 
 fn evidence(f: &Fx, app: &Runtime, bytes: &[u8], provenance: Value) -> Value {
+    evidence_for(f, app, bytes, provenance, ActorId(id("host")))
+}
+
+fn evidence_for(f: &Fx, app: &Runtime, bytes: &[u8], provenance: Value, owner: ActorId) -> Value {
     let artifacts = app.artifacts().clone();
     let staged = artifacts
         .stage_host_bytes(&*f.store, bytes, json!({"kind":"fixture"}))
@@ -153,7 +157,7 @@ fn evidence(f: &Fx, app: &Runtime, bytes: &[u8], provenance: Value) -> Value {
                 media_type: "application/json",
                 provenance,
                 scope: ArtifactScope::Project(project()),
-                owner: ActorId(id("host")),
+                owner,
             },
         )
     });
@@ -276,6 +280,7 @@ fn configured_request(
     Request {
         project: project(),
         opportunity: opportunity.id,
+        policy: Default::default(),
         suite: id("paid-suite"),
         revision: Revision::new(1).unwrap(),
         model: id("watch-model"),
@@ -714,6 +719,77 @@ impl StreamingHttp for SkillWire {
 }
 
 #[test]
+fn optimization_policy_trials_measure_unchanged_instructions_without_a_text_proposal() {
+    let _case = native_runtime_case();
+    let f = fixture();
+    let wire = Arc::new(SkillWire::default());
+    runtime().block_on(async {
+        let app = boot(ports(&f, wire.clone())).await.unwrap();
+        let mut req = request(&f, &app);
+        req.policy.context.stable_cache_prefixes = true;
+        req.policy.context.deltas = true;
+        let run = start(&f, &app, req).await;
+        let view = app
+            .optimize(
+                &f.user,
+                Command::Advance {
+                    project: project(),
+                    run,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(view["status"], "unchanged", "{view}");
+        assert_eq!(wire.proposals.load(Ordering::SeqCst), 0);
+        let history = &view["history"][0];
+        let treatments = history["alternatives"].as_array().unwrap();
+        assert_eq!(treatments.len(), 3);
+        let scores = history["scores"].as_array().unwrap();
+        assert_eq!(scores.len(), 4);
+        let calls = wire.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 12);
+        for (i, score) in scores.iter().enumerate() {
+            let evidence = &score["economics"][0];
+            assert_eq!(evidence["totals"]["calls"], 3, "{evidence}");
+            let strategy = if i == 0 {
+                None
+            } else {
+                Some(&treatments[i - 1])
+            };
+            let prefix =
+                strategy.is_some_and(|v| v["policy"]["context"]["stableCachePrefixes"] == true);
+            let prompt: Value = serde_json::from_str(
+                calls[3 * i]["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(prompt.get("protocol").is_none());
+            if prefix && strategy.unwrap()["policy"]["context"]["deltas"] == false {
+                // A cache treatment changes provider metadata only. Compare
+                // every physical message, including subsequent tool results.
+                for turn in 0..3 {
+                    assert_eq!(calls[3 * i + turn]["messages"], calls[turn]["messages"]);
+                }
+            }
+            if let Some(variant) = strategy {
+                assert!(variant["replacement"].is_null());
+                assert_eq!(
+                    evidence["contextDelivery"][0]["delivery"]["policy"],
+                    variant["policy"]["context"]
+                );
+                assert_ne!(variant["revision"], view["baseline"]["revision"]);
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(f.h.root.join("skills/inspect/SKILL.md")).unwrap(),
+            SKILL
+        );
+        app.shutdown().await;
+    });
+}
+
+#[test]
 fn optimization_validates_the_retained_revision_when_the_proposer_returns_no_more_edits() {
     let _case = native_runtime_case();
     let f = fixture();
@@ -1023,8 +1099,60 @@ fn scoped_skill_delivers_exact_candidate_and_revokes_issued_artifact_versions() 
         let (eligible,fences)=replay();
         assert_eq!(eligible["messages"][0]["content"][0]["content"][0]["text"],exact_reply);
         assert_eq!(eligible["skillStamp"]["digest"],stamp.digest);
-        let gate=ctx.clone();
-        f.tx(move |_,tx|devworks_core::services::fences::inference_fences_hold(tx,&gate,&fences)).then_some(()).expect("candidate send gate");
+        // Exercise a retained replacement and a derived preview in the real native encoder.
+        use devworks_core::protocol::provider::{ArtifactRef,InferenceRequest,SchemaRef};
+        use devworks_core::providers::{ProviderError,RequestIdentity,capabilities::Capabilities,
+            context_policy::ContextPolicy,encode::{PreparationLimits,prepare_with_context_policy},materialize::{OwnedMaterials,SchemaDocuments}};
+        struct NoSchemas;
+        impl SchemaDocuments for NoSchemas {
+            fn resolve(&self,_:&InvocationContext,_:&SchemaRef)->Result<Value,ProviderError>{unreachable!()}
+        }
+        let preview_query=json!({"protocol":PROTOCOL,"queryId":"preview","query":{"kind":"Preview",
+            "artifactId":skill.content["artifactId"],"versionId":skill.content["versionId"]},"limit":1});
+        let preview=json!(app.query(&f.user,"artifacts.preview",preview_query.to_string().as_bytes()).unwrap());
+        let preview=&preview["result"]["value"]["preview"];
+        assert!(preview["versionId"].as_str().unwrap().starts_with("pv-"));
+        let preview_reply=body(&f.user,preview).to_string();
+        let args=evidence_for(&f,&app,b"{}",json!({"kind":"ProviderEvidence","sessionId":ctx.session_id()}),ctx.principal().clone());
+        let mut material=eligible.clone();
+        material["messages"]=json!([
+            {"role":"Assistant","content":[
+                {"kind":"ToolCall","callId":"open","wireName":"artifacts_read_query","arguments":args},
+                {"kind":"ToolCall","callId":"preview","wireName":"artifacts_read_query","arguments":args}]},
+            {"role":"User","content":[eligible["messages"][0]["content"][0],
+                {"kind":"ToolResult","callId":"preview","isError":false,"content":[{"kind":"Text","text":preview_reply}]}]}]);
+        let frame=evidence_for(&f,&app,&serde_json::to_vec(&material).unwrap(),json!({"kind":"ProviderTurnContinuation","sessionId":ctx.session_id()}),ctx.principal().clone());
+        let request:InferenceRequest=serde_json::from_value(json!({"protocol":PROTOCOL,
+            "requestId":"cache-only-read","purpose":"Implementation","attribution":{"kind":"Workspace","sessionId":ctx.session_id()},
+            "authorityRevision":"1","controlGeneration":"1","instructionRevision":"1","cancellationRevision":"1",
+            "options":{"selection":{"kind":"Model","modelId":route.model_id},"deadlineMs":1000},
+            "input":{"kind":"Generation","sessionId":ctx.session_id(),"context":frame,"contextEpoch":route.context_epoch,
+                "tools":[],"responseHeadroomTokens":"10","requiresImages":false,"requiresParallelTools":false}})).unwrap();
+        let witness=fences.iter().find_map(|fence|match fence{
+            devworks_core::ports::AuthorityFence::ScopedSkill{witness}=>Some(witness.as_ref()),_=>None
+        }).unwrap();
+        let encode=||{
+            let materials=OwnedMaterials{store:f.store.as_ref(),context:&ctx,artifacts:app.artifacts().as_ref(),schemas:&NoSchemas,scoped_skill:Some(witness)};
+            let mut caps=Capabilities::unknown(route.clone());
+            caps.tools=devworks_core::providers::capabilities::Support::Supported;
+            prepare_with_context_policy(RequestIdentity{request_id:request.request_id.clone(),attempt_id:devworks_core::protocol::AttemptId(id("test-attempt")),
+                binding:route.clone(),upstream_model:"fixture-model".into()},&request,&caps,&materials,None,
+                &PreparationLimits{context_bytes:1024*1024,artifact_bytes:1024*1024,request_bytes:1024*1024},
+                &ContextPolicy{stable_cache_prefixes:true,..Default::default()}).unwrap()
+        };
+        let prepared=encode();
+        let wire=String::from_utf8(prepared.body).unwrap();
+        assert!(wire.contains("Read the approved scoped instructions."),"{wire}");
+        assert!(wire.contains("Read the task carefully"),"{wire}");
+        let physical:ArtifactRef=serde_json::from_value(skill.content.clone()).unwrap();
+        assert!(prepared.artifact_refs.contains(&physical));
+        assert!(!prepared.artifact_refs.iter().any(|r|r.version_id.as_str().starts_with("skopt-") || r.version_id.as_str().starts_with("pv-")));
+        let holds=||{
+            let gate=ctx.clone();
+            let owned=fences.clone();
+            f.tx(move |_,tx|devworks_core::services::fences::inference_fences_hold(tx,&gate,&owned))
+        };
+        assert!(holds());
         assert!(body(&f.user,&chosen["content"])["result"].is_null());
         assert_eq!(std::fs::read_to_string(f.h.root.join("skills/inspect/SKILL.md")).unwrap(), SKILL);
         let source=skill.instruction_id.clone();
@@ -1033,6 +1161,10 @@ fn scoped_skill_delivers_exact_candidate_and_revokes_issued_artifact_versions() 
             other.scope.groups[0].phase=id("different-phase");
             append(tx,&project(),&source,1,Some(&other))
         });
+        assert!(!holds(),"an already prepared request cannot pass the gate after revocation");
+        let withheld=encode();
+        assert!(!String::from_utf8(withheld.body).unwrap().contains("Read the approved scoped instructions."));
+        assert_eq!(withheld.recorded_context.unwrap().context_delivery.unwrap().unavailable_results,1);
         let (outside,fences)=replay();
         assert!(fences.is_empty());
         assert_eq!(outside["messages"][0]["content"][0]["content"][0]["text"],historical);

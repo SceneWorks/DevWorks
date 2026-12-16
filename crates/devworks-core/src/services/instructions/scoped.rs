@@ -373,6 +373,24 @@ pub fn apply_scoped_skills(
     Ok(fences)
 }
 
+/// Recover the physical source only for the approved page whose body access was
+/// witnessed when the host restored this request's frame. The send gate checks the
+/// same witness and its authorization fences in the dispatch transaction.
+pub(crate) fn witnessed_body(
+    read: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+    expected: &SkillWitness,
+) -> Result<Option<(ArtifactRef, ArtifactRef)>, StorageError> {
+    if expected.read_access.is_none() {
+        return Ok(None);
+    }
+    let Some(mut change) = replacement(read, ctx)? else {
+        return Ok(None);
+    };
+    change.witness.read_access = body_access(read, ctx, &change.baseline)?.map(|(stamp, _)| stamp);
+    Ok((change.witness == *expected).then_some((change.reference, change.baseline)))
+}
+
 pub(crate) fn skill_still_current(
     tx: &mut dyn WriteTransaction,
     ctx: &InvocationContext,

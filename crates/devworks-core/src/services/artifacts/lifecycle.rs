@@ -1581,6 +1581,71 @@ pub fn exact_reference_readable_in(
 }
 
 impl crate::providers::materialize::ExactArtifacts for ArtifactService {
+    fn page_sources(
+        &self,
+        snapshot: &dyn ReadSnapshot,
+        ctx: &InvocationContext,
+        references: &[ArtifactRef],
+        skill: Option<&crate::services::instructions::scoped::SkillWitness>,
+    ) -> Result<Vec<Option<ArtifactRef>>, StorageError> {
+        use crate::services::instructions::scoped;
+        let viewer = Viewer::resolve(snapshot.authority(), ctx)?;
+        let scoped = if references
+            .iter()
+            .any(|r| r.version_id.as_str().starts_with(scoped::VERSION_PREFIX))
+            && let Some(witness) = skill
+        {
+            match scoped::witnessed_body(snapshot, ctx, witness)? {
+                Some((page, source))
+                    if self.exact_bytes_available(snapshot.artifacts(), &source)? =>
+                {
+                    Some((page, source))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        references
+            .iter()
+            .map(|reference| {
+                if reference
+                    .version_id
+                    .as_str()
+                    .starts_with(scoped::VERSION_PREFIX)
+                {
+                    return Ok(scoped
+                        .as_ref()
+                        .filter(|(page, _)| page == reference)
+                        .map(|(_, source)| source.clone()));
+                }
+                if reference.version_id.as_str().starts_with("pv-") {
+                    let resolve = || -> Result<Option<ArtifactRef>, Failure> {
+                        let (artifact, version, _) = self.target(
+                            snapshot,
+                            ctx,
+                            &reference.artifact_id,
+                            &reference.version_id,
+                        )?;
+                        let (_, page) = self.preview_of(&version, artifact.scope.project())?;
+                        Ok((page == *reference).then(|| super::version_ref(&version)))
+                    };
+                    return match resolve() {
+                        Ok(source) => Ok(source),
+                        Err(Failure::Refused(_)) => Ok(None),
+                        Err(Failure::Storage(error)) => Err(error),
+                    };
+                }
+                Ok(crate::services::sessions::transcript::reference_visible(
+                    snapshot.artifacts(),
+                    &viewer,
+                    ctx.project_id(),
+                    reference,
+                )?
+                .then(|| reference.clone()))
+            })
+            .collect()
+    }
     fn read_exact_artifact(
         &self,
         store: &dyn ApplicationStore,

@@ -729,8 +729,15 @@ impl NativeProviders {
         cancellation: Option<Cancellation>,
         intermediate: bool,
     ) -> Result<ProviderInvocation, StorageError> {
-        self.produce_with_private_dreaming(invocation, cancellation, None, None, Some(intermediate))
-            .await
+        self.produce_with_private_dreaming(
+            invocation,
+            cancellation,
+            None,
+            None,
+            Some(intermediate),
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn produce_with_custody(
@@ -739,7 +746,18 @@ impl NativeProviders {
         cancellation: Option<Cancellation>,
         custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     ) -> Result<ProviderInvocation, StorageError> {
-        self.produce_with_private_dreaming(invocation, cancellation, None, custody, None)
+        self.produce_evaluation_with_custody(invocation, cancellation, custody, None)
+            .await
+    }
+
+    pub(crate) async fn produce_evaluation_with_custody(
+        self: &Arc<Self>,
+        invocation: NativeInvocation,
+        cancellation: Option<Cancellation>,
+        custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
+        cache: Option<&crate::trials::native::FrozenTrialCache>,
+    ) -> Result<ProviderInvocation, StorageError> {
+        self.produce_with_private_dreaming(invocation, cancellation, None, custody, None, cache)
             .await
     }
 
@@ -749,8 +767,15 @@ impl NativeProviders {
         cancellation: Cancellation,
         lease: devworks_core::services::dreaming::SweepLease,
     ) -> Result<ProviderInvocation, StorageError> {
-        self.produce_with_private_dreaming(invocation, Some(cancellation), Some(lease), None, None)
-            .await
+        self.produce_with_private_dreaming(
+            invocation,
+            Some(cancellation),
+            Some(lease),
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn produce_with_private_dreaming(
@@ -760,6 +785,7 @@ impl NativeProviders {
         dream_lease: Option<devworks_core::services::dreaming::SweepLease>,
         custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
         agent_tool_window: Option<bool>,
+        trial_cache: Option<&crate::trials::native::FrozenTrialCache>,
     ) -> Result<ProviderInvocation, StorageError> {
         let dreaming = dream_lease.is_some();
         let NativeInvocation {
@@ -1029,6 +1055,18 @@ impl NativeProviders {
                 fields.remove(field);
             }
         }
+        if let Some(cache) = trial_cache {
+            if context.principal_kind() != PrincipalKind::Human
+                || context.project_id().is_none()
+                || !nested
+                    .as_ref()
+                    .is_some_and(|n| n.call.is_none() && n.analysis_request.is_none())
+                || !matches!(&request.input, InferenceInput::Generation {tools,..} if tools.is_empty())
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            logical_input["frozenTrialCache"] = serde_json::json!(cache.revision());
+        }
         logical.args_digest = devworks_core::fingerprint::canonical_digest(&logical_input)
             .map_err(|_| invalid("provider request canonical JSON"))?;
         if request.request_id != logical.request_id || request.request_id != attempt.request_id {
@@ -1277,6 +1315,7 @@ impl NativeProviders {
                 )
             });
         let source = LazySource {
+            trial_cache: trial_cache.is_some(),
             scoped_skills,
             disclosure: disclosure.clone(),
             custody: custody.clone(),
@@ -1887,8 +1926,9 @@ impl NativeProviders {
         request: &InferenceRequest,
         attempt: &StoredInferenceAttempt,
         targets: Option<&[(Id, Vec<String>)]>,
-        scoped_skills: bool,
-    ) -> Result<(PreparedRequest, StoredConnection, Option<i64>), StorageError> {
+        scoped_skill: Option<&devworks_core::services::instructions::scoped::SkillWitness>,
+        trial_cache: bool,
+    ) -> Result<PreparedNative, StorageError> {
         let bound = devworks_core::services::usage::accounting::snapshot(attempt)?;
         let (connection, model) =
             read_snapshot(self.store.as_ref(), &ReadOptions::default(), |s| {
@@ -1989,10 +2029,11 @@ impl NativeProviders {
             .transpose()
             .map_err(|_| invalid("current OpenRouter policy"))?;
         let skill_eligibility =
-            self.verify_instruction_context(context, request, targets, scoped_skills)?;
+            self.verify_instruction_context(context, request, targets, scoped_skill.is_some())?;
         let private_schemas = DreamMaterialSchemas;
         let registered_schemas = self.schemas.for_request(context);
         let materials = OwnedMaterials {
+            scoped_skill,
             store: self.store.as_ref(),
             artifacts: self.artifacts.as_ref(),
             context,
@@ -2002,7 +2043,27 @@ impl NativeProviders {
                 &registered_schemas
             },
         };
-        let mut prepared = encode::prepare(
+        let policy = if context.assignment_id().is_some()
+            || matches!(request.purpose, InferencePurpose::Dreaming)
+        {
+            read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+                devworks_core::services::evals::policy::for_request(read, context, request, attempt)
+            })?
+        } else {
+            Default::default()
+        };
+        let delivery_policy = if trial_cache {
+            devworks_core::providers::context_policy::ContextPolicy {
+                stable_cache_prefixes: true,
+                ..Default::default()
+            }
+        } else {
+            policy
+                .as_ref()
+                .map(|p| p.policy.context)
+                .unwrap_or_default()
+        };
+        let mut prepared = encode::prepare_with_context_policy(
             identity,
             request,
             &capabilities,
@@ -2013,6 +2074,7 @@ impl NativeProviders {
                 artifact_bytes: 32 * 1024 * 1024,
                 request_bytes: 32 * 1024 * 1024,
             },
+            &delivery_policy,
         )
         .map_err(|error| {
             if connection.profile == "EmbeddedLocal" {
@@ -2136,7 +2198,7 @@ impl NativeProviders {
             });
         }
         prepared.skill_eligibility = skill_eligibility;
-        Ok((prepared, connection, model_revision))
+        Ok((prepared, connection, model_revision, policy))
     }
 }
 struct DreamMaterialSchemas;
@@ -2159,8 +2221,15 @@ impl devworks_core::providers::materialize::SchemaDocuments for DreamMaterialSch
     }
 }
 
+type PreparedNative = (
+    PreparedRequest,
+    StoredConnection,
+    Option<i64>,
+    Option<devworks_core::services::evals::policy::Applied>,
+);
 type SharedPrepared = Arc<Mutex<Option<PreparedRequest>>>;
 struct LazySource {
+    trial_cache: bool,
     scoped_skills: bool,
     disclosure: Option<(disclosure::Request, Arc<OnceLock<Option<Id>>>)>,
     custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
@@ -2226,12 +2295,18 @@ impl OwnedInferenceSource for LazySource {
                 })?;
         }
         let scoped_skills = self.scoped_skills;
-        let (mut prepared, connection, model_revision) = self.owner.prepare(
+        let (mut prepared, connection, model_revision, policy) = self.owner.prepare(
             &self.context,
             &self.request,
             attempt,
             self.instruction_targets.as_deref(),
-            scoped_skills,
+            self.source_fences.iter().find_map(|fence| match fence {
+                devworks_core::ports::AuthorityFence::ScopedSkill { witness } if scoped_skills => {
+                    Some(witness.as_ref())
+                }
+                _ => None,
+            }),
+            self.trial_cache,
         )?;
         if self.agent_turn
             && let Some(local) = &prepared.local
@@ -2380,11 +2455,13 @@ impl OwnedInferenceSource for LazySource {
             let context_head_fence = context_head_fence.clone();
             let leased_adapter_pin = leased_adapter_pin.clone();
             let expected_snapshot_id = expected_snapshot_id.clone();
+            let policy = policy.clone();
             owner
                 .usage
                 .accounting_fence()
                 .write(owner.store.as_ref(), move |tx| {
                     super::sink::validate(tx, &context, &captured)?;
+                    if let Some(active)=policy { active.before_send(tx,&context,&captured)?; }
                     if let Some(custody) = &custody {
                         custody.before_send(tx, &captured)?;
                     }
@@ -2494,6 +2571,9 @@ impl OwnedInferenceSource for LazySource {
                         {
                             return Err(StorageError::ScopeDenied);
                         }
+                    }
+                    if !devworks_core::services::dreaming::windows::graph_views_current(tx,&publication.dream_graph_views)? {
+                        return Err(StorageError::ScopeDenied);
                     }
                     for reference in &publication.artifact_refs {
                         if !devworks_core::services::sessions::transcript::reference_resolves(

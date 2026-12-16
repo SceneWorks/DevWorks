@@ -100,6 +100,8 @@ Set the generation, time, output token and spending limits. One million USD mill
 
 Choose **Estimate calls and spend**. Review the exact request, estimated expense, maximum calls and case coverage. **Edit settings** returns to the form for a new estimate. **Authorize spending and start** creates the run under the reviewed limits.
 
+Open **Compare execution policies** to test delivery with the active instructions. Choose retrievable references, deltas, relevant skill sections, resolved operation summaries, stable cache prefixes or compaction timing. The optimizer compares each selection and the combined selection against unchanged delivery. Later generations try adding the remaining strategies to the retained choice. Repeated reads count toward the cost. Provider cache savings require measured usage. Clear all switches to generate text proposals or test a signed build.
+
 In **Optimization runs**, choose **Resume one optimization step** to advance the saved run. Inspect its generations, trial evidence, usage, scope and qualification result as it progresses. **Cancel optimization** requests a stop. After restarting DevWorks, select the same project and choose **Inspect latest optimization**, or enter the saved run ID and choose **Inspect run**. An optimization records proposed changes for separate review. Active instructions and builds continue to use their approved revisions.
 
 ### Capture an optimized training example

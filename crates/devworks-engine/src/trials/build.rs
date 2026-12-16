@@ -299,16 +299,31 @@ impl BuildTrials {
 }
 
 pub(super) enum Conversation {
-    Local(worker::Conversation),
+    Local(
+        worker::Conversation,
+        devworks_core::providers::context_policy::ContextPolicy,
+    ),
+    Context(context::TrialContext),
     Worker {
         channel: Box<dyn BuildWorker>,
         next: Option<worker::HostMessage>,
     },
 }
 impl Conversation {
-    pub fn new(scenario: worker::PublicScenario, channel: Option<Box<dyn BuildWorker>>) -> Self {
+    pub fn new(
+        scenario: worker::PublicScenario,
+        channel: Option<Box<dyn BuildWorker>>,
+        policy: devworks_core::providers::context_policy::ContextPolicy,
+    ) -> Self {
+        let projection = devworks_core::providers::context_policy::ContextPolicy {
+            stable_cache_prefixes: false,
+            ..policy
+        };
         match channel {
-            None => Self::Local(worker::Conversation::new(scenario)),
+            None if policy.version == 1 && projection != Default::default() => Self::Context(
+                context::TrialContext::new(worker::Conversation::new(scenario).scenario, policy),
+            ),
+            None => Self::Local(worker::Conversation::new(scenario), policy),
             Some(channel) => Self::Worker {
                 channel,
                 next: Some(worker::HostMessage::Start { scenario }),
@@ -318,17 +333,36 @@ impl Conversation {
     pub async fn prompt(
         &mut self,
         turn: u8,
+        steps: &[TrialStep],
+        private: &BTreeSet<Resource>,
         cancel: &Cancellation,
-    ) -> Result<String, &'static str> {
+    ) -> Result<(String, Option<context::TrialContextDelivery>), &'static str> {
         match self {
-            Self::Local(local) => local.prompt(),
+            Self::Local(local, policy) => {
+                let prompt = local.prompt()?;
+                let bytes = steps.iter().map(|s| s.observation.to_string().len()).sum();
+                let stats = context::TrialContextDelivery {
+                    delivery: devworks_core::providers::context_policy::ContextDelivery {
+                        policy: *policy,
+                        original_bytes: bytes,
+                        delivered_bytes: bytes,
+                        ..Default::default()
+                    },
+                    prompt_bytes: prompt.len(),
+                    recovery_action_bytes: None,
+                };
+                Ok((prompt, Some(stats)))
+            }
+            Self::Context(ctx) => ctx
+                .prompt(steps, private, cancel)
+                .map(|(p, stats)| (p, Some(stats))),
             Self::Worker { channel, next } => {
                 match bounded(cancel, channel.exchange(next.take())).await? {
                     worker::WorkerMessage::Generate {
                         turn: actual,
                         prompt,
                     } if actual == turn && !prompt.is_empty() && prompt.len() <= 512 * 1024 => {
-                        Ok(prompt)
+                        Ok((prompt, None))
                     }
                     _ => Err("invalid trial worker generation request"),
                 }
@@ -342,7 +376,7 @@ impl Conversation {
         cancel: &Cancellation,
     ) -> Result<Value, &'static str> {
         match self {
-            Self::Local(_) => Ok(worker::provider_action(text)),
+            Self::Local(..) | Self::Context(_) => Ok(worker::provider_action(text)),
             Self::Worker { channel, .. } => match bounded(
                 cancel,
                 channel.exchange(Some(worker::HostMessage::ProviderReply { text })),
@@ -361,9 +395,21 @@ impl Conversation {
             },
         }
     }
+    pub fn recover(
+        &self,
+        action: &Value,
+        steps: &[TrialStep],
+        private: &BTreeSet<Resource>,
+    ) -> Option<Step> {
+        match self {
+            Self::Context(ctx) => ctx.recover(action, steps, private),
+            _ => None,
+        }
+    }
     pub fn observe(&mut self, action: Value, observation: Value) {
         match self {
-            Self::Local(local) => local.observe(action, observation),
+            Self::Context(_) => {}
+            Self::Local(local, _) => local.observe(action, observation),
             Self::Worker { next, .. } => {
                 *next = Some(worker::HostMessage::Observation { observation })
             }

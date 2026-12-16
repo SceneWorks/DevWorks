@@ -46,7 +46,7 @@ impl PublicScenario {
 }
 
 pub(super) struct Conversation {
-    scenario: Value,
+    pub(super) scenario: Value,
     history: Vec<Value>,
 }
 impl Conversation {

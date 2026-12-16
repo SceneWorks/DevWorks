@@ -1476,9 +1476,15 @@ impl NativeTrials {
                 .map_err(|_| invalid("trial inference session unavailable"))?
                 .map_err(|_| StorageError::ScopeDenied)?;
                 let agent = Agent {
+                    cache_revision: FrozenTrialCache::for_manifest(&execution, &id),
                     owner: self,
                     grant,
                     arm: &execution.arm,
+                    policy: execution
+                        .optimization
+                        .as_ref()
+                        .map(|d| d.policy)
+                        .unwrap_or_default(),
                     route: selected.clone(),
                     reviewed_material,
                     skill_catalog: workspace
@@ -1633,6 +1639,21 @@ impl NativeTrials {
                     }
                 }
             }
+            let mut context_delivery = Vec::new();
+            for step in &run.steps {
+                let Some(stats) = &step.context_delivery else { continue };
+                let mut delivery = json!(stats);
+                if stats.delivery.policy.stable_cache_prefixes {
+                    let selected = if let Some(binding) = &step.inference {
+                        let page = tx.history().page(&devworks_core::ports::storage::EventFilter::Aggregate {
+                            kind:"provider_result".into(), id:binding.attempt.as_str().into()
+                        },0,1)?;
+                        page.events.first().and_then(|e| e.payload.pointer("/contextDelivery/cachePrefixSelected")).and_then(Value::as_bool)
+                    } else { None };
+                    delivery["cachePrefixSelected"] = json!(selected);
+                }
+                context_delivery.push(json!({"requestId":step.request_id,"turn":step.turn,"delivery":delivery}));
+            }
             for step in run.steps {
                 let entry = TrialStepEvidence {
                     id: step.request_id.clone(),
@@ -1671,7 +1692,7 @@ impl NativeTrials {
             )?;
             let elapsed_ms = (!resumed).then_some(elapsed.as_millis());
             put(tx,&project,&receipt.id,"trial/economics-v1".into(),
-                json!({"elapsedMs":elapsed_ms,"managedTools":managed_tools}))?;
+                json!({"elapsedMs":elapsed_ms,"managedTools":managed_tools,"contextDelivery":context_delivery}))?;
             put(
                 tx,
                 &project,
@@ -1775,7 +1796,28 @@ pub struct NativeTrialReport {
     pub detection_limit: String,
 }
 
+/// Minted only after apply_optimization verified this exact persisted draft against
+/// its active source. The digest binds owner, project, arm, revision, fixture and receipt.
+#[derive(Clone)]
+pub(crate) struct FrozenTrialCache(Digest);
+
+impl FrozenTrialCache {
+    fn for_manifest(manifest: &Manifest, receipt: &Id) -> Option<Self> {
+        let draft = manifest.optimization.as_ref()?;
+        (manifest.build.is_none()
+            && draft.policy.context.version == 1
+            && draft.policy.context.stable_cache_prefixes)
+            .then(|| Self(digest(&("trial-cache-scope-v1", manifest, receipt))))
+    }
+
+    pub(crate) fn revision(&self) -> &Digest {
+        &self.0
+    }
+}
+
 struct Agent<'a> {
+    cache_revision: Option<FrozenTrialCache>,
+    policy: devworks_core::services::evals::policy::Policy,
     owner: &'a NativeTrials,
     grant: SamplingGrant,
     arm: &'a TrialArm,
@@ -1784,6 +1826,12 @@ struct Agent<'a> {
     reviewed_material: Option<Value>,
 }
 impl TrialInference for Agent<'_> {
+    fn cache_revision(&self) -> Option<&Digest> {
+        self.cache_revision.as_ref().map(FrozenTrialCache::revision)
+    }
+    fn context_policy(&self) -> devworks_core::providers::context_policy::ContextPolicy {
+        self.policy.context
+    }
     async fn generate(
         &self,
         turn: TrialTurn,
@@ -1800,7 +1848,8 @@ impl TrialInference for Agent<'_> {
         )
         .with_training_capture(a.training_capture.clone())
         .with_evaluation_route(self.route.clone())
-        .with_evaluation_custody(a.suite_custody.clone());
+        .with_evaluation_custody(a.suite_custody.clone())
+        .with_frozen_trial_cache(self.cache_revision.clone());
         let call = SamplingCall {
             ordinal: turn.turn,
             messages: vec![SamplingMessage {
@@ -2152,6 +2201,7 @@ mod tests {
     fn denied_private_skill_access_cannot_prove_delivery() {
         let skill = Id::new("protected-skill").unwrap();
         let mut step = TrialStep {
+            context_delivery: None,
             turn: 1,
             request_id: Id::new("request").unwrap(),
             action: json!({"operation":"artifacts.read"}),

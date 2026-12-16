@@ -289,11 +289,25 @@ pub fn reference_resolves(
     scope_project: Option<&crate::protocol::ProjectId>,
     reference: &ArtifactRef,
 ) -> Result<bool, StorageError> {
+    let viewer = crate::services::artifacts::Viewer::resolve(tx.authority(), ctx)?;
+    reference_visible(
+        tx.artifacts(),
+        &viewer,
+        scope_project.or(ctx.project_id()),
+        reference,
+    )
+}
+
+/// Shared exact-version and visibility check for preparation and the final send fence.
+pub(crate) fn reference_visible(
+    read: &dyn crate::ports::storage::ArtifactRead,
+    viewer: &crate::services::artifacts::Viewer<'_>,
+    scope: Option<&crate::protocol::ProjectId>,
+    reference: &ArtifactRef,
+) -> Result<bool, StorageError> {
     if reference.validate().is_err() {
         return Ok(false);
     }
-    let viewer = crate::services::artifacts::Viewer::resolve(tx.authority(), ctx)?;
-    let read = tx.artifacts();
     let Some(artifact) = read.artifact(&reference.artifact_id)? else {
         return Ok(false);
     };
@@ -311,8 +325,7 @@ pub fn reference_resolves(
     {
         return Ok(false);
     }
-    let scope = scope_project.or(ctx.project_id());
-    crate::services::artifacts::visible_in(read, &viewer, &artifact, scope)
+    crate::services::artifacts::visible_in(read, viewer, &artifact, scope)
 }
 
 /// Every artifact reference an entry names.

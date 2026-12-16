@@ -1042,7 +1042,7 @@ impl OwnedInferenceSink for ProviderSink {
                 }
                 if let Some(value) = observation
                     .continuation
-                    .filter(|_| self.detached == Detached::No)
+                    .filter(|_| matches!(self.detached, Detached::No | Detached::Dreaming))
                 {
                     let bytes = serde_json::to_vec(&value)
                         .map_err(|_| invalid("native continuation JSON"))?;
@@ -1228,9 +1228,17 @@ impl OwnedInferenceSink for ProviderSink {
             skill_delivery::provider_role(&current.role)
         };
         let eval_revisions = self.prepared.recorded_revisions.clone();
+        let context_delivery = self
+            .prepared
+            .recorded_context
+            .as_ref()
+            .and_then(|c| c.context_delivery.clone());
         fence.write(store.as_ref(), move |tx| {
             validate(tx, &context, &current)?;
             let mut payload = result.receipt_payload(&current);
+            if let Some(delivery) = context_delivery {
+                payload["contextDelivery"] = json!(delivery);
+            }
             payload["evalRole"] = json!(role);
             payload[skill_delivery::CONTEXT_FIELD] = json!(eval_context);
             payload[skill_delivery::ELIGIBILITY_FIELD] = json!(skill_eligibility);
@@ -1525,7 +1533,11 @@ impl ProviderSink {
                     .filter(|body| {
                         matches!(body, ProviderBody::TextDelta { .. })
                             || (complete_calls
-                                && matches!(body, ProviderBody::ToolCallComplete { .. }))
+                                && matches!(
+                                    body,
+                                    ProviderBody::ToolCallComplete { .. }
+                                        | ProviderBody::NativeContinuation { .. }
+                                ))
                     })
                     .collect::<Vec<_>>();
                 let bytes =

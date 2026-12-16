@@ -1,5 +1,6 @@
 //! Host-owned preview of a text replacement in a disposable native trial.
 use super::*;
+use devworks_core::services::evals::policy::Policy;
 use devworks_core::{
     ports::storage::{ConfigScope, KnowledgeScope, ReadSnapshot},
     protocol::{
@@ -37,6 +38,43 @@ impl ActiveBaseline {
             delivery: None,
         }
     }
+    pub(crate) fn treatment(
+        &self,
+        replacement: Option<&str>,
+        policy: Policy,
+    ) -> Result<SubjectRevision, StorageError> {
+        let revision = replacement
+            .map(|text| self.candidate(text))
+            .transpose()?
+            .unwrap_or_else(|| self.revision.clone());
+        if policy.unchanged() {
+            return Ok(revision);
+        }
+        if policy.context.version != 1 {
+            return Err(StorageError::ScopeDenied);
+        }
+        let next = self
+            .revision
+            .revision
+            .get()
+            .checked_add(1)
+            .ok_or_else(|| invalid("revision overflow"))?;
+        Ok(SubjectRevision {
+            revision: Revision::new(next).map_err(invalid)?,
+            content: digest(&(
+                "isolated-policy-v1",
+                include_str!("../context.rs"),
+                include_str!("../../../../devworks-core/src/providers/context_policy.rs"),
+                include_str!("../../../../devworks-core/src/providers/context_policy/native.rs"),
+                &self.subject,
+                &self.id,
+                &self.revision,
+                &self.delivery,
+                revision,
+                policy,
+            )),
+        })
+    }
     pub(crate) fn candidate(&self, text: &str) -> Result<SubjectRevision, StorageError> {
         if text.trim().is_empty() || text.len() > 32768 || text == self.text {
             return Err(invalid(
@@ -67,6 +105,8 @@ impl ActiveBaseline {
 pub(super) struct FrozenDraft {
     baseline: Digest,
     replacement: Option<String>,
+    #[serde(default, skip_serializing_if = "Policy::unchanged")]
+    pub(super) policy: Policy,
 }
 
 enum ActiveText {
@@ -318,6 +358,7 @@ impl NativeTrials {
         mut arm: TrialArm,
         baseline: &ActiveBaseline,
         replacement: Option<&str>,
+        policy: Policy,
         case: &FrozenTrial,
         repetitions: u16,
     ) -> Result<(), StorageError> {
@@ -331,10 +372,7 @@ impl NativeTrials {
         {
             return Err(StorageError::ScopeDenied);
         }
-        let revision = replacement
-            .map(|text| baseline.candidate(text))
-            .transpose()?
-            .unwrap_or_else(|| baseline.revision.clone());
+        let revision = baseline.treatment(replacement, policy)?;
         if arm.revision != revision.revision {
             return Err(StorageError::ScopeDenied);
         }
@@ -354,6 +392,7 @@ impl NativeTrials {
         };
         let draft = FrozenDraft {
             baseline: baseline_digest,
+            policy,
             replacement: replacement.map(ToOwned::to_owned),
         };
         self.begin_bound(
@@ -378,12 +417,7 @@ impl NativeTrials {
             .active_material(ctx, &bound.subject, &m.arm.subject)
             .await?;
         let baseline = &material.baseline;
-        let expected = draft
-            .replacement
-            .as_deref()
-            .map(|s| baseline.candidate(s))
-            .transpose()?
-            .unwrap_or_else(|| baseline.revision.clone());
+        let expected = baseline.treatment(draft.replacement.as_deref(), draft.policy)?;
         let instructions = material
             .role
             .as_deref()
@@ -432,13 +466,15 @@ impl NativeTrials {
         baseline: &ActiveBaseline,
         revision: &SubjectRevision,
         replacement: Option<&str>,
+        policy: Policy,
         receipt: &TrialReceipt,
         build: Option<&build::BuildTrials>,
     ) -> Result<crate::trials::qualification::TaskQualificationRun, StorageError> {
         let mut workspace = self.workspace.clone();
         let build = match (build, &receipt.build, replacement, receipt.subject_field) {
             (Some(host), Some(evidence), None, SubjectField::Build)
-                if host.native
+                if policy.unchanged()
+                    && host.native
                     && evidence.role == BuildArm::Candidate
                     && host.authority.revision(evidence.role)? == *revision
                     && host
@@ -448,15 +484,19 @@ impl NativeTrials {
             {
                 Some((host, evidence))
             }
-            (None, None, Some(_), SubjectField::Instructions) => None,
+            (None, None, _, SubjectField::Instructions)
+                if replacement.is_some() || !policy.unchanged() =>
+            {
+                None
+            }
             _ => return Err(StorageError::ScopeDenied),
         };
-        if let Some(text) = replacement {
+        if build.is_none() {
             let material = self
                 .active_material(ctx, &baseline.subject, &baseline.id)
                 .await?;
             if digest(&material.baseline) != digest(baseline)
-                || material.baseline.candidate(text)? != *revision
+                || material.baseline.treatment(replacement, policy)? != *revision
             {
                 return Err(StorageError::ScopeDenied);
             }
@@ -509,7 +549,7 @@ impl NativeTrials {
         qualify_with_workspace(
             id,
             frozen,
-            workspace,
+            (workspace, policy),
             MAX_TURNS,
             QualificationControlArms {
                 reference: &reference,
@@ -546,6 +586,16 @@ mod tests {
             delivery: None,
         };
         assert!(source.candidate("old").is_err());
+        let mut policy = Policy::default();
+        assert_eq!(source.treatment(None, policy).unwrap(), source.revision);
+        policy.context.deltas = true;
+        let delta = source.treatment(None, policy).unwrap();
+        assert_ne!(delta, source.revision);
+        assert_ne!(delta, source.candidate("new").unwrap());
+        policy.context.compaction_timing = true;
+        assert_ne!(delta, source.treatment(None, policy).unwrap());
+        policy.context.version = 2;
+        assert!(source.treatment(None, policy).is_err());
         let selected = source.candidate("new").unwrap();
         assert_eq!(selected, source.candidate("new").unwrap());
         assert_ne!(selected, source.candidate("NEW").unwrap());

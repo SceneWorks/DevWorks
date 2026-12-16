@@ -143,6 +143,7 @@ impl SystemOne {
                 .map(|v| v.unwrap_or(false))
         })?;
         let material = OwnedMaterials {
+            scoped_skill: None,
             store: managed.map_or(&*self.store, |m| m.profile.store().as_ref()),
             artifacts: managed.map_or(&*self.artifacts, |m| m.profile.artifacts().as_ref()),
             context: managed.map_or(&context, |m| m.profile.actor()),
@@ -636,6 +637,7 @@ impl SystemOne {
         let intent = intent(&operation)?;
         let schemas = self.schemas.get().ok_or(StorageError::ViewUnavailable)?;
         let source = OwnedMaterials {
+            scoped_skill: None,
             store: profile.store().as_ref(),
             artifacts: profile.artifacts().as_ref(),
             context: profile.actor(),
