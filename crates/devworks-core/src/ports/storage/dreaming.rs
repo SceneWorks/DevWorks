@@ -195,7 +195,7 @@ pub struct DreamRequest {
     pub attempt_id: Option<AttemptId>,
     pub frame: ArtifactRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guarded: Option<crate::services::evals::policy::GuardedMaterial>,
+    pub guarded: Option<crate::kernel::optimization::GuardedMaterial>,
     pub stage: DreamRequestStage,
     pub result: Option<ArtifactRef>,
 }

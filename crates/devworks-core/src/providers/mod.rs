@@ -95,7 +95,7 @@ pub struct PreparedRequest {
     /// Every exact source read, for the host's final current-visibility/metadata fence.
     pub artifact_refs: Vec<crate::protocol::provider::ArtifactRef>,
     pub dream_graph_views:
-        std::collections::HashSet<crate::services::dreaming::windows::DreamGraphView>,
+        std::collections::HashSet<crate::kernel::dreaming_history::DreamGraphView>,
 }
 impl std::fmt::Debug for PreparedRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

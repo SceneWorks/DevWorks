@@ -21,8 +21,7 @@ pub trait SchemaDocuments: Send + Sync {
         Err(ProviderError::MaterialUnavailable)
     }
 }
-type DreamGraphViews =
-    std::collections::HashSet<crate::services::dreaming::windows::DreamGraphView>;
+type DreamGraphViews = std::collections::HashSet<crate::kernel::dreaming_history::DreamGraphView>;
 
 pub trait Materials {
     fn visible_dream_receipts(
@@ -64,7 +63,7 @@ pub trait ExactArtifacts: Send + Sync {
         _snapshot: &dyn crate::ports::storage::ReadSnapshot,
         _ctx: &InvocationContext,
         references: &[ArtifactRef],
-        _skill: Option<&crate::services::instructions::scoped::SkillWitness>,
+        _skill: Option<&crate::kernel::optimization::SkillWitness>,
     ) -> Result<Vec<Option<ArtifactRef>>, crate::ports::storage::StorageError> {
         Ok(vec![None; references.len()])
     }
@@ -83,7 +82,7 @@ pub struct OwnedMaterials<'a> {
     pub context: &'a InvocationContext,
     pub schemas: &'a dyn SchemaDocuments,
     /// Already bound to the source frame and revalidated by the native send gate.
-    pub scoped_skill: Option<&'a crate::services::instructions::scoped::SkillWitness>,
+    pub scoped_skill: Option<&'a crate::kernel::optimization::SkillWitness>,
 }
 impl Materials for OwnedMaterials<'_> {
     fn visible_dream_receipts(
@@ -91,8 +90,8 @@ impl Materials for OwnedMaterials<'_> {
         operation: &crate::protocol::OperationId,
         receipts: &[(i64, String)],
     ) -> Result<(Vec<bool>, DreamGraphViews), ProviderError> {
+        use crate::kernel::dreaming_history::{prior_action, receipt_graph_views};
         use crate::ports::storage::{KnowledgeScope, StorageError, read_snapshot};
-        use crate::services::dreaming::windows::{prior_action, receipt_graph_views};
         let scope = self
             .context
             .project_id()

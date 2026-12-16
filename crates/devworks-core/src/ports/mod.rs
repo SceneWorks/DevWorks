@@ -191,19 +191,19 @@ pub enum AuthorityFence {
     },
     /// Transactional check for the role delivered in a derived native request context.
     ScopedRole {
-        witness: Box<crate::services::evals::applicability::RoleWitness>,
+        witness: Box<crate::kernel::optimization::RoleWitness>,
     },
     /// The scoped skill catalog still belongs to this exact assignment and approval.
     ScopedSkill {
-        witness: Box<crate::services::instructions::scoped::SkillWitness>,
+        witness: Box<crate::kernel::optimization::SkillWitness>,
     },
     /// A lesson treatment still belongs to this assignment and exact effective claim.
     ScopedLesson {
-        witness: Box<crate::services::knowledge::LessonWitness>,
+        witness: Box<crate::kernel::optimization::LessonWitness>,
     },
     /// A frozen request includes instructions from this approval revision.
     GuardedMaterial {
-        witness: Box<crate::services::evals::policy::GuardedMaterial>,
+        witness: Box<crate::kernel::optimization::GuardedMaterial>,
     },
     /// Qualified selection required at native embedding admission and egress.
     QualifiedEmbedding { source_digest: String },

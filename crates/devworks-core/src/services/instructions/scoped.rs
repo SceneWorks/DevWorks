@@ -23,7 +23,9 @@ use crate::{
 };
 use serde_json::json;
 
-pub(crate) const VERSION_PREFIX: &str = "skopt-";
+pub(crate) use crate::kernel::scoped_skill_artifact::VERSION_PREFIX;
+pub use crate::kernel::scoped_skill_artifact::history_text;
+use crate::kernel::scoped_skill_artifact::{UNAVAILABLE, body_fields, scoped_body_reply};
 
 pub(crate) fn binding(
     read: &mut Reader<'_>,
@@ -80,16 +82,7 @@ pub fn skill_binding_in(
     binding(&mut Reader::Write(tx), project, skill, &catalog.digest)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SkillWitness {
-    pub(crate) source: Id,
-    version: Id,
-    decision: applicability::DecisionContext,
-    connection: Id,
-    // Only populated for requests that reopen an assigned artifact read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    read_access: Option<(i64, i64, i64)>,
-}
+pub use crate::kernel::optimization::SkillWitness;
 
 pub(crate) struct Replacement {
     witness: SkillWitness,
@@ -424,70 +417,6 @@ pub(crate) fn recorded_revision_in(
         .map(|c| c.revision))
 }
 
-const UNAVAILABLE: &str =
-    "Skill text is unavailable in the current scope. Recorded reply SHA-256: ";
-
-/// Save a historical tool result in the logical head without copying the scoped body.
-/// The native result artifact remains immutable. An eligible request restores exactly
-/// the recorded range and verifies its hash, including the original result envelope.
-pub fn history_text(text: String) -> Result<String, StorageError> {
-    if !text.contains(VERSION_PREFIX) {
-        return Ok(text);
-    }
-    let Some(mut reply) = scoped_body_reply(&text) else {
-        return Ok(text);
-    };
-    let hash = sha256_hex(text.as_bytes());
-    let Some((_, _, _, body)) = body_fields(&mut reply) else {
-        return Ok(text);
-    };
-    body.0 = format!("{UNAVAILABLE}{hash}");
-    serde_json::to_string(&reply).map_err(|_| StorageError::ViewUnavailable)
-}
-
-type ReadReply = crate::protocol::results::DomainQueryReply;
-fn body_fields(
-    reply: &mut ReadReply,
-) -> Option<(
-    &ArtifactRef,
-    usize,
-    usize,
-    &mut crate::protocol::support::Content,
-)> {
-    use crate::protocol::{records::ArtifactReadContent, results::OperationResult};
-    let ReadReply::Result {
-        result:
-            OperationResult::ArtifactsRead {
-                value:
-                    ArtifactReadContent::Text {
-                        artifact,
-                        first_byte,
-                        next_byte,
-                        content,
-                        ..
-                    },
-            },
-        ..
-    } = reply
-    else {
-        return None;
-    };
-    artifact
-        .version_id
-        .as_str()
-        .starts_with(VERSION_PREFIX)
-        .then_some((
-            artifact,
-            usize::try_from(first_byte.get()).ok()?,
-            usize::try_from(next_byte.get()).ok()?,
-            content,
-        ))
-}
-fn scoped_body_reply(text: &str) -> Option<ReadReply> {
-    let mut reply = serde_json::from_str(text).ok()?;
-    body_fields(&mut reply)?;
-    Some(reply)
-}
 impl Replacement {
     fn restore_read(&self, text: &mut String) -> Result<(), StorageError> {
         if !text.contains(UNAVAILABLE) {

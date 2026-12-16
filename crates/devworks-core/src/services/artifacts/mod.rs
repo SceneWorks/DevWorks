@@ -2407,14 +2407,32 @@ impl ArtifactService {
     ) -> Result<OperationResult, Failure> {
         use crate::services::instructions::scoped;
         if version_id.as_str().starts_with(scoped::VERSION_PREFIX) {
-            let ctx = crate::services::instructions::effective_ctx(ctx, snapshot.sessions())?;
-            let change = scoped::replacement(snapshot, &ctx)?
-                .filter(|c| {
-                    c.reference.artifact_id == *artifact_id && c.reference.version_id == *version_id
-                })
-                .ok_or_else(|| not_found("artifact_version", version_id))?;
+            let effective = crate::services::instructions::effective_ctx(ctx, snapshot.sessions())?;
+            let change = scoped::replacement(snapshot, &effective)?.filter(|c| {
+                c.reference.artifact_id == *artifact_id && c.reference.version_id == *version_id
+            });
+            let physical_version = ctx
+                .project_id()
+                .and(change.as_ref().map(|change| &change.baseline.version_id));
+            crate::authority::service::check_scoped_skill_read(
+                snapshot,
+                ctx,
+                query.descriptor().assignment_scope,
+                query.input(),
+                physical_version,
+            )
+            .map_err(|reason| {
+                let target = match reason {
+                    crate::authority::DenialReason::AuthorityUnavailable => {
+                        "authority:AuthorityUnavailable"
+                    }
+                    _ => "authority:OutOfAssignmentScope",
+                };
+                Refusal::new(DomainErrorCode::PermissionDenied, target, None)
+            })?;
+            let change = change.ok_or_else(|| not_found("artifact_version", version_id))?;
             let (_, version, _) =
-                self.target(snapshot, &ctx, artifact_id, &change.baseline.version_id)?;
+                self.target(snapshot, &effective, artifact_id, &change.baseline.version_id)?;
             if version_ref(&version) != change.baseline
                 || !self.exact_bytes_available(snapshot.artifacts(), &change.baseline)?
             {

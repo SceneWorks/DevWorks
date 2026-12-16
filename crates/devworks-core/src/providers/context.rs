@@ -330,7 +330,7 @@ impl ProviderContext {
                                     || artifact.media_type == "application/json"
                                 {
                                     ResultBlock::Text {
-                                        text: crate::services::instructions::scoped::history_text(
+                                        text: crate::kernel::scoped_skill_artifact::history_text(
                                             read_text(&artifact)?,
                                         )?,
                                     }
