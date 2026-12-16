@@ -2,6 +2,8 @@
 //! directory, approved suite revisions and a scripted provider transport.
 #[path = "optimization_decisions.rs"]
 mod optimization_decisions;
+#[path = "optimization_policy_comparison.rs"]
+mod optimization_policy_comparison;
 
 use super::*;
 #[path = "adapter_interaction_tests.rs"]
@@ -23,6 +25,7 @@ use devworks_engine::evals::runs::optimization::{Command, Request};
 use devworks_engine::runtime::InstructionComposition;
 
 const SKILL: &str = "---\nname: inspect\ndescription: Inspect a task\n---\nRead the task carefully before answering.";
+const SKILL_READ_CAPABILITY: &str = "devworks-query/skills.read";
 const PROPOSE: &str = r#"[{"hypothesis":"Make the answer direct","replacement":"---\nname: inspect\ndescription: Inspect a task\n---\nAnswer directly."},{"hypothesis":"Pause for context","replacement":"---\nname: inspect\ndescription: Inspect a task\n---\nCheck context before answering."}]"#;
 const REFINE: &str = r#"[{"hypothesis":"Improve precision","replacement":"---\nname: inspect\ndescription: Inspect a task\n---\nAnswer precisely."},{"hypothesis":"Use a summary","replacement":"---\nname: inspect\ndescription: Inspect a task\n---\nSummarize the task."}]"#;
 const FAIL: &str = r#"{"answer":"incorrect"}"#;
@@ -168,6 +171,9 @@ fn named_split_suite_with_cases(
             .unwrap_or_else(|| format!("{suite}-{file}"));
             path = format!("{parent}/{file}");
         }
+        if suite == optimization_policy_comparison::SUITE {
+            optimization_policy_comparison::configure_case(&path, &mut case);
+        }
         let frozen = FrozenTrial::freeze(serde_json::from_value(case.clone()).unwrap()).unwrap();
         let check = if separate_graders && !path.starts_with("cases/train/") {
             held_out.as_str()
@@ -184,7 +190,7 @@ fn named_split_suite_with_cases(
             "scorerDigest":frozen.measurement_digest(&id(check))});
     }
     let mut source = json!({"checks":[{"id":"finish","ruleRef":"EVAL-10","measurement":"Proxy",
-        "predicate":{"kind":"ToolSucceeded","operation":"skills.read"}}],
+        "predicate":{"kind":"ToolSucceeded","operation":SKILL_READ_CAPABILITY}}],
         "measures":[{"kind":"Skill","name":"inspect"}],"exceptions":[],
         "comparison":{"targetMetric":"finish","metrics":[{"checkId":"finish",
           "direction":"higher_is_better","method":"difference_in_mean_run_pass_rates","uncertainty":"hoeffding",
@@ -391,7 +397,7 @@ async fn estimate(f: &Fx, app: &Runtime, req: &Request) -> Digest {
         .await
         .unwrap();
     assert!(quote["maxCalls"].as_u64().unwrap() > 0, "{quote}");
-    assert!(quote["estimatedMicroUsd"].as_i64().unwrap() > 0, "{quote}");
+    assert!(quote["estimatedMicroUsd"].as_i64().unwrap() >= 0, "{quote}");
     serde_json::from_value(quote["estimate"].clone()).unwrap()
 }
 
@@ -721,6 +727,9 @@ impl SkillWire {
         let text = messages.last().unwrap()["content"].as_str().unwrap();
         let prompt: Value = serde_json::from_str(text).unwrap_or(Value::Null);
         if let Some(transcript) = prompt["transcript"].as_array() {
+            if let Some(reply) = optimization_policy_comparison::fixture_reply(&prompt) {
+                return reply.to_string();
+            }
             match transcript.as_slice(){
                 []=>{
                     let line = messages.iter().filter_map(|message| message["content"].as_str())

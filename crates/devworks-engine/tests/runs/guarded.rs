@@ -80,7 +80,7 @@ impl StreamingHttp for GuardWire {
         ))))
     }
 }
-fn approved_agent(fx: &Fx, ctx: &InvocationContext) {
+fn approved_agent(fx: &Fx, ctx: &InvocationContext, references: bool) {
     let ctx = ctx.clone();
     fx.tx(move |_, tx| {
         use devworks_core::services::evals::policy::Policy;
@@ -115,10 +115,11 @@ fn approved_agent(fx: &Fx, ctx: &InvocationContext) {
         let decision = scope::assignment_decision_in(tx, &ctx, None)?
             .expect("the active assignment has a current native turn");
         let groups = vec![decision.context];
-        let policy = Policy {
+        let mut policy = Policy {
             guarded: true,
             ..Default::default()
         };
+        policy.context.retrievable_references = references;
         let approval = scope::ApprovedRevision {
             run: id("guarded-campaign"),
             candidate: None,
@@ -251,7 +252,8 @@ async fn guarded_agent(scenario: Scenario) {
             )?
             .map_err(|e| StorageError::InvalidRecord(format!("turn: {e:?}")))
     });
-    approved_agent(&fx, &ctx);
+    let references = scenario == Scenario::AppliedRecovery;
+    approved_agent(&fx, &ctx, references);
     *wire.arguments.lock().unwrap() = Some(args.clone());
     use devworks_core::ports::IdKind;
     use devworks_core::protocol::provider::{InferenceInput, ToolOutcome, TranscriptBody};
@@ -310,6 +312,19 @@ async fn guarded_agent(scenario: Scenario) {
         .collect::<Vec<_>>();
     calls.sort_by_key(|c| c.ordinal.get());
     assert_eq!(calls.len(), 8);
+    let sent = read(&*fx.store, |r| {
+        r.evals().eval_evidence(
+            ctx.project_id().unwrap(),
+            &calls[0].attempt_id.0,
+            devworks_core::services::evals::policy::SENT,
+        )
+    })
+    .expect("the applied policy reached the provider");
+    assert_eq!(sent["policy"]["guarded"], true);
+    assert_eq!(
+        sent["policy"]["context"]["retrievableReferences"],
+        references
+    );
     for key in &calls[..3] {
         app.dispatch_tool_call(&ctx, &session, key).unwrap();
     }
@@ -376,12 +391,13 @@ async fn guarded_agent(scenario: Scenario) {
         )
     );
     let descriptor = devworks_core::registry::find("desktop.request_control").unwrap();
+    let revision = *descriptor.revisions.last().unwrap();
     let raw = devworks_core::admission::frame_tool(
         identity,
         descriptor,
         devworks_core::registry::Mode::Command,
-        *descriptor.revisions.last().unwrap(),
-        args,
+        revision,
+        args.clone(),
     )
     .unwrap();
     if scenario == Scenario::AppliedRecovery {
@@ -456,13 +472,21 @@ async fn guarded_agent(scenario: Scenario) {
     h.wait_released();
     let store = image_store(&h);
     let fx = Fx::over(h, store);
-    let app = approval_wait::runtime_with(&fx, Arc::new(Authority), wire, |_| {}).await;
+    let resumed_dispatches = Arc::new(AtomicUsize::new(0));
+    let app = approval_wait::runtime_with(
+        &fx,
+        Arc::new(DenyControl(resumed_dispatches.clone())),
+        wire,
+        |_| {},
+    )
+    .await;
     for _ in 0..2 {
         let err = app
             .dispatch_tool_call(&ctx, &session, &calls[5])
             .unwrap_err();
         assert!(format!("{err}").contains("Human reconciliation"), "{err}");
     }
+    assert_eq!(resumed_dispatches.load(Ordering::SeqCst), 0);
     let holds = read(&*fx.store, |r| {
         devworks_core::services::runs::active_blockers(
             r.runs(),
@@ -517,7 +541,18 @@ async fn guarded_agent(scenario: Scenario) {
         1
     );
     let (approval, _) = approval_wait::answered(&fx, &ctx, "guarded-1");
-    assert!(read(&*fx.store, |s| s.decisions().approval(&approval)).is_some());
+    let approval = read(&*fx.store, |s| s.decisions().approval(&approval)).unwrap();
+    let reviewed = devworks_core::services::approvals::requests::decode(
+        descriptor.name,
+        revision.0,
+        &args,
+        true,
+    )
+    .unwrap();
+    assert_eq!(approval.state, "Pending");
+    assert_eq!(approval.operation_kind, descriptor.name);
+    assert_eq!(approval.content_digest, reviewed.fingerprint.as_str());
+    assert_eq!(approval.author, *ctx.principal());
     assert_eq!(
         result("guarded-2").body["outcome"]["code"],
         "guarded_plan_stopped"
@@ -553,45 +588,168 @@ async fn guarded_agent(scenario: Scenario) {
     app.shutdown().await;
 }
 
-struct DreamInstructions {
-    received: Arc<Mutex<Vec<bool>>>,
+const DREAM_REVIEW: &str = "guard-dream-review";
+const DREAM_TRAIL: &str = "dream_work_trail";
+
+struct DreamTrailWire {
+    guarded: bool,
+    references: bool,
+    hash: String,
+    round: AtomicUsize,
 }
 
-impl StreamingHttp for DreamInstructions {
+impl StreamingHttp for DreamTrailWire {
     fn open(
         &self,
         request: &HttpRequest,
-        limits: &StreamLimits,
-        cancel: &Cancellation,
+        _: &StreamLimits,
+        _: &Cancellation,
     ) -> Result<Box<dyn HttpStream>, TransportError> {
         let req: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
-        if req["tools"].as_array().is_some_and(|t| {
-            t.iter()
-                .any(|a| a["function"]["name"] == "dream_work_trail")
-        }) {
-            let guarded = req["messages"].as_array().unwrap().iter().any(|m| {
-                m["role"] == "system" && m["content"].to_string().contains("DEVWORKS_GUARDED_V1")
-            });
-            self.received.lock().unwrap().push(guarded);
-        }
-        dreaming::DreamWire(Arc::new(AtomicUsize::new(0))).open(request, limits, cancel)
+        let messages = req["messages"].as_array().unwrap();
+        assert_eq!(req["model"], "fixture-model");
+        assert_eq!(req["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(
+            messages.iter().any(|m| m["role"] == "system"
+                && m["content"].to_string().contains("DEVWORKS_GUARDED_V1")),
+            self.guarded
+        );
+        let summary = json!({"kind":"review","id":DREAM_REVIEW,"detail":"summary"});
+        let full = json!({"kind":"review","id":DREAM_REVIEW,"detail":"full",
+            "expected_hash":self.hash});
+        let mut mismatch = full.clone();
+        mismatch["expected_hash"] = json!("0".repeat(64));
+        let call = |index: usize, id: &str, name: &str, args: &Value| {
+            json!({"index":index,"id":id,"type":"function",
+                "function":{"name":name,"arguments":args.to_string()}})
+        };
+        let result = |id: &str| {
+            let message = messages
+                .iter()
+                .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+                .unwrap_or_else(|| panic!("missing Dreaming response for {id}"));
+            let frame: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+            if frame["is_error"] == true {
+                let error: Value =
+                    serde_json::from_str(frame["content"].as_str().unwrap()).unwrap();
+                assert!(error["result"]["error"].is_string(), "{error}");
+                error
+            } else {
+                frame
+            }
+        };
+        let round = self.round.fetch_add(1, Ordering::SeqCst);
+        let (delta, finish) = match round {
+            0 if self.guarded => {
+                let plan = json!({"steps":[{"tool":DREAM_TRAIL},
+                    {"tool":DREAM_TRAIL,"when":{"kind":"trailMatch","after":0}},
+                    {"tool":DREAM_TRAIL,"when":{"kind":"trailMatch","after":0}}]});
+                (
+                    json!({"content":format!("DEVWORKS_GUARDED_V1 {plan}"),"tool_calls":[
+                        call(0, "summary", DREAM_TRAIL, &summary),
+                        call(1, "full", DREAM_TRAIL, &full),
+                        call(2, "mismatch", DREAM_TRAIL, &mismatch)
+                    ]}),
+                    "tool_calls",
+                )
+            }
+            0 => (
+                json!({"tool_calls":[call(0, "summary", DREAM_TRAIL, &summary)]}),
+                "tool_calls",
+            ),
+            1 if !self.guarded => {
+                assert_eq!(
+                    result("summary")["result"]["items"][0]["read"]["arguments"],
+                    full
+                );
+                (
+                    json!({"tool_calls":[call(0, "full", DREAM_TRAIL, &full),
+                    call(1, "mismatch", DREAM_TRAIL, &mismatch)]}),
+                    "tool_calls",
+                )
+            }
+            round if round == if self.guarded { 1 } else { 2 } => {
+                let full = result("full");
+                let args = if self.references {
+                    assert!(full["previouslyDelivered"].is_string(), "{full}");
+                    assert_eq!(full["readExact"]["tool"], "dream_read_prior");
+                    full["readExact"]["arguments"].clone()
+                } else {
+                    assert!(
+                        full["result"]["items"][0]["content"]["review"].is_string(),
+                        "{full}"
+                    );
+                    json!({"action_index":full["action_index"],"expected_hash":full["expected_hash"]})
+                };
+                let error = if self.guarded {
+                    "GuardedConditionUnmet"
+                } else {
+                    "WorkEvidenceChanged"
+                };
+                assert_eq!(result("mismatch")["result"]["error"], error);
+                (
+                    json!({"tool_calls":[call(0, "refetch", "dream_read_prior", &args)]}),
+                    "tool_calls",
+                )
+            }
+            round if round == if self.guarded { 2 } else { 3 } => {
+                let recovered = result("refetch");
+                assert_eq!(recovered["result"]["historyOnly"], true);
+                let exact: Value =
+                    serde_json::from_str(recovered["result"]["content"].as_str().unwrap()).unwrap();
+                assert_eq!(exact["items"][0]["content_hash"], self.hash);
+                assert_eq!(exact["proofs"][0]["id"], DREAM_REVIEW);
+                (
+                    json!({"content":"The project review was inspected. No changes warranted."}),
+                    "stop",
+                )
+            }
+            _ => panic!("unexpected Dreaming round {round}"),
+        };
+        let reply = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}],
+            "usage":{"prompt_tokens":20,"completion_tokens":4}});
+        Ok(Box::new(approval_wait::Body(Some(
+            format!("data: {reply}\n\ndata: [DONE]\n\n").into_bytes(),
+        ))))
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn guarded_dreaming_prompt_reaches_the_approved_low_model_and_skips_explicit_overrides() {
+async fn policy_dreaming_sweeps_preserve_exact_reads_with_independent_context_and_guards() {
     let _permit = native_runtime_case();
+    // Native Dreaming has no separate planning intervention. These cases exercise
+    // the independent context and guarded controls used by the policy comparison.
+    for (guarded, references, explicit_model) in [
+        (false, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        verify_dream_trail(guarded, references, explicit_model).await;
+    }
+}
+
+async fn verify_dream_trail(guarded: bool, references: bool, explicit_model: bool) {
+    use devworks_core::services::evals::policy::{Policy, SENT};
+
     let h = Harness::new();
     drop(h.open());
     let store = image_store(&h);
     seed(&h);
     let fx = Fx::over(h, store);
     seed_local_route(&fx);
-    let received = Arc::new(Mutex::new(Vec::new()));
-    let wire = Arc::new(DreamInstructions {
-        received: received.clone(),
+    let review = json!({"review":"Scoped review evidence. ".repeat(125)});
+    let encoded = devworks_core::jcs::canonicalize(&review).unwrap();
+    let wire = Arc::new(DreamTrailWire {
+        guarded: guarded && !explicit_model,
+        references: references && !explicit_model,
+        hash: devworks_core::fingerprint::sha256_hex(encoded.as_bytes()),
+        round: AtomicUsize::new(0),
     });
-    fx.tx(|_, tx| {
+    let project = ProjectId(id("project-a"));
+    let location = KnowledgeScope::Project(project.clone());
+    fx.tx(move |_, tx| {
         let schema = devworks_core::settings::catalog::descriptor("routing.tierLow.members")
             .unwrap()
             .schema_ref();
@@ -602,14 +760,7 @@ async fn guarded_dreaming_prompt_reaches_the_approved_low_model_and_skips_explic
             1,
             json!({"values":{"routing.tierLow.members":{"schema":schema,"value":["watch-model"]}}}),
         )?;
-        Ok(())
-    });
-    let app = boot(dreaming::dream_ports(&fx, wire)).await.unwrap();
-    for (label, model_override) in [("project-a", false), ("project-b", true)] {
-        let project = ProjectId(id(label));
-        let location = KnowledgeScope::Project(project.clone());
-        fx.tx(move |_, tx| {
-            use devworks_core::services::evals::policy::Policy;
+        if guarded || references {
             let decision = scope::DecisionContext {
                 project: project.clone(),
                 model: id("watch-model"),
@@ -617,6 +768,11 @@ async fn guarded_dreaming_prompt_reaches_the_approved_low_model_and_skips_explic
                 phase: id("dreaming"),
                 role: id("dreaming"),
             };
+            let mut policy = Policy {
+                guarded,
+                ..Default::default()
+            };
+            policy.context.retrievable_references = references;
             let approval = scope::ApprovedRevision {
                 run: id("dreaming-campaign"),
                 candidate: None,
@@ -632,60 +788,86 @@ async fn guarded_dreaming_prompt_reaches_the_approved_low_model_and_skips_explic
                     connection_revision: 1,
                     account_revision: 1,
                 },
-                treatment: scope::Treatment::Policy(json!(Policy {
-                    guarded: true,
-                    ..Default::default()
-                })),
+                treatment: scope::Treatment::Policy(json!(policy)),
             };
             scope::append(tx, &project, &Policy::source(), 0, Some(&approval))?;
-            tx.dreaming()?.set_dream_policy(
-                &KnowledgeScope::Project(project.clone()),
-                1,
-                &DreamPolicy {
-                    model_id: model_override.then(|| id("watch-model")),
-                    ..Default::default()
-                },
-            )?;
-            tx.history().append(NewEvent {
-                id: devworks_core::protocol::EventId(id(&format!("guard-dream-{label}"))),
-                actor: ActorId(id("user-a")),
-                project_id: Some(project),
-                root_id: None,
-                operation_id: None,
-                aggregate_kind: "feature".into(),
-                aggregate_id: if model_override { "root-b" } else { "root-f" }.into(),
-                aggregate_revision: 1,
-                kind: "PlanReviewSettled".into(),
-                payload: json!({"fixture":"review evidence"}),
-            })?;
-            Ok(())
-        });
-        assert!(
-            serde_json::to_value(dreaming::run(&app, &fx, label, 2))
-                .unwrap()
-                .to_string()
-                .contains("Accepted")
-        );
-        let finished = dreaming::settled(&fx, &location, 1).await;
+        }
+        tx.dreaming()?.set_dream_policy(
+            &KnowledgeScope::Project(project.clone()),
+            1,
+            &DreamPolicy {
+                model_id: explicit_model.then(|| id("watch-model")),
+                ..Default::default()
+            },
+        )?;
+        tx.history().append(NewEvent {
+            id: devworks_core::protocol::EventId(id(DREAM_REVIEW)),
+            actor: ActorId(id("user-a")),
+            project_id: Some(project),
+            root_id: None,
+            operation_id: None,
+            aggregate_kind: "feature".into(),
+            aggregate_id: "root-f".into(),
+            aggregate_revision: 1,
+            kind: "PlanReviewSettled".into(),
+            payload: review,
+        })?;
+        Ok(())
+    });
+    let app = boot(dreaming::dream_ports(&fx, wire.clone()))
+        .await
+        .unwrap();
+    let admitted = serde_json::to_value(dreaming::run(&app, &fx, "project-a", 2)).unwrap();
+    assert!(admitted.to_string().contains("Accepted"), "{admitted}");
+    let finished = dreaming::settled(&fx, &location, 1).await;
+    let report = finished.report.as_ref().unwrap();
+    assert_eq!(finished.phase, DreamPhase::Completed, "{report}");
+    let rounds = if wire.guarded { 3 } else { 4 };
+    assert_eq!(wire.round.load(Ordering::SeqCst), rounds);
+    assert_eq!(report["inputTokens"], (rounds * 20).to_string());
+    assert_eq!(report["outputTokens"], (rounds * 4).to_string());
+    assert_eq!(report["usageUncertain"], false);
+    let attempt = id(report["attemptId"].as_str().unwrap());
+    let sent = read(&*fx.store, |r| {
+        r.evals()
+            .eval_evidence(location.project().unwrap(), &attempt, SENT)
+    });
+    assert_eq!(sent.is_some(), wire.guarded || wire.references);
+    let mut actions = read(&*fx.store, |r| {
+        r.dreaming()?.dream_actions(&finished.id, None, 10)
+    });
+    actions.sort_by_key(|row| row.position);
+    let [summary, exact, mismatch, refetch] = actions.as_slice() else {
+        panic!("expected four Dreaming action receipts: {actions:?}");
+    };
+    assert_eq!(
+        summary.action["result"]["items"][0]["content_hash"],
+        wire.hash
+    );
+    assert_eq!(
+        exact.action["result"]["proofs"][0]["fingerprint"],
+        wire.hash
+    );
+    assert_eq!(refetch.action["result"]["historyOnly"], true);
+    if wire.guarded {
+        let initial = &summary.action["guardedDecision"];
+        let dependent = &exact.action["guardedDecision"];
+        assert!(initial["decision"].is_object(), "{initial}");
+        assert_eq!(dependent["decision"], initial["decision"]);
+        assert_eq!(dependent["prerequisiteAction"], json!(summary.id));
+        assert_eq!(dependent["avoidedModelDecision"], true);
         assert_eq!(
-            finished.phase,
-            DreamPhase::Completed,
-            "{}",
-            finished.report.as_ref().unwrap_or(&Value::Null)
+            mismatch.action["guardedDecision"]["avoidedModelDecision"],
+            false
         );
-        // Completion clears the recovery checkpoint. The physical send witness survives.
-        let attempt = id(finished.report.as_ref().unwrap()["attemptId"]
-            .as_str()
-            .unwrap());
-        let sent = read(&*fx.store, |r| {
-            r.evals().eval_evidence(
-                location.project().unwrap(),
-                &attempt,
-                devworks_core::services::evals::policy::SENT,
-            )
-        });
-        assert_eq!(sent.is_some(), !model_override);
+        assert_eq!(mismatch.action["result"]["error"], "GuardedConditionUnmet");
+    } else {
+        assert!(
+            actions
+                .iter()
+                .all(|row| row.action.get("guardedDecision").is_none())
+        );
+        assert_eq!(mismatch.action["result"]["error"], "WorkEvidenceChanged");
     }
-    assert_eq!(*received.lock().unwrap(), [true, false]);
     app.shutdown().await;
 }

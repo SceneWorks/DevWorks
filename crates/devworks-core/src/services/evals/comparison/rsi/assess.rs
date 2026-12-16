@@ -206,7 +206,7 @@ fn summarize(cases: &[&CaseResult], base: usize, limits: &Limits, alpha: f64) ->
             {
                 let delta = x as f64 - y as f64;
                 saving.push(delta);
-                conservative.push(if after { delta } else { delta.min(0.) });
+                conservative.push(x as f64 - super::success_adjusted_cost(x, y, after) as f64);
             }
         }
     }

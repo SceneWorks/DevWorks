@@ -65,14 +65,32 @@ pub(super) async fn ticket(
     ctx: &InvocationContext,
     contract: &Contract,
 ) -> Result<Digest, StorageError> {
+    issue_ticket(
+        w,
+        ctx,
+        &contract.request.project,
+        hash(contract)?,
+        "optimization",
+        TICKET,
+    )
+    .await
+}
+
+pub(super) async fn issue_ticket(
+    w: &Worker,
+    ctx: &InvocationContext,
+    project: &ProjectId,
+    binding: Digest,
+    identity_kind: &'static str,
+    key: &'static str,
+) -> Result<Digest, StorageError> {
     let ctx = ctx.clone();
-    let binding = hash(contract)?;
-    let project = contract.request.project.clone();
+    let project = project.clone();
     store::write(&w.store, WriteOptions::command(), move |tx| {
         guard(tx, &ctx, &project)?;
         let estimate = hash((&binding, tx.new_id(devworks_core::ports::IdKind::Operation)))?;
-        let run = identity("optimization", &json!(estimate))?;
-        put(tx, &project, &run, TICKET, json!(binding))?;
+        let run = identity(identity_kind, &json!(estimate))?;
+        put(tx, &project, &run, key, json!(binding))?;
         Ok(estimate)
     })
     .await
@@ -271,10 +289,13 @@ impl Snapshot {
             c.request.project.clone(),
             self.campaign.run.clone(),
         );
-        let adapter_report = store::read(&w.store, move |read| {
+        let (adapter_report, (policy_report, policy_plan)) = store::read(&w.store, move |read| {
             scope::authorize(read, &actor)?;
             scope::project(read, &actor, &p)?;
-            interaction::latest(read.evals(), &p, &id)
+            Ok((
+                interaction::latest(read.evals(), &p, &id)?,
+                policy_comparison::latest(read.evals(), &p, &id)?,
+            ))
         })
         .await?;
         let generation = self.training().count();
@@ -288,7 +309,7 @@ impl Snapshot {
             .transpose()?
             .unwrap_or_else(|| c.scope.clone());
         Ok(
-            json!({"adapterComparison":adapter_report,"run":self.campaign.run,"status":self.status(),"generation":generation,"history":self.steps.iter().map(|step|match step{Step::Training(h)=>json!(h),_=>json!(step)}).collect::<Vec<_>>(),"usage":usage,"report":self.report,"request":c.request,"scope":{"binding":binding,"eligibility":selected_scope,"route":c.funding.route_binding(),"project":c.request.project,"model":c.request.model,"subject":c.request.subject,"fallback":"approved baseline"},"baseline":c.baseline,"maxCalls":c.max_calls,"estimatedMicroUsd":c.funding.estimated_micro_usd(),"deadlineMs":self.campaign.deadline,"economics":projected}),
+            json!({"adapterComparison":adapter_report,"policyComparison":policy_report,"policyComparisonPlan":policy_plan,"run":self.campaign.run,"status":self.status(),"generation":generation,"history":self.steps.iter().map(|step|match step{Step::Training(h)=>json!(h),_=>json!(step)}).collect::<Vec<_>>(),"usage":usage,"report":self.report,"request":c.request,"scope":{"binding":binding,"eligibility":selected_scope,"route":c.funding.route_binding(),"project":c.request.project,"model":c.request.model,"subject":c.request.subject,"fallback":"approved baseline"},"baseline":c.baseline,"maxCalls":c.max_calls,"estimatedMicroUsd":c.funding.estimated_micro_usd(),"deadlineMs":self.campaign.deadline,"economics":projected}),
         )
     }
 }

@@ -19,6 +19,15 @@ const PLAN: &str = "rsi/preregistration-v1";
 const REPORT: &str = "rsi/confirmation-v1";
 pub const SUITE_EXPOSURE: &str = "suite/case-exposure-v1";
 
+/// A failed treatment earns no savings. Any extra cost still counts.
+pub fn success_adjusted_cost<T: Ord>(baseline: T, treatment: T, passed: bool) -> T {
+    if passed {
+        treatment
+    } else {
+        baseline.max(treatment)
+    }
+}
+
 pub fn task_lineage(name: &Id) -> Result<Digest, StorageError> {
     let digest = crate::fingerprint::canonical_digest(&json!(("task-lineage-v1", name)))
         .map_err(|_| invalid("invalid task lineage"))?;
@@ -613,6 +622,7 @@ pub fn development_evidence(
     ))
 }
 
+/// Return the selected outcome and full native trial economics from the same evidence.
 pub fn observation_with_economics(
     read: &dyn crate::ports::storage::ReadSnapshot,
     receipt: &trial::TrialReceipt,
@@ -620,6 +630,35 @@ pub fn observation_with_economics(
 ) -> Result<(Observation, Value), StorageError> {
     let usage = economics::trial::arm(read, receipt)?;
     Ok((assess::observation(receipt, &usage, resource)?, usage))
+}
+
+/// Compact comparison evidence retains all cost classes and every attributed
+/// physical attempt ID, including retries no longer referenced by a trial step.
+pub fn policy_evidence(
+    read: &dyn crate::ports::storage::ReadSnapshot,
+    receipt: &trial::TrialReceipt,
+    resource: Resource,
+) -> Result<(Observation, Value, Vec<Id>), StorageError> {
+    let (observation, usage) = observation_with_economics(read, receipt, resource)?;
+    let attempts = usage["attempts"]
+        .as_array()
+        .ok_or_else(|| invalid("missing trial attempts"))?;
+    let ids = attempts
+        .iter()
+        .map(|row| {
+            serde_json::from_value(row["attemptId"].clone())
+                .map_err(|_| invalid("invalid trial attempt identity"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((
+        observation,
+        json!({
+            "totals":usage["totals"],"economics":usage["economics"],
+            "attributionComplete":usage["attributionComplete"],"gaps":usage["gaps"],
+            "contextRefetches":usage["contextRefetches"],
+        }),
+        ids,
+    ))
 }
 
 /// Register development exposure before sending a single training example.

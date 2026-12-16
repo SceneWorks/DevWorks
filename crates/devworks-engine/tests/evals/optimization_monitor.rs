@@ -1,14 +1,11 @@
 //! Controlled production journal fixture. No model is invoked.
 use super::*;
 use devworks_adapters::storage::sqlite::{SqliteConfig, SqliteStore};
-use devworks_core::{
-    protocol::OperationId,
-    services::evals::{
-        applicability::{
-            self, ApprovedRevision, DecisionContext, FrozenScope, RouteBinding, Treatment,
-        },
-        monitor, production_scope,
+use devworks_core::services::evals::{
+    applicability::{
+        self, ApprovedRevision, DecisionContext, FrozenScope, RouteBinding, Treatment,
     },
+    monitor,
 };
 
 fn route(tx: &mut dyn WriteTransaction) -> Result<(), StorageError> {
@@ -62,6 +59,9 @@ fn route(tx: &mut dyn WriteTransaction) -> Result<(), StorageError> {
     Ok(())
 }
 
+#[path = "../common/optimization_exposure.rs"]
+mod optimization_exposure;
+
 fn attempt(
     tx: &mut dyn WriteTransaction,
     session: &Id,
@@ -71,104 +71,15 @@ fn attempt(
     explicit: bool,
     ordinal: usize,
 ) -> Result<(), StorageError> {
-    let project = ProjectId(id("project"));
-    let row = tx.sessions().session(session)?.unwrap();
-    let now = row.created_at_ms;
-    let assignment_id = row
-        .root_id
-        .as_ref()
-        .map(|_| AssignmentId(id(&format!("asg-{}", session.as_str()))));
-    let execution_id = row.root_id.as_ref().map(|_| id("activation"));
-    let request = id(&format!("request-{}-{ordinal}", session.as_str()));
-    let operation = tx.operations().record_intent(NewOperation {
-        id: OperationId(request.clone()),
-        root_id: row.root_id.clone(),
-        assignment_id: assignment_id.clone(),
-        capability: "router.inference".into(),
-        schema_version: 1,
-        args_digest: "controlled".into(),
-        payload: json!({}),
-    })?;
-    let physical = tx.operations().begin_attempt(
-        &operation.id,
-        operation.revision,
-        AttemptBinding::default(),
+    optimization_exposure::attempt(
+        tx,
+        session,
+        approval,
+        (&id("skill"), usize::from(candidate)),
+        receipt,
+        explicit,
+        ordinal,
     )?;
-    tx.router().record_route_request(&StoredRouteRequest {
-        request_id: request.clone(),
-        operation_id: operation.id.clone(),
-        purpose: "Conversation".into(),
-        session_id: Some(session.clone()),
-        project_id: Some(project.clone()),
-        model_id: id("model"),
-        connection_id: id("conn"),
-        pin_id: None,
-        created_at_ms: now,
-    })?;
-    let intent = if explicit {
-        json!({"kind":"Model","modelId":"model"})
-    } else {
-        json!({"kind":"DevWorksAuto"})
-    };
-    let pricing = json!({"admission_key":request,"intent_digest":"a".repeat(64),"quote":{"classification":"LocalFree","currency":"USD","connection_revision":1,"rates":null,"tariffs":[]},
-        "query":{"catalog_model_id":"model","connection_id":"conn","endpoint_profile":"CompatibleChat","access_mode":"Custom","required_modalities":["Text"]},
-        "price_generation":1,"override_revision":1,"pricing":{"input_semantics":"Inclusive","cache_read_possible":false,"cache_write_possible":false},
-        "selection":{"Conversation":{"intent":intent,"effort":"Default","required_capabilities":[]}},
-        "admitted_boot_id":tx.store().boot_id,"cache_diagnostics":[]});
-    let mut a = StoredInferenceAttempt {
-        attempt_id: physical.id.0,
-        request_id: request,
-        operation_id: operation.id,
-        attempt_number: 1,
-        project_id: Some(project.clone()),
-        feature_id: None,
-        work_id: row.root_id.as_ref().map(|root| root.0.clone()),
-        assignment_id,
-        execution_root_id: row.root_id,
-        execution_id,
-        session_id: Some(session.clone()),
-        job_run_id: None,
-        actor_id: ActorId(id("host")),
-        role: "worker".into(),
-        purpose: "Conversation".into(),
-        catalog_model_id: id("model"),
-        connection_id: id("conn"),
-        endpoint_profile: "CompatibleChat".into(),
-        access_mode: "Custom".into(),
-        provider_model_id: None,
-        pricing_snapshot: pricing,
-        state: AttemptState::Admitted,
-        revision: 1,
-        created_at_ms: now,
-    };
-    tx.usage().insert_inference_attempt(&a)?;
-    for state in [AttemptState::Dispatched, AttemptState::Settled] {
-        a.state = state;
-        a.revision += 1;
-        tx.usage().update_inference_attempt(&a, a.revision - 1)?;
-    }
-    if receipt {
-        let delivery = production_scope::Delivery {
-            inputs: digest("stable inputs"),
-            decision: approval.scope.groups[0].clone(),
-            build: approval.build.clone(),
-            route: approval.route.clone(),
-            dream_run: None,
-            sources: vec![production_scope::Source {
-                id: id("skill"),
-                baseline: approval.baseline.clone(),
-                run: candidate.then(|| approval.run.clone()),
-                generation: usize::from(candidate),
-            }],
-        };
-        tx.evals().insert_eval_evidence(&EvalEvidence {
-            project_id: project,
-            run_id: a.attempt_id,
-            key: production_scope::SENT.into(),
-            body: json!(delivery),
-            calibration: None,
-        })?;
-    }
     Ok(())
 }
 
