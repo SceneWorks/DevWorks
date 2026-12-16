@@ -2001,7 +2001,8 @@ pub(crate) fn verify_native_window_material(
 /// Estimated input tokens of the next request from `head` with tool window `window`: the context
 /// and the offered tool definitions, by the attributed estimate of four bytes per token. Tool-call
 /// arguments and native blocks the context only references count at their artifact size, and
-/// tools at their resolved definition, since the request carries their content.
+/// tools at their resolved definition, since the request carries their content. Between turns,
+/// the estimate uses the saved context because there is no live owner for scoped material.
 pub fn context_tokens(
     engine: &TurnEngine,
     ctx: &InvocationContext,
@@ -2025,6 +2026,7 @@ pub fn context_tokens(
         ctx,
         head,
         windows.materialized_bytes(engine, ctx, window)?,
+        false,
     )
     .map(|size| size.tokens)
 }
@@ -2069,6 +2071,7 @@ fn measure(
     ctx: &InvocationContext,
     head: &ArtifactRef,
     tool_bytes: i64,
+    require_live_turn: bool,
 ) -> Result<RequestSize, StorageError> {
     let (context_bytes, _) = engine
         .artifacts()
@@ -2082,6 +2085,9 @@ fn measure(
         && let Some((_, binding, _)) = engine.recover_native_context_head(ctx, session)?
     {
         let changed = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+            if !require_live_turn && read.runs().session_turn(session)?.is_none() {
+                return Ok(false);
+            }
             let mut owner = auxiliary::ownership(read, &engine.store().info(), ctx)
                 .map_err(|_| StorageError::ScopeDenied)?;
             let role = read
@@ -2193,6 +2199,7 @@ pub(crate) fn compaction_due(
         ctx,
         head,
         windows.materialized_bytes(engine, ctx, window)?,
+        true,
     )?;
     let reaches = |tokens: i64| {
         limit.is_some_and(|limit| tokens.saturating_mul(100) >= limit.saturating_mul(percent))
