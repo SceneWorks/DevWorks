@@ -188,7 +188,12 @@ async fn automatic_suite(
         );
         return None;
     }
-    assert_eq!(output["state"], "Complete", "{output}");
+    assert_eq!(
+        output["state"],
+        "Complete",
+        "{output}; decoded transport requests: {}",
+        wire.requests.lock().unwrap().len()
+    );
     assert_eq!(output["estimate"]["monetaryComplete"], false, "{output}");
     assert_eq!(output["trialIds"].as_array().unwrap().len(), 4, "{output}");
     assert_eq!(

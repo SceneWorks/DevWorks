@@ -242,8 +242,13 @@ def main():
         env = {**os.environ, "DEVWORKS_RELEASE_PUBLIC_KEYS": encoded[-32:].hex()}
         sources = {role: qualify["checkout"](root, role, commit, cleanup)
                    for role, commit in [("predecessor", BASE), ("candidate", current)]}
+        predecessor_source = sources["predecessor"]
+        predecessor_env = qualify["bundled_worker_env"](
+            predecessor_source, target, root / "predecessor-worker",
+            {**env, "DEVWORKS_RELEASE_BUILD": BASE},
+        )
         predecessor_image = qualify["build_desktop"](
-            sources["predecessor"], target, root / "predecessor", {**env, "DEVWORKS_RELEASE_BUILD": BASE},
+            predecessor_source, target, root / "predecessor", predecessor_env,
         )
         baseline_version = tomllib.loads((sources["candidate"] / "Cargo.toml").read_text())["workspace"]["package"]["version"]
         # The running baseline owns the forward evaluation. Build it from the reviewed source
