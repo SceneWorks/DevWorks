@@ -424,40 +424,41 @@ enum Restart {
 }
 
 /// Build the local qualified-adapter runtime manager and on-disk verifier seeded with this
-/// build's exact live `InstalledBuildIdentity` (`DW-472`) and every official base snapshot for
-/// `backend`.
+/// build's exact verified installed-executable identity (`DW-472`) and every official base
+/// snapshot for `backend`. Returns `None` (fail-closed) if the running executable cannot establish
+/// a verified installed binary digest.
 pub fn build_local_adapter_runtime(
     backend: devworks_adapters::local_inference::catalog::Backend,
-) -> (
+    installed_binary_digest: Option<&str>,
+) -> Option<(
     Arc<devworks_engine::providers::qualified_adapter::AdapterRuntimeManager>,
     Arc<devworks_engine::providers::qualified_adapter::FsAdapterArtifactVerifier>,
-) {
+)> {
     use devworks_adapters::local_inference::catalog::{
         RUNTIME_TAG, live_installed_build_identity, official_snapshots,
     };
     use devworks_engine::providers::qualified_adapter::{
         AdapterRuntimeManager, BaseRuntimeConfig, FsAdapterArtifactVerifier,
     };
+    let installed_build = live_installed_build_identity(backend, installed_binary_digest)?;
+    let official = official_snapshots(backend).ok()?;
     let verifier = FsAdapterArtifactVerifier::new();
-    let installed_build = live_installed_build_identity(backend);
     let manager = AdapterRuntimeManager::new(2, installed_build, verifier.clone());
-    if let Ok(official) = official_snapshots(backend) {
-        for snap in official {
-            if let (Ok(base_id), Some(base_model)) =
-                (Id::new(snap.identity.as_str()), snap.base_model_binding())
-            {
-                manager.register_base_route(BaseRuntimeConfig {
-                    base_route_model_id: base_id,
-                    base_model,
-                    runtime_tag: RUNTIME_TAG.to_owned(),
-                    backend: snap.backend.as_str().to_owned(),
-                    build_tier: snap.build.quantization_tier(),
-                    base_weights_digest: format!("sha256:{}", snap.identity.as_str()),
-                });
-            }
+    for snap in official {
+        if let (Ok(base_id), Some(base_model)) =
+            (Id::new(snap.identity.as_str()), snap.base_model_binding())
+        {
+            manager.register_base_route(BaseRuntimeConfig {
+                base_route_model_id: base_id,
+                base_model,
+                runtime_tag: RUNTIME_TAG.to_owned(),
+                backend: snap.backend.as_str().to_owned(),
+                build_tier: snap.build.quantization_tier(),
+                base_weights_digest: format!("sha256:{}", snap.identity.as_str()),
+            });
         }
     }
-    (manager, verifier)
+    Some((manager, verifier))
 }
 
 impl Host {
@@ -605,6 +606,7 @@ async fn compose(
     let (release_source, running_app) = config.update_fixture.clone().unwrap_or_else(release);
     #[cfg(not(feature = "test-support"))]
     let (release_source, running_app) = release();
+    let installed_binary_digest = running_app.installed_binary_digest.clone();
     let updates = Arc::new(UpdateService::new(
         store.clone(),
         release_source,
@@ -956,9 +958,9 @@ async fn compose(
     } else {
         None
     };
-    let local_adapter_pair = local_snapshots
-        .as_ref()
-        .map(|manager| build_local_adapter_runtime(manager.backend()));
+    let local_adapter_pair = local_snapshots.as_ref().and_then(|manager| {
+        build_local_adapter_runtime(manager.backend(), installed_binary_digest.as_deref())
+    });
     let local_adapter_runtime = local_adapter_pair.as_ref().map(|(m, _)| m.clone());
     let local_adapter_verifier = local_adapter_pair.as_ref().map(|(_, v)| v.clone());
     let providers = match config.providers.clone() {
@@ -3255,5 +3257,53 @@ mod skill_root_protection_tests {
             );
         }
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+}
+
+#[cfg(test)]
+mod local_adapter_runtime_tests {
+    use super::*;
+    use devworks_adapters::local_inference::catalog::Backend;
+    use devworks_core::services::router::qualified_adapter::{
+        ADAPTER_INSTALLED_BUILD_MISMATCH, InstalledBuildQualificationReceipt,
+    };
+
+    #[test]
+    fn build_local_adapter_runtime_fails_closed_without_verified_binary_and_isolates_distinct_builds()
+     {
+        // Unverified / development binary with no installed binary digest fails closed.
+        assert!(build_local_adapter_runtime(Backend::Mlx, None).is_none());
+        assert!(build_local_adapter_runtime(Backend::Mlx, Some("not-hex")).is_none());
+
+        // Two distinct installed binaries with identical version, runtime pin, backend, and
+        // snapshot catalog MUST produce distinct installed-build digests so binary B cannot
+        // reuse binary A's qualification receipt.
+        let bin_a = "1".repeat(64);
+        let bin_b = "2".repeat(64);
+        let (mgr_a, _) = build_local_adapter_runtime(Backend::Mlx, Some(&bin_a))
+            .expect("verified binary A builds runtime");
+        let (mgr_b, _) = build_local_adapter_runtime(Backend::Mlx, Some(&bin_b))
+            .expect("verified binary B builds runtime");
+        let id_a = mgr_a.installed_build();
+        let id_b = mgr_b.installed_build();
+        assert_ne!(id_a.installed_build_digest, id_b.installed_build_digest);
+
+        let receipt_a = InstalledBuildQualificationReceipt::build(
+            id_a.installed_build_digest.clone(),
+            id_a.platform.clone(),
+            id_a.runtime_tag.clone(),
+            id_a.backend.clone(),
+            true,
+            1_000,
+        )
+        .unwrap();
+        let mismatches = id_b.mismatch_reasons(
+            &receipt_a.installed_build_digest,
+            &receipt_a.platform,
+            &receipt_a.runtime_tag,
+            &receipt_a.backend,
+        );
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].block_code(), ADAPTER_INSTALLED_BUILD_MISMATCH);
     }
 }

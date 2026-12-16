@@ -287,20 +287,49 @@ fn live_installed_build_identity_and_snapshot_bindings_are_exact_and_determinist
     use devworks_core::services::evals::sealed_comparison::{
         BaseModelFamily, BuildQuantizationTier,
     };
+    use devworks_core::services::router::qualified_adapter::ADAPTER_INSTALLED_BUILD_MISMATCH;
 
-    let mlx_a = live_installed_build_identity(Backend::Mlx);
-    let mlx_b = live_installed_build_identity(Backend::Mlx);
-    let cuda = live_installed_build_identity(Backend::Candle);
+    // Missing or malformed installed binary digests MUST fail closed.
+    assert_eq!(live_installed_build_identity(Backend::Mlx, None), None);
+    assert_eq!(live_installed_build_identity(Backend::Mlx, Some("")), None);
+    assert_eq!(
+        live_installed_build_identity(Backend::Mlx, Some("not-a-sha256")),
+        None
+    );
+    assert_eq!(
+        live_installed_build_identity(Backend::Mlx, Some(&"A".repeat(64))),
+        None
+    );
+
+    let bin_a = "1".repeat(64);
+    let bin_b = "2".repeat(64);
+    let mlx_a = live_installed_build_identity(Backend::Mlx, Some(&bin_a)).unwrap();
+    let mlx_a2 = live_installed_build_identity(Backend::Mlx, Some(&bin_a)).unwrap();
+    let mlx_b = live_installed_build_identity(Backend::Mlx, Some(&bin_b)).unwrap();
+    let cuda_a = live_installed_build_identity(Backend::Candle, Some(&bin_a)).unwrap();
     mlx_a.validate().unwrap();
-    cuda.validate().unwrap();
-    assert_eq!(mlx_a, mlx_b);
-    assert_ne!(mlx_a.installed_build_digest, cuda.installed_build_digest);
+    mlx_b.validate().unwrap();
+    cuda_a.validate().unwrap();
+    assert_eq!(mlx_a, mlx_a2);
+    assert_ne!(
+        mlx_a.installed_build_digest, mlx_b.installed_build_digest,
+        "different installed binaries with identical metadata must produce distinct build digests"
+    );
+    let mismatch = mlx_b.mismatch_reasons(
+        &mlx_a.installed_build_digest,
+        &mlx_a.platform,
+        &mlx_a.runtime_tag,
+        &mlx_a.backend,
+    );
+    assert_eq!(mismatch.len(), 1);
+    assert_eq!(mismatch[0].block_code(), ADAPTER_INSTALLED_BUILD_MISMATCH);
+    assert_ne!(mlx_a.installed_build_digest, cuda_a.installed_build_digest);
     assert_eq!(mlx_a.platform, "macos-arm64");
     assert_eq!(mlx_a.backend, "mlx");
     assert_eq!(mlx_a.runtime_tag, RUNTIME_TAG);
-    assert_eq!(cuda.platform, "windows-x86_64");
-    assert_eq!(cuda.backend, "candle");
-    assert_eq!(cuda.runtime_tag, RUNTIME_TAG);
+    assert_eq!(cuda_a.platform, "windows-x86_64");
+    assert_eq!(cuda_a.backend, "candle");
+    assert_eq!(cuda_a.runtime_tag, RUNTIME_TAG);
 
     for backend in [Backend::Mlx, Backend::Candle] {
         let snaps = official_snapshots(backend).unwrap();
