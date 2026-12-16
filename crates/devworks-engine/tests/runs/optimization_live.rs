@@ -13,8 +13,8 @@ use std::time::Instant;
 
 const DEVELOPMENT_SUITE: &str = "dw669-live-development";
 const COMPARISON_SUITE: &str = "dw669-live-comparison";
-const MINUTES: u32 = 60;
-const OUTPUT_TOKENS: u32 = 768;
+const MINUTES: u32 = 300;
+const OUTPUT_TOKENS: u32 = 4096;
 const SKILL_TEXT: &str = "---
 name: inspect
 description: Plan how to inspect an isolated work item
