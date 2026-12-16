@@ -121,6 +121,19 @@ pub trait Backend: Send + Sync {
     fn eval_regression(&self, _id: &Id) -> Result<serde_json::Value, String> {
         Err("Evaluation monitor unavailable".into())
     }
+    fn eval_task_economics(
+        &self,
+        _project: Option<&devworks_core::protocol::ProjectId>,
+        _report: Id,
+    ) -> Result<serde_json::Value, String> {
+        Err("Whole-task quality and cost are unavailable.".into())
+    }
+    fn eval_run_economics(
+        &self,
+        _input: devworks_core::operations::evals::SuiteRunEvidenceInput,
+    ) -> Result<serde_json::Value, String> {
+        Err("Suite run costs are unavailable.".into())
+    }
     fn confirm_eval_rollback(
         &self,
         _id: &Id,
@@ -896,6 +909,7 @@ pub enum TaskOutput {
     WorkImportReport(String),
     AnalysisEvidence(String),
     EvalRegression(serde_json::Value),
+    EvalTaskEconomics(serde_json::Value),
     RepositoryDocumentation(String),
     EvalRollback(EvalRollbackOutcome),
     SystemOneCompletion(Box<Option<devworks_core::protocol::results::OperationCompletion>>),

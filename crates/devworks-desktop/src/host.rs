@@ -1762,6 +1762,35 @@ impl Backend for DesktopBackend {
             .eval_regression(&self.host.ctx, id)
             .map_err(|e| e.to_string())
     }
+    fn eval_task_economics(
+        &self,
+        project: Option<&ProjectId>,
+        report: Id,
+    ) -> Result<serde_json::Value, String> {
+        let ctx = self
+            .host
+            .ctx
+            .clone()
+            .with_lineage(project.cloned(), None, None);
+        self.host
+            .async_runtime
+            .block_on(self.host.runtime.evals().task_economics(&ctx, report))
+            .map_err(|e| e.to_string())
+    }
+    fn eval_run_economics(
+        &self,
+        input: devworks_core::operations::evals::SuiteRunEvidenceInput,
+    ) -> Result<serde_json::Value, String> {
+        let ctx = self
+            .host
+            .ctx
+            .clone()
+            .with_lineage(Some(input.project_id.clone()), None, None);
+        self.host
+            .async_runtime
+            .block_on(self.host.runtime.evals().trial_economics(&ctx, input))
+            .map_err(|e| e.to_string())
+    }
     fn confirm_eval_rollback(
         &self,
         id: &Id,

@@ -1,6 +1,7 @@
-use super::{EvalsSlot, message, ops, refresh_page, results, state};
+use super::{EvalsSlot, economics::Detail, message, ops, refresh_page, results, state};
 use crate::{
-    backend::{Reply, is_unknown},
+    backend::{Reply, TaskOutput, is_unknown},
+    decisions_screen::json_view,
     frame, ops as common,
     paged::{Page, Paged},
     route::Route,
@@ -31,9 +32,55 @@ struct RunRequest {
 }
 
 struct Evidence {
-    run: Id,
-    id: Id,
+    input: evals::SuiteRunEvidenceInput,
     result: Option<Result<EvalSuiteRunEvidence, String>>,
+    economics: Option<Detail>,
+}
+
+impl Evidence {
+    fn economics_ui(&mut self, cx: &mut Cx, ui: &mut Ui, generation: u64) {
+        let label = match self.input.evidence_kind {
+            EvalSuiteEvidenceKind::Trial => "Trial quality and cost",
+            EvalSuiteEvidenceKind::Rubric => "Rubric judging cost",
+            EvalSuiteEvidenceKind::RecordedSession => return,
+        };
+        match &self.economics {
+            Some(Detail::Loading) => {
+                ui.spinner();
+                return;
+            }
+            Some(Detail::Loaded(value)) => {
+                json_view(ui, label, value);
+                return;
+            }
+            Some(Detail::Failed(error)) => {
+                ui.colored_label(crate::theme::RED, error);
+            }
+            None => {}
+        }
+        if ui
+            .add_enabled(
+                cx.online().is_ok(),
+                egui::Button::new(format!("Show {label}")),
+            )
+            .clicked()
+        {
+            let input = self.input.clone();
+            let submitted = cx.task(
+                EvalsSlot::ReadRunEconomics(generation),
+                "Reading suite run costs",
+                move |b| {
+                    b.eval_run_economics(input)
+                        .map(TaskOutput::EvalTaskEconomics)
+                },
+            );
+            self.economics = Some(if submitted {
+                Detail::Loading
+            } else {
+                Detail::Failed("The suite run cost reader is unavailable.".into())
+            });
+        }
+    }
 }
 
 pub(super) struct Runs {
@@ -50,6 +97,7 @@ pub(super) struct Runs {
     open_inspect: bool,
     run: Option<EvalSuiteRun>,
     evidence: Option<Evidence>,
+    evidence_generation: u64,
     notice: Option<Result<String, String>>,
 }
 
@@ -69,6 +117,7 @@ impl Default for Runs {
             open_inspect: false,
             run: None,
             evidence: None,
+            evidence_generation: 0,
             notice: None,
         }
     }
@@ -348,7 +397,9 @@ impl Runs {
                     if let Some((kind, evidence_id)) = draw_run(ui, cx, run) {
                         self.read_evidence(cx, project, run_id.clone(), kind, evidence_id);
                     }
-                    if let Some(evidence) = self.evidence.as_ref().filter(|e| e.run == run_id) {
+                    if let Some(evidence) =
+                        self.evidence.as_mut().filter(|e| e.input.run_id == run_id)
+                    {
                         ui.group(|ui| {
                             ui.heading("Run evidence");
                             match &evidence.result {
@@ -358,7 +409,10 @@ impl Runs {
                                 Some(Err(error)) => {
                                     ui.colored_label(crate::theme::RED, error);
                                 }
-                                Some(Ok(result)) => draw_evidence(ui, cx, result),
+                                Some(Ok(result)) => {
+                                    draw_evidence(ui, cx, result);
+                                    evidence.economics_ui(cx, ui, self.evidence_generation);
+                                }
                             }
                         });
                     }
@@ -411,6 +465,7 @@ impl Runs {
         };
         if self.run.as_ref().is_some_and(|run| run.id != id) {
             self.run = None;
+            self.evidence = None;
         }
         let slot = EvalsSlot::ReadRun(self.generation, id.clone());
         if cx.pending(&slot) {
@@ -441,24 +496,26 @@ impl Runs {
         if cx.pending(&slot) {
             return;
         }
-        let input = evals::Input::SuiteRunEvidence(evals::SuiteRunEvidenceInput {
+        let input = evals::SuiteRunEvidenceInput {
             project_id: project.clone(),
-            run_id: run_id.clone(),
+            run_id,
             evidence_kind,
-            evidence_id: evidence_id.clone(),
+            evidence_id,
             instance_index: None,
-        });
+        };
+        let query = evals::Input::SuiteRunEvidence(input.clone());
         if cx.query_in(
             Some(project.clone()),
             slot,
             "Reading suite run evidence",
-            input.operation(),
-            |b| ops::request(b, input),
+            query.operation(),
+            |b| ops::request(b, query),
         ) {
+            self.evidence_generation = self.evidence_generation.wrapping_add(1);
             self.evidence = Some(Evidence {
-                run: run_id,
-                id: evidence_id,
+                input,
                 result: None,
+                economics: None,
             });
         }
     }
@@ -533,7 +590,7 @@ impl Runs {
                 if let Some(evidence) = self
                     .evidence
                     .as_mut()
-                    .filter(|r| r.run == run && r.id == id)
+                    .filter(|r| r.input.run_id == run && r.input.evidence_id == id)
                 {
                     evidence.result = Some(
                         common::query_result(reply)
@@ -545,6 +602,15 @@ impl Runs {
                             })
                             .map_err(|error| error.describe()),
                     );
+                }
+            }
+            (EvalsSlot::ReadRunEconomics(generation), Reply::Task(result))
+                if generation == self.evidence_generation =>
+            {
+                if let Some(evidence) = self.evidence.as_mut()
+                    && matches!(evidence.economics, Some(Detail::Loading))
+                {
+                    evidence.economics = Some(Detail::from_result(result));
                 }
             }
             _ => (),

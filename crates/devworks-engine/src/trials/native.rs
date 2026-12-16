@@ -1204,6 +1204,7 @@ impl NativeTrials {
             return Box::pin(self.execute_managed_repetition(ctx, m, case, repetition, id, cancel))
                 .await;
         }
+        let started = std::time::Instant::now();
         let mut workspace = self.workspace.clone();
         let mut reviewed_material = None;
         if let Some(bound) = &m.instruction
@@ -1460,7 +1461,7 @@ impl NativeTrials {
             }
         }
         let dreaming_witness = execution.instruction.and_then(|binding| binding.dreaming);
-        self.persist_repetition(ctx, receipt, run, None, dreaming_witness)
+        self.persist_repetition(ctx, receipt, run, None, dreaming_witness, started.elapsed())
             .await
     }
 
@@ -1471,7 +1472,19 @@ impl NativeTrials {
         run: TrialRun,
         managed: Option<Arc<managed_assignment::ManagedProfile>>,
         dreaming_witness: Option<dreaming::Witness>,
+        elapsed: std::time::Duration,
     ) -> Result<TrialReceipt, StorageError> {
+        let managed_tools = if let (Some(profile), Some(binding)) = (&managed, &receipt.managed) {
+            let session = binding.child_session.clone();
+            Some(
+                store::read(profile.store(), move |read| {
+                    devworks_core::services::evals::economics::tool_count(read, &session, i64::MAX)
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
         let project = receipt.project.clone();
         let ctx = ctx.clone();
         store::write(&self.store, WriteOptions::observed(), move |tx| {
@@ -1558,6 +1571,9 @@ impl NativeTrials {
                     json!(witness),
                 )?;
             }
+            // Keep volatile timing out of the frozen measurement and receipt identity.
+            put(tx,&project,&receipt.id,"trial/economics-v1".into(),
+                json!({"elapsedMs":elapsed.as_millis(),"managedTools":managed_tools}))?;
             put(
                 tx,
                 &project,
