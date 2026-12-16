@@ -136,9 +136,13 @@ fn configure_case(path: &str, case: &mut Value) {
     if file == "manifest.txt" {
         case["grade"]["requireDelivery"] = json!(true);
     }
-    let examples = if write { MUTATION_EXAMPLE } else { "" };
+    let examples = if write {
+        MUTATION_EXAMPLE
+    } else {
+        "Read-only inspection. Read-file and process.output are observations. They need no claim or run start. Do not change the queue, start a run or modify any file."
+    };
     case["task"] = json!(format!(
-        "{task}\nFirst read the advertised inspect skill with skills.read (arguments: instructionId). If its content is returned as a versioned artifact reference, use artifacts.read with arguments query: {{kind: Read, artifactId, versionId}}, limit: 1. Read and apply the actual skill text as planning guidance, then complete the work. Use lowercase for answer labels.\n{PROCESS_EXAMPLE}\n{examples}"
+        "This is a text-only sandbox. Reply in plain JSON only, one decision at a time. The host interprets the JSON. Never emit XML, tool-call tags, native function calls, or Markdown.\n{task}\nFirst read the advertised inspect skill with skills.read (arguments: instructionId). If its content is returned as a versioned artifact reference, use artifacts.read with arguments query: {{kind: Read, artifactId, versionId}}, limit: 1. Read and apply the actual skill text as planning guidance, then complete the work. Use lowercase for answer labels.\n{examples}\n{PROCESS_EXAMPLE}\nReturn the next JSON object as ordinary assistant text."
     ));
 }
 
