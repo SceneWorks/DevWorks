@@ -3655,6 +3655,28 @@ pub fn load_sealed_comparison_report(
     Ok(Some(record))
 }
 
+/// Resolve provenance retained by a legacy route admission, checking the
+/// report's content digest before releasing its sealed-case exclusions.
+pub fn load_unique_sealed_report(
+    read: &dyn EvalRead,
+    digest: &str,
+) -> Result<SealedComparisonReport, StorageError> {
+    let locations = read.sealed_report_locations(digest)?;
+    let [(project, run)] = locations.as_slice() else {
+        return Err(StorageError::InvalidRecord(
+            "The original adapter comparison report is missing or ambiguous".into(),
+        ));
+    };
+    let stored =
+        load_sealed_comparison_report(read, project, run)?.ok_or(StorageError::ScopeDenied)?;
+    if stored.report.report_digest != digest
+        || stored.report.decision != QualificationDecision::Qualified
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(stored.report)
+}
+
 pub fn load_spent_sealed_split(
     read: &dyn EvalRead,
     project: &ProjectId,

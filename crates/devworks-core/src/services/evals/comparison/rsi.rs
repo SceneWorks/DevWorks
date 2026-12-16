@@ -9,6 +9,7 @@ use crate::ports::storage::{
 };
 use crate::protocol::{ActorId, Id, ProjectId, provider::Digest};
 use crate::services::evals::{economics, sealed_comparison as sealed, trial};
+pub(super) use assess::interval;
 pub use assess::{CaseResult, Contrast, Interval, Observation, Path, Report};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -232,51 +233,89 @@ pub fn preregister(
             Err(invalid("harness registration is frozen"))
         };
     }
-    if sealed::find_spent_sealed_split_in_tx(tx, project, &[], plan.sealed_manifest.as_str())?
-        .is_some()
-    {
-        return Err(invalid("sealed manifest already spent"));
-    }
-    let ledger = sealed::spent_split_ledger_run_id();
-    let mut keys = BTreeSet::new();
-    sealed::reserve_manifest(
+    let cases = plan
+        .cases
+        .iter()
+        .map(|c| (c.lineage.clone(), c.identity.clone(), c.runs.to_vec()))
+        .collect::<Vec<_>>();
+    let development = plan
+        .training_lineages
+        .iter()
+        .chain(&plan.validation_lineages)
+        .cloned()
+        .collect::<Vec<_>>();
+    reserve_cases(
         tx,
         project,
         run,
-        plan.sealed_manifest.as_str(),
+        &plan.sealed_manifest,
+        &binding,
         "harness",
-        binding.as_str(),
+        &cases,
+        &development,
     )?;
-    for c in &plan.cases {
-        keys.insert(format!("rsi/lineage/{}", c.lineage.as_str()));
-        keys.insert(format!("rsi/case/{}", c.identity.as_str()));
-        for id in &c.runs {
+    put(tx, project, run, PLAN, plan)
+}
+
+/// Atomically reserve an unopened population and its exact native receipt IDs.
+/// The caller commits its immutable plan in this same transaction and checks retries against it.
+#[allow(clippy::too_many_arguments)]
+pub fn reserve_cases(
+    tx: &mut dyn WriteTransaction,
+    project: &ProjectId,
+    run: &Id,
+    manifest: &Digest,
+    binding: &Digest,
+    kind: &str,
+    cases: &[(Digest, Digest, Vec<Id>)],
+    development_lineages: &[Digest],
+) -> Result<(), StorageError> {
+    if sealed::find_spent_sealed_split_in_tx(tx, project, &[], manifest.as_str())?.is_some() {
+        return Err(invalid("sealed manifest already spent"));
+    }
+    if cases.is_empty() {
+        return Err(invalid("sealed manifest is empty"));
+    }
+    let ledger = sealed::spent_split_ledger_run_id();
+    let mut keys = BTreeSet::new();
+    sealed::reserve_manifest(tx, project, run, manifest.as_str(), kind, binding.as_str())?;
+    for (lineage, identity, runs) in cases {
+        if runs.is_empty()
+            || !keys.insert(format!("rsi/lineage/{}", lineage.as_str()))
+            || !keys.insert(format!("rsi/case/{}", identity.as_str()))
+        {
+            return Err(invalid("duplicate or empty sealed case"));
+        }
+        for id in runs {
             if trial::load_receipt(tx.evals(), project, id)?.is_some()
                 || tx.evals().eval_evidence(project, id, START)?.is_some()
             {
                 return Err(invalid("sealed trial predates registration"));
             }
-            keys.insert(format!("rsi/trial/{}", id.as_str()));
+            if !keys.insert(format!("rsi/trial/{}", id.as_str())) {
+                return Err(invalid("duplicate sealed trial"));
+            }
         }
     }
-    let development: Vec<_> = plan
-        .training_lineages
+    let development: Vec<_> = development_lineages
         .iter()
-        .chain(&plan.validation_lineages)
         .map(|d| format!("rsi/lineage/{}", d.as_str()))
         .collect();
+    if development.iter().any(|key| keys.contains(key)) {
+        return Err(invalid("development and sealed lineages overlap"));
+    }
     let mut projects = sealed::list_all_store_project_ids(tx.projects())?;
     if !projects.contains(project) {
         projects.push(project.clone());
     }
     for p in projects {
-        for c in &plan.cases {
+        for (lineage, identity, _) in cases {
             if tx
                 .evals()
                 .eval_evidence(
                     &p,
                     &ledger,
-                    &format!("rsi/development/{}", c.lineage.as_str()),
+                    &format!("rsi/development/{}", lineage.as_str()),
                 )?
                 .is_some()
             {
@@ -287,7 +326,7 @@ pub fn preregister(
                 .eval_evidence(
                     &p,
                     &ledger,
-                    &format!("rsi/development-case/{}", c.identity.as_str()),
+                    &format!("rsi/development-case/{}", identity.as_str()),
                 )?
                 .is_some()
             {
@@ -300,11 +339,7 @@ pub fn preregister(
             }
         }
     }
-    for d in plan
-        .training_lineages
-        .iter()
-        .chain(&plan.validation_lineages)
-    {
+    for d in development_lineages {
         let key = format!("rsi/development/{}", d.as_str());
         if tx.evals().eval_evidence(project, &ledger, &key)?.is_none() {
             put(tx, project, &ledger, &key, &true)?;
@@ -313,7 +348,7 @@ pub fn preregister(
     for key in keys {
         put(tx, project, &ledger, &key, &binding)?;
     }
-    put(tx, project, run, PLAN, plan)
+    Ok(())
 }
 
 /// Read host-owned trial evidence in one snapshot. Finalization is idempotent, including

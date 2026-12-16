@@ -238,6 +238,16 @@ macro_rules! eval_reads {
                     .transpose()
             }
 
+            fn sealed_report_locations(&self, digest: &str) -> Result<Vec<(ProjectId, Id)>, StorageError> {
+                let mut query = db(self.conn.prepare_cached(
+                    "SELECT project_id,run_id FROM eval_evidence WHERE evidence_key=?1
+                     AND json_extract(body,'$.report.reportDigest')=?2 ORDER BY project_id,run_id LIMIT 2"
+                ))?;
+                let rows = db(query.query_map(params![devworks_core::services::evals::sealed_comparison::SEALED_COMPARISON_REPORT_EVIDENCE_KEY, digest], |r| {
+                    Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?))
+                }))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(|(project,run)| Ok((ProjectId(id_of(project)?),id_of(run)?))).collect()
+            }
             fn training_dataset_ids(&self, project: &ProjectId, after: Option<&Id>, limit: u16) -> Result<Vec<Id>, StorageError> {
                 page_limit(limit)?;
                 let mut query = db(self.conn.prepare_cached("SELECT run_id FROM eval_evidence WHERE project_id=?1 AND run_id>?2 AND evidence_key=?3 ORDER BY run_id LIMIT ?4"))?;

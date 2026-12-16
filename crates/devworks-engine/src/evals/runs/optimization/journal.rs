@@ -266,6 +266,17 @@ impl Snapshot {
     ) -> Result<Value, StorageError> {
         let c = &self.campaign.contract;
         let usage = funding::usage(w, ctx).await?;
+        let (actor, p, id) = (
+            ctx.clone(),
+            c.request.project.clone(),
+            self.campaign.run.clone(),
+        );
+        let adapter_report = store::read(&w.store, move |read| {
+            scope::authorize(read, &actor)?;
+            scope::project(read, &actor, &p)?;
+            interaction::latest(read.evals(), &p, &id)
+        })
+        .await?;
         let generation = self.training().count();
         let projected = drive::projection(self, &usage);
         let selected_scope = self.steps.iter().find_map(|s| match s {
@@ -277,7 +288,7 @@ impl Snapshot {
             .transpose()?
             .unwrap_or_else(|| c.scope.clone());
         Ok(
-            json!({"run":self.campaign.run,"status":self.status(),"generation":generation,"history":self.steps.iter().map(|step|match step{Step::Training(h)=>json!(h),_=>json!(step)}).collect::<Vec<_>>(),"usage":usage,"report":self.report,"request":c.request,"scope":{"binding":binding,"eligibility":selected_scope,"route":c.funding.route_binding(),"project":c.request.project,"model":c.request.model,"subject":c.request.subject,"fallback":"approved baseline"},"baseline":c.baseline,"maxCalls":c.max_calls,"estimatedMicroUsd":c.funding.estimated_micro_usd(),"deadlineMs":self.campaign.deadline,"economics":projected}),
+            json!({"adapterComparison":adapter_report,"run":self.campaign.run,"status":self.status(),"generation":generation,"history":self.steps.iter().map(|step|match step{Step::Training(h)=>json!(h),_=>json!(step)}).collect::<Vec<_>>(),"usage":usage,"report":self.report,"request":c.request,"scope":{"binding":binding,"eligibility":selected_scope,"route":c.funding.route_binding(),"project":c.request.project,"model":c.request.model,"subject":c.request.subject,"fallback":"approved baseline"},"baseline":c.baseline,"maxCalls":c.max_calls,"estimatedMicroUsd":c.funding.estimated_micro_usd(),"deadlineMs":self.campaign.deadline,"economics":projected}),
         )
     }
 }

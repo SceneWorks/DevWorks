@@ -278,6 +278,7 @@ enum Pending {
     Start,
     Inspect,
     Advance,
+    Compare,
     Cancel,
 }
 
@@ -294,6 +295,8 @@ pub(super) struct Panel {
     draft: Option<Draft>,
     estimate: Option<Estimate>,
     run_id: String,
+    comparison_suite: Option<(Id, Revision)>,
+    adapter_id: String,
     training_trial: String,
     sample_dir: Option<std::path::PathBuf>,
     sample_index: u32,
@@ -370,7 +373,7 @@ impl Panel {
         let submitted = cx.online().is_ok()
             && cx.client.as_deref_mut().is_some_and(|client| {
                 let received = client.control_epoch();
-                let network = matches!(&command, Command::Sample(_));
+                let network = matches!(&command, Command::Sample(_) | Command::CompareAdapter(_));
                 let task = move |backend: &dyn crate::backend::Backend| {
                     backend
                         .optimize(&project, command, received)
@@ -529,6 +532,60 @@ impl Panel {
             }
             json_view(ui, "Full run record", value);
             let running = value["status"] == "running";
+            if let Some(result) = value.get("adapterComparison").filter(|r| !r.is_null()) {
+                json_view(ui, "Harness and adapter comparison", result);
+            }
+            if !running && let Some(run) = frame::id(&self.run_id) {
+                let mut compare = None;
+                let diagnostic = value["status"] != "qualified";
+                ui.collapsing("Compare harness and adapter effects",|ui|{
+                    ui.label("Use a separate sealed suite and a qualified, opt-in local adapter. Each case runs on the original and candidate harness with both the frozen base and the adapter. This comparison cannot change the active route.");
+                    if diagnostic {
+                        ui.label("Diagnostic only. No harness qualified. The comparison cannot support a claim of improvement.");
+                    }
+                    let choices=||suites.iter().chain(selected).filter(|s|s.approved && s.active_revision.as_ref()==Some(&s.revision) && value["request"]["suite"]!=s.id.as_str());
+                    let label=|s:&EvalSuiteRecord|format!("{} · revision {}",s.name.0,s.revision.as_str());
+                    let suite=choices().find(|s|self.comparison_suite.as_ref().is_some_and(|(id,rev)|*id==s.id && *rev==s.revision));
+                    egui::ComboBox::from_label("Independent suite")
+                        .selected_text(suite.map_or_else(||"Choose a fresh revision".to_owned(),label))
+                        .show_ui(ui,|ui|{
+                            for s in choices(){
+                                ui.selectable_value(&mut self.comparison_suite,Some((s.id.clone(),s.revision.clone())),label(s));
+                            }
+                        });
+                    field(ui,"Qualified adapter route ID",&mut self.adapter_id);
+                    let adapter=frame::id(self.adapter_id.trim());
+                    let label=if diagnostic {"Run isolated diagnostic"} else {"Run four matched conditions"};
+                    if ui.add_enabled(idle && adapter.is_some() && suite.is_some(),egui::Button::new(label)).clicked()
+                        && let (Some((suite,revision)),Some(adapter))=(self.comparison_suite.clone(),adapter) {
+                        compare=Some(devworks_engine::evals::runs::optimization::InteractionRequest{
+                            project:project.clone(),run:run.clone(),suite,revision,adapter,diagnostic});
+                    }
+                });
+                if let Some(request) = compare {
+                    self.send(
+                        cx,
+                        project,
+                        Pending::Compare,
+                        Command::CompareAdapter(Box::new(request)),
+                    );
+                    return;
+                }
+                if matches!(self.pending, Some(Pending::Compare))
+                    && ui.button("Cancel adapter comparison").clicked()
+                {
+                    self.send(
+                        cx,
+                        project,
+                        Pending::Cancel,
+                        Command::CancelComparison {
+                            project: project.clone(),
+                            run,
+                        },
+                    );
+                    return;
+                }
+            }
             if let Some(result) = value.get("trainingDecision") {
                 json_view(ui, "Local training handoff", result);
                 if result["status"] == "Qualified for fresh capture"

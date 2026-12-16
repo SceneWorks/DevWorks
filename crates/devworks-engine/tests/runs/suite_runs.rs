@@ -67,14 +67,23 @@ fn seed_suite(f: &Fx, rubric_target: bool) {
 }
 
 fn insert_approved_suite(f: &Fx, doc: Value, suite_source: Value, resources: Vec<Value>) {
+    insert_named_suite(f, "paid-suite", doc, suite_source, resources);
+}
+
+fn insert_named_suite(f: &Fx, name: &str, doc: Value, suite_source: Value, resources: Vec<Value>) {
     let root = f.h.root.to_string_lossy().into_owned();
-    let source_path = f.h.root.join("paid-suite").to_string_lossy().into_owned();
+    let source_path = f.h.root.join(name).to_string_lossy().into_owned();
+    let (title, digest) = if name == "paid-suite" {
+        ("Paid fixture".to_owned(), "a".repeat(64))
+    } else {
+        (name.to_owned(), doc["sha256"].as_str().unwrap().to_owned())
+    };
+    let suite = id(name);
     f.tx(move |_, tx| {
-        let suite = id("paid-suite");
         let mut item = StoredInstructionItem {
             id: suite.clone(),
             kind: InstructionKind::Suite,
-            name: "Paid fixture".into(),
+            name: title,
             scope: ConfigScope::Workspace,
             origin: InstructionOrigin::Harness,
             root_path: Some(root),
@@ -96,7 +105,7 @@ fn insert_approved_suite(f: &Fx, doc: Value, suite_source: Value, resources: Vec
                 instruction_id: suite,
                 revision: 1,
                 content: doc,
-                content_digest: "a".repeat(64),
+                content_digest: digest,
                 state: InstructionRevisionState::Approved,
                 author: ActorId(id("user-a")),
                 origin: json!({"kind":"HumanSaved","suite":suite_source}),

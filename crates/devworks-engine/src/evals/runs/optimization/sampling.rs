@@ -103,7 +103,17 @@ impl crate::Runtime {
         let bundle = self
             .sample_optimized_training_example(ctx, sample, lease.1.clone())
             .await?;
-        let mut view = state.view(w, ctx).await?;
+        let mut view = state
+            .view(
+                w,
+                &context(
+                    w,
+                    ctx,
+                    &state.campaign.run,
+                    &state.campaign.contract.request.project,
+                ),
+            )
+            .await?;
         view["trainingDecision"] =
             json!({"dataset":ds,"status":"Qualified for fresh capture","bundle":bundle});
         Ok(view)
