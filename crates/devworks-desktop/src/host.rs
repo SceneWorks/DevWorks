@@ -402,6 +402,10 @@ pub struct Host {
     /// reached only from the user's native UI; everything else goes through the gateway.
     connections: Arc<ConnectionService>,
     local_snapshots: Option<Arc<devworks_adapters::local_inference::snapshots::SnapshotManager>>,
+    local_adapter_runtime:
+        Option<Arc<devworks_engine::providers::qualified_adapter::AdapterRuntimeManager>>,
+    local_adapter_verifier:
+        Option<Arc<devworks_engine::providers::qualified_adapter::FsAdapterArtifactVerifier>>,
     /// The OS secret facility, when the production one is used (switchable to session-only).
     switchable: Option<Arc<SwitchableSecrets>>,
     /// The web tools, stopped first at shutdown so no fetch holds a request thread.
@@ -419,11 +423,67 @@ enum Restart {
     CancelledUpdate(Box<InstallApproval>),
 }
 
+/// Build the local qualified-adapter runtime manager and on-disk verifier seeded with this
+/// build's exact verified installed-executable identity (`DW-472`), every official base snapshot
+/// for `backend`, and restored verified installed-path registrations for any already-admitted
+/// `EmbeddedLocal` adapter routes in `store`. Returns `None` (fail-closed) if the running
+/// executable cannot establish a verified installed binary digest.
+pub fn build_local_adapter_runtime(
+    backend: devworks_adapters::local_inference::catalog::Backend,
+    installed_binary_digest: Option<&str>,
+    snapshots_root: PathBuf,
+    adapters_root: PathBuf,
+    store: &dyn ApplicationStore,
+) -> Option<(
+    Arc<devworks_engine::providers::qualified_adapter::AdapterRuntimeManager>,
+    Arc<devworks_engine::providers::qualified_adapter::FsAdapterArtifactVerifier>,
+)> {
+    use devworks_adapters::local_inference::catalog::{
+        RUNTIME_TAG, live_installed_build_identity, official_snapshots,
+    };
+    use devworks_engine::providers::qualified_adapter::{
+        AdapterRuntimeManager, BaseRuntimeConfig, FsAdapterArtifactVerifier,
+    };
+    let installed_build = live_installed_build_identity(backend, installed_binary_digest)?;
+    let official = official_snapshots(backend).ok()?;
+    let verifier = FsAdapterArtifactVerifier::with_managed_roots(snapshots_root, adapters_root);
+    verifier.restore_installed_routes(store).ok()?;
+    let manager = AdapterRuntimeManager::new(2, installed_build, verifier.clone());
+    for snap in official {
+        if let (Ok(base_id), Some(base_model)) =
+            (Id::new(snap.identity.as_str()), snap.base_model_binding())
+        {
+            manager.register_base_route(BaseRuntimeConfig {
+                base_route_model_id: base_id,
+                base_model,
+                runtime_tag: RUNTIME_TAG.to_owned(),
+                backend: snap.backend.as_str().to_owned(),
+                build_tier: snap.build.quantization_tier(),
+                base_weights_digest: format!("sha256:{}", snap.identity.as_str()),
+            });
+        }
+    }
+    Some((manager, verifier))
+}
+
 impl Host {
     pub fn local_snapshots(
         &self,
     ) -> Option<&Arc<devworks_adapters::local_inference::snapshots::SnapshotManager>> {
         self.local_snapshots.as_ref()
+    }
+
+    pub fn local_adapter_runtime(
+        &self,
+    ) -> Option<&Arc<devworks_engine::providers::qualified_adapter::AdapterRuntimeManager>> {
+        self.local_adapter_runtime.as_ref()
+    }
+
+    pub fn local_adapter_verifier(
+        &self,
+    ) -> Option<&Arc<devworks_engine::providers::qualified_adapter::FsAdapterArtifactVerifier>>
+    {
+        self.local_adapter_verifier.as_ref()
     }
 
     /// Qualify the official runtime and model options for the user's selected worktree.
@@ -551,6 +611,7 @@ async fn compose(
     let (release_source, running_app) = config.update_fixture.clone().unwrap_or_else(release);
     #[cfg(not(feature = "test-support"))]
     let (release_source, running_app) = release();
+    let installed_binary_digest = running_app.installed_binary_digest.clone();
     let updates = Arc::new(UpdateService::new(
         store.clone(),
         release_source,
@@ -902,6 +963,19 @@ async fn compose(
     } else {
         None
     };
+    let local_adapter_pair = local_snapshots.as_ref().and_then(|manager| {
+        let snapshots_root = manager.directory().to_path_buf();
+        let adapters_root = snapshots_root.parent()?.join("qualified-adapters");
+        build_local_adapter_runtime(
+            manager.backend(),
+            installed_binary_digest.as_deref(),
+            snapshots_root,
+            adapters_root,
+            store.as_ref(),
+        )
+    });
+    let local_adapter_runtime = local_adapter_pair.as_ref().map(|(m, _)| m.clone());
+    let local_adapter_verifier = local_adapter_pair.as_ref().map(|(_, v)| v.clone());
     let providers = match config.providers.clone() {
         Some(providers) => providers,
         None => {
@@ -921,9 +995,19 @@ async fn compose(
                 )
             ))]
             let providers = match &local_snapshots {
-                Some(manager) => providers.with_local_runtime(Arc::new(
-                    devworks_adapters::local_inference::generation::Runtime::new(manager.clone()),
-                )),
+                Some(manager) => {
+                    let providers = providers.with_local_runtime(Arc::new(
+                        devworks_adapters::local_inference::generation::Runtime::new(
+                            manager.clone(),
+                        ),
+                    ));
+                    match &local_adapter_runtime {
+                        Some(adapter_runtime) => {
+                            providers.with_adapter_runtime(adapter_runtime.clone())
+                        }
+                        None => providers,
+                    }
+                }
                 None => providers,
             };
             providers
@@ -1170,6 +1254,8 @@ async fn compose(
         authority,
         connections,
         local_snapshots,
+        local_adapter_runtime,
+        local_adapter_verifier,
         switchable,
         web,
         mcp_clients,
@@ -3243,6 +3329,101 @@ mod skill_root_protection_tests {
                 "{script}"
             );
         }
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+}
+
+#[cfg(test)]
+mod local_adapter_runtime_tests {
+    use super::*;
+    use devworks_adapters::local_inference::catalog::Backend;
+    use devworks_core::services::router::qualified_adapter::{
+        ADAPTER_INSTALLED_BUILD_MISMATCH, InstalledBuildQualificationReceipt,
+    };
+
+    #[test]
+    fn build_local_adapter_runtime_fails_closed_without_verified_binary_and_isolates_distinct_builds()
+     {
+        let scratch = std::env::temp_dir().join(format!(
+            "devworks-local-adapter-rt-{}",
+            HostIds::new().next_id(IdKind::Boot).as_str()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let canonical = std::fs::canonicalize(&scratch).unwrap();
+        let store = devworks_adapters::storage::sqlite::SqliteStore::open(SqliteConfig::new(
+            canonical.clone(),
+            Arc::new(SystemClock),
+            Arc::new(HostIds::new()),
+            ActorId(Id::new(HOST_ACTOR).unwrap()),
+        ))
+        .unwrap();
+        let snapshots_root = canonical.join("model-snapshots");
+        let adapters_root = canonical.join("qualified-adapters");
+
+        // Unverified / development binary with no installed binary digest fails closed.
+        assert!(
+            build_local_adapter_runtime(
+                Backend::Mlx,
+                None,
+                snapshots_root.clone(),
+                adapters_root.clone(),
+                &store,
+            )
+            .is_none()
+        );
+        assert!(
+            build_local_adapter_runtime(
+                Backend::Mlx,
+                Some("not-hex"),
+                snapshots_root.clone(),
+                adapters_root.clone(),
+                &store,
+            )
+            .is_none()
+        );
+
+        // Two distinct installed binaries with identical version, runtime pin, backend, and
+        // snapshot catalog MUST produce distinct installed-build digests so binary B cannot
+        // reuse binary A's qualification receipt.
+        let bin_a = "1".repeat(64);
+        let bin_b = "2".repeat(64);
+        let (mgr_a, _) = build_local_adapter_runtime(
+            Backend::Mlx,
+            Some(&bin_a),
+            snapshots_root.clone(),
+            adapters_root.clone(),
+            &store,
+        )
+        .expect("verified binary A builds runtime");
+        let (mgr_b, _) = build_local_adapter_runtime(
+            Backend::Mlx,
+            Some(&bin_b),
+            snapshots_root,
+            adapters_root,
+            &store,
+        )
+        .expect("verified binary B builds runtime");
+        let id_a = mgr_a.installed_build();
+        let id_b = mgr_b.installed_build();
+        assert_ne!(id_a.installed_build_digest, id_b.installed_build_digest);
+
+        let receipt_a = InstalledBuildQualificationReceipt::build(
+            id_a.installed_build_digest.clone(),
+            id_a.platform.clone(),
+            id_a.runtime_tag.clone(),
+            id_a.backend.clone(),
+            true,
+            1_000,
+        )
+        .unwrap();
+        let mismatches = id_b.mismatch_reasons(
+            &receipt_a.installed_build_digest,
+            &receipt_a.platform,
+            &receipt_a.runtime_tag,
+            &receipt_a.backend,
+        );
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].block_code(), ADAPTER_INSTALLED_BUILD_MISMATCH);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

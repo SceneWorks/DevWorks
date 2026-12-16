@@ -163,6 +163,8 @@ fn enqueue(worker: &Worker, id: &str, snapshot: &str, gate: SendGate) -> Run {
         .submit(Job {
             attempt_id: id.into(),
             snapshot: snapshot.into(),
+            adapter: None,
+            adapter_slot_generation: None,
             upstream: snapshot.into(),
             request: Arc::new(local::Request {
                 messages: vec![],

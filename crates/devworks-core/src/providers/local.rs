@@ -84,6 +84,14 @@ pub struct Output {
     pub usage: Usage,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterLoadTarget {
+    pub peft_dir: std::path::PathBuf,
+    pub expected_adapter_digest: String,
+    pub expected_base_model: String,
+    pub expected_base_config_sha256: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Fault {
     pub code: &'static str,
@@ -101,6 +109,19 @@ pub trait Runtime: Send + Sync {
     /// Lightweight read of the enabled, ready snapshot publication. No model bytes are read.
     fn publication(&self, snapshot: &str) -> Result<u64, Fault>;
     fn load(&self, snapshot: &str, cancellation: &Cancellation) -> Result<LoadedSnapshot, Fault>;
+    /// Load a base snapshot together with an exact verified PEFT LoRA adapter without mutating
+    /// base weights on disk or across resident slots (DW-478).
+    fn load_adapted(
+        &self,
+        _snapshot: &str,
+        _adapter: &AdapterLoadTarget,
+        _cancellation: &Cancellation,
+    ) -> Result<LoadedSnapshot, Fault> {
+        Err(Fault {
+            code: "LocalAdapterUnsupported",
+            detail: "This local runtime does not support loading qualified adapters.".into(),
+        })
+    }
 }
 
 pub struct LoadedSnapshot {

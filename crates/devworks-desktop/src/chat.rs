@@ -859,6 +859,9 @@ impl Chat {
     }
     fn thinking_off_model(&self) -> Option<Id> {
         use devworks_adapters::local_inference::catalog::{Backend, official_snapshots};
+        use devworks_core::services::router::qualified_adapter::{
+            is_qualified_adapter_upstream, parse_upstream_base_repo, parse_upstream_build_tier,
+        };
         let RouteIntent::Model { model_id } = self.selection().intent else {
             return None;
         };
@@ -873,12 +876,20 @@ impl Chat {
         {
             return None;
         }
+        let upstream = route.upstream_model_id.0.as_str();
+        let adapter_match = is_qualified_adapter_upstream(upstream)
+            .then(|| parse_upstream_base_repo(upstream).zip(parse_upstream_build_tier(upstream)))
+            .flatten();
         official_snapshots(Backend::for_current_target()?)
             .ok()?
             .iter()
             .any(|snapshot| {
-                snapshot.identity.as_str() == model_id.as_str()
-                    && snapshot.capabilities.thinking_can_be_disabled
+                snapshot.capabilities.thinking_can_be_disabled
+                    && (snapshot.identity.as_str() == model_id.as_str()
+                        || adapter_match.is_some_and(|(repo, tier)| {
+                            snapshot.publisher_source.repository == repo
+                                && snapshot.build.as_str() == tier
+                        }))
             })
             .then_some(model_id)
     }

@@ -69,8 +69,25 @@ pub const QUALIFIED_ADAPTER_REVOKED_EVENT: &str = "QualifiedAdapterRevoked";
 /// History event kind recorded when an unqualified adapter candidate is refused.
 pub const QUALIFIED_ADAPTER_REFUSED_EVENT: &str = "QualifiedAdapterRefused";
 
-/// Router endpoint profile used for locally served qualified adapters (`LocalFree`).
+/// Router endpoint profile used for HTTP-served local qualified adapters (`LocalFree`).
 pub const QUALIFIED_ADAPTER_ENDPOINT_PROFILE: &str = "CompatibleChat";
+/// Router endpoint profile used for embedded in-process local qualified adapters (`LocalFree`).
+pub const QUALIFIED_ADAPTER_EMBEDDED_PROFILE: &str = "EmbeddedLocal";
+
+/// Returns `true` when `connection` is an enabled, credential-free local connection permitted
+/// to serve a qualified adapter route (`EmbeddedLocal` or `LocalFree` `CompatibleChat`).
+pub fn is_supported_local_adapter_connection(connection: &StoredConnection) -> bool {
+    if !connection.enabled || !connection.local_free {
+        return false;
+    }
+    match connection.profile.as_str() {
+        QUALIFIED_ADAPTER_ENDPOINT_PROFILE => true,
+        QUALIFIED_ADAPTER_EMBEDDED_PROFILE => {
+            connection.endpoint == "embedded-local" && connection.credential_ref.is_none()
+        }
+        _ => false,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Stable router block codes (surfaced in availability, catalog & desktop UI)
@@ -136,6 +153,20 @@ pub fn qualified_adapter_upstream_id(
         build_tier.as_str(),
         digest_hex
     )
+}
+
+/// Deterministic 64-character lowercase hex route model ID for an `EmbeddedLocal` qualified
+/// adapter route, binding the exact base snapshot identity and adapter digest while satisfying
+/// the `router_models` content-addressed `EmbeddedLocal` identity constraint.
+pub fn qualified_adapter_embedded_route_id(base_route_model_id: &Id, adapter_digest: &str) -> Id {
+    let digest_hex = adapter_digest
+        .strip_prefix("sha256:")
+        .unwrap_or(adapter_digest);
+    let payload = format!(
+        "DevWorks qualified adapter route v1\0{}\0{digest_hex}",
+        base_route_model_id.as_str()
+    );
+    Id::new(sha256_hex(payload.as_bytes())).expect("64-hex SHA-256 is a valid Id")
 }
 
 /// Extract the build tier label (`q4`, `q8`, `bf16`) from a canonical adapter upstream ID.
@@ -980,7 +1011,7 @@ impl fmt::Display for AdapterUnavailabilityReason {
             Self::LocalFreeConnectionRequired => {
                 write!(
                     f,
-                    "qualified adapter route requires an enabled LocalFree CompatibleChat connection"
+                    "qualified adapter route requires an enabled LocalFree EmbeddedLocal or CompatibleChat connection"
                 )
             }
             Self::BaseRouteNotConfigured => {
@@ -1378,19 +1409,26 @@ pub fn assess_qualified_adapter_candidate(
     let mut reasons = Vec::new();
 
     // 0. Base route and LocalFree connection prerequisites
+    let is_embedded = connection.is_some_and(|c| c.profile == QUALIFIED_ADAPTER_EMBEDDED_PROFILE);
+    if is_embedded && !is_valid_sha256_hex(candidate.route_model_id.as_str()) {
+        return Err(QualifiedAdapterError::InvalidInput(
+            "EmbeddedLocal qualified adapter route_model_id must be a 64-character lowercase hex digest"
+                .into(),
+        ));
+    }
     let base_ok = base_model_row.is_some_and(|base| {
         base.id == candidate.base_route_model_id
             && !is_qualified_adapter_upstream(&base.upstream_model_id)
+            && (!is_embedded
+                || (base.endpoint_profile == QUALIFIED_ADAPTER_EMBEDDED_PROFILE
+                    && base.connection_id.as_ref() == Some(&candidate.connection_id)))
     });
     if !base_ok {
         reasons.push(AdapterUnavailabilityReason::BaseRouteNotConfigured);
     }
 
     let local_free_ok = connection.is_some_and(|c| {
-        c.id == candidate.connection_id
-            && c.enabled
-            && c.profile == QUALIFIED_ADAPTER_ENDPOINT_PROFILE
-            && c.local_free
+        c.id == candidate.connection_id && is_supported_local_adapter_connection(c)
     });
     if !local_free_ok {
         reasons.push(AdapterUnavailabilityReason::LocalFreeConnectionRequired);
@@ -1952,13 +1990,26 @@ pub fn admit_qualified_adapter_route(
             .unwrap_or(0)
             .saturating_add(10),
     };
+    let endpoint_profile = connection
+        .as_ref()
+        .map(|c| c.profile.clone())
+        .unwrap_or_else(|| QUALIFIED_ADAPTER_ENDPOINT_PROFILE.to_owned());
+    let efforts =
+        if candidate.efforts.is_empty() && endpoint_profile == QUALIFIED_ADAPTER_EMBEDDED_PROFILE {
+            base_row
+                .as_ref()
+                .map(|b| b.efforts.clone())
+                .unwrap_or_default()
+        } else {
+            candidate.efforts.clone()
+        };
     let catalog_row = StoredRouteModel {
         id: record.route_model_id.clone(),
         display_name: record.display_name.clone(),
-        endpoint_profile: QUALIFIED_ADAPTER_ENDPOINT_PROFILE.to_owned(),
+        endpoint_profile,
         upstream_model_id: record.upstream_model_id.clone(),
         enabled: true,
-        efforts: candidate.efforts.clone(),
+        efforts,
         // Qualified capability witnesses proved tools & image input on this exact configuration.
         image_input: true,
         tools: true,
@@ -2144,21 +2195,17 @@ pub fn verify_catalog_adapter_eligibility(
             return Err(ADAPTER_ROUTE_UNVERIFIED);
         }
     };
-    if record.upstream_model_id != model.upstream_model_id
-        || model.connection_id.as_ref() != Some(&record.connection_id)
-        || model.endpoint_profile != QUALIFIED_ADAPTER_ENDPOINT_PROFILE
-    {
-        return Err(ADAPTER_ROUTE_UNVERIFIED);
-    }
     let Some(conn) = connection else {
         return Err(ADAPTER_REQUIRES_LOCAL_FREE_CONNECTION);
     };
-    if conn.id != record.connection_id
-        || !conn.enabled
-        || conn.profile != QUALIFIED_ADAPTER_ENDPOINT_PROFILE
-        || !conn.local_free
-    {
+    if conn.id != record.connection_id || !is_supported_local_adapter_connection(conn) {
         return Err(ADAPTER_REQUIRES_LOCAL_FREE_CONNECTION);
+    }
+    if record.upstream_model_id != model.upstream_model_id
+        || model.connection_id.as_ref() != Some(&record.connection_id)
+        || model.endpoint_profile != conn.profile
+    {
+        return Err(ADAPTER_ROUTE_UNVERIFIED);
     }
     Ok(Some(record))
 }
@@ -2219,13 +2266,35 @@ pub fn reverify_qualified_adapter_for_reload(
         }
     };
 
-    // Re-check base route still exists and is intact.
-    if router.route_model(&record.base_route_model_id)?.is_none() {
+    // Re-check base route still exists and is intact (and for EmbeddedLocal, that the underlying
+    // local snapshot registration is still enabled and ready).
+    let base_row = router.route_model(&record.base_route_model_id)?;
+    let base_intact = base_row.as_ref().is_some_and(|base| {
+        !is_qualified_adapter_upstream(&base.upstream_model_id)
+            && (model.endpoint_profile != QUALIFIED_ADAPTER_EMBEDDED_PROFILE
+                || (base.endpoint_profile == QUALIFIED_ADAPTER_EMBEDDED_PROFILE
+                    && base.connection_id.as_ref() == Some(&record.connection_id)))
+    });
+    if !base_intact {
         return Err(QualifiedAdapterError::Unavailable {
             reasons: vec![AdapterUnavailabilityReason::BaseRouteNotConfigured],
             block_codes: vec![ADAPTER_BASE_ROUTE_MISSING],
             audit_digest: None,
         });
+    }
+    if model.endpoint_profile == QUALIFIED_ADAPTER_EMBEDDED_PROFILE {
+        let snapshot_ready = router.local_snapshots()?.into_iter().any(|snap| {
+            snap.identity == record.base_route_model_id.as_str()
+                && snap.enabled
+                && snap.state == crate::ports::storage::LocalSnapshotState::Ready
+        });
+        if !snapshot_ready {
+            return Err(QualifiedAdapterError::Unavailable {
+                reasons: vec![AdapterUnavailabilityReason::BaseRouteNotConfigured],
+                block_codes: vec![ADAPTER_BASE_ROUTE_MISSING],
+                audit_digest: None,
+            });
+        }
     }
 
     // Re-verify live installed-build identity (DW-472), base config SHA-256, and adapter digest.
@@ -3188,5 +3257,211 @@ mod tests {
                 .block_codes
                 .contains(&ADAPTER_INSTALLED_BUILD_MISMATCH)
         );
+    }
+
+    #[test]
+    fn embedded_local_connection_assessment_and_discovery_alias_rules() {
+        use crate::ports::router::{ConnectionState, ConnectionStatus};
+        use crate::services::router::select;
+
+        let redactor = Redactor::default();
+        let actor = ActorId(id("owner"));
+        let base_snapshot_id = id(&"a".repeat(64));
+        let conn_id = id("embedded-local-conn");
+        let adapter_digest = digest_ref('2');
+        let adapter_id = qualified_adapter_embedded_route_id(&base_snapshot_id, &adapter_digest);
+        assert_ne!(adapter_id, base_snapshot_id);
+        assert!(is_valid_sha256_hex(adapter_id.as_str()));
+        let base = qwen4_base();
+
+        let matrix = make_matrix(vec![qwen4_matrix_entry(BuildQuantizationTier::Q4, true)]);
+        let d5 = make_d5_report(
+            base.clone(),
+            &adapter_digest,
+            BuildQuantizationTier::Q4,
+            BuildQuantizationTier::Q4,
+            false,
+            true,
+        );
+        let receipt = make_receipt(true);
+        let live_build = make_live_build();
+        let witnesses = make_witnesses(
+            base.clone(),
+            BuildQuantizationTier::Q4,
+            &adapter_digest,
+            None,
+        );
+        let evidence = QualifiedAdapterEvidence {
+            serving_matrix: Some(&matrix),
+            d5_report: Some(&d5),
+            installed_build: Some(&live_build),
+            installed_build_receipt: Some(&receipt),
+            capability_witnesses: Some(&witnesses),
+        };
+
+        let mut candidate = make_candidate(base, BuildQuantizationTier::Q4, &adapter_digest);
+        candidate.route_model_id = adapter_id.clone();
+        candidate.base_route_model_id = base_snapshot_id.clone();
+        candidate.connection_id = conn_id.clone();
+
+        let mut embedded_conn = local_free_connection();
+        embedded_conn.id = conn_id.clone();
+        embedded_conn.profile = QUALIFIED_ADAPTER_EMBEDDED_PROFILE.into();
+        embedded_conn.endpoint = "embedded-local".into();
+        embedded_conn.credential_ref = None;
+        embedded_conn.state_reason = Some("RegisteredLocalSnapshots".into());
+        let embedded_base = StoredRouteModel {
+            id: base_snapshot_id.clone(),
+            display_name: "Qwen4 Q4".into(),
+            endpoint_profile: QUALIFIED_ADAPTER_EMBEDDED_PROFILE.into(),
+            upstream_model_id: base_snapshot_id.as_str().to_owned(),
+            enabled: true,
+            efforts: vec!["Low".into(), "High".into(), "XHigh".into()],
+            image_input: true,
+            tools: true,
+            context_tokens: Some(1_048_576),
+            connection_id: Some(conn_id.clone()),
+            position: 10,
+            revision: 1,
+            updated_at_ms: 1000,
+        };
+
+        // 1. Valid EmbeddedLocal connection + matching EmbeddedLocal base snapshot succeeds.
+        let ok = assess_qualified_adapter_candidate(
+            &candidate,
+            Some(&embedded_conn),
+            Some(&embedded_base),
+            &evidence,
+            &actor,
+            5000,
+            &redactor,
+        )
+        .unwrap();
+        assert!(ok.available, "reasons: {:?}", ok.reasons);
+        let record = ok.record.unwrap();
+
+        // 2. Credentialed or non-embedded-local endpoint fails closed.
+        let mut with_cred = embedded_conn.clone();
+        with_cred.credential_ref = Some(id("secret-ref"));
+        let res_cred = assess_qualified_adapter_candidate(
+            &candidate,
+            Some(&with_cred),
+            Some(&embedded_base),
+            &evidence,
+            &actor,
+            5000,
+            &redactor,
+        )
+        .unwrap();
+        assert!(!res_cred.available);
+        assert!(
+            res_cred
+                .block_codes
+                .contains(&ADAPTER_REQUIRES_LOCAL_FREE_CONNECTION)
+        );
+
+        let mut bad_endpoint = embedded_conn.clone();
+        bad_endpoint.endpoint = "https://remote.invalid".into();
+        let res_ep = assess_qualified_adapter_candidate(
+            &candidate,
+            Some(&bad_endpoint),
+            Some(&embedded_base),
+            &evidence,
+            &actor,
+            5000,
+            &redactor,
+        )
+        .unwrap();
+        assert!(!res_ep.available);
+        assert!(
+            res_ep
+                .block_codes
+                .contains(&ADAPTER_REQUIRES_LOCAL_FREE_CONNECTION)
+        );
+
+        // 3. EmbeddedLocal adapter pointing at a non-EmbeddedLocal base fails closed.
+        let mut wrong_base = embedded_base.clone();
+        wrong_base.endpoint_profile = QUALIFIED_ADAPTER_ENDPOINT_PROFILE.into();
+        let res_base = assess_qualified_adapter_candidate(
+            &candidate,
+            Some(&embedded_conn),
+            Some(&wrong_base),
+            &evidence,
+            &actor,
+            5000,
+            &redactor,
+        )
+        .unwrap();
+        assert!(!res_base.available);
+        assert!(res_base.block_codes.contains(&ADAPTER_BASE_ROUTE_MISSING));
+
+        // 4. Discovery alias matches installed EmbeddedLocal base snapshot ID and fails closed
+        //    when the base snapshot is absent from `discovered`.
+        let adapter_row = StoredRouteModel {
+            id: adapter_id.clone(),
+            display_name: candidate.display_name.clone(),
+            endpoint_profile: QUALIFIED_ADAPTER_EMBEDDED_PROFILE.into(),
+            upstream_model_id: record.upstream_model_id.clone(),
+            enabled: true,
+            efforts: embedded_base.efforts.clone(),
+            image_input: true,
+            tools: true,
+            context_tokens: embedded_base.context_tokens,
+            connection_id: Some(conn_id.clone()),
+            position: 20,
+            revision: 1,
+            updated_at_ms: 5000,
+        };
+        let status_with_base = vec![ConnectionStatus {
+            id: conn_id.clone(),
+            profile: QUALIFIED_ADAPTER_EMBEDDED_PROFILE.into(),
+            state: ConnectionState::Connected,
+            discovered: Some([base_snapshot_id.as_str().to_owned()].into_iter().collect()),
+            allowed: vec![],
+            excluded: vec![],
+        }];
+        let status_without_base = vec![ConnectionStatus {
+            id: conn_id.clone(),
+            profile: QUALIFIED_ADAPTER_EMBEDDED_PROFILE.into(),
+            state: ConnectionState::Connected,
+            discovered: Some(BTreeSet::new()),
+            allowed: vec![],
+            excluded: vec![],
+        }];
+        let inv_ok = select::inventory_with_alias(
+            &adapter_row,
+            Some(base_snapshot_id.as_str()),
+            &status_with_base,
+        );
+        assert_eq!(inv_ok.available, Some(true));
+        let inv_missing = select::inventory_with_alias(
+            &adapter_row,
+            Some(base_snapshot_id.as_str()),
+            &status_without_base,
+        );
+        assert_eq!(inv_missing.available, Some(false));
+        assert_eq!(inv_missing.reason, Some("NotDiscovered"));
+
+        let need = select::Need::parse("High", ["tools", "vision"]).unwrap();
+        let ok_assessed = select::assess_with_alias(
+            &adapter_id,
+            Some(&adapter_row),
+            Some(base_snapshot_id.as_str()),
+            &status_with_base,
+            &std::collections::BTreeMap::new(),
+            &need,
+            None,
+        );
+        assert!(ok_assessed.eligible());
+        let missing_assessed = select::assess_with_alias(
+            &adapter_id,
+            Some(&adapter_row),
+            Some(base_snapshot_id.as_str()),
+            &status_without_base,
+            &std::collections::BTreeMap::new(),
+            &need,
+            None,
+        );
+        assert_eq!(missing_assessed.blocks, vec![select::Block::NotDiscovered]);
     }
 }

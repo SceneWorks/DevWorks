@@ -281,3 +281,82 @@ fn catalog_rejects_duplicate_capability_and_artifact_keys_in_raw_json() {
         );
     }
 }
+
+#[test]
+fn live_installed_build_identity_and_snapshot_bindings_are_exact_and_deterministic() {
+    use devworks_core::services::evals::sealed_comparison::{
+        BaseModelFamily, BuildQuantizationTier,
+    };
+    use devworks_core::services::router::qualified_adapter::ADAPTER_INSTALLED_BUILD_MISMATCH;
+
+    // Missing or malformed installed binary digests MUST fail closed.
+    assert_eq!(live_installed_build_identity(Backend::Mlx, None), None);
+    assert_eq!(live_installed_build_identity(Backend::Mlx, Some("")), None);
+    assert_eq!(
+        live_installed_build_identity(Backend::Mlx, Some("not-a-sha256")),
+        None
+    );
+    assert_eq!(
+        live_installed_build_identity(Backend::Mlx, Some(&"A".repeat(64))),
+        None
+    );
+
+    let bin_a = "1".repeat(64);
+    let bin_b = "2".repeat(64);
+    let mlx_a = live_installed_build_identity(Backend::Mlx, Some(&bin_a)).unwrap();
+    let mlx_a2 = live_installed_build_identity(Backend::Mlx, Some(&bin_a)).unwrap();
+    let mlx_b = live_installed_build_identity(Backend::Mlx, Some(&bin_b)).unwrap();
+    let cuda_a = live_installed_build_identity(Backend::Candle, Some(&bin_a)).unwrap();
+    mlx_a.validate().unwrap();
+    mlx_b.validate().unwrap();
+    cuda_a.validate().unwrap();
+    assert_eq!(mlx_a, mlx_a2);
+    assert_ne!(
+        mlx_a.installed_build_digest, mlx_b.installed_build_digest,
+        "different installed binaries with identical metadata must produce distinct build digests"
+    );
+    let mismatch = mlx_b.mismatch_reasons(
+        &mlx_a.installed_build_digest,
+        &mlx_a.platform,
+        &mlx_a.runtime_tag,
+        &mlx_a.backend,
+    );
+    assert_eq!(mismatch.len(), 1);
+    assert_eq!(mismatch[0].block_code(), ADAPTER_INSTALLED_BUILD_MISMATCH);
+    assert_ne!(mlx_a.installed_build_digest, cuda_a.installed_build_digest);
+    assert_eq!(mlx_a.platform, "macos-arm64");
+    assert_eq!(mlx_a.backend, "mlx");
+    assert_eq!(mlx_a.runtime_tag, RUNTIME_TAG);
+    assert_eq!(cuda_a.platform, "windows-x86_64");
+    assert_eq!(cuda_a.backend, "candle");
+    assert_eq!(cuda_a.runtime_tag, RUNTIME_TAG);
+
+    for backend in [Backend::Mlx, Backend::Candle] {
+        let snaps = official_snapshots(backend).unwrap();
+        assert_eq!(snaps.len(), 4);
+        for snap in snaps {
+            let cfg_sha = snap
+                .config_sha256()
+                .expect("official snapshot has config.json");
+            assert!(is_sha256_hex(cfg_sha));
+            let binding = snap
+                .base_model_binding()
+                .expect("official snapshot yields BaseModelBinding");
+            binding.validate().unwrap();
+            assert_eq!(binding.config_sha256, cfg_sha);
+            assert_eq!(binding.repo_id, snap.publisher_source.repository);
+            assert_eq!(binding.revision, snap.publisher_source.revision);
+            match snap.model {
+                Model::Qwen4 => assert_eq!(binding.family, BaseModelFamily::Qwen4Moe),
+                Model::Qwen38 => assert_eq!(binding.family, BaseModelFamily::Qwen38Dense),
+            }
+            match snap.build {
+                Build::Q4 => assert_eq!(snap.build.quantization_tier(), BuildQuantizationTier::Q4),
+                Build::Q8 => assert_eq!(snap.build.quantization_tier(), BuildQuantizationTier::Q8),
+                Build::Bf16 => {
+                    assert_eq!(snap.build.quantization_tier(), BuildQuantizationTier::Bf16)
+                }
+            }
+        }
+    }
+}

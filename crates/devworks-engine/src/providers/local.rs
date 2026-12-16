@@ -118,6 +118,8 @@ enum WorkerFailure {
 struct Job {
     attempt_id: String,
     snapshot: String,
+    adapter: Option<local::AdapterLoadTarget>,
+    adapter_slot_generation: Option<u64>,
     upstream: String,
     request: Arc<local::Request>,
     gate: SendGate,
@@ -347,6 +349,8 @@ fn cancelled() -> CloseReport {
 
 struct Resident {
     snapshot: String,
+    adapter_digest: Option<String>,
+    adapter_slot_generation: Option<u64>,
     loaded: LoadedSnapshot,
 }
 
@@ -446,8 +450,14 @@ fn execute(
     let mut gate_failure = None;
     let send = |frame| job.events.send(cancel, job.deadline, frame);
     let result = (|| {
+        let requested_adapter_digest = job
+            .adapter
+            .as_ref()
+            .map(|adapter| adapter.expected_adapter_digest.as_str());
         let current_publication = if let Some(current) = resident.as_ref()
             && current.snapshot == job.snapshot
+            && current.adapter_digest.as_deref() == requested_adapter_digest
+            && current.adapter_slot_generation == job.adapter_slot_generation
         {
             match runtime.publication(&job.snapshot) {
                 Ok(publication) => publication == current.loaded.publication,
@@ -464,10 +474,18 @@ fn execute(
             if cancel.is_cancelled() {
                 return Ok(None);
             }
-            let loaded = runtime.load(&job.snapshot, cancel)?;
+            let loaded = match &job.adapter {
+                Some(adapter) => runtime.load_adapted(&job.snapshot, adapter, cancel)?,
+                None => runtime.load(&job.snapshot, cancel)?,
+            };
             touched = true;
             *resident = Some(Resident {
                 snapshot: job.snapshot.clone(),
+                adapter_digest: job
+                    .adapter
+                    .as_ref()
+                    .map(|adapter| adapter.expected_adapter_digest.clone()),
+                adapter_slot_generation: job.adapter_slot_generation,
                 loaded,
             });
         }
@@ -536,7 +554,10 @@ fn execute(
         Err(fault) => {
             if matches!(
                 fault.code,
-                "LocalSnapshotUnreadable" | "LocalSnapshotMissing"
+                "LocalSnapshotUnreadable"
+                    | "LocalSnapshotMissing"
+                    | "LocalAdapterMismatch"
+                    | "LocalAdapterUnsupported"
             ) && resident
                 .as_ref()
                 .is_some_and(|current| current.snapshot == job.snapshot)
@@ -560,6 +581,8 @@ pub(super) struct Source {
     pub(super) slot: Option<Slot>,
     pub(super) result: ResultChannel,
     pub(super) snapshot: String,
+    pub(super) adapter: Option<local::AdapterLoadTarget>,
+    pub(super) adapter_slot_generation: Option<u64>,
     pub(super) gate: Option<SendGate>,
     pub(super) state: Option<Running>,
 }
@@ -616,6 +639,8 @@ impl OwnedInferenceSource for Source {
                 request,
                 attempt_id: attempt.attempt_id.as_str().to_owned(),
                 snapshot: self.snapshot.clone(),
+                adapter: self.adapter.clone(),
+                adapter_slot_generation: self.adapter_slot_generation,
                 upstream: self.prepared.identity.upstream_model.clone(),
                 cancellation: cancellation.clone(),
                 deadline,
@@ -735,9 +760,11 @@ fn unavailable(detail: String) -> StorageError {
 
 fn fault_frame(fault: local::Fault) -> DecodedFrame {
     let kind = match fault.code {
-        "LocalSnapshotMissing" | "LocalSnapshotMismatch" | "LocalSnapshotUnreadable" => {
-            DecodeErrorKind::ModelUnavailable
-        }
+        "LocalSnapshotMissing"
+        | "LocalSnapshotMismatch"
+        | "LocalSnapshotUnreadable"
+        | "LocalAdapterMismatch"
+        | "LocalAdapterUnsupported" => DecodeErrorKind::ModelUnavailable,
         "LocalMemoryUnavailable" | "LocalContextLimit" => DecodeErrorKind::ContextLimit,
         "LocalUnsupportedRequest"
         | "LocalUnsupportedSchema"
