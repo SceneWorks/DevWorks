@@ -323,7 +323,8 @@ impl McpSampling {
                 }
             }
             let invocation = self.plan(grant, call)?;
-            let live = self.providers
+            let live = self
+                .providers
                 .produce_evaluation_with_custody(
                     invocation,
                     cancel,

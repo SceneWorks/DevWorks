@@ -466,13 +466,15 @@ impl NativeTrials {
         baseline: &ActiveBaseline,
         revision: &SubjectRevision,
         replacement: Option<&str>,
+        policy: Policy,
         receipt: &TrialReceipt,
         build: Option<&build::BuildTrials>,
     ) -> Result<crate::trials::qualification::TaskQualificationRun, StorageError> {
         let mut workspace = self.workspace.clone();
         let build = match (build, &receipt.build, replacement, receipt.subject_field) {
             (Some(host), Some(evidence), None, SubjectField::Build)
-                if host.native
+                if policy.unchanged()
+                    && host.native
                     && evidence.role == BuildArm::Candidate
                     && host.authority.revision(evidence.role)? == *revision
                     && host
@@ -482,15 +484,19 @@ impl NativeTrials {
             {
                 Some((host, evidence))
             }
-            (None, None, Some(_), SubjectField::Instructions) => None,
+            (None, None, _, SubjectField::Instructions)
+                if replacement.is_some() || !policy.unchanged() =>
+            {
+                None
+            }
             _ => return Err(StorageError::ScopeDenied),
         };
-        if let Some(text) = replacement {
+        if build.is_none() {
             let material = self
                 .active_material(ctx, &baseline.subject, &baseline.id)
                 .await?;
             if digest(&material.baseline) != digest(baseline)
-                || material.baseline.candidate(text)? != *revision
+                || material.baseline.treatment(replacement, policy)? != *revision
             {
                 return Err(StorageError::ScopeDenied);
             }
@@ -543,7 +549,7 @@ impl NativeTrials {
         qualify_with_workspace(
             id,
             frozen,
-            workspace,
+            (workspace, policy),
             MAX_TURNS,
             QualificationControlArms {
                 reference: &reference,

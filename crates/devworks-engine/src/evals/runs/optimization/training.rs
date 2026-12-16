@@ -785,6 +785,7 @@ async fn prepare(
             &c.baseline,
             &v.revision,
             v.replacement.as_deref(),
+            v.policy,
             &r,
             build.as_ref(),
         )

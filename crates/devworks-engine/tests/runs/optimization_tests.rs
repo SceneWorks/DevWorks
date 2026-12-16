@@ -138,6 +138,10 @@ fn split_suite(f: &Fx, private_skill: Option<&Id>, separate_graders: bool) {
 }
 
 fn evidence(f: &Fx, app: &Runtime, bytes: &[u8], provenance: Value) -> Value {
+    evidence_for(f, app, bytes, provenance, ActorId(id("host")))
+}
+
+fn evidence_for(f: &Fx, app: &Runtime, bytes: &[u8], provenance: Value, owner: ActorId) -> Value {
     let artifacts = app.artifacts().clone();
     let staged = artifacts
         .stage_host_bytes(&*f.store, bytes, json!({"kind":"fixture"}))
@@ -153,7 +157,7 @@ fn evidence(f: &Fx, app: &Runtime, bytes: &[u8], provenance: Value) -> Value {
                 media_type: "application/json",
                 provenance,
                 scope: ArtifactScope::Project(project()),
-                owner: ActorId(id("host")),
+                owner,
             },
         )
     });
@@ -760,7 +764,14 @@ fn optimization_policy_trials_measure_unchanged_instructions_without_a_text_prop
                     .unwrap(),
             )
             .unwrap();
-            assert_eq!(prompt.get("protocol").is_some(), prefix);
+            assert!(prompt.get("protocol").is_none());
+            if prefix && strategy.unwrap()["policy"]["context"]["deltas"] == false {
+                // A cache treatment changes provider metadata only. Compare
+                // every physical message, including subsequent tool results.
+                for turn in 0..3 {
+                    assert_eq!(calls[3 * i + turn]["messages"], calls[turn]["messages"]);
+                }
+            }
             if let Some(variant) = strategy {
                 assert!(variant["replacement"].is_null());
                 assert_eq!(
@@ -1102,7 +1113,7 @@ fn scoped_skill_delivers_exact_candidate_and_revokes_issued_artifact_versions() 
         let preview=&preview["result"]["value"]["preview"];
         assert!(preview["versionId"].as_str().unwrap().starts_with("pv-"));
         let preview_reply=body(&f.user,preview).to_string();
-        let args=seed_text_in(&f,"scoped-page-args",Some("project-a"),"{}",false);
+        let args=evidence_for(&f,&app,b"{}",json!({"kind":"ProviderEvidence","sessionId":ctx.session_id()}),ctx.principal().clone());
         let mut material=eligible.clone();
         material["messages"]=json!([
             {"role":"Assistant","content":[
@@ -1110,7 +1121,7 @@ fn scoped_skill_delivers_exact_candidate_and_revokes_issued_artifact_versions() 
                 {"kind":"ToolCall","callId":"preview","wireName":"artifacts_read_query","arguments":args}]},
             {"role":"User","content":[eligible["messages"][0]["content"][0],
                 {"kind":"ToolResult","callId":"preview","isError":false,"content":[{"kind":"Text","text":preview_reply}]}]}]);
-        let frame=seed_text_in(&f,"scoped-page-frame",Some("project-a"),&material.to_string(),false);
+        let frame=evidence_for(&f,&app,&serde_json::to_vec(&material).unwrap(),json!({"kind":"ProviderTurnContinuation","sessionId":ctx.session_id()}),ctx.principal().clone());
         let request:InferenceRequest=serde_json::from_value(json!({"protocol":PROTOCOL,
             "requestId":"cache-only-read","purpose":"Implementation","attribution":{"kind":"Workspace","sessionId":ctx.session_id()},
             "authorityRevision":"1","controlGeneration":"1","instructionRevision":"1","cancellationRevision":"1",
