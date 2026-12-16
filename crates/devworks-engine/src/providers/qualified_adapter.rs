@@ -18,7 +18,7 @@
 //!   `config.json` SHA-256, and live PEFT adapter digest — refusing dispatch fail-closed if any
 //!   artifact was tampered with or qualification was revoked.
 
-use devworks_core::fingerprint::{canonical_digest, sha256_hex};
+use devworks_core::fingerprint::{canonical_digest, is_sha256_hex, sha256_hex};
 use devworks_core::locks::LockExt;
 use devworks_core::ports::storage::{ApplicationStore, ReadOptions, StorageError, read_snapshot};
 use devworks_core::protocol::{AttemptId, Id};
@@ -28,7 +28,8 @@ use devworks_core::services::evals::training_pilot::{
 };
 use devworks_core::services::router::qualified_adapter::{
     ADAPTER_INSTALLED_BUILD_MISMATCH, AdapterUnavailabilityReason, InstalledBuildIdentity,
-    QualifiedAdapterError, QualifiedAdapterRouteRecord, load_qualified_adapter_state,
+    QUALIFIED_ADAPTER_EMBEDDED_PROFILE, QualifiedAdapterError, QualifiedAdapterRouteRecord,
+    is_qualified_adapter_upstream, load_qualified_adapter_state,
     reverify_qualified_adapter_for_reload, verify_catalog_adapter_eligibility,
 };
 use serde::{Deserialize, Serialize};
@@ -94,17 +95,62 @@ pub struct InstalledAdapterPaths {
     pub peft_dir: PathBuf,
 }
 
+/// Managed profile directories where DevWorks stores verified local base snapshots
+/// (`<snapshots_root>/<base_snapshot_id>/config.json`) and installed PEFT adapters
+/// (`<adapters_root>/<route_model_id>/`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedLocalArtifactRoots {
+    pub snapshots_root: PathBuf,
+    pub adapters_root: PathBuf,
+}
+
+impl ManagedLocalArtifactRoots {
+    /// Derive the exact managed paths for an admitted `EmbeddedLocal` qualified adapter route.
+    /// Requires both `base_route_model_id` and `route_model_id` to be 64-character lowercase hex
+    /// SHA-256 digests so path traversal outside the managed roots is structurally impossible.
+    pub fn paths_for_record(
+        &self,
+        record: &QualifiedAdapterRouteRecord,
+    ) -> Option<InstalledAdapterPaths> {
+        if !is_sha256_hex(record.base_route_model_id.as_str())
+            || !is_sha256_hex(record.route_model_id.as_str())
+        {
+            return None;
+        }
+        Some(InstalledAdapterPaths {
+            base_config_path: self
+                .snapshots_root
+                .join(record.base_route_model_id.as_str())
+                .join("config.json"),
+            peft_dir: self.adapters_root.join(record.route_model_id.as_str()),
+        })
+    }
+}
+
 /// Real filesystem verifier that hashes the installed base `config.json` and pure PEFT 0.22
 /// directory (`adapter_config.json` + `adapter_model.safetensors` ONLY), rejecting symlinks,
 /// parent traversal (`..`), and stray files.
 #[derive(Default)]
 pub struct FsAdapterArtifactVerifier {
     routes: Mutex<BTreeMap<String, InstalledAdapterPaths>>,
+    managed_roots: Option<ManagedLocalArtifactRoots>,
 }
 
 impl FsAdapterArtifactVerifier {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Construct a verifier backed by DevWorks' managed snapshot and adapter directories so
+    /// already-admitted `EmbeddedLocal` adapter routes can be restored across process restarts.
+    pub fn with_managed_roots(snapshots_root: PathBuf, adapters_root: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            routes: Mutex::new(BTreeMap::new()),
+            managed_roots: Some(ManagedLocalArtifactRoots {
+                snapshots_root,
+                adapters_root,
+            }),
+        })
     }
 
     pub fn register(&self, route_model_id: &Id, paths: InstalledAdapterPaths) {
@@ -115,6 +161,89 @@ impl FsAdapterArtifactVerifier {
 
     pub fn unregister(&self, route_model_id: &Id) {
         self.routes.locked().remove(route_model_id.as_str());
+    }
+
+    pub fn is_registered(&self, route_model_id: &Id) -> bool {
+        self.routes.locked().contains_key(route_model_id.as_str())
+    }
+
+    /// Restore verified installed-path registrations for every enabled, durably admitted
+    /// `EmbeddedLocal` qualified adapter route currently persisted in `store`.
+    ///
+    /// Only routes whose on-disk base `config.json` and pure PEFT directory pass full symlink,
+    /// layout, and SHA-256 verification against the durable `QualifiedAdapterRouteRecord` are
+    /// registered; missing or tampered routes are left unregistered (fail-closed).
+    pub fn restore_installed_routes(
+        &self,
+        store: &dyn ApplicationStore,
+    ) -> Result<usize, StorageError> {
+        let Some(roots) = &self.managed_roots else {
+            return Ok(0);
+        };
+        let candidates = read_snapshot(store, &ReadOptions::default(), |read| {
+            let mut out = Vec::new();
+            let mut after: Option<(i64, String)> = None;
+            loop {
+                let cursor = after.as_ref().map(|(pos, id)| (*pos, id.as_str()));
+                let page = read.router().route_models(cursor, 500)?;
+                let full = page.len() == 500;
+                if let Some(last) = page.last() {
+                    after = Some((last.position, last.id.as_str().to_owned()));
+                }
+                for row in page {
+                    if !row.enabled
+                        || row.endpoint_profile != QUALIFIED_ADAPTER_EMBEDDED_PROFILE
+                        || !is_qualified_adapter_upstream(&row.upstream_model_id)
+                    {
+                        continue;
+                    }
+                    let conn = row
+                        .connection_id
+                        .as_ref()
+                        .map(|id| read.router().connection(id))
+                        .transpose()?
+                        .flatten();
+                    if let Ok(Some(record)) =
+                        verify_catalog_adapter_eligibility(&row, conn.as_ref(), read.history())
+                    {
+                        out.push(record);
+                    }
+                }
+                if !full {
+                    break;
+                }
+            }
+            Ok(out)
+        })?;
+
+        let mut restored = 0;
+        for record in candidates {
+            let Some(paths) = roots.paths_for_record(&record) else {
+                continue;
+            };
+            if let Ok(observed) = Self::measure_paths(&paths)
+                && observed.adapter_digest == record.adapter_digest
+                && observed.base_config_sha256 == record.base_model.config_sha256
+            {
+                self.register(&record.route_model_id, paths);
+                restored += 1;
+            }
+        }
+        Ok(restored)
+    }
+
+    fn resolve_paths(&self, record: &QualifiedAdapterRouteRecord) -> Option<InstalledAdapterPaths> {
+        if let Some(paths) = self
+            .routes
+            .locked()
+            .get(record.route_model_id.as_str())
+            .cloned()
+        {
+            return Some(paths);
+        }
+        self.managed_roots
+            .as_ref()
+            .and_then(|roots| roots.paths_for_record(record))
     }
 
     /// Measure `(adapter_digest, base_config_sha256)` directly from disk without trusting any
@@ -212,17 +341,12 @@ impl AdapterArtifactVerifier for FsAdapterArtifactVerifier {
         &self,
         record: &QualifiedAdapterRouteRecord,
     ) -> Result<ObservedAdapterArtifacts, QualifiedAdapterError> {
-        let paths = self
-            .routes
-            .locked()
-            .get(record.route_model_id.as_str())
-            .cloned()
-            .ok_or_else(|| {
-                QualifiedAdapterError::IntegrityViolation(format!(
-                    "no local adapter artifacts registered for route `{}`",
-                    record.route_model_id.as_str()
-                ))
-            })?;
+        let paths = self.resolve_paths(record).ok_or_else(|| {
+            QualifiedAdapterError::IntegrityViolation(format!(
+                "no local adapter artifacts registered for route `{}`",
+                record.route_model_id.as_str()
+            ))
+        })?;
         Self::measure_paths(&paths)
     }
 
@@ -230,11 +354,7 @@ impl AdapterArtifactVerifier for FsAdapterArtifactVerifier {
         &self,
         record: &QualifiedAdapterRouteRecord,
     ) -> Option<devworks_core::providers::local::AdapterLoadTarget> {
-        let paths = self
-            .routes
-            .locked()
-            .get(record.route_model_id.as_str())
-            .cloned()?;
+        let paths = self.resolve_paths(record)?;
         Some(devworks_core::providers::local::AdapterLoadTarget {
             peft_dir: paths.peft_dir,
             expected_adapter_digest: record.adapter_digest.clone(),

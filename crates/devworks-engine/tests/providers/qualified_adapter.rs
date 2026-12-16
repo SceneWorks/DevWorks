@@ -3799,7 +3799,8 @@ fn embedded_local_adapter_eviction_reload_tamper_refusal_and_restart_isolation()
         );
         assert_eq!(local_rt.adapted_load_count(), 2);
 
-        // Re-enable base snapshot and simulate process restart:
+        // Re-enable base snapshot and simulate a clean process restart with a BRAND-NEW
+        // `FsAdapterArtifactVerifier::with_managed_roots` (no reused in-memory registry!):
         let model_id_str = f.model.as_str().to_owned();
         write(f.store.as_ref(), move |tx| {
             let mut snap = tx
@@ -3815,10 +3816,93 @@ fn embedded_local_adapter_eviction_reload_tamper_refusal_and_restart_isolation()
         .unwrap();
         drop(app);
 
-        // 6a. Restart with mismatched InstalledBuildIdentity -> fails closed!
+        // Stage the managed profile directories (`<root>/model-snapshots/<base_id>/config.json`
+        // and `<root>/qualified-adapters/<route_id>/{adapter_config.json,adapter_model.safetensors}`).
+        let canonical_root = std::fs::canonicalize(&f.h.root).unwrap();
+        let snapshots_root = canonical_root.join("model-snapshots");
+        let adapters_root = canonical_root.join("qualified-adapters");
+        let managed_snap_dir = snapshots_root.join(f.model.as_str());
+        let managed_peft_dir = adapters_root.join(adapter_route_id.as_str());
+        std::fs::create_dir_all(&managed_snap_dir).unwrap();
+        std::fs::create_dir_all(&managed_peft_dir).unwrap();
+        std::fs::copy(&disk.base_config_path, managed_snap_dir.join("config.json")).unwrap();
+        std::fs::copy(
+            disk.peft_dir.join(PEFT_ADAPTER_CONFIG_FILENAME),
+            managed_peft_dir.join(PEFT_ADAPTER_CONFIG_FILENAME),
+        )
+        .unwrap();
+        std::fs::copy(
+            disk.peft_dir.join(PEFT_ADAPTER_WEIGHTS_FILENAME),
+            managed_peft_dir.join(PEFT_ADAPTER_WEIGHTS_FILENAME),
+        )
+        .unwrap();
+
+        // 6a. Fresh verifier detects tampered weights across restart (does NOT register route
+        //     and fails closed on dispatch).
+        std::fs::write(
+            managed_peft_dir.join(PEFT_ADAPTER_WEIGHTS_FILENAME),
+            b"tampered-across-restart",
+        )
+        .unwrap();
+        let fresh_tampered_verifier = FsAdapterArtifactVerifier::with_managed_roots(
+            snapshots_root.clone(),
+            adapters_root.clone(),
+        );
+        assert_eq!(
+            fresh_tampered_verifier
+                .restore_installed_routes(f.store.as_ref())
+                .unwrap(),
+            0,
+            "tampered on-disk adapter must NOT be restored at startup"
+        );
+        assert!(!fresh_tampered_verifier.is_registered(&adapter_route_id));
+        let restarted_tampered =
+            AdapterRuntimeManager::new(2, build_live_build(), fresh_tampered_verifier);
+        restarted_tampered.register_base_route(BaseRuntimeConfig {
+            base_route_model_id: f.model.clone(),
+            base_model: qwen4_base_binding(&disk.base_config_sha256),
+            runtime_tag: "inference-v0.12.0".into(),
+            backend: "mlx".into(),
+            build_tier: BuildQuantizationTier::Q4,
+            base_weights_digest: format!("sha256:{}", f.model.as_str()),
+        });
+        let err_restart_tampered = restarted_tampered
+            .prepare_adapted_dispatch(
+                f.store.as_ref(),
+                &AttemptId(id("att-restart-tampered")),
+                &adapter_route_id,
+                "session",
+                0,
+            )
+            .expect_err("tampered adapter on fresh verifier must fail closed on dispatch");
+        assert!(
+            err_restart_tampered
+                .to_string()
+                .contains(ADAPTER_ARTIFACT_TAMPERED),
+            "unexpected tampered restart error: {err_restart_tampered}"
+        );
+
+        // Restore exact weights in managed adapter dir for clean restart checks.
+        std::fs::write(
+            managed_peft_dir.join(PEFT_ADAPTER_WEIGHTS_FILENAME),
+            &original_weights,
+        )
+        .unwrap();
+
+        // 6b. Restart with fresh verifier + mismatched InstalledBuildIdentity -> fails closed!
+        let fresh_wrong_verifier = FsAdapterArtifactVerifier::with_managed_roots(
+            snapshots_root.clone(),
+            adapters_root.clone(),
+        );
+        assert_eq!(
+            fresh_wrong_verifier
+                .restore_installed_routes(f.store.as_ref())
+                .unwrap(),
+            1
+        );
         let mut wrong_build = build_live_build();
         wrong_build.installed_build_digest = digest_ref('e');
-        let restarted_wrong = AdapterRuntimeManager::new(2, wrong_build, verifier.clone());
+        let restarted_wrong = AdapterRuntimeManager::new(2, wrong_build, fresh_wrong_verifier);
         restarted_wrong.register_base_route(BaseRuntimeConfig {
             base_route_model_id: f.model.clone(),
             base_model: qwen4_base_binding(&disk.base_config_sha256),
@@ -3843,8 +3927,19 @@ fn embedded_local_adapter_eviction_reload_tamper_refusal_and_restart_isolation()
             "unexpected restart error: {err_restart_wrong}"
         );
 
-        // 6b. Restart with matching InstalledBuildIdentity -> restores and dispatches cleanly!
-        let restarted_ok = AdapterRuntimeManager::new(2, build_live_build(), verifier.clone());
+        // 6c. Restart with a brand-new verifier + matching InstalledBuildIdentity -> automatically
+        //     restores installed adapter path registration from disk and dispatches cleanly!
+        let fresh_ok_verifier =
+            FsAdapterArtifactVerifier::with_managed_roots(snapshots_root, adapters_root);
+        assert_eq!(
+            fresh_ok_verifier
+                .restore_installed_routes(f.store.as_ref())
+                .unwrap(),
+            1,
+            "fresh verifier must restore already-admitted embedded adapter path at startup"
+        );
+        assert!(fresh_ok_verifier.is_registered(&adapter_route_id));
+        let restarted_ok = AdapterRuntimeManager::new(2, build_live_build(), fresh_ok_verifier);
         restarted_ok.register_base_route(BaseRuntimeConfig {
             base_route_model_id: f.model.clone(),
             base_model: qwen4_base_binding(&disk.base_config_sha256),
@@ -3876,6 +3971,14 @@ fn embedded_local_adapter_eviction_reload_tamper_refusal_and_restart_isolation()
             .unwrap();
         assert_eq!(r6.provider.result.outcome, Some(AttemptEnd::Completed));
         assert_eq!(local_rt_restarted.adapted_load_count(), 1);
+        assert_eq!(
+            local_rt_restarted.loads.lock().unwrap()[0]
+                .adapter
+                .as_ref()
+                .unwrap()
+                .peft_dir,
+            managed_peft_dir
+        );
     });
 }
 
