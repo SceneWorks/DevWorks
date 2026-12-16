@@ -275,6 +275,31 @@ fn stopped_activation_grades_open_coordinator_and_worker_and_live_activation_doe
                 .unwrap()
                 .closed()
         );
+        let ctx = principal(
+            &*store,
+            "cost-reviewer",
+            devworks_core::context::PrincipalKind::Human,
+        );
+        for name in ["coordinator", "worker-session"] {
+            let report = reports(&*store, name).remove(0);
+            let summary = evals.task_economics(&ctx, report.id.clone()).await.unwrap();
+            assert_eq!(summary["taskId"], "root");
+            assert_eq!(
+                summary["sessions"],
+                json!(["coordinator", "worker-session"])
+            );
+            assert_eq!(summary["totals"]["calls"], 0);
+            assert!(summary["totals"]["pricedMicroUsd"].is_null());
+            assert!(summary["economics"]["costPerSuccessMicroUsd"].is_null());
+            assert!(summary["economics"]["breakEvenTasks"].is_null());
+            let foreign =
+                ctx.clone()
+                    .with_lineage(Some(ProjectId(id("other-project"))), None, None);
+            assert!(matches!(
+                evals.task_economics(&foreign, report.id).await,
+                Err(StorageError::ScopeDenied)
+            ));
+        }
         evals.drain().await;
     });
 }

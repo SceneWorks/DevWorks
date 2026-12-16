@@ -1,4 +1,5 @@
 //! Desktop projection of the shared eval operations and their revision-bound evidence.
+mod economics;
 mod ops;
 mod policy;
 mod results;
@@ -96,12 +97,14 @@ pub enum EvalsSlot {
     Suite(u64),
     History(u64),
     Results(u64),
+    ReadTaskEconomics(u64, Id),
     Asset(u64),
     Estimate(u64),
     StartRun(ProjectId),
     ReadRun(u64, Id),
     RunHistory(u64),
     ReadRunEvidence(u64, Id, Id),
+    ReadRunEconomics(u64),
     ReadPolicy(u64),
     SavePolicy(u64),
     Write(Option<ProjectId>),
@@ -130,6 +133,7 @@ pub struct EvalsScreen {
     suites: Paged<EvalSuiteRecord>,
     history: Paged<EvalSuiteRecord>,
     results: Paged<EvalSuiteResult>,
+    economics: economics::Details,
     related_exceptions: Option<EvalSuiteExceptionOverlay>,
     selected: Option<Id>,
     retained_id: String,
@@ -225,7 +229,8 @@ impl Screen for EvalsScreen {
                 | EvalsSlot::StartRun(_)
                 | EvalsSlot::ReadRun(..)
                 | EvalsSlot::RunHistory(_)
-                | EvalsSlot::ReadRunEvidence(..)),
+                | EvalsSlot::ReadRunEvidence(..)
+                | EvalsSlot::ReadRunEconomics(_)),
                 reply,
             ) => {
                 self.runs.apply(cx, self.project.as_ref(), slot, reply);
@@ -292,6 +297,9 @@ impl Screen for EvalsScreen {
                 ) {
                     self.related_exceptions = related;
                 }
+            }
+            (EvalsSlot::ReadTaskEconomics(generation, report), Reply::Task(result)) => {
+                self.economics.apply(generation, &report, result);
             }
             (EvalsSlot::Asset(generation), Reply::Task(result)) => {
                 if generation == self.evidence_generation
@@ -484,6 +492,7 @@ impl EvalsScreen {
         self.suites.reset();
         self.history.reset();
         self.results.reset();
+        self.economics.clear();
         self.selected = None;
         self.related_exceptions = None;
         self.retained_lookup = false;
@@ -541,6 +550,9 @@ impl EvalsScreen {
         let Some(id) = self.selected.clone() else {
             return;
         };
+        if !more {
+            self.economics.clear();
+        }
         let Some(fetch) = refresh_page(&mut self.results, more) else {
             return;
         };
@@ -596,6 +608,7 @@ impl EvalsScreen {
             self.load_results(cx, false);
         } else {
             self.results.reset();
+            self.economics.clear();
         }
     }
 
@@ -647,6 +660,7 @@ impl EvalsScreen {
                 self.generation = self.generation.wrapping_add(1);
                 self.history.reset();
                 self.results.reset();
+                self.economics.clear();
                 self.related_exceptions = None;
                 self.load_history(cx, false);
             }
@@ -813,9 +827,15 @@ impl EvalsScreen {
             .unwrap_or(suite);
         let mut action = None;
         for row in &self.results.items {
-            if let Some(selected) =
-                results::report(ui, row, suite, current, self.related_exceptions.as_ref())
-            {
+            if let Some(selected) = results::report(
+                ui,
+                row,
+                suite,
+                current,
+                self.related_exceptions.as_ref(),
+                &self.economics,
+                cx.online().is_ok(),
+            ) {
                 action = Some(selected);
             }
         }
@@ -1102,6 +1122,15 @@ impl EvalsScreen {
         match action {
             results::EvidenceAction::OpenSession(session) => {
                 cx.open_session(session.as_str().to_owned())
+            }
+            results::EvidenceAction::ReadTaskEconomics(report) => {
+                let project = self.project.clone();
+                self.economics.request(report.clone(), |slot| {
+                    cx.task(slot, "Reading whole-task quality and cost", move |b| {
+                        b.eval_task_economics(project.as_ref(), report)
+                            .map(TaskOutput::EvalTaskEconomics)
+                    })
+                });
             }
             results::EvidenceAction::AcceptException {
                 suite,

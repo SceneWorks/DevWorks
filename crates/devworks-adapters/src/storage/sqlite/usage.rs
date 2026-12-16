@@ -927,6 +927,20 @@ macro_rules! usage_reads {
             ) -> Result<Option<StoredInferenceAttempt>, StorageError> {
                 attempt(self.conn, id)
             }
+            fn task_attempts(
+                &self,
+                root: Option<&devworks_core::protocol::RootId>,
+                session: &Id,
+                after: Option<&Id>,
+                limit: u16,
+            ) -> Result<Vec<StoredInferenceAttempt>, StorageError> {
+                rows(
+                    self.conn,
+                    &format!("SELECT {ATTEMPT_COLS} FROM usage_attempts WHERE attempt_id>?1 AND (execution_root_id=?2 OR session_id=?3) ORDER BY attempt_id LIMIT ?4"),
+                    params![after.map_or("", Id::as_str),root.map(|r| r.0.as_str()),session.as_str(),page_limit(limit)?],
+                    decode_attempt,
+                )
+            }
             fn inference_attempts(
                 &self,
                 f: &UsageAttemptFilter,

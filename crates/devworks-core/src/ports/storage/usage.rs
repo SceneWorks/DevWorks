@@ -234,6 +234,14 @@ pub struct PriceOverridePosition {
 
 pub trait UsageRead {
     fn inference_attempt(&self, id: &Id) -> Result<Option<StoredInferenceAttempt>, StorageError>;
+    /// Physical attempts directly attributed to this execution root or session, in ID order.
+    fn task_attempts(
+        &self,
+        root: Option<&RootId>,
+        session: &Id,
+        after: Option<&Id>,
+        limit: u16,
+    ) -> Result<Vec<StoredInferenceAttempt>, StorageError>;
     /// ID-ordered, exclusive cursor, limit 1..=MAX_PAGE. Time range is [start_ms,end_ms).
     fn inference_attempts(
         &self,

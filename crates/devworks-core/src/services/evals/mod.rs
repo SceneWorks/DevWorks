@@ -6,6 +6,7 @@ pub mod attribution;
 pub mod automatic;
 pub mod builds;
 pub mod comparison;
+pub mod economics;
 pub mod failure_review;
 pub mod managed_profile;
 mod mcp;

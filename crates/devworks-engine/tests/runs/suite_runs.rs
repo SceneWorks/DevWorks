@@ -293,6 +293,15 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         assert!(!evidence.to_string().contains("outside acceptance"), "{evidence}");
 
 
+        let costs = app.evals().trial_economics(&f.user, serde_json::from_value(json!({
+            "projectId":"project-a","runId":manual_run_id,"evidenceKind":"Trial","evidenceId":manual["trialIds"][0]
+        })).unwrap()).await.unwrap();
+        assert_eq!(costs["totals"]["calls"], 1, "{costs}");
+        assert_eq!(costs["totals"]["pricedMicroUsd"], 128, "{costs}");
+        assert!(costs["totals"]["elapsedMs"].is_u64(), "{costs}");
+        assert!(costs["economics"]["costPerSuccessMicroUsd"].is_null());
+        assert!(!costs.to_string().contains("outside acceptance"));
+
         let schema = argument_schema(
             runs::SCHEDULE,
             devworks_core::registry::SchemaRevision(REVISION),
@@ -558,6 +567,13 @@ fn proposal_trial_receipts_bind_the_case_check_separately_from_the_rubric_target
             assert_eq!(receipt["checkId"], "finish", "{receipt}");
             assert_eq!(receipt["outcome"], "passed", "{receipt}");
         }
+
+        let judges = app.evals().trial_economics(&f.user, serde_json::from_value(json!({
+            "projectId":"project-a","runId":run,"evidenceKind":"Rubric","evidenceId":completed["rubricRunIds"][0]
+        })).unwrap()).await.unwrap();
+        assert_eq!(judges["totals"]["calls"], 3, "{judges}");
+        assert_eq!(judges["economics"]["actorMicroUsd"], 0, "{judges}");
+        assert!(judges["economics"]["judgingMicroUsd"].as_u64().is_some_and(|v|v>0), "{judges}");
 
         let inspect = json!({
             "protocol":PROTOCOL,"mode":"Query","queryId":"mixed-check-suite-review",

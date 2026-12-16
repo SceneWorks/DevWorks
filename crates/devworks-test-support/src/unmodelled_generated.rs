@@ -4347,6 +4347,15 @@ impl UsageRead for Unmodelled {
     fn inference_attempt(&self, _: &Id) -> Result<Option<StoredInferenceAttempt>, StorageError> {
         unmodelled()
     }
+    fn task_attempts(
+        &self,
+        _: Option<&RootId>,
+        _: &Id,
+        _: Option<&Id>,
+        _: u16,
+    ) -> Result<Vec<StoredInferenceAttempt>, StorageError> {
+        unmodelled()
+    }
     fn inference_attempts(
         &self,
         _: &UsageAttemptFilter,

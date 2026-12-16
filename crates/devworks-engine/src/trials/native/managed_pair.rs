@@ -20,6 +20,7 @@ impl NativeTrials {
         id: Id,
         cancel: Cancellation,
     ) -> Result<TrialReceipt, StorageError> {
+        let started = std::time::Instant::now();
         let binding = manifest
             .managed_trial
             .as_ref()
@@ -143,7 +144,14 @@ impl NativeTrials {
                 });
             }
         }
-        self.persist_repetition(ctx, result, observed.run, Some(profile), None)
-            .await
+        self.persist_repetition(
+            ctx,
+            result,
+            observed.run,
+            Some(profile),
+            None,
+            started.elapsed(),
+        )
+        .await
     }
 }

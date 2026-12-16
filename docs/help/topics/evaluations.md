@@ -6,6 +6,14 @@ Choose the exact session/work, suite and evidence source supported by the curren
 
 Activate a suite to record the approved measurement. To grade a specific recorded session, submit its suite snapshot with `evals.grade`. Activating a managed suite does not schedule grading. Do not repeatedly grade mutable evidence and present it as a comparable historical measurement. Use the report's source/suite identity when comparing results.
 
+## Inspect task costs
+
+Open a recorded session result in Evals and choose **Show whole-task quality and cost**. Select a physical attempt to inspect its model, purpose, price basis, usage and gaps. The outcome belongs to the selected grade. For managed work, totals include the coordinator and child assignments under the same root through the grading boundary. Multiple session reports can describe the same root, so avoid adding their totals. If the graded session has changed, grade it again.
+
+Elapsed time spans the task, including waits. Concurrent workers can overlap. Local inference time sums local transport durations. Input tokens already include cache reads and writes. Recovery costs are part of the total. Check whether prices are reported charges, estimates, subscription equivalents or local usage. A missing price leaves the total unavailable. A single unsuccessful task has no cost per success. Estimating break-even requires comparable runs, optimization expense and an observed task frequency.
+
+Inspect individual trial and rubric evidence for separate execution and judge costs. Trial duration covers the execution that saved the receipt, which can reuse earlier work after interruption. Older receipts may lack timing and managed tool counts.
+
 ## External MCP command reports
 
 Use `evals.grade_mcp_command` with the project, the command ID from History, and a suite snapshot. Use `evals.mcp_results` to read the saved reports for that command. Each report identifies the client, project, command and recorded decision. It keeps available historical client and server settings revisions and marks the overall revision context Mixed.
