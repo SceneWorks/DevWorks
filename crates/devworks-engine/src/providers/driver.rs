@@ -2412,7 +2412,7 @@ impl OwnedInferenceSource for LazySource {
             // the first token. Keep the journaled request and disclosure digest stable.
             Arc::get_mut(local)
                 .ok_or_else(|| invalid("prepared local request already shared"))?
-                .deadline_ms = 900_000;
+                .deadline_ms = super::local::COLD_LOAD_DEADLINE_MS;
         }
         let adapted =
             devworks_core::services::router::qualified_adapter::is_qualified_adapter_upstream(
