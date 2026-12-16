@@ -110,8 +110,11 @@ fn usd(value: &Value) -> Option<String> {
 }
 
 fn cost_label(value: &Value) -> Option<&str> {
-    let value = value.as_str()?;
-    Some(match CostClassification::parse(value) {
+    Some(cost_basis_label(value.as_str()?))
+}
+
+pub(super) fn cost_basis_label(value: &str) -> &str {
+    match CostClassification::parse(value) {
         Some(CostClassification::ReportedCharge) => "Reported charge",
         Some(CostClassification::ConfiguredEstimate) => "Estimate from configured rates",
         Some(CostClassification::OfficialEstimate) => "Estimate from official rates",
@@ -119,7 +122,7 @@ fn cost_label(value: &Value) -> Option<&str> {
         Some(CostClassification::LocalFree) => "Local, no provider charge",
         Some(CostClassification::Untracked) => "Untracked",
         None => value,
-    })
+    }
 }
 
 fn show(ui: &mut Ui, value: &Value) -> Option<EvidenceAction> {

@@ -882,3 +882,6 @@ mod native_sources;
 
 #[path = "monitor.rs"]
 pub(super) mod monitor;
+
+#[path = "opportunities.rs"]
+mod opportunities;

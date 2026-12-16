@@ -79,3 +79,9 @@ The judge sees the outputs in a random order that DevWorks records for each inst
 Recorded automatic grading does not run live votes. Unit and integration tests use scripted model responses.
 
 See [Git and delivery](help:git-delivery), [Readiness](help:features), [History](help:overview), and [Capability reference](help:capability-reference).
+
+## Find improvement opportunities
+
+Select a project in **Evals**, expand **Improvement opportunities**, and choose **Find recurring work**. The search covers closed sessions and stopped assignments. A pattern needs evidence from two distinct tasks. Multiple child sessions under one root contribute one task. The list ranks patterns by supporting tasks, then by known associated model cost, result size and occurrence count.
+
+Expand a pattern to inspect its calls, source sessions, outcomes, revision evidence and price coverage. The search compares recorded arguments and results. Changed inputs, different results and enforced verification checks cannot establish an unchanged read. A result of at least 64 KiB can nominate a size investigation. A separate model attempt costing at least one cent that repeats a fixed query can nominate an execution-policy experiment. Each amount covers the entire physical attempt, which may also have done other work. Matched trials must establish whether a proposed change saves money or preserves quality.

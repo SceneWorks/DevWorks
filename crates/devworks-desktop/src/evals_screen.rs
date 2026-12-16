@@ -1,5 +1,6 @@
 //! Desktop projection of the shared eval operations and their revision-bound evidence.
 mod economics;
+mod opportunities;
 mod ops;
 mod policy;
 mod results;
@@ -98,6 +99,7 @@ pub enum EvalsSlot {
     History(u64),
     Results(u64),
     ReadTaskEconomics(u64, Id),
+    ReadOpportunities(u64),
     Asset(u64),
     Estimate(u64),
     StartRun(ProjectId),
@@ -134,6 +136,7 @@ pub struct EvalsScreen {
     history: Paged<EvalSuiteRecord>,
     results: Paged<EvalSuiteResult>,
     economics: economics::Details,
+    opportunities: opportunities::Panel,
     related_exceptions: Option<EvalSuiteExceptionOverlay>,
     selected: Option<Id>,
     retained_id: String,
@@ -221,6 +224,9 @@ impl Screen for EvalsScreen {
 
     fn apply(&mut self, cx: &mut Cx, slot: EvalsSlot, reply: Reply) {
         match (slot, reply) {
+            (EvalsSlot::ReadOpportunities(generation), Reply::Task(result)) => {
+                self.opportunities.apply(generation, result);
+            }
             (slot @ (EvalsSlot::ReadPolicy(_) | EvalsSlot::SavePolicy(_)), reply) => {
                 self.policy.apply(slot, reply);
             }
@@ -471,6 +477,9 @@ impl Screen for EvalsScreen {
                     self.draft_ui(cx, ui);
                     ui.separator();
                 }
+                if let Some(project) = &self.project {
+                    self.opportunities.ui(cx, ui, project);
+                }
                 self.suites_ui(cx, ui);
                 if self.suite_loading {
                     ui.spinner();
@@ -489,6 +498,7 @@ fn suite_page(page: EvalSuitePage) -> Page<EvalSuiteRecord> {
 
 impl EvalsScreen {
     fn clear_scope(&mut self) {
+        self.opportunities.clear();
         self.suites.reset();
         self.history.reset();
         self.results.reset();

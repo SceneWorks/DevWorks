@@ -195,6 +195,14 @@ pub(super) fn applicable(
     scope: &ConfigScope,
     subject: &EvalSubjectRef,
 ) -> Result<Vec<(StoredInstructionItem, StoredInstructionRevision)>, StorageError> {
+    active_suites(read, scope, Some(subject))
+}
+
+pub(super) fn active_suites(
+    read: &mut Reader<'_>,
+    scope: &ConfigScope,
+    subject: Option<&EvalSubjectRef>,
+) -> Result<Vec<(StoredInstructionItem, StoredInstructionRevision)>, StorageError> {
     let mut scopes = vec![ConfigScope::Workspace];
     if let Some(project) = scope.project_id() {
         scopes.push(ConfigScope::Project(project.clone()));
@@ -241,7 +249,9 @@ pub(super) fn applicable(
                 continue;
             }
             let parsed = crate::services::instructions::suite::parsed_of(&rev)?;
-            if parsed.measures.iter().any(|s| json!(s) == json!(subject)) {
+            if subject
+                .is_none_or(|subject| parsed.measures.iter().any(|s| json!(s) == json!(subject)))
+            {
                 found.push((item, rev));
             }
         }

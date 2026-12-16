@@ -1762,6 +1762,15 @@ impl Backend for DesktopBackend {
             .eval_regression(&self.host.ctx, id)
             .map_err(|e| e.to_string())
     }
+    fn eval_opportunities(
+        &self,
+        project: &ProjectId,
+    ) -> Result<Vec<devworks_core::services::evals::opportunities::Opportunity>, String> {
+        self.host
+            .runtime
+            .eval_opportunities(&self.host.ctx, project)
+            .map_err(|e| e.to_string())
+    }
     fn eval_task_economics(
         &self,
         project: Option<&ProjectId>,
