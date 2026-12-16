@@ -283,11 +283,32 @@ impl Worker {
         )
         .with_suite_custody(custody.clone());
         let prepared = self.prepare_cases(ctx, selected).await?;
+        let exposure = prepared
+            .cases
+            .iter()
+            .map(|case| {
+                Ok((
+                    comparison::rsi::suite_case_lineage(&case.path)?,
+                    case.frozen.case_identity(),
+                ))
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        let (guard, project, id) = (
+            custody.clone(),
+            run.plan.request.project_id.clone(),
+            run.id.clone(),
+        );
+        store::write(&self.store, WriteOptions::host_state(), move |tx| {
+            guard.qualify(tx)?;
+            comparison::rsi::expose_suite_cases(tx, &project, &id, &exposure)
+        })
+        .await?;
         if run.proposal.is_some() {
             return self
                 .measure_proposal(run, ctx, trials, &judges, prepared, custody, cancel, end)
                 .await;
         }
+        let trials = trials.with_ordinary_suite();
         let mut quality = TrialQuality::default();
         for case in &prepared.cases {
             let arm = TrialArm {
@@ -741,6 +762,37 @@ impl Worker {
         })
         .await
     }
+}
+
+/// An ordinary suite worker publishes its frozen case exposure before opening provider access.
+pub(crate) fn owns_isolated_suite_trial(
+    read: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+    operation: &devworks_core::protocol::OperationId,
+    selection: &devworks_core::protocol::provider::ModelSelection,
+) -> Result<bool, StorageError> {
+    use devworks_core::protocol::{OperationState, provider::ModelSelection};
+    let (Some(project), ModelSelection::Model { model_id }) = (ctx.project_id(), selection) else {
+        return Ok(false);
+    };
+    if ctx.root_id().is_some() || ctx.worktree().is_some() {
+        return Ok(false);
+    }
+    let Some(record) = read.operations().operation(operation)?.filter(|record| {
+        record.state == OperationState::Dispatching
+            && matches!(record.capability.as_str(), runs::START | runs::SCHEDULE)
+    }) else {
+        return Ok(false);
+    };
+    let run = Run::from_operation(&record)?;
+    Ok(run.proposal.is_none()
+        && &run.runner == ctx.principal()
+        && &run.plan.request.project_id == project
+        && &run.plan.request.model_id == model_id
+        && read
+            .evals()
+            .eval_evidence(project, &run.id, comparison::rsi::SUITE_EXPOSURE)?
+            == Some(json!(true)))
 }
 
 #[allow(

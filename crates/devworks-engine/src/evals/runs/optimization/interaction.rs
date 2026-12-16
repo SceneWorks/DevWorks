@@ -4,6 +4,8 @@
 use super::*;
 use devworks_core::{
     protocol::records::RouteIntent,
+    services::evals::trial::BuildEvidence,
+    services::router::accounting::AttemptSelection,
     services::{
         evals::{comparison::factorial, sealed_comparison, training_dataset},
         router::qualified_adapter::{self as qualified, QualifiedAdapterRouteRecord},
@@ -192,6 +194,20 @@ struct CasePlan {
     check: Id,
     measurement: Digest,
     runs: [Id; 4],
+}
+
+#[derive(Serialize)]
+struct BuildPair {
+    arms: [BuildEvidence; 2],
+    preparation: String,
+}
+
+impl BuildPair {
+    fn matches(&self, receipt: &TrialReceipt, index: usize) -> bool {
+        receipt.subject_field == SubjectField::Build
+            && receipt.build.as_ref() == Some(&self.arms[index % 2])
+            && receipt.proposal_preparation.as_ref() == Some(&self.preparation)
+    }
 }
 
 fn trial_driver<'a>(
@@ -417,6 +433,29 @@ pub(super) async fn compare(
     adapter_campaign.contract.request.model = request.adapter.clone();
     adapter_campaign.contract.funding = adapter_funding;
 
+    let build_pair = materials
+        .build
+        .as_ref()
+        .map(|(host, images)| {
+            let (_, preparation) = host.authority.proposal().ok_or(StorageError::ScopeDenied)?;
+            let baseline = host.authority.bind(
+                &req.project,
+                &parent.baseline.id,
+                BuildArm::Baseline,
+                images[0].clone(),
+            )?;
+            let candidate = host.authority.bind(
+                &req.project,
+                &parent.baseline.id,
+                BuildArm::Candidate,
+                images[1].clone(),
+            )?;
+            Ok::<_, StorageError>(BuildPair {
+                arms: [baseline, candidate],
+                preparation: preparation.clone(),
+            })
+        })
+        .transpose()?;
     let original = parent.original();
     let variants = [&original, winner, &original, winner];
     let driver = trial_driver(
@@ -453,6 +492,7 @@ pub(super) async fn compare(
         "revision": request.revision, "content": suite, "measurement": measurement,
         "scope": winner.scope, "parentScope": parent.scope, "baseline": parent.baseline.revision,
         "candidate": winner.revision, "treatment": hash(winner)?, "routes": routes.as_ref(),
+        "buildPair": build_pair,
         "baseFunding": base_campaign.contract.funding, "adapterFunding": adapter_campaign.contract.funding,
         "maxCalls": max_calls, "minutes": req.minutes, "providerSeed": null, "repetition": 1,
         "maxTurns": MAX_TURNS, "settings": settings, "cases": cases, "limits": req.limits
@@ -467,7 +507,7 @@ pub(super) async fn compare(
     if serde_json::to_vec(&plan)
         .map_err(|_| StorageError::ScopeDenied)?
         .len()
-        .saturating_add(cases.len() * 1600 + (workflow_count + 1) * 4096)
+        .saturating_add(cases.len() * 6000 + (workflow_count + 1) * 4096)
         > MAX_EVAL_REPORT_BYTES
     {
         return Err(unavailable(
@@ -573,11 +613,13 @@ pub(super) async fn compare(
         routes.clone(),
     )?;
     let mut evaluated = Vec::new();
+    let mut economics = Vec::new();
     let mut model_controls: [Option<Digest>; 2] = [None, None];
     let mut attempts = BTreeSet::new();
     let mut effort = None;
     for (case, i) in cases.iter().zip(eligible) {
         let mut arms = Vec::new();
+        let mut arm_economics = Vec::new();
         let mut instructions: [Option<Digest>; 2] = [None, None];
         let mut read_only = None;
         for (j, v) in variants.iter().enumerate() {
@@ -607,6 +649,14 @@ pub(super) async fn compare(
                 unavailable("The comparison reached its frozen time limit")
             })??;
             let cfg = &receipt.configuration;
+            let subject_matches = match &build_pair {
+                Some(builds) => builds.matches(&receipt, j),
+                None => {
+                    receipt.subject_field == SubjectField::Instructions
+                        && receipt.build.is_none()
+                        && json!(receipt.verified_subject) == json!(parent.request.subject)
+                }
+            };
             if receipt.id != case.runs[j]
                 || !receipt.isolation_verified
                 || receipt.repetition != 1
@@ -616,7 +666,7 @@ pub(super) async fn compare(
                 || receipt.check_id != case.check
                 || receipt.measurement_binding.as_ref() != Some(&measurement)
                 || receipt.subject != parent.baseline.id
-                || json!(receipt.verified_subject) != json!(parent.request.subject)
+                || !subject_matches
                 || cfg.requested_model != *model
                 || cfg.effective_models != [model.clone()]
                 || cfg.temperature.is_some()
@@ -642,7 +692,7 @@ pub(super) async fn compare(
                 binding.clone(),
                 req.limits.resource,
             );
-            let (observation, physical) = store::read(&w.store, move |read| {
+            let (observation, physical, breakdown) = store::read(&w.store, move |read| {
                 if read
                     .evals()
                     .eval_evidence(&receipt.project, &receipt.id, "trial/start-v1")?
@@ -655,9 +705,8 @@ pub(super) async fn compare(
                 {
                     return Err(StorageError::ScopeDenied);
                 }
-                let mut physical = Vec::new();
                 for step in &receipt.steps {
-                    let step = devworks_core::services::evals::trial::load_step(
+                    devworks_core::services::evals::trial::load_step(
                         read.evals(),
                         &receipt.project,
                         &receipt.id,
@@ -665,12 +714,41 @@ pub(super) async fn compare(
                     )?
                     .and_then(|s| s.inference)
                     .ok_or(StorageError::ScopeDenied)?;
-                    physical.push((step.attempt, step.effective_effort));
                 }
-                Ok((
-                    rsi::development_observation(read, &receipt, resource)?,
-                    physical,
-                ))
+                let (observation, usage) =
+                    rsi::observation_with_economics(read, &receipt, resource)?;
+                let physical = usage["attempts"]
+                    .as_array()
+                    .ok_or_else(|| unavailable("Physical attempt accounting is unavailable"))?
+                    .iter()
+                    .map(|attempt| {
+                        let id: Id = serde_json::from_value(attempt["attemptId"].clone())
+                            .map_err(|_| StorageError::ScopeDenied)?;
+                        let row = read
+                            .usage()
+                            .inference_attempt(&id)?
+                            .ok_or(StorageError::ScopeDenied)?;
+                        if row.catalog_model_id != receipt.configuration.requested_model {
+                            return Err(StorageError::ScopeDenied);
+                        }
+                        let AttemptSelection::NativeGeneration {
+                            effective_effort, ..
+                        } = accounting::snapshot(&row)?.selection
+                        else {
+                            return Err(StorageError::ScopeDenied);
+                        };
+                        Ok((id, effective_effort))
+                    })
+                    .collect::<Result<Vec<_>, StorageError>>()?;
+                let breakdown = json!({
+                    "receipt": receipt.id,
+                    "totals": usage["totals"],
+                    "economics": usage["economics"],
+                    "attributionComplete": usage["attributionComplete"],
+                    "contextRefetches": usage["contextRefetches"],
+                    "gaps": usage["gaps"],
+                });
+                Ok((observation, physical, breakdown))
             })
             .await?;
             if physical.is_empty()
@@ -684,7 +762,9 @@ pub(super) async fn compare(
                 ));
             }
             arms.push(observation);
+            arm_economics.push(breakdown);
         }
+        economics.push(json!({"case": case.identity, "arms": arm_economics}));
         evaluated.push(factorial::Case {
             identity: case.identity.clone(),
             lineage: case.lineage.clone(),
@@ -707,6 +787,7 @@ pub(super) async fn compare(
         {"harness":winner.revision,"model":routes.adapter}
     ]);
     report["receiptCases"] = json!(cases);
+    report["economics"] = json!(economics);
     let p = request.project;
     let run = request.run;
     store::write(&w.store, WriteOptions::command(), move |tx| {
@@ -722,4 +803,55 @@ pub(super) async fn compare(
         Ok(report)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_build_proof_binds_both_model_conditions_without_an_instruction_subject() {
+        let digest = "a".repeat(64);
+        let build = |role: &str, name: &str| -> BuildEvidence {
+            serde_json::from_value(json!({
+                "role":role, "authorization":digest, "sourceCommit":"c".repeat(40),
+                "artifact":{"artifactId":name,"versionId":"version","sha256":digest,
+                    "byteLength":"1","mediaType":"application/octet-stream"},
+                "workerProtocol":1
+            }))
+            .unwrap()
+        };
+        let pair = BuildPair {
+            arms: [
+                build("baseline", "installed"),
+                build("candidate", "proposed"),
+            ],
+            preparation: "signed-owner-preparation".into(),
+        };
+        let settings = json!({"models":digest,"tools":digest,"budgets":digest,
+            "environment":digest,"other":digest});
+        let mut receipt: TrialReceipt = serde_json::from_value(json!({
+            "id":"receipt","project":"project","owner":"human","repetition":1,
+            "subject":"devworks-app","subjectField":"build",
+            "proposalPreparation":pair.preparation,
+            "subjectRevision":{"revision":"1","content":digest},
+            "snapshot":digest,"fixture":digest,"settings":settings,
+            "configuration":{"requestedModel":"model","effectiveModels":["model"],
+                "instructionsDigest":digest,"maxOutputTokens":32,"maxTurns":64,
+                "temperature":null,"readOnly":true,"gitVersion":"git","operatingSystem":"macos",
+                "architecture":"aarch64"},
+            "isolationVerified":true,"build":pair.arms[0],"checkId":"check",
+            "measurement":digest,"detectionLimit":"fixture","steps":[]
+        }))
+        .unwrap();
+        assert!(receipt.verified_subject.is_none());
+        assert!(pair.matches(&receipt, 0));
+        assert!(pair.matches(&receipt, 2));
+        assert!(!pair.matches(&receipt, 1));
+        receipt.build = Some(pair.arms[1].clone());
+        assert!(pair.matches(&receipt, 1));
+        assert!(pair.matches(&receipt, 3));
+        receipt.proposal_preparation = Some("changed".into());
+        assert!(!pair.matches(&receipt, 3));
+    }
 }

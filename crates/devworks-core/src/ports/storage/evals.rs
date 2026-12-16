@@ -119,6 +119,13 @@ pub trait EvalRead {
         project: &ProjectId,
         limit: u16,
     ) -> Result<Vec<Id>, StorageError>;
+    /// Trial-producing suite runs without verified case exposure, in ascending ID order.
+    fn unindexed_suite_runs(
+        &self,
+        project: &ProjectId,
+        after: Option<&Id>,
+        limit: u16,
+    ) -> Result<Vec<Id>, StorageError>;
     /// Native rubric manifests for a project and metric, in exclusive ascending run order.
     fn rubric_runs(
         &self,

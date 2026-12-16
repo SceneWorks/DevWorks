@@ -34,7 +34,7 @@ use devworks_core::services::usage::accounting::{AttemptEnd, AttemptRequest};
 use devworks_core::services::usage::auxiliary;
 use devworks_core::services::usage::meter::InputSemantics;
 use devworks_core::services::usage::pricing::PricingContext;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::{Arc, Weak};
 
 const INSTRUCTIONS: &str = "You are answering a text request from an external MCP server \
@@ -59,6 +59,7 @@ pub struct McpSampling {
     origin: Origin,
     capture: Option<Arc<crate::evals::rollout_capture::optimized::LiveCapture>>,
     trial_cache: Option<crate::trials::native::FrozenTrialCache>,
+    ordinary_suite_trial: Option<Value>,
     evaluation_route: Option<devworks_core::services::router::AuxiliaryRoute>,
     evaluation_custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
 }
@@ -106,6 +107,7 @@ impl McpSampling {
             origin: Origin::Mcp,
             capture: None,
             trial_cache: None,
+            ordinary_suite_trial: None,
             evaluation_route: None,
             evaluation_custody: None,
         }
@@ -202,6 +204,14 @@ impl McpSampling {
                 Id::new(format!("pkgi-{digest}")).expect("bounded digest ID")
             }
         }
+    }
+
+    pub(crate) fn with_ordinary_suite_trial(
+        mut self,
+        trial: Option<(&crate::trials::native::OrdinarySuiteTrial, u8)>,
+    ) -> Self {
+        self.ordinary_suite_trial = trial.map(|(trial, turn)| trial.binding(turn));
+        self
     }
 
     pub(crate) fn with_frozen_trial_cache(
@@ -803,7 +813,7 @@ impl McpSampling {
         let bytes = serde_json::to_vec(material)
             .map_err(|_| SamplingRefusal::InvalidRequest("sampling request is invalid"))?;
         let failed = |_| SamplingRefusal::Failed("sampling context could not be saved");
-        let (title, provenance) = match &self.origin {
+        let (title, mut provenance) = match &self.origin {
             Origin::Evaluation { request, .. } => (
                 "Evaluation context",
                 json!({
@@ -817,6 +827,9 @@ impl McpSampling {
                 "toolOperationId":grant.operation_id}),
             ),
         };
+        if let Some(trial) = &self.ordinary_suite_trial {
+            provenance["suiteTrial"] = trial.clone();
+        }
         let staged = self
             .artifacts
             .stage_host_bytes(self.store.as_ref(), &bytes, provenance.clone())

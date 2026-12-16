@@ -266,6 +266,19 @@ macro_rules! eval_reads {
                 db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(id_of).collect()
             }
 
+            fn unindexed_suite_runs(&self, project: &ProjectId, after: Option<&Id>, limit: u16) -> Result<Vec<Id>, StorageError> {
+                page_limit(limit)?;
+                let mut query = db(self.conn.prepare_cached(
+                    "SELECT r.run_id FROM eval_evidence r WHERE r.project_id=?1 AND r.run_id>?2
+                     AND r.evidence_key='suite/run'
+                     AND json_extract(r.body,'$.plan.estimate.expectedTrials') IS NOT '0'
+                     AND NOT EXISTS (SELECT 1 FROM eval_evidence e WHERE e.project_id=r.project_id AND e.run_id=r.run_id AND e.evidence_key=?3 AND e.body='true')
+                     ORDER BY r.run_id LIMIT ?4"
+                ))?;
+                let rows = db(query.query_map(params![project.0.as_str(), after.map_or("",Id::as_str), devworks_core::services::evals::comparison::rsi::SUITE_EXPOSURE, limit], |r|r.get::<_,String>(0)))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(id_of).collect()
+            }
+
             fn rubric_runs(&self, project: &ProjectId, metric: &Id, after: Option<&Id>, limit: u16) -> Result<Vec<Id>, StorageError> {
                 page_limit(limit)?;
                 let mut query = db(self.conn.prepare_cached("SELECT run_id FROM eval_evidence WHERE project_id=?1 AND run_id>?2 AND evidence_key='manifest' AND json_extract(body,'$.run.rubric.id')=?3 ORDER BY run_id LIMIT ?4"))?;

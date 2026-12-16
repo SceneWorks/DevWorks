@@ -549,8 +549,8 @@ impl NativeProviders {
             // The Dreaming owner freezes its two instruction revisions in the sweep.
             return Ok(None);
         }
-        // Isolated optimization receives only the frozen trial material. Never
-        // append the operator's current skill catalog to a sealed or training case.
+        // Host-owned isolated trials receive only their frozen evaluation context.
+        // Never append the operator's current skill catalog to a trial.
         if let InferenceInput::Generation {
             context,
             session_id,
@@ -566,53 +566,70 @@ impl NativeProviders {
             && ctx.invocation_id() == &operation_id.0
             && ctx.session_id() == Some(session_id)
             && session_id == &devworks_core::services::evals::runs::usage_session(&operation_id.0)
-            && read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
-                let owned = match read.evals().eval_evidence(
-                    project,
-                    &operation_id.0,
-                    "optimization/plan-v1",
-                )? {
-                    Some(row) => {
-                        row["contract"]["owner"] == serde_json::json!(ctx.principal())
-                            && row["run"] == serde_json::json!(operation_id.0)
-                    }
-                    None => {
-                        if let Some(plan) = read.evals().eval_evidence(
-                            project,
-                            &operation_id.0,
-                            "optimization/interaction-plan-v1",
-                        )? {
-                            plan["owner"] == serde_json::json!(ctx.principal())
-                                && plan["project"] == serde_json::json!(project)
-                                && plan["experiment"] == serde_json::json!(operation_id.0)
-                                && read.running_image().is_some_and(|producer| {
-                                    plan["routes"]["producer"] == serde_json::json!(producer)
-                                })
-                                && matches!(&request.options.selection,
-                                    ModelSelection::Model { model_id } if
-                                        ["base", "adapter"].into_iter().any(|arm|
-                                            plan["routes"][arm].as_str() == Some(model_id.as_str())
-                                        )
-                                )
-                        } else if crate::evals::runs::optimization::authorized_policy_comparison_attempt(
-                            read, ctx, project, &operation_id.0, request, attempt,
-                        )? {
-                            true
-                        } else {
-                            crate::evals::rollout_capture::optimized::authorized_draw(
-                                read,
-                                ctx,
+            && let Some(ordinary) = read_snapshot(
+                self.store.as_ref(),
+                &ReadOptions::default(),
+                |read| {
+                    let mut ordinary = false;
+                    let owned = match read.evals().eval_evidence(
+                        project,
+                        &operation_id.0,
+                        "optimization/plan-v1",
+                    )? {
+                        Some(row) => {
+                            row["contract"]["owner"] == serde_json::json!(ctx.principal())
+                                && row["run"] == serde_json::json!(operation_id.0)
+                        }
+                        None => {
+                            if let Some(plan) = read.evals().eval_evidence(
                                 project,
                                 &operation_id.0,
-                            )?
+                                "optimization/interaction-plan-v1",
+                            )? {
+                                plan["owner"] == serde_json::json!(ctx.principal())
+                                    && plan["project"] == serde_json::json!(project)
+                                    && plan["experiment"] == serde_json::json!(operation_id.0)
+                                    && read.running_image().is_some_and(|producer| {
+                                        plan["routes"]["producer"] == serde_json::json!(producer)
+                                    })
+                                    && matches!(&request.options.selection,
+                                        ModelSelection::Model { model_id } if
+                                            ["base", "adapter"].into_iter().any(|arm|
+                                                plan["routes"][arm].as_str() == Some(model_id.as_str())
+                                            )
+                                    )
+                            } else if crate::evals::runs::optimization::authorized_policy_comparison_attempt(
+                                read, ctx, project, &operation_id.0, request, attempt,
+                            )? {
+                                true
+                            } else {
+                                ordinary = crate::evals::runs::owns_isolated_suite_trial(
+                                    read,
+                                    ctx,
+                                    operation_id,
+                                    &request.options.selection,
+                                )?;
+                                ordinary
+                                    || crate::evals::rollout_capture::optimized::authorized_draw(
+                                        read,
+                                        ctx,
+                                        project,
+                                        &operation_id.0,
+                                    )?
+                            }
                         }
-                    }
-                };
-                Ok(owned
-                    && read.sessions().session(session_id)?.is_some_and(|s| {
-                        crate::package_host::inference::is_evaluation_session(&s, ctx, operation_id)
-                    }))
-            })?
+                    };
+                    Ok((owned
+                        && read.sessions().session(session_id)?.is_some_and(|s| {
+                            crate::package_host::inference::is_evaluation_session(
+                                &s,
+                                ctx,
+                                operation_id,
+                            )
+                        }))
+                    .then_some(ordinary))
+                },
+            )?
         {
             let (bytes, source) = self
                 .artifacts
@@ -620,6 +637,17 @@ impl NativeProviders {
                 .map_err(crate::turn_error::artifact_read_fault)?;
             let material: devworks_core::providers::context::ProviderContext =
                 serde_json::from_slice(&bytes).map_err(|_| StorageError::ScopeDenied)?;
+            let mut provenance = serde_json::json!({"kind":"EvaluationContext","sessionId":session_id,
+                "suiteOperationId":operation_id,"requestId":request.request_id});
+            if ordinary {
+                let binding = &source["derived"]["suiteTrial"];
+                if !read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+                    crate::trials::native::verify_ordinary_suite_trial(read, ctx, request, binding)
+                })? {
+                    return Err(StorageError::ScopeDenied);
+                }
+                provenance["suiteTrial"] = binding.clone();
+            }
             if !tools.is_empty()
                 || targets.is_none_or(|t| !t.is_empty())
                 || ctx.root_id().is_some()
@@ -630,8 +658,7 @@ impl NativeProviders {
                 || material.lesson_stamp.is_some()
                 || source["principalKind"] != "Host"
                 || source["producedBy"].as_str() != Some(self.store.info().host_actor.0.as_str())
-                || source["derived"]
-                    != serde_json::json!({"kind":"EvaluationContext","sessionId":session_id,"suiteOperationId":operation_id,"requestId":request.request_id})
+                || source["derived"] != provenance
             {
                 return Err(StorageError::ScopeDenied);
             }
@@ -2226,8 +2253,12 @@ impl NativeProviders {
                 provider_role(&attempt.role)
                     .and_then(|id| devworks_core::settings::catalog::AgentRole::parse(id.as_str()))
             };
-            delivery.reviewer_rubric = role.and_then(crate::evals::scoped_role::reviewer_rubric)
-                .is_some_and(|rubric| delivery.first_instruction_digest.as_ref() == Some(&sha256_hex(rubric.as_bytes())));
+            delivery.reviewer_rubric = role
+                .and_then(crate::evals::scoped_role::reviewer_rubric)
+                .is_some_and(|rubric| {
+                    delivery.first_instruction_digest.as_ref()
+                        == Some(&sha256_hex(rubric.as_bytes()))
+                });
             prepared.evaluation_sources =
                 read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
                     devworks_core::services::evals::production::prepared_sources(
