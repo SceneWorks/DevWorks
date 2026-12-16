@@ -56,7 +56,7 @@ fn ports(f: &Fx, wire: Arc<dyn StreamingHttp>) -> Composition {
     ports
 }
 
-fn split_suite(f: &Fx) {
+fn split_suite(f: &Fx, private_skill: Option<&Id>) {
     let mut resources = Vec::new();
     let mut projects = json!({});
     for (name, path, task) in [
@@ -81,9 +81,16 @@ fn split_suite(f: &Fx) {
             "SEALED_SECOND Explain the log.",
         ),
     ] {
-        let case = json!({"task":task,"source":name,"capturedAtMs":T0,"readOnly":true,
+        let mut case = json!({"task":task,"source":name,"capturedAtMs":T0,"readOnly":true,
             "files":{},"checksPass":true,"reviewApproved":true,"grade":{"expectedAnswer":"complete",
                 "acceptedAnswers":["GRADER_PRIVATE_REFERENCE"]}});
+        if name == "sealed-case"
+            && let Some(skill) = private_skill
+        {
+            case["grade"]["privateResources"] = json!([devworks_engine::trials::Resource::Skill(
+                skill.as_str().to_owned()
+            )]);
+        }
         let frozen = FrozenTrial::freeze(serde_json::from_value(case.clone()).unwrap()).unwrap();
         let resource = seed_text_in(f, name, None, &case.to_string(), true);
         resources.push(
@@ -181,6 +188,10 @@ fn large_tool_result(f: &Fx, app: &Runtime, root: &str) {
 }
 
 fn request(f: &Fx, app: &Runtime) -> Request {
+    request_with_skill_visibility(f, app, false)
+}
+
+fn request_with_skill_visibility(f: &Fx, app: &Runtime, private_skill: bool) -> Request {
     app.instructions().unwrap().sync().unwrap();
     // A folder discovered on disk first becomes a draft. Seed its approved revision
     // before any optimization command, retaining the real captured artifacts.
@@ -213,7 +224,7 @@ fn request(f: &Fx, app: &Runtime) -> Request {
     });
     let active = app.effective_skills().unwrap();
     let skill = active.skills.iter().find(|s| s.name == "inspect").unwrap();
-    split_suite(f);
+    split_suite(f, private_skill.then_some(&skill.instruction_id));
     for root in ["root-f", "root-i"] {
         large_tool_result(f, app, root);
     }
@@ -249,14 +260,18 @@ fn request(f: &Fx, app: &Runtime) -> Request {
     }
 }
 
-async fn start(f: &Fx, app: &Runtime, req: Request) -> Id {
+async fn estimate(f: &Fx, app: &Runtime, req: &Request) -> Digest {
     let quote = app
         .optimize(&f.user, Command::Estimate(Box::new(req.clone())))
         .await
         .unwrap();
     assert!(quote["maxCalls"].as_u64().unwrap() > 0, "{quote}");
     assert!(quote["estimatedMicroUsd"].as_i64().unwrap() > 0, "{quote}");
-    let estimate = serde_json::from_value(quote["estimate"].clone()).unwrap();
+    serde_json::from_value(quote["estimate"].clone()).unwrap()
+}
+
+async fn start(f: &Fx, app: &Runtime, req: Request) -> Id {
+    let estimate = estimate(f, app, &req).await;
     let started = app
         .optimize(
             &f.user,
@@ -291,7 +306,16 @@ fn optimization_cancellation_is_durable_and_foreign_callers_cannot_operate_on_a_
     runtime().block_on(async {
         let app = boot(ports(&f, wire.clone())).await.unwrap();
         let req = request(&f, &app);
-        let run = start(&f, &app, req).await;
+        let original_quote = estimate(&f, &app, &req).await;
+        let start_command = |estimate| Command::Start {
+            request: Box::new(req.clone()),
+            estimate,
+        };
+        let started = app
+            .optimize(&f.user, start_command(original_quote.clone()))
+            .await
+            .unwrap();
+        let run: Id = serde_json::from_value(started["run"].clone()).unwrap();
         let before = inspect(&f, &app, &run).await;
         let foreign = f
             .user
@@ -344,6 +368,26 @@ fn optimization_cancellation_is_durable_and_foreign_callers_cannot_operate_on_a_
             )
             .await;
         assert_eq!(inspect(&f, &app, &run).await, stopped);
+        assert_eq!(stopped["usage"]["totals"]["attempts"], "0");
+        f.h.advance(1000);
+        let replay = app
+            .optimize(&f.user, start_command(original_quote.clone()))
+            .await
+            .unwrap();
+        assert_eq!(replay, stopped);
+        let fresh_quote = estimate(&f, &app, &req).await;
+        assert_ne!(fresh_quote, original_quote);
+        let fresh = app
+            .optimize(&f.user, start_command(fresh_quote))
+            .await
+            .unwrap();
+        assert_eq!(fresh["status"], "running", "{fresh}");
+        assert_ne!(fresh["run"], started["run"]);
+        assert_eq!(
+            fresh["deadlineMs"].as_i64().unwrap(),
+            started["deadlineMs"].as_i64().unwrap() + 1000
+        );
+        assert_eq!(inspect(&f, &app, &run).await, stopped);
         assert!(wire.requests().is_empty());
         assert_eq!(
             std::fs::read_to_string(f.h.root.join("skills/inspect/SKILL.md")).unwrap(),
@@ -357,7 +401,7 @@ fn optimization_cancellation_is_durable_and_foreign_callers_cannot_operate_on_a_
 fn optimization_exhausts_time_and_spend_without_sending_another_request() {
     let _case = native_runtime_case();
     let f = fixture();
-    let wire = JobWire::new(vec![Answer::Paid(PROPOSE)]);
+    let wire = JobWire::new(vec![Answer::Paid(PROPOSE), Answer::Paid(PROPOSE)]);
     runtime().block_on(async {
         let app = boot(ports(&f, wire.clone())).await.unwrap();
         let req = request(&f, &app);
@@ -386,32 +430,34 @@ fn optimization_exhausts_time_and_spend_without_sending_another_request() {
                 .unwrap()
                 .is_null()
         );
-        let run = start(&f, &app, limited).await;
-        let stopped = app
-            .optimize(
-                &f.user,
-                Command::Advance {
-                    project: project(),
-                    run: run.clone(),
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(stopped["status"], "stopped", "{stopped}");
-        assert_eq!(
-            stopped["usage"]["totals"]["spentMicroUsd"], "128",
-            "{stopped}"
-        );
-        assert_eq!(wire.requests().len(), 1);
-        let _ = app
-            .optimize(
-                &f.user,
-                Command::Advance {
-                    project: project(),
-                    run,
-                },
-            )
-            .await;
+        for (sent, limit) in [(1, 128), (2, 129)] {
+            limited.limit_micro_usd = limit;
+            let run = start(&f, &app, limited.clone()).await;
+            let advance = || Command::Advance {
+                project: project(),
+                run: run.clone(),
+            };
+            let stopped = app.optimize(&f.user, advance()).await.unwrap();
+            assert_eq!(stopped["status"], "stopped", "{stopped}");
+            assert_eq!(
+                stopped["usage"]["totals"]["spentMicroUsd"], "128",
+                "{stopped}"
+            );
+            assert_eq!(
+                stopped["usage"]["totals"]["reservedMicroUsd"], "0",
+                "{stopped}"
+            );
+            if limit == 129 {
+                let reason = stopped["history"][0]["Stop"].as_str().unwrap();
+                assert!(
+                    reason.contains("budget") || reason.contains("Spending"),
+                    "{reason}"
+                );
+            }
+            let replay = app.optimize(&f.user, advance()).await.unwrap();
+            assert_eq!(replay, stopped);
+            assert_eq!(wire.requests().len(), sent);
+        }
         let timed = start(&f, &app, req).await;
         f.h.advance(31 * 60 * 1000);
         let expired = app
@@ -426,7 +472,7 @@ fn optimization_exhausts_time_and_spend_without_sending_another_request() {
             .unwrap();
         assert_eq!(expired["status"], "stopped", "{expired}");
         assert_eq!(expired["usage"]["totals"]["attempts"], "0", "{expired}");
-        assert_eq!(wire.requests().len(), 1);
+        assert_eq!(wire.requests().len(), 2);
         app.shutdown().await;
     });
 }
@@ -455,9 +501,9 @@ fn a_grader_reference_in_a_trial_cannot_support_an_optimization_revision() {
             )
             .await;
         let current = inspect(&f, &app, &run).await;
-        assert!(
-            result.is_err() || current["status"] == "stopped",
-            "{current}"
+        assert_eq!(
+            current["status"], "stopped",
+            "advance={result:?}, observed={current}"
         );
         assert_eq!(current["generation"], 0, "{current}");
         assert!(current["report"].is_null());
@@ -478,6 +524,45 @@ fn a_grader_reference_in_a_trial_cannot_support_an_optimization_revision() {
             SKILL
         );
         app.shutdown().await;
+        drop(app);
+        let app = boot(ports(&f, wire.clone())).await.unwrap();
+        assert_eq!(inspect(&f, &app, &run).await, current);
+        let resumed = app
+            .optimize(
+                &f.user,
+                Command::Advance {
+                    project: project(),
+                    run,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed, current);
+        assert_eq!(wire.requests().len(), 2);
+        app.shutdown().await;
+    });
+}
+
+#[test]
+fn optimization_refuses_to_preview_a_skill_protected_by_the_approved_suite() {
+    let _case = native_runtime_case();
+    let f = fixture();
+    let wire = JobWire::new(vec![]);
+    runtime().block_on(async {
+        let app = boot(ports(&f, wire.clone())).await.unwrap();
+        let req = request_with_skill_visibility(&f, &app, true);
+        let refused = app
+            .optimize(&f.user, Command::Estimate(Box::new(req)))
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(
+            app.optimize(&f.user, Command::Latest(project()))
+                .await
+                .unwrap()
+                .is_null()
+        );
+        assert!(wire.requests().is_empty());
+        app.shutdown().await;
     });
 }
 
@@ -487,6 +572,7 @@ fn a_grader_reference_in_a_trial_cannot_support_an_optimization_revision() {
 struct SkillWire {
     calls: Mutex<Vec<Value>>,
     proposals: AtomicUsize,
+    stop_after_first_generation: bool,
 }
 impl StreamingHttp for SkillWire {
     fn open(
@@ -526,6 +612,7 @@ impl StreamingHttp for SkillWire {
         } else {
             match self.proposals.fetch_add(1, Ordering::SeqCst) {
                 0 => PROPOSE.to_owned(),
+                1 if self.stop_after_first_generation => "[]".to_owned(),
                 1 => REFINE.to_owned(),
                 _ => panic!("unexpected proposer request"),
             }
@@ -541,6 +628,47 @@ impl StreamingHttp for SkillWire {
             body: Some(format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes()),
         }))
     }
+}
+
+#[test]
+fn optimization_validates_the_retained_revision_when_the_proposer_returns_no_more_edits() {
+    let _case = native_runtime_case();
+    let f = fixture();
+    let wire = Arc::new(SkillWire {
+        stop_after_first_generation: true,
+        ..Default::default()
+    });
+    runtime().block_on(async {
+        let app = boot(ports(&f, wire.clone())).await.unwrap();
+        let req = request(&f, &app);
+        let run = start(&f, &app, req).await;
+        let advance = || Command::Advance {
+            project: project(),
+            run: run.clone(),
+        };
+        let first = app.optimize(&f.user, advance()).await.unwrap();
+        let training = &first["history"][0];
+        assert_eq!(training["retained"], 0, "{first}");
+        let winner = &training["alternatives"][0];
+        let selected = app.optimize(&f.user, advance()).await.unwrap();
+        assert_eq!(selected["status"], "running", "{selected}");
+        assert_eq!(selected["generation"], 1, "{selected}");
+        let selection = &selected["history"][1]["Selection"];
+        assert_eq!(&selection["winner"], winner, "{selected}");
+        assert_eq!(selection["scores"].as_array().unwrap().len(), 2);
+        let calls = wire.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 17, "training, final proposer, and validation");
+        for call in &calls[11..] {
+            assert!(call.to_string().contains("VALIDATION_PUBLIC"));
+        }
+        assert_eq!(wire.proposals.load(Ordering::SeqCst), 2);
+        assert!(selected["report"].is_null());
+        assert_eq!(
+            std::fs::read_to_string(f.h.root.join("skills/inspect/SKILL.md")).unwrap(),
+            SKILL
+        );
+        app.shutdown().await;
+    });
 }
 
 #[test]

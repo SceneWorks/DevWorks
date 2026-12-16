@@ -953,7 +953,7 @@ impl NativeTrials {
         self.begin_arms(ctx, arms, case, repetitions, None).await?;
         Ok(ids)
     }
-    async fn authorize_build_case(
+    pub(crate) async fn authorize_build_case(
         &self,
         host: &build::BuildTrials,
         arm: &TrialArm,
@@ -1865,6 +1865,13 @@ impl TrialInference for Agent<'_> {
     }
 }
 
+fn read_skill_document(step: &TrialStep, instruction_id: &Id) -> bool {
+    step.observation["result"]["kind"] == "artifacts.read"
+        && step.resolved.iter().any(
+            |resource| matches!(resource, Resource::Skill(id) if id == instruction_id.as_str()),
+        )
+}
+
 fn receipt(
     m: &Manifest,
     case: &FrozenTrial,
@@ -1943,13 +1950,26 @@ fn receipt(
         )),
     };
     use devworks_core::services::instructions::adoption::TrialSkillSubject;
-    let skill_evidence = m.instruction.as_ref().and_then(|binding| binding.skill.as_ref()).map(|subject| match subject {
-        TrialSkillSubject::Absent => TrialSkillEvidence::Absent,
-        TrialSkillSubject::Present(instruction_id) if run.steps.iter().any(|step| {
-            step.resolved.iter().any(|access| matches!(access, Resource::Skill(id) if id == instruction_id.as_str()))
-        }) => TrialSkillEvidence::Read { instruction_id: instruction_id.clone() },
-        TrialSkillSubject::Present(instruction_id) => TrialSkillEvidence::Unread { instruction_id: instruction_id.clone() },
-    });
+    let skill_evidence = m
+        .instruction
+        .as_ref()
+        .and_then(|binding| binding.skill.as_ref())
+        .map(|subject| match subject {
+            TrialSkillSubject::Absent => TrialSkillEvidence::Absent,
+            TrialSkillSubject::Present(instruction_id)
+                if run
+                    .steps
+                    .iter()
+                    .any(|step| read_skill_document(step, instruction_id)) =>
+            {
+                TrialSkillEvidence::Read {
+                    instruction_id: instruction_id.clone(),
+                }
+            }
+            TrialSkillSubject::Present(instruction_id) => TrialSkillEvidence::Unread {
+                instruction_id: instruction_id.clone(),
+            },
+        });
     let unread = matches!(skill_evidence, Some(TrialSkillEvidence::Unread { .. }));
     let outcome = if unread && run.unavailable.is_none() {
         TrialOutcome::InfrastructureFailure {
@@ -2062,6 +2082,22 @@ impl crate::Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denied_private_skill_access_cannot_prove_delivery() {
+        let skill = Id::new("protected-skill").unwrap();
+        let mut step = TrialStep {
+            turn: 1,
+            request_id: Id::new("request").unwrap(),
+            action: json!({"operation":"artifacts.read"}),
+            observation: json!({"kind":"Rejected"}),
+            resolved: vec![Resource::Skill(skill.as_str().into())],
+            inference: None,
+        };
+        assert!(!read_skill_document(&step, &skill));
+        step.observation = json!({"kind":"Result","result":{"kind":"artifacts.read","value":{"kind":"Text","content":"text"}}});
+        assert!(read_skill_document(&step, &skill));
+    }
 
     fn test_case() -> FrozenTrial {
         FrozenTrial::freeze(TrialCase {

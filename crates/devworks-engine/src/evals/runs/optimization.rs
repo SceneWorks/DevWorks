@@ -277,14 +277,28 @@ impl Worker {
                     .await
                     .map_err(|_| unavailable("Build binding unavailable"))??;
             let (change, _) = host.authority.proposal().ok_or(StorageError::ScopeDenied)?;
-            if json!(change.subject) != json!(req.subject)
-                || inputs.iter().any(|i| {
-                    !host
-                        .authority
-                        .permits_public_case(&i.case.frozen.case_identity())
-                })
-            {
+            if json!(change.subject) != json!(req.subject) {
                 return Err(StorageError::ScopeDenied);
+            }
+            // A signed update is authorized by its current proposal and the active
+            // suite's worker-sharing flag, not by the release fixture allowlist.
+            let trials = &self.live.get().ok_or(StorageError::ViewUnavailable)?.trials;
+            for i in &inputs {
+                let arm = TrialArm {
+                    id: req.source.clone(),
+                    subject: change.source_id.clone(),
+                    revision: change.candidate.revision.clone(),
+                    subject_field: SubjectField::Build,
+                    instructions: String::new(),
+                    model: req.model.clone(),
+                    max_tokens: req.max_tokens,
+                    temperature: None,
+                    check_id: i.case.check.clone(),
+                    measurement_binding: Some(measurement.clone()),
+                };
+                trials
+                    .authorize_build_case(&host, &arm, &i.case.frozen)
+                    .await?;
             }
             let base = ActiveBaseline::build(
                 change.subject.clone(),
@@ -305,6 +319,12 @@ impl Worker {
                 None,
             )
         };
+        // The proposer sees the unmodified subject before an arm opens. Reject
+        // any case whose privacy declaration would prohibit that disclosure.
+        if matches!(baseline.subject.kind,EvalSubjectKind::Skill) && inputs.iter().any(|i|{
+            i.case.frozen.private_snapshot().grade.private_resources.iter().any(|resource|
+               matches!(resource,crate::trials::Resource::Skill(name) if name.eq_ignore_ascii_case(baseline.id.as_str()) || name.eq_ignore_ascii_case(&baseline.subject.name.0)))
+        }){return Err(unavailable("The selected skill is private to a suite case."))}
         Ok((
             Materials { inputs, build },
             content,
@@ -438,8 +458,9 @@ impl crate::Runtime {
         let run = match command {
             Command::Estimate(req) => {
                 let (c, m) = w.preview(&ctx, *req).await?;
+                let estimate = ticket(w, &ctx, &c).await?;
                 return Ok(
-                    json!({"estimate":hash(&c)?,"maxCalls":c.max_calls,"estimatedMicroUsd":c.funding.estimated_micro_usd(),"cases":m.inputs.len(),"subject":c.request.subject,"scope":c.scope,"baseline":c.baseline.revision}),
+                    json!({"estimate":estimate,"maxCalls":c.max_calls,"estimatedMicroUsd":c.funding.estimated_micro_usd(),"cases":m.inputs.len(),"subject":c.request.subject,"scope":c.scope,"baseline":c.baseline.revision}),
                 );
             }
             Command::Start { request, estimate } => {
@@ -500,7 +521,10 @@ impl crate::Runtime {
                                 {
                                     Step::Stop("Spending limit reached".into())
                                 } else {
-                                    return Err(err);
+                                    match err {
+                                        StorageError::InvalidRecord(reason) => Step::Stop(reason),
+                                        other => return Err(other),
+                                    }
                                 }
                             }
                         }

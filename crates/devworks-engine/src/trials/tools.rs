@@ -2,7 +2,7 @@ use super::{Files, Resource, TrialCase, repository::Repository};
 use devworks_core::{
     admission::frame_and_decode_tool,
     fingerprint::sha256_hex,
-    protocol::{DomainErrorCode, Id, records::ArtifactReadContent},
+    protocol::{DomainErrorCode, Id, provider::ArtifactRef, records::ArtifactReadContent},
     registry::{self, Mode, OperationDescriptor},
     services::instructions::adoption::TrialSkillSet,
 };
@@ -170,6 +170,65 @@ impl SandboxSkills {
             .to_owned();
         self.draft = Some((record.content.clone(), text.to_owned()));
         Ok(())
+    }
+}
+
+/// Both the ordinary catalog and a draft overlay serve bundled resources from the
+/// approved skill. Check the owning skill before opening either source of bytes.
+struct SkillDocuments<'a> {
+    primary: &'a ArtifactRef,
+    draft: Option<&'a (ArtifactRef, String)>,
+}
+
+impl SkillDocuments<'_> {
+    fn read(
+        &self,
+        owner: &Id,
+        reference: &ArtifactRef,
+        cursor: Option<&str>,
+        private: &BTreeSet<Resource>,
+        step: &mut Step,
+        read_approved: impl FnOnce() -> Result<ArtifactReadContent, &'static str>,
+    ) -> Result<Value, &'static str> {
+        if !step.resolve(
+            Resource::Artifact(reference.artifact_id.as_str().to_owned()),
+            private,
+        ) {
+            return Err("resource unavailable");
+        }
+        let skill = Resource::Skill(owner.as_str().to_owned());
+        if private.contains(&skill) {
+            step.resolved.push(skill);
+            return Err("resource unavailable");
+        }
+        let content = if let Some((draft, text)) = self.draft
+            && draft == reference
+        {
+            let offset = cursor
+                .map(str::parse::<usize>)
+                .transpose()
+                .map_err(|_| "invalid artifact cursor")?
+                .unwrap_or(0);
+            let content = text.get(offset..).ok_or("invalid artifact cursor")?;
+            // Native drafts fit in one artifact read window.
+            ArtifactReadContent::Text {
+                artifact: draft.clone(),
+                first_byte: devworks_core::protocol::Counter::new(offset as i64)
+                    .map_err(|_| "invalid artifact cursor")?,
+                next_byte: draft.byte_length.clone(),
+                content: devworks_core::protocol::support::BoundedText(content.to_owned()),
+                truncated: false,
+                tested_repository: None,
+            }
+        } else {
+            read_approved()?
+        };
+        if reference == self.primary
+            && matches!(&content, ArtifactReadContent::Text {content, ..} if !content.0.is_empty())
+        {
+            step.resolved.push(skill);
+        }
+        serde_json::to_value(content).map_err(|_| "artifact unavailable")
     }
 }
 
@@ -792,63 +851,43 @@ impl Sandbox {
                     && reference.artifact_id.as_str() == artifact
             })
             .ok_or("artifact unavailable")?;
-        if !step.resolve(Resource::Artifact(artifact.into()), private) {
-            return Err("resource unavailable");
-        }
-        let digest =
-            sha256_hex(format!("{}/{version}/{}", self.stream_namespace, self.sequence).as_bytes());
-        let stream_id = Id::new(format!("trial-st-{}", &digest[..48])).expect("stream identity");
-        let (descriptor, _) = binding("artifacts.read").expect("registered artifact read");
-        let revision = *descriptor.revisions.last().expect("registered revision");
-        let content = if let Some((draft, text)) = &catalog.draft
-            && draft == reference
-        {
-            let offset = args["cursor"]
-                .as_str()
-                .map(str::parse::<usize>)
-                .transpose()
-                .map_err(|_| "invalid artifact cursor")?
-                .unwrap_or(0);
-            let content = text.get(offset..).ok_or("invalid artifact cursor")?;
-            // Native drafts fit in one artifact read window.
-            ArtifactReadContent::Text {
-                artifact: draft.clone(),
-                first_byte: devworks_core::protocol::Counter::new(offset as i64)
-                    .map_err(|_| "invalid artifact cursor")?,
-                next_byte: draft.byte_length.clone(),
-                content: devworks_core::protocol::support::BoundedText(content.to_owned()),
-                truncated: false,
-                tested_repository: None,
-            }
-        } else {
-            catalog
-                .catalog
-                .read_artifact(
-                    reference,
-                    args["cursor"].as_str(),
-                    revision,
-                    stream_id,
-                    self.time,
-                )
-                .map_err(|failure| match failure {
-                    devworks_core::services::artifacts::Failure::Refused(refused)
-                        if refused.code == DomainErrorCode::InvalidArgument =>
-                    {
-                        "invalid artifact cursor"
-                    }
-                    _ => "artifact unavailable",
-                })?
+        let documents = SkillDocuments {
+            primary: &skill.record.content,
+            draft: catalog.draft.as_ref(),
         };
-        if reference == &skill.record.content
-            && matches!(&content, ArtifactReadContent::Text { content, .. } if !content.0.is_empty())
-            && !step.resolve(
-                Resource::Skill(skill.record.id.as_str().to_owned()),
-                private,
-            )
-        {
-            return Err("resource unavailable");
-        }
-        serde_json::to_value(content).map_err(|_| "artifact unavailable")
+        documents.read(
+            owner,
+            reference,
+            args["cursor"].as_str(),
+            private,
+            step,
+            || {
+                let digest = sha256_hex(
+                    format!("{}/{version}/{}", self.stream_namespace, self.sequence).as_bytes(),
+                );
+                let stream_id =
+                    Id::new(format!("trial-st-{}", &digest[..48])).expect("stream identity");
+                let (descriptor, _) = binding("artifacts.read").expect("registered artifact read");
+                let revision = *descriptor.revisions.last().expect("registered revision");
+                catalog
+                    .catalog
+                    .read_artifact(
+                        reference,
+                        args["cursor"].as_str(),
+                        revision,
+                        stream_id,
+                        self.time,
+                    )
+                    .map_err(|failure| match failure {
+                        devworks_core::services::artifacts::Failure::Refused(refused)
+                            if refused.code == DomainErrorCode::InvalidArgument =>
+                        {
+                            "invalid artifact cursor"
+                        }
+                        _ => "artifact unavailable",
+                    })
+            },
+        )
     }
 
     fn claim(&mut self, args: &Value, no_change: &mut bool) -> Result<Value, &'static str> {
@@ -1150,5 +1189,98 @@ mod message_tests {
         );
         let empty = request(&mut mailbox, "agents.inbox", inbox, 5);
         assert_eq!(empty["result"]["value"]["items"], json!([]));
+    }
+}
+
+#[cfg(test)]
+mod skill_document_tests {
+    use super::*;
+    use devworks_core::protocol::Counter;
+    use devworks_core::protocol::support::BoundedText;
+
+    fn document(name: &str) -> ArtifactRef {
+        ArtifactRef {
+            artifact_id: Id::new(name).unwrap(),
+            version_id: Id::new(format!("{name}-version")).unwrap(),
+            sha256: sha256_hex(b"text").try_into().unwrap(),
+            byte_length: Counter::new(4).unwrap(),
+            media_type: "text/plain".into(),
+        }
+    }
+
+    fn text(reference: &ArtifactRef) -> ArtifactReadContent {
+        ArtifactReadContent::Text {
+            artifact: reference.clone(),
+            first_byte: Counter::new(0).unwrap(),
+            next_byte: reference.byte_length.clone(),
+            content: BoundedText("text".into()),
+            truncated: false,
+            tested_repository: None,
+        }
+    }
+
+    #[test]
+    fn private_skill_blocks_unlisted_bundle_in_ordinary_and_draft_trials() {
+        let skill = Id::new("protected-skill").unwrap();
+        let protected = Resource::Skill(skill.as_str().into());
+        let private = BTreeSet::from([protected.clone()]);
+        let ordinary = document("approved-document");
+        let draft = (document("draft-document"), "text".to_owned());
+        let bundle = document("unlisted-bundled-resource");
+        for documents in [
+            SkillDocuments {
+                primary: &ordinary,
+                draft: None,
+            },
+            SkillDocuments {
+                primary: &draft.0,
+                draft: Some(&draft),
+            },
+        ] {
+            for reference in [documents.primary, &bundle] {
+                let mut step = Step::new();
+                assert_eq!(
+                    documents.read(&skill, reference, None, &private, &mut step, || panic!(
+                        "protected artifact reached reader"
+                    )),
+                    Err("resource unavailable")
+                );
+                assert!(step.resolved.contains(&protected));
+            }
+            let mut bundled_step = Step::new();
+            let allowed = BTreeSet::new();
+            assert_eq!(
+                documents
+                    .read(&skill, &bundle, None, &allowed, &mut bundled_step, || Ok(
+                        text(&bundle)
+                    ))
+                    .unwrap()["content"],
+                "text"
+            );
+            assert_eq!(
+                bundled_step.resolved,
+                [Resource::Artifact(bundle.artifact_id.as_str().into())]
+            );
+
+            let mut primary_step = Step::new();
+            let value = documents
+                .read(
+                    &skill,
+                    documents.primary,
+                    None,
+                    &allowed,
+                    &mut primary_step,
+                    || {
+                        assert!(
+                            documents.draft.is_none(),
+                            "draft read from approved catalog"
+                        );
+                        Ok(text(&ordinary))
+                    },
+                )
+                .unwrap();
+            assert_eq!(value["content"], "text");
+            assert!(primary_step.resolved.contains(&protected));
+        }
     }
 }

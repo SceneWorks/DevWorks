@@ -74,6 +74,26 @@ fn guard(
     scope::authorize_tx(tx, ctx)?;
     scope::project_tx(tx, ctx, p)
 }
+const TICKET: &str = "optimization/estimate-v1";
+/// A fresh review gets its own retry key. Losing a Start response can never
+/// authorize a duplicate run, even when no model request has happened yet.
+pub(super) async fn ticket(
+    w: &Worker,
+    ctx: &InvocationContext,
+    contract: &Contract,
+) -> Result<Digest, StorageError> {
+    let ctx = ctx.clone();
+    let binding = hash(contract)?;
+    let project = contract.request.project.clone();
+    store::write(&w.store, WriteOptions::command(), move |tx| {
+        guard(tx, &ctx, &project)?;
+        let estimate = hash((&binding, tx.new_id(devworks_core::ports::IdKind::Operation)))?;
+        let run = identity("optimization", &json!(estimate))?;
+        put(tx, &project, &run, TICKET, json!(binding))?;
+        Ok(estimate)
+    })
+    .await
+}
 pub(super) async fn start(
     w: &Worker,
     ctx: &InvocationContext,
@@ -81,11 +101,7 @@ pub(super) async fn start(
     materials: &Materials,
     estimate: &Digest,
 ) -> Result<Id, StorageError> {
-    if hash(&contract)? != *estimate {
-        return Err(unavailable(
-            "Estimate changed. Review the current controls before starting.",
-        ));
-    }
+    let binding = hash(&contract)?;
     let ctx = ctx.clone();
     let development = materials
         .inputs
@@ -97,6 +113,11 @@ pub(super) async fn start(
     store::write(&w.store, WriteOptions::command(), move |tx| {
         let project = contract.request.project.clone();
         guard(tx, &ctx, &project)?;
+        if tx.evals().eval_evidence(&project, &run, TICKET)? != Some(json!(binding)) {
+            return Err(unavailable(
+                "Estimate changed. Review the current controls before starting.",
+            ));
+        }
         contract.funding.validate(tx, &ctx)?;
         if tx.running_image() != Some(contract.producer.clone()) {
             return Err(StorageError::ScopeDenied);

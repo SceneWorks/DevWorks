@@ -220,12 +220,21 @@ impl Driver<'_> {
                 if !r.isolation_verified
                     || r.configuration.effective_models != [self.c().request.model.clone()]
                 {
-                    return Err(unavailable("Unverified environment or route"));
+                    return Err(unavailable(&format!(
+                        "Trial {} has an unverified environment or route",
+                        r.id.as_str()
+                    )));
                 }
                 let id = r.id.clone();
                 let settings = r.settings.clone();
                 let obs = store::read(&self.worker.store, move |read| {
-                    rsi::development_observation(read, &r, resource)
+                    rsi::development_observation(read, &r, resource).map_err(|e| match e {
+                        StorageError::InvalidRecord(_) => unavailable(&format!(
+                            "Trial {} was contaminated or unverified",
+                            r.id.as_str()
+                        )),
+                        other => other,
+                    })
                 })
                 .await?;
                 if scores.is_empty() || scores.len() <= index {
@@ -241,15 +250,15 @@ impl Driver<'_> {
                     return Err(unavailable("Development controls changed"));
                 }
                 let score = &mut scores[index];
-                score.trials.push(id);
+                score.trials.push(id.clone());
                 score.passed.push(
-                    obs.passed
-                        .ok_or_else(|| unavailable("Training case was not graded"))?,
+                    obs.passed.ok_or_else(|| {
+                        unavailable(&format!("Trial {} has no grade", id.as_str()))
+                    })?,
                 );
-                score.resource.push(
-                    obs.resource
-                        .ok_or_else(|| unavailable("Trial usage is incomplete"))?,
-                );
+                score.resource.push(obs.resource.ok_or_else(|| {
+                    unavailable(&format!("Trial {} has incomplete usage", id.as_str()))
+                })?);
             }
         }
         Ok(scores)
@@ -263,6 +272,9 @@ impl Driver<'_> {
             .unwrap_or_else(|| self.c().original());
         let alternatives = match self.propose(history, &parent).await {
             Ok(Some(v)) => v,
+            Ok(None) if history.iter().any(|h| retained(h).is_some()) => {
+                return Box::pin(self.select(history)).await;
+            }
             Ok(None) => return Ok(Step::Stop("Proposer chose no change".into())),
             Err(StorageError::InvalidRecord(reason)) => return Ok(Step::Stop(reason)),
             Err(e) => return Err(e),
