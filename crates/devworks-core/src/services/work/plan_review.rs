@@ -629,9 +629,29 @@ pub fn reports_needing_disposition(
     let Some(record) = read.readiness(feature)? else {
         return Ok(Vec::new());
     };
+    unresolved(index, record, targets(read, feature)?, include_pending)
+}
+
+pub(crate) fn reports_needing_disposition_in(
+    tx: &mut dyn WriteTransaction,
+    feature: &Id,
+) -> Result<Vec<Id>, StorageError> {
+    let Some(record) = tx.work().readiness(feature)? else {
+        return Ok(Vec::new());
+    };
+    let targets = targets(tx.work(), feature)?;
+    unresolved(tx.indexing(), record, targets, false)
+}
+
+fn unresolved(
+    index: &dyn IndexRead,
+    record: StoredReadiness,
+    targets: Vec<ReviewTarget>,
+    include_pending: bool,
+) -> Result<Vec<Id>, StorageError> {
     let slots = Slots::of(&record.body);
     let mut reports = Vec::new();
-    for target in targets(read, feature)? {
+    for target in targets {
         if target.pending && !include_pending {
             continue;
         }

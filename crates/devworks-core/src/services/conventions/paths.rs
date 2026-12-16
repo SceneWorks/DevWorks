@@ -386,6 +386,7 @@ impl ConventionService {
             BoundedText(cursor.encode(&format!("{next}:{}:{}", reader.piece, reader.offset)))
         });
         Ok(PreparedDocument {
+            scoped_generation: None,
             // Source spans and the lease use the captured indexed owner above. The reply
             // remains bound to the reader's exact requested metadata revision.
             owner: request.owner,

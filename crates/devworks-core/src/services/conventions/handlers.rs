@@ -86,6 +86,7 @@ impl ConventionService {
             .remove("cursor");
         let intent = crate::fingerprint::sorted_json(&intent);
         let request = DocumentRequest {
+            exact_revision: input.revision.is_some(),
             owner,
             resource,
             scope: input.scope.as_ref(),

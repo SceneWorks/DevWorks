@@ -91,6 +91,11 @@ const WORDS: &[Words] = &[
         "Reviews the exact head. Always read-only.",
     ),
     words(
+        "roles.planReviewer.instructions",
+        "Plan review agent instructions",
+        "Reviews the current plan and its acceptance criteria. Always read-only.",
+    ),
+    words(
         "roles.dreaming.instructions",
         "Dreaming agent instructions",
         "Consolidates Knowledge into proposals.",

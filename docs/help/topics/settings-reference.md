@@ -838,6 +838,19 @@ CodeReviewer.
 
 Editable role instructions; policies and selected tools still apply.
 
+## roles.planReviewer.instructions
+
+PlanReviewer.
+
+- In Settings: Roles & skills → Plan reviewer role
+- Default: `"Review the exact plan for material ambiguities, missing acceptance cases and assumptions."`
+- Scope: Workspace → Project
+- Adoption: NextSafeStep
+- Policy: Configurable
+- Section: Instructions
+
+Editable role instructions; policies and selected tools still apply.
+
 ## roles.dreaming.instructions
 
 Dreaming.

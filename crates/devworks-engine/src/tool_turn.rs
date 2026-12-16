@@ -1142,7 +1142,11 @@ fn continuation_context_at_epoch(
                         } else {
                             text
                         };
-                        blocks.push(ResultBlock::Text { text });
+                        blocks.push(ResultBlock::Text {
+                            text: devworks_core::services::instructions::scoped::history_text(
+                                text,
+                            )?,
+                        });
                     } else {
                         return Err(invalid("unsupported tool result artifact media type"));
                     }
@@ -2638,8 +2642,9 @@ fn record_response(
             }
         }
         let recorded_bytes = payload.bytes.as_deref().filter(|_| published);
-        devworks_core::services::evals::production_tools::record(
+        devworks_core::services::evals::production_tools::record_for(
             tx,
+            Some(&ctx),
             &session_id,
             &key,
             &outcome,

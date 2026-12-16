@@ -2405,6 +2405,38 @@ impl ArtifactService {
         version_id: &Id,
         cursor: Option<&str>,
     ) -> Result<OperationResult, Failure> {
+        use crate::services::instructions::scoped;
+        if version_id.as_str().starts_with(scoped::VERSION_PREFIX) {
+            let ctx = crate::services::instructions::effective_ctx(ctx, snapshot.sessions())?;
+            let change = scoped::replacement(snapshot, &ctx)?
+                .filter(|c| {
+                    c.reference.artifact_id == *artifact_id && c.reference.version_id == *version_id
+                })
+                .ok_or_else(|| not_found("artifact_version", version_id))?;
+            let (_, version, _) =
+                self.target(snapshot, &ctx, artifact_id, &change.baseline.version_id)?;
+            if version_ref(&version) != change.baseline
+                || !self.exact_bytes_available(snapshot.artifacts(), &change.baseline)?
+            {
+                return Err(not_found("artifact_version", version_id).into());
+            }
+            // Never issue a binary stream for replacement text or a cursor within a UTF-8 scalar.
+            if let Some(cursor) = cursor
+                && !cursor
+                    .parse::<usize>()
+                    .is_ok_and(|offset| change.text.is_char_boundary(offset))
+            {
+                return Err(Refusal::new(DomainErrorCode::InvalidArgument, "cursor", None).into());
+            }
+            let value = self.read_content(
+                &version,
+                Some((change.text.into_bytes(), change.reference)),
+                cursor,
+                query.schema_revision(),
+                || unreachable!("valid UTF-8 replacement text"),
+            )?;
+            return Ok(OperationResult::ArtifactsRead { value });
+        }
         let (artifact, version, derived) = self.target(snapshot, ctx, artifact_id, version_id)?;
         let preview = if derived {
             let (preview, reference) = self.preview_of(&version, artifact.scope.project())?;

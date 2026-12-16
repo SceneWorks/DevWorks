@@ -935,7 +935,7 @@ impl TurnEngine {
         };
         let base = match crate::instruction_guard::InstructionGuard::new(self.store.clone(), None)
             .with_skills(self.instructions.clone())
-            .current_skills(self.skill_project(ctx)?.as_ref())?
+            .current_skills(None, self.skill_project(ctx)?.as_ref())?
         {
             Some(stamp) => devworks_core::providers::instructions::bind_skills(base, stamp)
                 .map_err(|e| StorageError::InvalidRecord(format!("skill binding: {e:?}")))?,

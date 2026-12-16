@@ -2074,8 +2074,36 @@ fn measure(
         .artifacts()
         .read_exact(engine.store().as_ref(), ctx, head, 32 * 1024 * 1024)
         .map_err(artifact_read_fault)?;
-    let context: ProviderContext = serde_json::from_slice(&context_bytes)
+    let mut context: ProviderContext = serde_json::from_slice(&context_bytes)
         .map_err(|error| StorageError::InvalidRecord(format!("agent context: {error}")))?;
+    let mut byte_count = head.byte_length.get();
+    if ctx.assignment_id().is_some()
+        && let Some(session) = ctx.session_id()
+        && let Some((_, binding, _)) = engine.recover_native_context_head(ctx, session)?
+    {
+        let changed = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
+            let mut owner = auxiliary::ownership(read, &engine.store().info(), ctx)
+                .map_err(|_| StorageError::ScopeDenied)?;
+            let role = read
+                .authority()
+                .principal(ctx.principal())?
+                .and_then(|p| p.role);
+            bind_planning_phase(read, &mut owner, role)?;
+            Ok(!scoped_material(read, ctx, &binding, &owner, &mut context)?.is_empty())
+        })?;
+        if changed {
+            byte_count = serde_json::to_vec(&context)
+                .map_err(|_| StorageError::ScopeDenied)?
+                .len() as i64;
+        }
+    }
+    measure_material(&context, byte_count, tool_bytes)
+}
+fn measure_material(
+    context: &ProviderContext,
+    byte_count: i64,
+    tool_bytes: i64,
+) -> Result<RequestSize, StorageError> {
     let blocks = || context.messages.iter().flat_map(|message| &message.content);
     let referenced = blocks()
         .try_fold(0i64, |total, block| match block {
@@ -2099,9 +2127,7 @@ fn measure(
     let natives = blocks()
         .filter(|block| matches!(block, ContentBlock::Native { .. }))
         .count();
-    let bytes = head
-        .byte_length
-        .get()
+    let bytes = byte_count
         .checked_add(tool_bytes)
         .and_then(|bytes| bytes.checked_add(referenced))
         .ok_or(StorageError::ScopeDenied)?;
@@ -3526,6 +3552,56 @@ pub(crate) fn unrooted_attribution(ctx: &InvocationContext, session_id: &Id) -> 
     }
 }
 
+fn bind_planning_phase(
+    read: &dyn devworks_core::ports::storage::ReadSnapshot,
+    owner: &mut auxiliary::AuxiliaryOwnership,
+    role: Option<AgentRole>,
+) -> Result<bool, StorageError> {
+    let mut readiness_planning = false;
+    if let Some(dispatch) = owner.dispatch.as_mut()
+        && dispatch.implementation
+    {
+        // These owned turns investigate readiness. Their actual tools still recheck
+        // implementation eligibility, and inference retains every owner and access fence.
+        readiness_planning = devworks_core::services::evals::applicability::readiness_planning(
+            read,
+            role,
+            &dispatch.root_id.0,
+        )?;
+        dispatch.implementation = !readiness_planning;
+    }
+    Ok(readiness_planning)
+}
+
+fn scoped_material(
+    read: &dyn devworks_core::ports::storage::ReadSnapshot,
+    ctx: &InvocationContext,
+    binding: &NativeBinding,
+    owner: &auxiliary::AuxiliaryOwnership,
+    material: &mut ProviderContext,
+) -> Result<Vec<devworks_core::ports::AuthorityFence>, StorageError> {
+    let Some(role) = devworks_core::services::evals::skill_delivery::provider_role(&owner.role)
+        .and_then(|id| AgentRole::parse(id.as_str()))
+    else {
+        return Ok(vec![]);
+    };
+    let phase = if owner.dispatch.as_ref().is_some_and(|d| d.implementation) {
+        "implementation"
+    } else {
+        "planning"
+    };
+    let mut fences = crate::evals::scoped_role::apply(read, ctx, binding, role, phase, material)?;
+    fences.extend(
+        devworks_core::services::instructions::scoped::apply_scoped_skills(
+            read, ctx, phase, binding, material,
+        )?,
+    );
+    fences.extend(devworks_core::services::knowledge::apply_scoped_lessons(
+        read, ctx, phase, binding, material,
+    )?);
+    Ok(fences)
+}
+
 /// `window` selects the offered tools of a generation request; `None` plans a compaction.
 fn plan_request(
     engine: &TurnEngine,
@@ -3571,7 +3647,7 @@ fn plan_request(
         .artifacts()
         .read_exact(engine.store().as_ref(), ctx, head, 32 * 1024 * 1024)
         .map_err(artifact_read_fault)?;
-    let provider_context: ProviderContext = serde_json::from_slice(&context_bytes)
+    let mut provider_context: ProviderContext = serde_json::from_slice(&context_bytes)
         .map_err(|error| StorageError::InvalidRecord(format!("agent context: {error}")))?;
     let requires_images = context_has_images(&provider_context);
     let instruction_targets = provider_context
@@ -3579,11 +3655,6 @@ fn plan_request(
         .iter()
         .map(|stamp| (stamp.repository_id.clone(), stamp.targets.clone()))
         .collect();
-    let input_headroom = head
-        .byte_length
-        .get()
-        .checked_add(i64::try_from(tool_bytes).map_err(|_| StorageError::ScopeDenied)?)
-        .ok_or(StorageError::ScopeDenied)?;
     // The epoch is part of the identity: two epochs whose roots have identical bytes must not
     // share a request, while a restart within one epoch still replays the same request.
     let mut identity = format!(
@@ -3644,6 +3715,8 @@ fn plan_request(
         headroom,
         required,
         readiness_planning,
+        source_fences,
+        model_capacity,
     ) = read_snapshot(engine.store().as_ref(), &ReadOptions::default(), |read| {
         let pin = read
             .router()
@@ -3741,28 +3814,13 @@ fn plan_request(
         };
         let mut owner =
             auxiliary::ownership(read, &info, ctx).map_err(|_| StorageError::ScopeDenied)?;
-        let mut readiness_planning = false;
-        if let Some(dispatch) = owner.dispatch.as_mut()
-            && dispatch.implementation
-        {
-            let role = principal.and_then(|p| p.role);
-            // These owned turns investigate readiness. Their actual tools still recheck
-            // implementation eligibility, and inference retains every owner and access fence.
-            readiness_planning = match role {
-                Some(AgentRole::PlanReviewer) => true,
-                Some(AgentRole::FeatureCoordinator) => {
-                    !devworks_core::services::work::plan_review::reports_needing_disposition(
-                        read.work(),
-                        read.indexing(),
-                        &dispatch.root_id.0,
-                        false,
-                    )?
-                    .is_empty()
-                }
-                _ => false,
-            };
-            dispatch.implementation = !readiness_planning;
-        }
+        let readiness_planning =
+            bind_planning_phase(read, &mut owner, principal.and_then(|p| p.role))?;
+        let fences = if !compaction && ctx.assignment_id().is_some() {
+            scoped_material(read, ctx, binding, &owner, &mut provider_context)?
+        } else {
+            vec![]
+        };
         let quote = CatalogPriceResolver.quote(read, &query)?;
         Ok((
             query,
@@ -3774,6 +3832,8 @@ fn plan_request(
             output_headroom(model.context_tokens),
             pin.required_capabilities,
             readiness_planning,
+            fences,
+            model.context_tokens,
         ))
     })?;
     if readiness_planning {
@@ -3783,12 +3843,54 @@ fn plan_request(
         identity.push(':');
         identity.push_str(&plan.identity);
     }
+    let material_bytes = if source_fences.is_empty() {
+        None
+    } else {
+        provider_context
+            .validate()
+            .map_err(|_| StorageError::ScopeDenied)?;
+        let bytes = serde_json::to_vec(&provider_context).map_err(|_| StorageError::ScopeDenied)?;
+        identity.push_str(
+            &devworks_core::fingerprint::canonical_digest(&json!([
+                source_fences,
+                sha256_hex(&bytes),
+                head
+            ]))
+            .map_err(|_| StorageError::ScopeDenied)?,
+        );
+        let (windows, index) = window.ok_or(StorageError::ScopeDenied)?;
+        let materialized_tools = windows.materialized_bytes(engine, ctx, index)?;
+        let size = measure_material(&provider_context, bytes.len() as i64, materialized_tools)?;
+        if model_capacity.is_some_and(|limit| size.tokens.saturating_add(headroom) > limit) {
+            return Err(StorageError::InvalidRecord(
+                "Scoped instructions exceed the routed model's context window".into(),
+            ));
+        }
+        Some(bytes)
+    };
+    let input_length = material_bytes
+        .as_ref()
+        .map_or(head.byte_length.get(), |bytes| bytes.len() as i64);
+    let input_headroom = input_length
+        .checked_add(i64::try_from(tool_bytes).map_err(|_| StorageError::ScopeDenied)?)
+        .ok_or(StorageError::ScopeDenied)?;
     let request_id = Id::new(format!(
         "agent-{}-{}",
         if compaction { "compaction" } else { "request" },
         sha256_hex(identity.as_bytes())
     ))
     .map_err(|_| StorageError::ScopeDenied)?;
+    let physical_context = match material_bytes {
+        Some(bytes) => crate::evals::scoped_role::publish(
+            engine,
+            ctx,
+            &request_id,
+            head,
+            &bytes,
+            &source_fences,
+        )?,
+        None => head.clone(),
+    };
     let revision = |value: i64| Revision::new(value).map_err(|_| StorageError::ScopeDenied);
     let effort_name =
         serde_json::to_value(&route.requested_effort).map_err(|_| StorageError::ScopeDenied)?;
@@ -3862,7 +3964,7 @@ fn plan_request(
         },
         input: InferenceInput::Generation {
             session_id: session_id.clone(),
-            context: head.clone(),
+            context: physical_context,
             context_epoch: binding.context_epoch.clone(),
             tools,
             response_headroom_tokens: revision(headroom)?,
@@ -3928,7 +4030,7 @@ fn plan_request(
         cache_diagnostics: vec![],
     };
     Ok(NativeInvocation {
-        source_fences: Vec::new(),
+        source_fences,
         instruction_targets: Some(instruction_targets),
         context: ctx.clone(),
         logical,

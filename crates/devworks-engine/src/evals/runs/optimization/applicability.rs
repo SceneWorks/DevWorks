@@ -139,20 +139,24 @@ pub(super) fn validate(
 }
 
 fn validated(scope: &FrozenScope, groups: &[GroupEvidence], project: &ProjectId) -> bool {
-    let local = !scope.groups.is_empty()
+    !scope.groups.is_empty()
         && scope
             .groups
             .iter()
-            .all(|g| groups.iter().any(|e| e.context == *g && e.supported));
-    let transfer = groups
+            .all(|g| &g.project == project && groups.iter().any(|e| e.context == *g && e.supported))
+}
+
+/// Project-only ranking must not depend on the number or outcome of optional
+/// transfer probes. Preserve all original receipts and observations in the journal.
+pub(super) fn local_scores(score: &Score, local: &[usize]) -> Score {
+    let mut out = score.clone();
+    out.passed = local.iter().map(|i| score.passed[*i]).collect();
+    out.resource = local.iter().map(|i| score.resource[*i]).collect();
+    out.trials = local
         .iter()
-        .filter(|g| g.context.project != *project)
-        .all(|g| {
-            let mut matching = g.context.clone();
-            matching.project = project.clone();
-            !scope.allows(&matching) || g.supported
-        });
-    local && transfer
+        .filter_map(|i| score.trials.get(*i).cloned())
+        .collect();
+    out
 }
 
 #[cfg(test)]
@@ -247,7 +251,17 @@ mod tests {
         assert!(validated(&scope, &validation, &a.project));
         assert!(!scope.allows(&transfer.context));
         validation[1].supported = false;
+        assert!(validated(&scope, &validation, &a.project));
+        validation[0].supported = false;
         assert!(!validated(&scope, &validation, &a.project));
+        let observed = [
+            score(vec![false, false, true]),
+            score(vec![true, true, false]),
+            score(vec![false, true, true]),
+        ];
+        let local = observed.each_ref().map(|s| local_scores(s, &[0, 1]));
+        assert_eq!(super::super::drive::choose(&local, &limits).0, Some(0));
+        assert_eq!(observed[1].passed, vec![true, true, false]);
         assert!(!validated(&scope, &[], &a.project));
         assert_ne!(
             scope.binding().unwrap(),

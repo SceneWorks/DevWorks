@@ -72,6 +72,7 @@ pub const ROLE_KEYS: [&str; 7] = [
     "roles.issueCoordinator.instructions",
     "roles.worker.instructions",
     "roles.codeReviewer.instructions",
+    "roles.planReviewer.instructions",
     "roles.dreaming.instructions",
     "roles.scheduled.instructions",
 ];

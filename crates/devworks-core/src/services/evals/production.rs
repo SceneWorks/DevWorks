@@ -88,22 +88,34 @@ pub fn prepared_sources(
         {
             return Ok(None);
         }
-        let Some(row) = read
-            .instructions()
-            .instruction_revision(&entry.skill.instruction_id, entry.skill.revision.get())?
-        else {
-            return Ok(None);
+        // The guard compared the full submitted catalog, including its digests. A
+        // scoped revision exists only in this catalog. Older receipts used installed rows.
+        let content_digest = match qualified
+            .content_digests
+            .get(entry.skill.instruction_id.as_str())
+        {
+            Some(digest) => digest.clone(),
+            None => {
+                let Some(row) = read.instructions().instruction_revision(
+                    &entry.skill.instruction_id,
+                    entry.skill.revision.get(),
+                )?
+                else {
+                    return Ok(None);
+                };
+                row.content_digest
+            }
         };
         add(
             &mut out,
             "eval.skill",
             entry.skill.instruction_id.clone(),
             entry.skill.revision.get(),
-            &row.content_digest,
+            &content_digest,
         );
         delivered.insert(
             entry.skill.instruction_id.as_str(),
-            (entry.skill.revision.get(), row.content_digest),
+            (entry.skill.revision.get(), content_digest),
         );
     }
     // A disabled item may expose a lower-precedence definition of the same name. Record

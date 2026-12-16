@@ -495,6 +495,18 @@ impl NativeProviders {
         Option<devworks_core::services::evals::skill_delivery::SkillEligibility>,
         StorageError,
     > {
+        self.verify_material(ctx, context, targets, false)
+    }
+    fn verify_material(
+        &self,
+        ctx: &InvocationContext,
+        context: &devworks_core::protocol::provider::ArtifactRef,
+        targets: Option<&[(Id, Vec<String>)]>,
+        scoped_skills: bool,
+    ) -> Result<
+        Option<devworks_core::services::evals::skill_delivery::SkillEligibility>,
+        StorageError,
+    > {
         let Some(guard) = &self.composition.instruction_guard else {
             return Ok(None);
         };
@@ -505,13 +517,14 @@ impl NativeProviders {
             .0;
         let material: devworks_core::providers::context::ProviderContext =
             serde_json::from_slice(&bytes).map_err(|_| invalid("provider instruction context"))?;
-        guard.verify(ctx, &material, targets)
+        guard.verify_scoped(ctx, &material, targets, scoped_skills)
     }
     fn verify_instruction_context(
         &self,
         ctx: &InvocationContext,
         request: &InferenceRequest,
         targets: Option<&[(Id, Vec<String>)]>,
+        scoped_skills: bool,
     ) -> Result<
         Option<devworks_core::services::evals::skill_delivery::SkillEligibility>,
         StorageError,
@@ -581,7 +594,7 @@ impl NativeProviders {
             return Ok(None);
         }
         if let InferenceInput::Generation { context, .. } = &request.input {
-            self.verify_instruction_material(ctx, context, targets)
+            self.verify_material(ctx, context, targets, scoped_skills)
         } else {
             Ok(None)
         }
@@ -920,6 +933,39 @@ impl NativeProviders {
                 return Err(StorageError::ScopeDenied);
             }
         }
+        let mut reusable_head = None;
+        let mut scoped_skills = false;
+        if (context.assignment_id().is_some() || !source_fences.is_empty())
+            && let (Some(project), InferenceInput::Generation { context: input, .. }) =
+                (context.project_id(), &request.input)
+        {
+            let scoped = read_snapshot(self.store.as_ref(), &ReadOptions::default(), |r| {
+                crate::evals::scoped_role::lookup(
+                    r.evals(),
+                    project,
+                    &request.request_id,
+                    &source_fences,
+                )
+            })?;
+            if let Some(row) = scoped {
+                if row.material != *input || nested.is_some() || context.assignment_id().is_none() {
+                    return Err(StorageError::ScopeDenied);
+                }
+                reusable_head = Some(row.head);
+                scoped_skills = source_fences
+                    .iter()
+                    .any(|f| matches!(f, devworks_core::ports::AuthorityFence::ScopedSkill { .. }));
+            } else if source_fences.iter().any(|f| {
+                matches!(
+                    f,
+                    devworks_core::ports::AuthorityFence::ScopedRole { .. }
+                        | devworks_core::ports::AuthorityFence::ScopedSkill { .. }
+                        | devworks_core::ports::AuthorityFence::ScopedLesson { .. }
+                )
+            }) {
+                return Err(StorageError::ScopeDenied);
+            }
+        }
         let mut turn_start_sequence = None;
         let mut context_head_fence = None;
         if let InferenceInput::Generation {
@@ -949,7 +995,7 @@ impl NativeProviders {
                     &context,
                     session_id,
                     &request.request_id,
-                    source,
+                    reusable_head.as_ref().unwrap_or(source),
                 )?;
                 // Capture before dispatch. Even an empty completion must have a cursor, and a
                 // concurrent redirect must be visible when continuation scans this turn.
@@ -1045,6 +1091,7 @@ impl NativeProviders {
             let published: devworks_core::protocol::provider::ArtifactRef =
                 serde_json::from_value(epoch.context)
                     .map_err(|error| invalid(error.to_string()))?;
+            let request_context = reusable_head.as_ref().unwrap_or(request_context);
             if published.artifact_id != request_context.artifact_id
                 || published.version_id != request_context.version_id
                 || published.sha256 != request_context.sha256
@@ -1214,12 +1261,20 @@ impl NativeProviders {
                                 request.attribution
                             ]),
                         ),
-                        intent: serde_json::json!({"request":logical.request_id,"selection":attempt.selection}),
+                        intent: {
+                            let mut intent=serde_json::json!({"request":logical.request_id,"selection":attempt.selection});
+                            if reusable_head.is_some() && let InferenceInput::Generation{context:input,..}=&request.input{
+                                intent["scopedRevisions"]=serde_json::json!(source_fences);
+                                intent["contextDigest"]=serde_json::json!(input.sha256);
+                            }
+                            intent
+                        },
                     },
                     Arc::new(OnceLock::new()),
                 )
             });
         let source = LazySource {
+            scoped_skills,
             disclosure: disclosure.clone(),
             custody: custody.clone(),
             owner: self.clone(),
@@ -1237,6 +1292,7 @@ impl NativeProviders {
             dream_lease,
         };
         let sink = LazySink {
+            reusable_head,
             owner: self.clone(),
             context: context.clone(),
             request: request.clone(),
@@ -1794,6 +1850,7 @@ impl NativeProviders {
         request: &InferenceRequest,
         attempt: &StoredInferenceAttempt,
         targets: Option<&[(Id, Vec<String>)]>,
+        scoped_skills: bool,
     ) -> Result<(PreparedRequest, StoredConnection, Option<i64>), StorageError> {
         let bound = devworks_core::services::usage::accounting::snapshot(attempt)?;
         let (connection, model) =
@@ -1894,7 +1951,8 @@ impl NativeProviders {
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| invalid("current OpenRouter policy"))?;
-        let skill_eligibility = self.verify_instruction_context(context, request, targets)?;
+        let skill_eligibility =
+            self.verify_instruction_context(context, request, targets, scoped_skills)?;
         let private_schemas = DreamMaterialSchemas;
         let registered_schemas = self.schemas.for_request(context);
         let materials = OwnedMaterials {
@@ -1907,18 +1965,7 @@ impl NativeProviders {
                 &registered_schemas
             },
         };
-        let role = if matches!(
-            request.purpose,
-            InferencePurpose::Planning | InferencePurpose::Implementation
-        ) && context.assignment_id().is_some()
-        {
-            read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
-                crate::evals::scoped_role(read, context, request, attempt)
-            })?
-        } else {
-            None
-        };
-        let mut prepared = encode::prepare_with_role(
+        let mut prepared = encode::prepare(
             identity,
             request,
             &capabilities,
@@ -1929,8 +1976,6 @@ impl NativeProviders {
                 artifact_bytes: 32 * 1024 * 1024,
                 request_bytes: 32 * 1024 * 1024,
             },
-            role.as_ref()
-                .map(|(before, after)| (before.as_str(), after.as_str())),
         )
         .map_err(|error| {
             if connection.profile == "EmbeddedLocal" {
@@ -2079,6 +2124,7 @@ impl devworks_core::providers::materialize::SchemaDocuments for DreamMaterialSch
 
 type SharedPrepared = Arc<Mutex<Option<PreparedRequest>>>;
 struct LazySource {
+    scoped_skills: bool,
     disclosure: Option<(disclosure::Request, Arc<OnceLock<Option<Id>>>)>,
     custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     owner: Arc<NativeProviders>,
@@ -2142,11 +2188,13 @@ impl OwnedInferenceSource for LazySource {
                     disclosure::check_prepared(tx, &scope, expected.as_ref())
                 })?;
         }
+        let scoped_skills = self.scoped_skills;
         let (mut prepared, connection, model_revision) = self.owner.prepare(
             &self.context,
             &self.request,
             attempt,
             self.instruction_targets.as_deref(),
+            scoped_skills,
         )?;
         if self.agent_turn
             && let Some(local) = &prepared.local
@@ -2238,6 +2286,7 @@ impl OwnedInferenceSource for LazySource {
                 &context,
                 &instruction_request,
                 instruction_targets.as_deref(),
+                scoped_skills,
             )?;
             let registered_schemas = owner.schemas.for_request(&context);
             for tool in &publication.tools {
@@ -2535,6 +2584,7 @@ impl OwnedInferenceSource for LazySource {
     }
 }
 struct LazySink {
+    reusable_head: Option<devworks_core::protocol::provider::ArtifactRef>,
     owner: Arc<NativeProviders>,
     context: InvocationContext,
     request: InferenceRequest,
@@ -2579,7 +2629,9 @@ impl LazySink {
                 prepared,
                 SourceProvenance {
                     context: match &self.request.input {
-                        InferenceInput::Generation { context, .. } => Some(context.clone()),
+                        InferenceInput::Generation { context, .. } => {
+                            Some(self.reusable_head.as_ref().unwrap_or(context).clone())
+                        }
                         InferenceInput::Embedding { .. } => None,
                     },
                     document_index: self.document_index.clone(),

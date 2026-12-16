@@ -12,6 +12,10 @@ use crate::{
     services::{
         artifacts::ConventionSourceSelection,
         cursor::CursorBinding,
+        evals::{
+            adoption::knowledge,
+            applicability::{self, Treatment},
+        },
         kernel::{Failure, Refusal, counter},
     },
 };
@@ -19,6 +23,7 @@ use base64::Engine;
 
 pub(super) struct DocumentRequest<'a> {
     pub owner: StoredConvention,
+    pub exact_revision: bool,
     pub scope: Option<&'a DataScope>,
     pub format: ConventionFormat,
     pub resource: Option<StoredConventionResource>,
@@ -28,6 +33,7 @@ pub(super) struct DocumentRequest<'a> {
     pub intent: serde_json::Value,
 }
 pub(super) struct PreparedDocument {
+    pub scoped_generation: Option<usize>,
     pub owner: StoredConvention,
     pub resource: Option<StoredConventionResource>,
     pub scope_revision: i64,
@@ -42,6 +48,49 @@ fn invalid(error: impl std::fmt::Display) -> StorageError {
 fn unavailable() -> Failure {
     Refusal::new(DomainErrorCode::SourceChanged, "convention_source", None).into()
 }
+/// Access to the exact owner and its Markdown source is checked by the passage reader.
+fn scoped_markdown(
+    read: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+    owner: &StoredConvention,
+) -> Result<Option<(usize, String)>, StorageError> {
+    let Some(project) = ctx.project_id().filter(|_| ctx.assignment_id().is_some()) else {
+        return Ok(None);
+    };
+    if owner.lifecycle != "Active"
+        || !applicability::has_decisions(read.evals(), project, &owner.id)?
+        || read
+            .conventions()
+            .convention(&owner.id, None, std::slice::from_ref(&owner.scope))?
+            .as_ref()
+            != Some(owner)
+    {
+        return Ok(None);
+    }
+    let Some(d) = applicability::assignment_decision(read, ctx, None)? else {
+        return Ok(None);
+    };
+    let baseline = knowledge::delivery_binding(
+        &owner.id,
+        &knowledge::convention_revision(read.conventions(), owner)?,
+    )?;
+    Ok(
+        match applicability::matched_approval(
+            read,
+            &owner.id,
+            &d.context,
+            &d.connection,
+            &baseline,
+        )? {
+            Some((generation, a)) => match a.treatment {
+                Treatment::Text(text) => Some((generation, text)),
+                _ => None,
+            },
+            None => None,
+        },
+    )
+}
+
 impl ConventionService {
     pub(super) fn prepare_document(
         &self,
@@ -63,7 +112,7 @@ impl ConventionService {
         if self.is_stopped() || env.stopped(self.clock.now_ms().get()) {
             return Err(StorageError::Cancelled.into());
         }
-        let (revision, lease) = env.read(|read| {
+        let (revision, lease, scoped_text) = env.read(|read| {
             Ok((|| {
                 let scoped = access::scope(read, ctx, request.scope, false)?;
                 let revision = queries::scope_revision(read, &scoped.readable)?;
@@ -89,10 +138,19 @@ impl ConventionService {
                         selection,
                     )?)
                 };
-                Ok::<_, Failure>((revision, lease))
+                let scoped_text = if lease.is_some()
+                    && !request.exact_revision
+                    && matches!(request.format, ConventionFormat::Markdown)
+                {
+                    scoped_markdown(read, ctx, &request.owner)?
+                } else {
+                    None
+                };
+                Ok::<_, Failure>((revision, lease, scoped_text))
             })())
         })??;
         let mut prepared = PreparedDocument {
+            scoped_generation: scoped_text.as_ref().map(|(generation, _)| *generation),
             owner: request.owner,
             resource: request.resource,
             scope_revision: revision,
@@ -109,12 +167,12 @@ impl ConventionService {
         };
         let source_revision = prepared.owner.revision.to_string();
         let intent = serde_json::to_string(&request.intent).map_err(invalid)?;
-        let cursor = CursorBinding::new(
-            ctx,
-            "conventions.source",
-            &[&intent, &source_revision],
-            revision,
-        );
+        let mut parts = vec![intent.as_str(), source_revision.as_str()];
+        let generation = prepared.scoped_generation.map(|g| format!("scoped-{g}"));
+        if let Some(g) = &generation {
+            parts.push(g);
+        }
+        let cursor = CursorBinding::new(ctx, "conventions.source", &parts, revision);
         let position = request.cursor.map(|c| cursor.decode(c)).transpose()?;
         if matches!(prepared.format, ConventionFormat::Resource) {
             let offset = position
@@ -157,20 +215,30 @@ impl ConventionService {
                 })
                 .transpose()?
                 .unwrap_or((0, 0));
-            if offset > lease.version.byte_count as u64 {
+            let size = scoped_text
+                .as_ref()
+                .map_or(lease.version.byte_count as u64, |(_, text)| {
+                    text.len() as u64
+                });
+            if offset > size {
                 return Err(StorageError::CursorExpired.into());
             }
-            let bytes = lease
-                .read_range_controlled(offset, 65540, &mut || {
-                    self.is_stopped() || env.stopped(self.clock.now_ms().get())
-                })
-                .map_err(source_error)?;
+            // Check that the approved source remains readable, even on the treatment branch.
+            let mut stopped = || self.is_stopped() || env.stopped(self.clock.now_ms().get());
+            let bytes = if let Some((_, text)) = scoped_text {
+                lease
+                    .read_range_controlled(0, 1, &mut stopped)
+                    .map_err(source_error)?;
+                let start = offset as usize;
+                text.as_bytes()[start..text.len().min(start.saturating_add(65540))].to_vec()
+            } else {
+                lease
+                    .read_range_controlled(offset, 65540, &mut stopped)
+                    .map_err(source_error)?
+            };
             let valid = match std::str::from_utf8(&bytes) {
                 Ok(s) => s,
-                Err(e)
-                    if e.error_len().is_none()
-                        && offset + (bytes.len() as u64) < lease.version.byte_count as u64 =>
-                {
+                Err(e) if e.error_len().is_none() && offset + (bytes.len() as u64) < size => {
                     std::str::from_utf8(&bytes[..e.valid_up_to()]).map_err(invalid)?
                 }
                 Err(e) => return Err(invalid(e).into()),
@@ -188,7 +256,7 @@ impl ConventionService {
             let next_char = chars
                 .checked_add(count)
                 .ok_or_else(|| invalid("source offset overflow"))?;
-            let more = next_byte < lease.version.byte_count as u64;
+            let more = next_byte < size;
             prepared.passage = Some(ConventionPassage {
                 text: GraphText(valid[..end].to_owned()),
                 offset: counter(i64::try_from(chars).map_err(invalid)?),
@@ -231,6 +299,12 @@ impl ConventionService {
             let _lease = self
                 .artifacts
                 .resolve_convention_source(read, ctx, scope, &owner, selection)?;
+        }
+        if let Some(expected) = prepared.scoped_generation
+            && scoped_markdown(read, ctx, &owner)?.map(|(generation, _)| generation)
+                != Some(expected)
+        {
+            return Err(StorageError::CursorExpired.into());
         }
         let record = model::record(&owner, self.index.status(read, &owner)?)?;
         if let Some(resource) = prepared.resource.as_ref() {

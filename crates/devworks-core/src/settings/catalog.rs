@@ -171,12 +171,13 @@ pub enum AgentRole {
     Scheduled,
 }
 impl AgentRole {
-    pub const ALL: [AgentRole; 7] = [
+    pub const ALL: [AgentRole; 8] = [
         Self::WorkspaceCoordinator,
         Self::FeatureCoordinator,
         Self::IssueCoordinator,
         Self::Worker,
         Self::CodeReviewer,
+        Self::PlanReviewer,
         Self::Dreaming,
         Self::Scheduled,
     ];
@@ -199,9 +200,6 @@ impl AgentRole {
         }
     }
     pub fn parse(name: &str) -> Option<Self> {
-        if name == Self::PlanReviewer.as_str() {
-            return Some(Self::PlanReviewer);
-        }
         Self::ALL.into_iter().find(|r| r.as_str() == name)
     }
     pub fn instructions_key(self) -> &'static str {
@@ -968,6 +966,9 @@ fn build() -> Vec<SettingDescriptor> {
         }),
         role(AgentRole::CodeReviewer, || {
             json!("Review the exact head for correctness and report findings.")
+        }),
+        role(AgentRole::PlanReviewer, || {
+            json!("Review the exact plan for material ambiguities, missing acceptance cases and assumptions.")
         }),
         role(AgentRole::Dreaming, || {
             json!("Consolidate Knowledge into checkpointed proposals.")

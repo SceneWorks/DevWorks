@@ -191,7 +191,10 @@ fn request(f: &Fx, app: &Runtime) -> Request {
     request_with_skill_visibility(f, app, false)
 }
 
-fn request_with_skill_visibility(f: &Fx, app: &Runtime, private_skill: bool) -> Request {
+fn approve_installed_skill(
+    f: &Fx,
+    app: &Runtime,
+) -> devworks_core::services::instructions::EffectiveSkill {
     app.instructions().unwrap().sync().unwrap();
     // A folder discovered on disk first becomes a draft. Seed its approved revision
     // before any optimization command, retaining the real captured artifacts.
@@ -224,6 +227,11 @@ fn request_with_skill_visibility(f: &Fx, app: &Runtime, private_skill: bool) -> 
     });
     let active = app.effective_skills().unwrap();
     let skill = active.skills.iter().find(|s| s.name == "inspect").unwrap();
+    skill.clone()
+}
+
+fn request_with_skill_visibility(f: &Fx, app: &Runtime, private_skill: bool) -> Request {
+    let skill = approve_installed_skill(f, app);
     split_suite(f, private_skill.then_some(&skill.instruction_id));
     for root in ["root-f", "root-i"] {
         large_tool_result(f, app, root);
@@ -815,7 +823,7 @@ fn optimization_applicability_requires_active_approval_and_matching_current_inpu
         let model = tx.router().route_model(&id("watch-model"))?.unwrap();
         let ctx = DecisionContext { project:project(), model:model.id.clone(), family:id("issue"), phase:id("implementation"), role:id("worker") };
         let baseline = Digest::try_from("a".repeat(64)).unwrap();
-        let revision = ApprovedRevision {
+        let revision = ApprovedRevision {candidate:None,
             run:id("confirmed-run"),scope:FrozenScope {groups:vec![ctx.clone()]}, build:tx.running_image().unwrap(),
             baseline:baseline.clone(), treatment:Treatment::Text("reviewed".into()),
             route: RouteBinding {model:model.id.clone(), model_revision:model.revision, connection:conn.id.clone(), connection_revision:conn.revision,account_revision:conn.account_revision}
@@ -844,5 +852,298 @@ fn optimization_applicability_requires_active_approval_and_matching_current_inpu
         append(tx,&project(),&source,2,None)?;
         assert!(resolve_in(tx,&source,Some(&ctx),&conn.id,&baseline,false)?.is_none());
         Ok(())
+    });
+}
+
+#[test]
+fn scoped_skill_delivers_exact_candidate_and_revokes_issued_artifact_versions() {
+    use devworks_core::protocol::records::RouteIntent;
+    use devworks_core::services::{evals::applicability::*, instructions::scoped};
+    let _case = native_runtime_case();
+    let f = fixture();
+    runtime().block_on(async {
+        let app=boot(ports(&f,Arc::new(SkillWire::default()))).await.unwrap();
+        let skill=approve_installed_skill(&f,&app);
+        applied(&f.start(&f.user,"root-i",1,1));
+        let (ctx,_)=crate::watch_tests::bind(&f,"scoped-skill-test");
+        let actor=ctx.clone();
+        let source=skill.instruction_id.clone();
+        let approval=f.tx(move |service,tx|{
+            let (execution,epoch)=actor.activation().unwrap();
+            let session=actor.session_id().unwrap();
+            service.begin_turn(tx,session,actor.assignment_id().unwrap(),execution,epoch)?.unwrap();
+            let model=tx.router().route_model(&id("watch-model"))?.unwrap();
+            let conn=tx.router().connection(&id("watch-connection"))?.unwrap();
+            let pin=StoredPin {
+                session_id:session.clone(),pin_id:id("scope-pin"),revision:1,
+                model_id:model.id.clone(),connection_id:conn.id.clone(),upstream_model_id:Some("fixture-model".into()),
+                endpoint_profile:Some(conn.profile.clone()),identity_origin:"Resolved".into(),
+                intent:serde_json::to_string(&RouteIntent::DevWorksAuto{}).unwrap(),requested_effort:"Default".into(),
+                effective_effort:"Default".into(),required_capabilities:vec!["tools".into()],replaced_pin_id:None,
+                reason:"Initial".into(),updated_at_ms:T0,
+            };
+            tx.router().put_session_pin(&pin,None)?;
+            let context=assignment_decision_in(tx,&actor,None)?.unwrap().context;
+            let a=ApprovedRevision {
+                run:id("confirmed-skill"),scope:FrozenScope{groups:vec![context]},
+                build:tx.running_image().unwrap(),baseline:scoped::skill_binding_in(tx,&project(),&source)?.unwrap(),
+                candidate:Some(devworks_core::services::evals::adoption::revision(2,&"b".repeat(64))?),
+                treatment:Treatment::Text("Read the approved scoped instructions.".into()),
+                route:RouteBinding{model:model.id,model_revision:model.revision,connection:conn.id,connection_revision:conn.revision,account_revision:conn.account_revision},
+            };
+            append(tx,&project(),&source,0,Some(&a))?;
+            Ok(a)
+        });
+        let stamp=read(&*f.store,|s|scoped::effective_for(s,&ctx,ctx.project_id())).stamp().unwrap();
+        let candidate=stamp.skills.iter().find(|s|s.instruction_id==skill.instruction_id).unwrap();
+        assert_eq!(candidate.revision,2);
+        assert_eq!(candidate.content_digest,"b".repeat(64));
+        let record=|actor:&InvocationContext,revision:Option<&str>| {
+            let mut input=json!({"kind":"skills.read","instructionId":skill.instruction_id});
+            if let Some(n)=revision {input["revision"]=json!(n)}
+            let frame=json!({"mode":"Query","protocol":PROTOCOL,"queryId":"read-skill","schemaRevision":8,"body":input});
+            let reply=json!(app.query(actor,"skills.read",frame.to_string().as_bytes()).unwrap());
+            assert!(reply["result"]["value"].is_object(),"{reply}");
+            reply["result"]["value"].clone()
+        };
+        let chosen=record(&ctx,None);
+        assert_eq!(chosen["revision"],"2");
+        assert_eq!(record(&ctx,Some("2"))["content"],chosen["content"]);
+        assert_eq!(record(&ctx,Some("1"))["content"],skill.content);
+        assert_eq!(record(&f.user,None)["content"],skill.content);
+        let body=|actor:&InvocationContext,reference:&Value|{
+            let frame=json!({"protocol":PROTOCOL,"queryId":"read-body","query":{"kind":"Read","artifactId":reference["artifactId"],"versionId":reference["versionId"]},"limit":1});
+            json!(app.query(actor,"artifacts.read",frame.to_string().as_bytes()).unwrap())
+        };
+        assert!(body(&ctx,&chosen["content"])["result"].is_null(),"the approval grants no artifact access");
+        let baseline:devworks_core::protocol::provider::ArtifactRef=serde_json::from_value(skill.content.clone()).unwrap();
+        let assignment = ctx.assignment_id().unwrap().0.clone();
+        f.tx(move |_,tx|tx.artifacts().add_link(&ArtifactLink{
+            version_id:baseline.version_id,
+            subject:SubjectKey{kind:"assignment",id:assignment},
+            purpose:LinkPurpose::Reference,
+        }));
+        let delivered=body(&ctx,&chosen["content"]);
+        assert!(delivered.to_string().contains("Read the approved scoped instructions."),"{delivered}");
+        let exact_reply = serde_json::to_string(&serde_json::from_value::<DomainQueryReply>(delivered.clone()).unwrap()).unwrap();
+        let historical = scoped::history_text(exact_reply.clone()).unwrap();
+        assert!(!historical.contains("Read the approved scoped instructions."));
+        let base_stamp=app.effective_skills_in(Some(&project())).unwrap().stamp().unwrap();
+        let base: devworks_core::providers::context::ProviderContext=serde_json::from_value(json!({
+            "version":1,"instructions":[base_stamp.text_block()],"skillStamp":base_stamp,
+            "messages":[{"role":"User","content":[{"kind":"ToolResult","callId":"open","isError":false,
+                "content":[{"kind":"Text","text":historical}]}]}],"parameters":{}
+        })).unwrap();
+        let route=devworks_core::protocol::provider::NativeBinding{
+            connection_id:approval.route.connection.clone(),account_revision:Revision::new(approval.route.account_revision).unwrap(),
+            endpoint_profile:devworks_core::protocol::provider::EndpointProfile::CompatibleChat,
+            model_id:approval.route.model.clone(),context_epoch:devworks_core::protocol::Counter::new(0).unwrap()
+        };
+        let phase=approval.scope.groups[0].phase.as_str().to_owned();
+        let replay=||read(&*f.store,|r|{
+            let mut material=base.clone();
+            let fences=scoped::apply_scoped_skills(r,&ctx,&phase,&route,&mut material)?;
+            Ok((json!(material),fences))
+        });
+        let (eligible,fences)=replay();
+        assert_eq!(eligible["messages"][0]["content"][0]["content"][0]["text"],exact_reply);
+        assert_eq!(eligible["skillStamp"]["digest"],stamp.digest);
+        let gate=ctx.clone();
+        f.tx(move |_,tx|devworks_core::services::fences::inference_fences_hold(tx,&gate,&fences)).then_some(()).expect("candidate send gate");
+        assert!(body(&f.user,&chosen["content"])["result"].is_null());
+        assert_eq!(std::fs::read_to_string(f.h.root.join("skills/inspect/SKILL.md")).unwrap(), SKILL);
+        let source=skill.instruction_id.clone();
+        f.tx(move |_,tx|{
+            let mut other=approval;
+            other.scope.groups[0].phase=id("different-phase");
+            append(tx,&project(),&source,1,Some(&other))
+        });
+        let (outside,fences)=replay();
+        assert!(fences.is_empty());
+        assert_eq!(outside["messages"][0]["content"][0]["content"][0]["text"],historical);
+        assert_eq!(record(&ctx,None)["content"],skill.content);
+        assert!(body(&ctx,&chosen["content"])["result"].is_null());
+        assert!(body(&ctx,&skill.content).to_string().contains("Read the task carefully"));
+        app.shutdown().await;
+    });
+}
+
+#[test]
+fn optimization_role_plans_exact_input_and_fences_rollback_before_send() {
+    use crate::approval_wait::{pinned_agent_session, runtime_with};
+    use devworks_core::{
+        protocol::{
+            provider::InferenceInput,
+            records::{RouteIntent, TierName},
+        },
+        services::evals::applicability::*,
+        settings::catalog::AgentRole,
+    };
+    let _case = native_runtime_case();
+    let f = fixture();
+    let wire = JobWire::new(vec![]);
+    runtime().block_on(async {
+        let app = runtime_with(&f, Arc::new(Authority), wire.clone(), |_| {}).await;
+        let (ctx, agent) = pinned_agent_session(&f);
+        let actor = ctx.clone();
+        let pin = f.tx(move |service, tx| {
+            let session = actor.session_id().unwrap();
+            let (execution, epoch) = actor.activation().unwrap();
+            service
+                .begin_turn(
+                    tx,
+                    session,
+                    actor.assignment_id().unwrap(),
+                    execution,
+                    epoch,
+                )?
+                .map_err(|e| StorageError::InvalidRecord(format!("turn: {e:?}")))?;
+            let mut pin = tx.router().session_pin(session)?.unwrap();
+            let revision = pin.revision;
+            pin.intent = serde_json::to_string(&RouteIntent::Tier {
+                tier: TierName::Low,
+            })
+            .unwrap();
+            tx.router().put_session_pin(&pin, Some(revision))
+        });
+        let route = devworks_core::services::router::choice_of(&pin).unwrap();
+        let (head, binding) = devworks_engine::agent_turns::publish_first_context(
+            app.turn_engine(),
+            &ctx,
+            &agent,
+            &route,
+        )
+        .unwrap();
+        let plan = || {
+            devworks_engine::agent_turns::plan_generation(
+                app.turn_engine(),
+                &ctx,
+                &route,
+                &binding,
+                &head,
+            )
+        };
+        let actor = ctx.clone();
+        let candidate_text = "Scoped role for this request. ".repeat(16);
+        let replacement = candidate_text.clone();
+        let (source, project) = f.tx(move |_, tx| {
+            let current = assignment_decision_in(tx, &actor, None)?
+                .expect("current assignment and routed model");
+            let role = AgentRole::parse(current.context.role.as_str()).unwrap();
+            let setting = devworks_core::services::settings::role_instructions(
+                tx.configuration(),
+                role,
+                Some(&current.context.project),
+            )
+            .unwrap();
+            let source = devworks_core::services::instructions::role_item_id(
+                role,
+                &ConfigScope::from(&setting.source.source_scope),
+            );
+            let model = tx.router().route_model(&current.context.model)?.unwrap();
+            let conn = tx.router().connection(&current.connection)?.unwrap();
+            let project = current.context.project.clone();
+            let approved = ApprovedRevision {
+                run: id("approved-role-campaign"),
+                candidate: None,
+                scope: FrozenScope {
+                    groups: vec![current.context],
+                },
+                build: tx.running_image().unwrap(),
+                baseline: role_binding(
+                    tx.instructions(),
+                    &source,
+                    &setting.text,
+                    setting.source.revision.get(),
+                )?,
+                treatment: Treatment::Text(replacement),
+                route: RouteBinding {
+                    model: model.id,
+                    model_revision: model.revision,
+                    connection: conn.id,
+                    connection_revision: conn.revision,
+                    account_revision: conn.account_revision,
+                },
+            };
+            append(tx, &project, &source, 0, Some(&approved))?;
+            Ok((source, project))
+        });
+        assert!(
+            matches!(plan(), Err(StorageError::InvalidRecord(reason)) if reason.contains("context window"))
+        );
+        // The scripted runtime offers the full tool catalog. A larger qualified model
+        // revision changes both window capacity and approval applicability.
+        let (approved_project, approved_source) = (project.clone(), source.clone());
+        let revised = f.tx(move |_, tx| {
+            let (_, approved) = devworks_core::services::evals::applicability::head(
+                tx.evals(),
+                &approved_project,
+                &approved_source,
+            )?;
+            let mut approved = approved.expect("active role approval");
+            let mut model = tx.router().route_model(&approved.route.model)?.unwrap();
+            let previous = model.revision;
+            model.context_tokens = Some(524_288);
+            model.revision += 1;
+            tx.router().put_route_model(&model, Some(previous))?;
+            approved.route.model_revision = model.revision;
+            approved.run = id("approved-large-window-campaign");
+            Ok(approved)
+        });
+        let baseline_plan = plan().unwrap();
+        let (approved_project, approved_source) = (project.clone(), source.clone());
+        f.tx(move |_, tx| append(tx, &approved_project, &approved_source, 1, Some(&revised)));
+        let exact = plan().unwrap();
+        let replay = plan().unwrap();
+        let InferenceInput::Generation {
+            context: material, ..
+        } = &exact.request.input
+        else {
+            panic!("expected generation")
+        };
+        assert_ne!(head.sha256, material.sha256);
+        assert_eq!(
+            exact.attempt.input_tokens - baseline_plan.attempt.input_tokens,
+            material.byte_length.get() - head.byte_length.get()
+        );
+        assert_ne!(exact.request.request_id, baseline_plan.request.request_id);
+        assert_eq!(json!(replay.request), json!(exact.request));
+        let (bytes, origin) = app
+            .artifacts()
+            .read_exact(&*f.store, &ctx, material, 1024 * 1024)
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains(&candidate_text)
+        );
+        assert_eq!(origin["derived"]["sourceContext"], json!(head));
+        assert_eq!(
+            app.recover_native_context_head(&ctx, ctx.session_id().unwrap())
+                .unwrap()
+                .unwrap()
+                .0,
+            head
+        );
+        let fences = exact.source_fences.clone();
+        let actor = ctx.clone();
+        f.tx(move |_, tx| {
+            assert!(devworks_core::services::fences::inference_fences_hold(
+                tx, &actor, &fences
+            )?);
+            append(tx, &project, &source, 2, None)?;
+            assert!(!devworks_core::services::fences::inference_fences_hold(
+                tx, &actor, &fences
+            )?);
+            Ok(())
+        });
+        let _ = app
+            .providers()
+            .unwrap()
+            .produce_cancellable(exact, None)
+            .await;
+        assert!(wire.requests().is_empty());
+        assert_eq!(json!(plan().unwrap().request), json!(baseline_plan.request));
+        app.shutdown().await;
     });
 }

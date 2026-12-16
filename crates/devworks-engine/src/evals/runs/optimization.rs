@@ -294,7 +294,11 @@ impl Worker {
         }
         if [Split::Train, Split::Validation, Split::Sealed]
             .into_iter()
-            .any(|s| !inputs.iter().any(|i| i.split == s))
+            .any(|s| {
+                !inputs
+                    .iter()
+                    .any(|i| i.split == s && i.case.origin == req.project)
+            })
         {
             return Err(unavailable(
                 "Training, validation and fresh confirmation cases are all required.",

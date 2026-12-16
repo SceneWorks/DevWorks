@@ -364,9 +364,14 @@ impl Driver<'_> {
                 eligible_indices.push(index);
             }
         }
+        let local = validation
+            .iter()
+            .enumerate()
+            .filter_map(|(i, input)| (input.case.origin == c.request.project).then_some(i))
+            .collect::<Vec<_>>();
         let supported = eligible_indices
             .iter()
-            .map(|i| scores[*i].clone())
+            .map(|i| applicability::local_scores(&scores[*i], &local))
             .collect::<Vec<_>>();
         let (Some(index), _) = choose(&supported, &c.request.limits) else {
             return Ok(Step::ValidationRejected {
@@ -520,7 +525,7 @@ impl Driver<'_> {
     }
 }
 
-fn choose(scores: &[Score], limits: &rsi::Limits) -> (Option<usize>, Vec<String>) {
+pub(super) fn choose(scores: &[Score], limits: &rsi::Limits) -> (Option<usize>, Vec<String>) {
     let mut best = None;
     let mut reasons = Vec::new();
     let base = &scores[0];

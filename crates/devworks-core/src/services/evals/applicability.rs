@@ -64,6 +64,8 @@ pub enum Treatment {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovedRevision {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<super::trial::SubjectRevision>,
     pub run: Id,
     pub scope: FrozenScope,
     pub build: Digest,
@@ -160,25 +162,25 @@ impl Reader<'_> {
             Self::Write(tx) => tx.work(),
         }
     }
-    fn evals(&mut self) -> &dyn EvalRead {
+    pub(crate) fn evals(&mut self) -> &dyn EvalRead {
         match self {
             Self::Snapshot(s) => s.evals(),
             Self::Write(tx) => tx.evals(),
         }
     }
 }
-fn resolve_current(
-    mut read: Reader<'_>,
+pub(crate) fn matching(
+    read: &mut Reader<'_>,
     source: &Id,
     current: Option<&DecisionContext>,
     connection: &Id,
     baseline: &Digest,
     explicit_choice: bool,
-) -> Result<Option<Treatment>, StorageError> {
+) -> Result<Option<(usize, ApprovedRevision)>, StorageError> {
     let Some(current) = current.filter(|_| !explicit_choice) else {
         return Ok(None);
     };
-    let Some(a) = head(read.evals(), &current.project, source)?.1 else {
+    let (sequence, Some(a)) = head(read.evals(), &current.project, source)? else {
         return Ok(None);
     };
     if !a.scope.allows(current)
@@ -198,7 +200,7 @@ fn resolve_current(
                 && c.account_revision == a.route.account_revision
         })
     {
-        Ok(Some(a.treatment))
+        Ok(Some((sequence, a)))
     } else {
         Ok(None)
     }
@@ -211,14 +213,15 @@ pub fn resolve_in(
     baseline: &Digest,
     explicit_choice: bool,
 ) -> Result<Option<Treatment>, StorageError> {
-    resolve_current(
-        Reader::Write(tx),
+    matching(
+        &mut Reader::Write(tx),
         source,
         current,
         connection,
         baseline,
         explicit_choice,
     )
+    .map(|v| v.map(|(_, a)| a.treatment))
 }
 /// Used by native consumers with their current source material. Unknown, ambiguous,
 /// overridden or drifted contexts retain the current owner-approved baseline.
@@ -230,14 +233,15 @@ pub fn resolve(
     baseline: &Digest,
     explicit_choice: bool,
 ) -> Result<Option<Treatment>, StorageError> {
-    resolve_current(
-        Reader::Snapshot(read),
+    matching(
+        &mut Reader::Snapshot(read),
         source,
         current,
         connection,
         baseline,
         explicit_choice,
     )
+    .map(|v| v.map(|(_, a)| a.treatment))
 }
 
 /// Bind the exact live role and its mirrored resource revision. The approval owner
@@ -287,8 +291,34 @@ pub struct NativeDecision {
     pub connection: Id,
 }
 
-fn decision(
-    mut read: Reader<'_>,
+pub fn readiness_planning(
+    read: &dyn ReadSnapshot,
+    role: Option<crate::settings::catalog::AgentRole>,
+    root: &Id,
+) -> Result<bool, StorageError> {
+    planning_override(&mut Reader::Snapshot(read), role, root)
+}
+fn planning_override(
+    read: &mut Reader<'_>,
+    role: Option<crate::settings::catalog::AgentRole>,
+    root: &Id,
+) -> Result<bool, StorageError> {
+    use crate::{services::work::plan_review, settings::catalog::AgentRole};
+    Ok(match role {
+        Some(AgentRole::PlanReviewer) => true,
+        Some(AgentRole::FeatureCoordinator) => !match read {
+            Reader::Snapshot(s) => {
+                plan_review::reports_needing_disposition(s.work(), s.indexing(), root, false)?
+            }
+            Reader::Write(tx) => plan_review::reports_needing_disposition_in(*tx, root)?,
+        }
+        .is_empty(),
+        _ => false,
+    })
+}
+
+pub(crate) fn decision(
+    read: &mut Reader<'_>,
     ctx: &crate::context::InvocationContext,
     phase: Option<&str>,
 ) -> Result<Option<NativeDecision>, StorageError> {
@@ -350,11 +380,50 @@ fn decision(
     if work.project_id != *project {
         return Ok(None);
     }
-    let phase = match (phase, role) {
-        (Some(phase), _) => phase,
-        (None, AgentRole::Worker) => "implementation",
-        _ => return Ok(None),
+    let Some(turn) = read.runs().session_turn(session)? else {
+        return Ok(None);
     };
+    let Some(activation) = read.runs().activation(&turn.execution_id)? else {
+        return Ok(None);
+    };
+    let (store_id, restore_epoch, boot) = match read {
+        Reader::Snapshot(s) => (
+            &s.stamp().store_id,
+            s.stamp().restore_epoch,
+            s.stamp().boot_id.as_ref(),
+        ),
+        Reader::Write(tx) => (
+            &tx.store().store_id,
+            tx.store().restore_epoch,
+            tx.store().boot_id.as_ref(),
+        ),
+    };
+    if store_id != ctx.store_id()
+        || restore_epoch != ctx.restore_epoch().get()
+        || boot != Some(&turn.boot_id)
+        || turn.assignment_id != a.id
+        || a.execution_id.as_ref() != Some(&turn.execution_id)
+        || activation.root_id != a.root_id
+        || activation.owner_epoch != turn.owner_epoch
+        || turn.boot_id != activation.boot_id
+        || ctx
+            .activation()
+            .is_some_and(|(owner, epoch)| owner != &turn.execution_id || epoch != turn.owner_epoch)
+    {
+        return Ok(None);
+    }
+    let implementation = activation.purpose
+        == crate::ports::storage::ActivationPurpose::Implementation
+        && !planning_override(read, Some(role), &a.root_id.0)?;
+    let actual_phase = if implementation {
+        "implementation"
+    } else {
+        "planning"
+    };
+    if phase.is_some_and(|p| p != actual_phase) {
+        return Ok(None);
+    }
+    let phase = actual_phase;
     Ok(Some(NativeDecision {
         context: DecisionContext {
             project: project.clone(),
@@ -376,12 +445,157 @@ pub fn assignment_decision(
     ctx: &crate::context::InvocationContext,
     phase: Option<&str>,
 ) -> Result<Option<NativeDecision>, StorageError> {
-    decision(Reader::Snapshot(read), ctx, phase)
+    decision(&mut Reader::Snapshot(read), ctx, phase)
 }
 pub fn assignment_decision_in(
     tx: &mut dyn WriteTransaction,
     ctx: &crate::context::InvocationContext,
     phase: Option<&str>,
 ) -> Result<Option<NativeDecision>, StorageError> {
-    decision(Reader::Write(tx), ctx, phase)
+    decision(&mut Reader::Write(tx), ctx, phase)
+}
+
+/// A compact reference to one exact scoped decision; identical text reapproved later
+/// has a different generation. The project-local journal owns the full evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleWitness {
+    pub decision: DecisionContext,
+    pub connection: Id,
+    pub source: Id,
+    pub generation: usize,
+    pub run: Id,
+}
+
+pub struct ScopedRole {
+    pub witness: RoleWitness,
+    pub before: String,
+    pub after: String,
+}
+
+pub fn matched_approval(
+    read: &dyn ReadSnapshot,
+    source: &Id,
+    current: &DecisionContext,
+    connection: &Id,
+    baseline: &Digest,
+) -> Result<Option<(usize, ApprovedRevision)>, StorageError> {
+    matching(
+        &mut Reader::Snapshot(read),
+        source,
+        Some(current),
+        connection,
+        baseline,
+        false,
+    )
+}
+
+fn current_role(
+    read: &mut Reader<'_>,
+    ctx: &crate::context::InvocationContext,
+    role: crate::settings::catalog::AgentRole,
+    phase: &str,
+) -> Result<Option<ScopedRole>, StorageError> {
+    use crate::{
+        ports::storage::ConfigScope,
+        services::{instructions::role_item_id, settings::role_instructions},
+    };
+    let Some(project) = ctx.project_id() else {
+        return Ok(None);
+    };
+    let sources = [
+        ConfigScope::Project(project.clone()),
+        ConfigScope::Workspace,
+    ];
+    let mut active = false;
+    for scope in sources {
+        if has_decisions(read.evals(), project, &role_item_id(role, &scope))? {
+            active = true;
+            break;
+        }
+    }
+    if !active {
+        return Ok(None);
+    }
+    let Some(d) = decision(read, ctx, Some(phase))? else {
+        return Ok(None);
+    };
+    if d.context.role.as_str() != role.as_str() {
+        return Ok(None);
+    }
+    let effective = role_instructions(read.config(), role, Some(project))
+        .map_err(|_| StorageError::ViewUnavailable)?;
+    let source = role_item_id(role, &ConfigScope::from(&effective.source.source_scope));
+    let baseline = role_binding(
+        read.instructions(),
+        &source,
+        &effective.text,
+        effective.source.revision.get(),
+    )?;
+    let Some((generation, approved)) = matching(
+        read,
+        &source,
+        Some(&d.context),
+        &d.connection,
+        &baseline,
+        false,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Treatment::Text(after) = approved.treatment else {
+        return Ok(None);
+    };
+    Ok(Some(ScopedRole {
+        witness: RoleWitness {
+            decision: d.context,
+            connection: d.connection,
+            source,
+            generation,
+            run: approved.run,
+        },
+        before: effective.text,
+        after,
+    }))
+}
+pub fn scoped_role(
+    read: &dyn ReadSnapshot,
+    ctx: &crate::context::InvocationContext,
+    role: crate::settings::catalog::AgentRole,
+    phase: &str,
+) -> Result<Option<ScopedRole>, StorageError> {
+    current_role(&mut Reader::Snapshot(read), ctx, role, phase)
+}
+pub fn role_still_current(
+    tx: &mut dyn WriteTransaction,
+    ctx: &crate::context::InvocationContext,
+    expected: &RoleWitness,
+) -> Result<bool, StorageError> {
+    let Some(role) = crate::settings::catalog::AgentRole::parse(expected.decision.role.as_str())
+    else {
+        return Ok(false);
+    };
+    Ok(current_role(
+        &mut Reader::Write(tx),
+        ctx,
+        role,
+        expected.decision.phase.as_str(),
+    )?
+    .is_some_and(|v| v.witness == *expected))
+}
+
+pub fn matched_approval_in(
+    tx: &mut dyn WriteTransaction,
+    source: &Id,
+    current: &DecisionContext,
+    connection: &Id,
+    baseline: &Digest,
+) -> Result<Option<(usize, ApprovedRevision)>, StorageError> {
+    matching(
+        &mut Reader::Write(tx),
+        source,
+        Some(current),
+        connection,
+        baseline,
+        false,
+    )
 }
