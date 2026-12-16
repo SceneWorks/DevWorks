@@ -3606,6 +3606,18 @@ pub fn load_spent_sealed_split(
     let key = spent_split_evidence_key(sealed_split_manifest_digest)
         .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
     let ledger_run_id = spent_split_ledger_run_id();
+    // A harness confirmation spends its split before its first dispatch, including when
+    // it stops without a report. Both experiment owners must respect the same holdout.
+    let hex = extract_digest_hex(sealed_split_manifest_digest)
+        .ok_or_else(|| StorageError::InvalidRecord("invalid sealed split digest".into()))?;
+    if read
+        .eval_evidence(project, &ledger_run_id, &format!("rsi/manifest/{hex}"))?
+        .is_some()
+    {
+        return Err(StorageError::InvalidRecord(
+            "sealed manifest already reserved".into(),
+        ));
+    }
     let Some(val) = read.eval_evidence(project, &ledger_run_id, &key)? else {
         return Ok(None);
     };

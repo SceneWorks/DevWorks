@@ -233,7 +233,7 @@ impl TrialOutcome {
         }
     }
 
-    fn validate(&self) -> Result<(), TaskQualificationError> {
+    pub(super) fn validate(&self) -> Result<(), TaskQualificationError> {
         match self {
             Self::Completed {
                 turns_used,

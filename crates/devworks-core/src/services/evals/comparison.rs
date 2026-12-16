@@ -5,6 +5,7 @@ mod judged;
 mod native;
 mod paired;
 mod recorded;
+pub mod rsi;
 
 pub use judged::{JudgeObservation, RubricSelection, recorded_selections};
 pub use native::{

@@ -882,3 +882,6 @@ mod native_sources;
 
 #[path = "monitor.rs"]
 pub(super) mod monitor;
+
+#[path = "comparison/rsi.rs"]
+mod rsi_cases;

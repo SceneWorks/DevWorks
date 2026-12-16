@@ -1571,6 +1571,11 @@ impl NativeTrials {
                     json!(witness),
                 )?;
             }
+            // Bind the executable that produced this receipt. Historical trials without this
+            // evidence remain readable but cannot confirm a frozen harness revision.
+            if let Some(image) = tx.running_image() {
+                put(tx, &project, &receipt.id, "trial/producer-v1".into(), json!(image))?;
+            }
             // Keep volatile timing out of the frozen measurement and receipt identity.
             put(tx,&project,&receipt.id,"trial/economics-v1".into(),
                 json!({"elapsedMs":elapsed.as_millis(),"managedTools":managed_tools}))?;
