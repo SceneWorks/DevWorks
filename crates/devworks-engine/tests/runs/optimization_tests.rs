@@ -4,6 +4,8 @@
 mod optimization_decisions;
 
 use super::*;
+#[path = "adapter_interaction_tests.rs"]
+mod adapter_interaction_tests;
 #[path = "optimized_training_imports.rs"]
 mod optimized_training_imports;
 #[path = "../common/sampler_tokenizer.rs"]
@@ -64,44 +66,81 @@ fn ports(f: &Fx, wire: Arc<dyn StreamingHttp>) -> Composition {
     ports
 }
 
+const SPLIT_CASES: &[(&str, &str, &str)] = &[
+    (
+        "train-case",
+        "cases/train/debugging/trace.json",
+        "TRAIN_PUBLIC Find the failing branch.",
+    ),
+    (
+        "validation-case",
+        "cases/validation/debugging/check.json",
+        "VALIDATION_PUBLIC Identify the failed check.",
+    ),
+    (
+        "sealed-case",
+        "cases/sealed/debugging/test.json",
+        "SEALED_PUBLIC Explain the failing test.",
+    ),
+    (
+        "second-sealed",
+        "cases/sealed/debugging/log.json",
+        "SEALED_SECOND Explain the log.",
+    ),
+];
+
 fn split_suite(f: &Fx, private_skill: Option<&Id>, separate_graders: bool) {
-    split_suite_with_cases(
-        f,
-        private_skill,
-        separate_graders,
-        &[
-            (
-                "train-case",
-                "cases/train/debugging/trace.json",
-                "TRAIN_PUBLIC Find the failing branch.",
-            ),
-            (
-                "validation-case",
-                "cases/validation/debugging/check.json",
-                "VALIDATION_PUBLIC Identify the failed check.",
-            ),
-            (
-                "sealed-case",
-                "cases/sealed/debugging/test.json",
-                "SEALED_PUBLIC Explain the failing test.",
-            ),
-            (
-                "second-sealed",
-                "cases/sealed/debugging/log.json",
-                "SEALED_SECOND Explain the log.",
-            ),
-        ],
-    );
+    split_suite_with_cases(f, private_skill, separate_graders, SPLIT_CASES);
 }
 
 fn split_suite_with_cases(
     f: &Fx,
     private_skill: Option<&Id>,
     separate_graders: bool,
-    cases: &[(&'static str, &str, &str)],
+    cases: &[(&str, &str, &str)],
+) {
+    named_split_suite_with_cases(
+        f,
+        private_skill,
+        separate_graders,
+        "paid-suite",
+        None,
+        cases,
+    );
+}
+
+fn named_split_suite(
+    f: &Fx,
+    private_skill: Option<&Id>,
+    separate_graders: bool,
+    suite: &str,
+    sealed_lineage: Option<&str>,
+) {
+    named_split_suite_with_cases(
+        f,
+        private_skill,
+        separate_graders,
+        suite,
+        sealed_lineage,
+        SPLIT_CASES,
+    );
+}
+
+fn named_split_suite_with_cases(
+    f: &Fx,
+    private_skill: Option<&Id>,
+    separate_graders: bool,
+    suite: &str,
+    sealed_lineage: Option<&str>,
+    cases: &[(&str, &str, &str)],
 ) {
     let mut resources = Vec::new();
     let mut projects = json!({});
+    let held_out = if suite == "paid-suite" {
+        "held-out".to_owned()
+    } else {
+        format!("{suite}-held-out")
+    };
     for &(name, path, task) in cases {
         let mut case = json!({"task":task,"source":name,"capturedAtMs":T0,"readOnly":true,
             "files":{},"checksPass":true,"reviewApproved":true,"grade":{"expectedAnswer":"complete",
@@ -113,13 +152,29 @@ fn split_suite_with_cases(
                 skill.as_str().to_owned()
             )]);
         }
+        let mut path = path.to_owned();
+        let mut name = name.to_owned();
+        if suite != "paid-suite" {
+            name = format!("{suite}-{name}");
+            case["task"] = json!(format!("{suite} {task}"));
+            case["source"] = json!(name);
+            case["files"] = json!({"task.txt":name});
+            let (parent, file) = path.rsplit_once('/').unwrap();
+            let file = if file == "test.json" {
+                sealed_lineage.map(|lineage| format!("{lineage}.json"))
+            } else {
+                None
+            }
+            .unwrap_or_else(|| format!("{suite}-{file}"));
+            path = format!("{parent}/{file}");
+        }
         let frozen = FrozenTrial::freeze(serde_json::from_value(case.clone()).unwrap()).unwrap();
-        let check = if separate_graders && name != "train-case" {
-            "held-out"
+        let check = if separate_graders && !path.starts_with("cases/train/") {
+            held_out.as_str()
         } else {
             "finish"
         };
-        let resource = seed_text_in(f, name, None, &case.to_string(), true);
+        let resource = seed_text_in(f, &name, None, &case.to_string(), true);
         resources.push(
             json!({"path":path,"artifact":resource,"sha256":resource["sha256"],
             "byteCount":resource["byteLength"],"executable":false}),
@@ -137,21 +192,26 @@ fn split_suite_with_cases(
           "caseProjects":projects}});
     if separate_graders {
         let mut check = source["checks"][0].clone();
-        check["id"] = json!("held-out");
+        check["id"] = json!(held_out);
         source["checks"].as_array_mut().unwrap().push(check);
         let metrics = source["comparison"]["metrics"].as_array_mut().unwrap();
         let mut metric = metrics[0].clone();
-        metric["checkId"] = json!("held-out");
+        metric["checkId"] = json!(held_out);
         metrics.push(metric);
     }
-    let doc = seed_text_in(
-        f,
-        "optimization-suite-doc",
-        None,
-        "# Review task outcomes",
-        true,
-    );
-    insert_approved_suite(f, doc, source, resources);
+    let (document, title) = if suite == "paid-suite" {
+        (
+            "optimization-suite-doc".to_owned(),
+            "# Review task outcomes".to_owned(),
+        )
+    } else {
+        (
+            format!("{suite}-doc"),
+            format!("# Review task outcomes for {suite}"),
+        )
+    };
+    let doc = seed_text_in(f, &document, None, &title, true);
+    insert_named_suite(f, suite, doc, source, resources);
 }
 
 fn evidence(f: &Fx, app: &Runtime, bytes: &[u8], provenance: Value) -> Value {
@@ -656,22 +716,16 @@ fn scripted_policy(
         template: verifier.template_identity().clone(),
     }
 }
-impl StreamingHttp for SkillWire {
-    fn open(
-        &self,
-        request: &HttpRequest,
-        _: &StreamLimits,
-        _: &Cancellation,
-    ) -> Result<Box<dyn HttpStream>, TransportError> {
-        let payload: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
-        let messages = payload["messages"].as_array().unwrap();
+impl SkillWire {
+    fn reply(&self, messages: &[Value]) -> String {
         let text = messages.last().unwrap()["content"].as_str().unwrap();
         let prompt: Value = serde_json::from_str(text).unwrap_or(Value::Null);
-        let reply = if let Some(transcript) = prompt["transcript"].as_array() {
+        if let Some(transcript) = prompt["transcript"].as_array() {
             match transcript.as_slice(){
                 []=>{
-                    let system=messages[0]["content"].as_str().unwrap();
-                    let line=system.lines().find(|s|s.starts_with("- inspect (")).unwrap();
+                    let line = messages.iter().filter_map(|message| message["content"].as_str())
+                        .flat_map(str::lines).find(|s|s.starts_with("- inspect ("))
+                        .expect("trial instructions advertise the installed skill");
                     let skill=line.rsplit_once(", id ").unwrap().1.strip_suffix(')').unwrap();
                     json!({"operation":"skills.read","arguments":{"instructionId":skill}})
                 }
@@ -702,7 +756,20 @@ impl StreamingHttp for SkillWire {
                 1 => REFINE.to_owned(),
                 _ => panic!("unexpected proposer request"),
             }
-        };
+        }
+    }
+}
+
+impl StreamingHttp for SkillWire {
+    fn open(
+        &self,
+        request: &HttpRequest,
+        _: &StreamLimits,
+        _: &Cancellation,
+    ) -> Result<Box<dyn HttpStream>, TransportError> {
+        let payload: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+        let messages = payload["messages"].as_array().unwrap();
+        let reply = self.reply(messages);
         let mut frame = json!({"choices":[{"index":0,"delta":{"content":reply},"finish_reason":"stop"}],
             "usage":{"prompt_tokens":100,"completion_tokens":128,"total_tokens":228}});
         if let Some(verifier) = self.verifier.lock().unwrap().as_ref() {

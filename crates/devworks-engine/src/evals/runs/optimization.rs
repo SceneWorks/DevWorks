@@ -4,6 +4,7 @@
 mod applicability;
 mod decisions;
 mod drive;
+mod interaction;
 mod sampling;
 pub use decisions::ReviewAction;
 pub use drive::TrainingSample;
@@ -51,7 +52,20 @@ pub struct Request {
     #[serde(default, skip_serializing_if = "Policy::unchanged")]
     pub policy: Policy,
 }
+pub struct InteractionRequest {
+    pub project: ProjectId,
+    pub run: Id,
+    pub suite: Id,
+    pub revision: Revision,
+    pub adapter: Id,
+    pub diagnostic: bool,
+}
 pub enum Command {
+    CompareAdapter(Box<InteractionRequest>),
+    CancelComparison {
+        project: ProjectId,
+        run: Id,
+    },
     Estimate(Box<Request>),
     Start {
         request: Box<Request>,
@@ -532,6 +546,8 @@ impl crate::Runtime {
         let w = &self.suite_worker;
         let project = match &command {
             Command::Sample(sample) => &sample.project,
+            Command::CompareAdapter(request) => &request.project,
+            Command::CancelComparison { project, .. } => project,
             Command::Start { request, .. } | Command::Estimate(request) => &request.project,
             Command::Cancel { project, .. }
             | Command::Advance { project, .. }
@@ -563,11 +579,46 @@ impl crate::Runtime {
                 .await?
                 .ok_or(StorageError::ScopeDenied)?;
             let result = training::decide(w, &ctx, &state, trial, *approve).await?;
-            let mut view = state.view(w, &ctx).await?;
+            let mut view = state
+                .view(w, &context(w, &ctx, &state.campaign.run, &project))
+                .await?;
             view["trainingDecision"] = result;
             return Ok(view);
         }
         let run = match command {
+            Command::CompareAdapter(request) => {
+                let state = load(w, &ctx, &project, Some(&request.run))
+                    .await?
+                    .ok_or(StorageError::ScopeDenied)?;
+                let lease = Lease::take(
+                    &w.optimizations,
+                    identity("interaction", &json!([project, request.run]))?,
+                )?;
+                let result =
+                    Box::pin(interaction::compare(w, &ctx, *request, lease.1.clone())).await?;
+                let mut view = state
+                    .view(w, &context(w, &ctx, &state.campaign.run, &project))
+                    .await?;
+                view["adapterComparison"] = result;
+                return Ok(view);
+            }
+            Command::CancelComparison { run, .. } => {
+                let state = load(w, &ctx, &project, Some(&run))
+                    .await?
+                    .ok_or(StorageError::ScopeDenied)?;
+                let key = identity("interaction", &json!([project, run]))?;
+                if let Some(token) = w
+                    .optimizations
+                    .lock()
+                    .map_err(|_| StorageError::Busy)?
+                    .get(&key)
+                {
+                    token.cancel();
+                }
+                return state
+                    .view(w, &context(w, &ctx, &state.campaign.run, &project))
+                    .await;
+            }
             Command::Sample(sample) => {
                 return Box::pin(self.sample_from_snapshot(&ctx, *sample)).await;
             }
@@ -675,6 +726,8 @@ impl crate::Runtime {
                 .await?
                 .ok_or(StorageError::ScopeDenied)?;
         }
-        state.view(w, &ctx).await
+        state
+            .view(w, &context(w, &ctx, &state.campaign.run, &project))
+            .await
     }
 }

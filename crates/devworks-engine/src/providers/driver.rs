@@ -428,6 +428,21 @@ impl NativePreparation {
     }
 }
 impl NativeProviders {
+    pub(crate) fn adapter_build(
+        &self,
+    ) -> Result<
+        &devworks_core::services::router::qualified_adapter::InstalledBuildIdentity,
+        StorageError,
+    > {
+        self.composition
+            .adapter_runtime
+            .as_ref()
+            .map(|manager| manager.installed_build())
+            .ok_or_else(|| {
+                StorageError::InvalidRecord("The qualified adapter runtime is unavailable".into())
+            })
+    }
+
     pub fn new(
         store: Arc<dyn ApplicationStore>,
         artifacts: Arc<ArtifactService>,
@@ -560,12 +575,33 @@ impl NativeProviders {
                         row["contract"]["owner"] == serde_json::json!(ctx.principal())
                             && row["run"] == serde_json::json!(operation_id.0)
                     }
-                    None => crate::evals::rollout_capture::optimized::authorized_draw(
-                        read,
-                        ctx,
-                        project,
-                        &operation_id.0,
-                    )?,
+                    None => {
+                        if let Some(plan) = read.evals().eval_evidence(
+                            project,
+                            &operation_id.0,
+                            "optimization/interaction-plan-v1",
+                        )? {
+                            plan["owner"] == serde_json::json!(ctx.principal())
+                                && plan["project"] == serde_json::json!(project)
+                                && plan["experiment"] == serde_json::json!(operation_id.0)
+                                && read.running_image().is_some_and(|producer| {
+                                    plan["routes"]["producer"] == serde_json::json!(producer)
+                                })
+                                && matches!(&request.options.selection,
+                                    ModelSelection::Model { model_id } if
+                                        ["base", "adapter"].into_iter().any(|arm|
+                                            plan["routes"][arm].as_str() == Some(model_id.as_str())
+                                        )
+                                )
+                        } else {
+                            crate::evals::rollout_capture::optimized::authorized_draw(
+                                read,
+                                ctx,
+                                project,
+                                &operation_id.0,
+                            )?
+                        }
+                    }
                 };
                 Ok(owned
                     && read.sessions().session(session_id)?.is_some_and(|s| {

@@ -393,6 +393,30 @@ async fn sealed_comparison_qualifies_via_correctness_lift_and_persists_full_bind
     assert_eq!(spent.report_digest, report.report_digest);
     assert_eq!(spent.adapter_digest, bindings.adapter.adapter_digest);
     spent.verify_digest().unwrap();
+
+    // A pre-upgrade admission carries only the D5 digest. Look up the unique
+    // stored report and refuse absent or duplicate records.
+    write(&*store, move |tx| {
+        let found = load_unique_sealed_report(tx.evals(), &report.report_digest)?;
+        assert_eq!(found, report);
+        assert!(load_unique_sealed_report(tx.evals(), &digest_ref("missing")).is_err());
+        let duplicate = id("duplicate-sealed-report");
+        let mut body = tx
+            .evals()
+            .eval_evidence(&owner, &run_id, SEALED_COMPARISON_REPORT_EVIDENCE_KEY)?
+            .unwrap();
+        body["runId"] = serde_json::json!(duplicate);
+        tx.evals().insert_eval_evidence(&EvalEvidence {
+            project_id: owner.clone(),
+            run_id: duplicate,
+            key: SEALED_COMPARISON_REPORT_EVIDENCE_KEY.into(),
+            body,
+            calibration: None,
+        })?;
+        assert!(load_unique_sealed_report(tx.evals(), &report.report_digest).is_err());
+        Ok(())
+    })
+    .unwrap();
 }
 
 // ---------------------------------------------------------------------------

@@ -272,7 +272,7 @@ fn seed_prompt_in(f: &Fx, artifact: &'static str, project: Option<&'static str>)
 
 pub(super) fn seed_text_in(
     f: &Fx,
-    artifact: &'static str,
+    artifact: &str,
     project: Option<&'static str>,
     text: &str,
     instruction: bool,
@@ -286,6 +286,7 @@ pub(super) fn seed_text_in(
     let blob = digest.clone();
     let version = format!("{artifact}-v1");
     let version_id = version.clone();
+    let artifact_id = id(artifact);
     f.tx(move |_, tx| {
         let scope = project.map_or(ArtifactScope::Workspace, |p| {
             ArtifactScope::Project(ProjectId(id(p)))
@@ -293,7 +294,7 @@ pub(super) fn seed_text_in(
         tx.artifacts()
             .put_blob(&blob, size as i64, "fixture", &relative)?;
         tx.artifacts().insert_artifact(&StoredArtifact {
-            id: id(artifact),
+            id: artifact_id.clone(),
             origin_project_id: scope.project().cloned(),
             origin_work_id: None,
             title: "Job prompt".into(),
@@ -314,7 +315,7 @@ pub(super) fn seed_text_in(
         })?;
         tx.artifacts().insert_version(&StoredVersion {
             id: id(&version_id),
-            artifact_id: id(artifact),
+            artifact_id,
             version_no: 1,
             blob_digest: blob,
             byte_count: size as i64,

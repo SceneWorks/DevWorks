@@ -111,3 +111,16 @@ In **Optimization runs**, choose **Resume one optimization step** to advance the
 Under **Local training permissions**, select a successful training trial and approve its replay. A qualified example can supply a fresh draw through the original approved route. Select a trusted local directory with regular files named `policy.json` (the DW-F23 PolicyIdentity), `config.json` and `tokenizer.json`. Qwen 3.8 also uses `chat_template.jinja`. Qwen 4 uses the temporal patch size in its vision configuration. These files identify the sampler and verify its prompt. They do not load weights or switch the serving model.
 
 Set a draw number and a separate spending limit in millionths of a US dollar. Choose **Capture fresh scored example**. Keep the number unchanged when checking a completed draw. After a failed draw, inspect usage before choosing a new number. A provider must attest to the same policy and report scored tokens for each turn. Ordinary chat responses cannot supply training data. Refusal or revocation blocks further use of the example.
+
+### Separate a harness change from an adapter change
+
+Inspect a finished optimization made with the frozen local base. Expand **Compare harness and adapter effects**. Choose another approved suite that measures the same subject with fresh sealed cases. Enter the qualified adapter route ID. DevWorks checks the installed build, base and opt-in adapter before dispatch. It retains the original default model.
+
+Each case runs four times. Read the arms in this order.
+
+1. Original harness with the base model.
+2. Candidate harness with the base model.
+3. Original harness with the adapter.
+4. Candidate harness with the adapter.
+
+The interaction is the harness effect with the adapter minus the harness effect without it. A positive quality difference means more passes. A negative resource difference means less consumption. Check coverage, critical losses and uncertainty before interpreting a mean. The report cannot authorize adoption. If no harness qualified, **Run isolated diagnostic** freezes an exploratory candidate and reports measurements only.

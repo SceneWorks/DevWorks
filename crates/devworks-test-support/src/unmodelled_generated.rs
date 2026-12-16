@@ -1424,6 +1424,9 @@ impl EvalRead for Unmodelled {
     fn eval_evidence(&self, _: &ProjectId, _: &Id, _: &str) -> Result<Option<Value>, StorageError> {
         unmodelled()
     }
+    fn sealed_report_locations(&self, _: &str) -> Result<Vec<(ProjectId, Id)>, StorageError> {
+        unmodelled()
+    }
     fn training_dataset_ids(
         &self,
         _: &ProjectId,

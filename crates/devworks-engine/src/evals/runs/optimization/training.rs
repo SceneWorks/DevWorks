@@ -113,7 +113,7 @@ pub(crate) fn authorize_read(
     Ok(())
 }
 
-fn keys(i: &Input) -> Result<Vec<String>, StorageError> {
+pub(super) fn keys(i: &Input) -> Result<Vec<String>, StorageError> {
     let f = &i.case.frozen;
     Ok(vec![
         format!("lineage/{}", i.lineage.as_str()),
@@ -342,14 +342,21 @@ fn reserve_held_out(
 }
 
 fn held_out_keys(manifest: &dataset::TrainingDatasetManifest) -> Result<Vec<String>, StorageError> {
+    dataset_case_keys(
+        manifest
+            .splits
+            .development
+            .cases
+            .iter()
+            .chain(&manifest.splits.sealed_final.cases),
+    )
+}
+
+pub(super) fn dataset_case_keys<'a>(
+    cases: impl Iterator<Item = &'a dataset::FrozenDatasetCaseRecord>,
+) -> Result<Vec<String>, StorageError> {
     let mut keys = BTreeSet::new();
-    for case in manifest
-        .splits
-        .development
-        .cases
-        .iter()
-        .chain(&manifest.splits.sealed_final.cases)
-    {
+    for case in cases {
         let ids = &case.identities;
         keys.insert(format!("grader-id/{}", hash(&ids.grader_id)?.as_str()));
         keys.insert(format!("grader/{}", ids.grader_digest.as_str()));

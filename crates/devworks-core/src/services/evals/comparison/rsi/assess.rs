@@ -163,7 +163,11 @@ pub struct Report {
 
 // Independent unit = one previously unseen lineage. Both observations are bounded by
 // the preregistered cap. Hoeffding's two-sided interval also guards zero variance.
-fn interval(values: &[f64], cap: f64, alpha: f64) -> Option<Interval> {
+pub(in crate::services::evals::comparison) fn interval(
+    values: &[f64],
+    cap: f64,
+    alpha: f64,
+) -> Option<Interval> {
     if values.is_empty() {
         return None;
     }
