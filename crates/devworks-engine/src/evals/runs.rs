@@ -1,5 +1,6 @@
 //! The effect worker for all suite run triggers. Trials, judgements and their usage retain the
 //! native execution owners; this worker only selects and sequences the exact suite inputs.
+pub mod optimization;
 use crate::effect_consumer::{PanicReasons, STANDARD_RETRY, effect_consumer};
 use crate::providers::driver::NativeProviders;
 use crate::trials::build::{BuildTrials, BundledManagedWorker};
@@ -45,6 +46,7 @@ fn unavailable(message: &str) -> StorageError {
 }
 
 pub(crate) struct Worker {
+    optimizations: optimization::Active,
     store: Arc<dyn ApplicationStore>,
     artifacts: Arc<ArtifactService>,
     grading: Arc<EvalService>,
@@ -82,6 +84,7 @@ impl Worker {
             artifacts,
             grading,
             live: OnceLock::new(),
+            optimizations: Default::default(),
             service: OnceLock::new(),
             builds: OnceLock::new(),
             managed_worker,

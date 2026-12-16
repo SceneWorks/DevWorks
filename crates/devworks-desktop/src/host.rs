@@ -1771,6 +1771,28 @@ impl Backend for DesktopBackend {
             .eval_opportunities(&self.host.ctx, project)
             .map_err(|e| e.to_string())
     }
+    fn optimize(
+        &self,
+        project: &ProjectId,
+        command: devworks_engine::evals::runs::optimization::Command,
+        received: ControlEpoch,
+    ) -> Result<serde_json::Value, String> {
+        use devworks_engine::evals::runs::optimization::Command;
+        if matches!(&command, Command::Start { .. } | Command::Advance { .. })
+            && !self.host.runtime.control_quiet_since(received)
+        {
+            return Err("Release desktop control and review the optimization again.".into());
+        }
+        let ctx = self
+            .host
+            .ctx
+            .clone()
+            .with_lineage(Some(project.clone()), None, None);
+        self.host
+            .async_runtime
+            .block_on(self.host.runtime.optimize(&ctx, command))
+            .map_err(|e| e.to_string())
+    }
     fn eval_task_economics(
         &self,
         project: Option<&ProjectId>,

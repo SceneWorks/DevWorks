@@ -11,6 +11,7 @@ pub(crate) mod managed_code_review;
 pub mod managed_effect;
 #[path = "native/managed_pair.rs"]
 mod managed_pair;
+pub(crate) mod optimization;
 use super::*;
 use crate::{
     mcp_sampling::McpSampling, package_host::inference::person_grant,
@@ -65,6 +66,8 @@ struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     instruction: Option<InstructionBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    optimization: Option<optimization::FrozenDraft>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     build: Option<BuildEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     build_preparation: Option<String>,
@@ -102,6 +105,7 @@ struct TierBinding {
 enum OwnerInput {
     Managed(devworks_core::services::evals::managed_profile::Arm),
     Instruction(Box<InstructionBinding>),
+    Optimization(Box<(InstructionBinding, optimization::FrozenDraft)>),
     Tier(TierBinding),
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -216,6 +220,13 @@ pub fn campaign(ctx: &InvocationContext, arm: &Id) -> Id {
         "trial-arm",
         &(ctx.project_id(), ctx.principal(), ctx.invocation_id(), arm),
     )
+}
+pub(crate) fn receipt_id(ctx: &InvocationContext, arm: &Id, repetition: u16) -> Id {
+    opaque("trial-run", &(campaign(ctx, arm), repetition))
+}
+
+pub(crate) fn build_arm_ids(controls: &Id) -> [Id; 2] {
+    [BuildArm::Baseline, BuildArm::Candidate].map(|role| opaque("build-arm", &(controls, role)))
 }
 fn project(
     ctx: &InvocationContext,
@@ -913,7 +924,7 @@ impl NativeTrials {
         let project = project(ctx, self.store.as_ref())?;
         self.authorize_build_case(host, &controls, case).await?;
         let roles = [BuildArm::Baseline, BuildArm::Candidate];
-        let ids = roles.map(|role| opaque("build-arm", &(&controls.id, role)));
+        let ids = build_arm_ids(&controls.id);
         let mut arms = Vec::new();
         for ((role, id), image) in roles.into_iter().zip(&ids).zip(images) {
             let bound = host
@@ -942,7 +953,7 @@ impl NativeTrials {
         self.begin_arms(ctx, arms, case, repetitions, None).await?;
         Ok(ids)
     }
-    async fn authorize_build_case(
+    pub(crate) async fn authorize_build_case(
         &self,
         host: &build::BuildTrials,
         arm: &TrialArm,
@@ -1007,11 +1018,15 @@ impl NativeTrials {
         let source = serde_json::to_string(case.private_snapshot())
             .map_err(|_| invalid("snapshot unavailable"))?;
         let chunks = evidence_chunks(&source);
-        let (instruction, tier, managed) = match input {
-            Some(OwnerInput::Managed(policy)) => (None, None, Some(policy)),
-            Some(OwnerInput::Instruction(bound)) => (Some(*bound), None, None),
-            Some(OwnerInput::Tier(bound)) => (None, Some(bound), None),
-            None => (None, None, None),
+        let (instruction, tier, managed, optimization) = match input {
+            Some(OwnerInput::Managed(policy)) => (None, None, Some(policy), None),
+            Some(OwnerInput::Instruction(bound)) => (Some(*bound), None, None, None),
+            Some(OwnerInput::Tier(bound)) => (None, Some(bound), None, None),
+            Some(OwnerInput::Optimization(pair)) => {
+                let (instruction, draft) = *pair;
+                (Some(instruction), None, None, Some(draft))
+            }
+            None => (None, None, None, None),
         };
         let manifests: Vec<_> = arms
             .into_iter()
@@ -1033,6 +1048,7 @@ impl NativeTrials {
                         managed,
                         managed_trial,
                         instruction: instruction.clone(),
+                        optimization: optimization.clone(),
                         tier: tier.clone(),
                         snapshot: case.identity.clone().try_into().expect("snapshot digest"),
                         repetitions,
@@ -1175,7 +1191,7 @@ impl NativeTrials {
             return Err(invalid("repetition outside frozen configuration"));
         }
         let campaign = campaign(ctx, &m.arm.id);
-        let id = opaque("trial-run", &(&campaign, repetition));
+        let id = receipt_id(ctx, &m.arm.id, repetition);
         static OWNERS: std::sync::OnceLock<Repetitions> = std::sync::OnceLock::new();
         let slot = OWNERS
             .get_or_init(Repetitions::default)
@@ -1223,7 +1239,10 @@ impl NativeTrials {
         let started = std::time::Instant::now();
         let mut workspace = self.workspace.clone();
         let mut reviewed_material = None;
-        if let Some(bound) = &m.instruction
+        if let Some(draft) = &m.optimization {
+            self.apply_optimization(ctx, m, draft, &mut workspace)
+                .await?;
+        } else if let Some(bound) = &m.instruction
             && let Some(w) = &bound.dreaming
         {
             let (verified, material) = self
@@ -1306,7 +1325,12 @@ impl NativeTrials {
                     .map(|r| (format!("instruction/{}", r.path), r.bytes))
                     .collect(),
             );
-            workspace.skills = material.skill.map(Arc::new);
+            workspace.skills = material.skill.map(|catalog| {
+                Arc::new(tools::SandboxSkills {
+                    catalog,
+                    draft: None,
+                })
+            });
         }
         let mut execution = m.clone();
         let selected = match &m.tier {
@@ -1410,7 +1434,7 @@ impl NativeTrials {
                     skill_catalog: workspace
                         .skills
                         .as_ref()
-                        .and_then(|set| set.stamp.as_ref())
+                        .and_then(|set| set.catalog.stamp.as_ref())
                         .map(|stamp| stamp.text_block().text),
                 };
                 run_one_with_worker(
@@ -1841,6 +1865,13 @@ impl TrialInference for Agent<'_> {
     }
 }
 
+fn read_skill_document(step: &TrialStep, instruction_id: &Id) -> bool {
+    step.observation["result"]["kind"] == "artifacts.read"
+        && step.resolved.iter().any(
+            |resource| matches!(resource, Resource::Skill(id) if id == instruction_id.as_str()),
+        )
+}
+
 fn receipt(
     m: &Manifest,
     case: &FrozenTrial,
@@ -1919,13 +1950,26 @@ fn receipt(
         )),
     };
     use devworks_core::services::instructions::adoption::TrialSkillSubject;
-    let skill_evidence = m.instruction.as_ref().and_then(|binding| binding.skill.as_ref()).map(|subject| match subject {
-        TrialSkillSubject::Absent => TrialSkillEvidence::Absent,
-        TrialSkillSubject::Present(instruction_id) if run.steps.iter().any(|step| {
-            step.resolved.iter().any(|access| matches!(access, Resource::Skill(id) if id == instruction_id.as_str()))
-        }) => TrialSkillEvidence::Read { instruction_id: instruction_id.clone() },
-        TrialSkillSubject::Present(instruction_id) => TrialSkillEvidence::Unread { instruction_id: instruction_id.clone() },
-    });
+    let skill_evidence = m
+        .instruction
+        .as_ref()
+        .and_then(|binding| binding.skill.as_ref())
+        .map(|subject| match subject {
+            TrialSkillSubject::Absent => TrialSkillEvidence::Absent,
+            TrialSkillSubject::Present(instruction_id)
+                if run
+                    .steps
+                    .iter()
+                    .any(|step| read_skill_document(step, instruction_id)) =>
+            {
+                TrialSkillEvidence::Read {
+                    instruction_id: instruction_id.clone(),
+                }
+            }
+            TrialSkillSubject::Present(instruction_id) => TrialSkillEvidence::Unread {
+                instruction_id: instruction_id.clone(),
+            },
+        });
     let unread = matches!(skill_evidence, Some(TrialSkillEvidence::Unread { .. }));
     let outcome = if unread && run.unavailable.is_none() {
         TrialOutcome::InfrastructureFailure {
@@ -2039,6 +2083,22 @@ impl crate::Runtime {
 mod tests {
     use super::*;
 
+    #[test]
+    fn denied_private_skill_access_cannot_prove_delivery() {
+        let skill = Id::new("protected-skill").unwrap();
+        let mut step = TrialStep {
+            turn: 1,
+            request_id: Id::new("request").unwrap(),
+            action: json!({"operation":"artifacts.read"}),
+            observation: json!({"kind":"Rejected"}),
+            resolved: vec![Resource::Skill(skill.as_str().into())],
+            inference: None,
+        };
+        assert!(!read_skill_document(&step, &skill));
+        step.observation = json!({"kind":"Result","result":{"kind":"artifacts.read","value":{"kind":"Text","content":"text"}}});
+        assert!(read_skill_document(&step, &skill));
+    }
+
     fn test_case() -> FrozenTrial {
         FrozenTrial::freeze(TrialCase {
             source: "native receipt roundtrip".into(),
@@ -2081,6 +2141,7 @@ mod tests {
             repetitions: 5,
             chunks: 1,
             instruction: None,
+            optimization: None,
             build: None,
             build_preparation: None,
             tier: None,

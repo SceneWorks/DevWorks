@@ -585,7 +585,7 @@ pub struct Runtime {
     #[cfg(any(test, feature = "test-support"))]
     scheduled_inference: Option<Arc<crate::scheduled_inference::ScheduledInference>>,
     evals: Arc<EvalSupervisor>,
-    suite_worker: Arc<crate::evals::runs::Worker>,
+    pub(crate) suite_worker: Arc<crate::evals::runs::Worker>,
     approvals: Arc<ApprovalService>,
     resumes: Arc<ResumeDispatcher>,
     prices: Option<Arc<crate::prices::PriceSupervisor>>,

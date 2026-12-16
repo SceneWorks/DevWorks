@@ -520,6 +520,66 @@ impl NativeProviders {
             // The Dreaming owner freezes its two instruction revisions in the sweep.
             return Ok(None);
         }
+        // Isolated optimization receives only the frozen trial material. Never
+        // append the operator's current skill catalog to a sealed or training case.
+        if let InferenceInput::Generation {
+            context,
+            session_id,
+            tools,
+            ..
+        } = &request.input
+            && let Attribution::Service {
+                operation_id,
+                project_id: Some(project),
+            } = &request.attribution
+            && ctx.principal_kind() == PrincipalKind::Human
+            && ctx.project_id() == Some(project)
+            && ctx.invocation_id() == &operation_id.0
+            && ctx.session_id() == Some(session_id)
+            && session_id == &devworks_core::services::evals::runs::usage_session(&operation_id.0)
+            && read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+                let Some(row) =
+                    read.evals()
+                        .eval_evidence(project, &operation_id.0, "optimization/plan-v1")?
+                else {
+                    return Ok(false);
+                };
+                Ok(
+                    row["contract"]["owner"] == serde_json::json!(ctx.principal())
+                        && row["run"] == serde_json::json!(operation_id.0)
+                        && read.sessions().session(session_id)?.is_some_and(|s| {
+                            crate::package_host::inference::is_evaluation_session(
+                                &s,
+                                ctx,
+                                operation_id,
+                            )
+                        }),
+                )
+            })?
+        {
+            let (bytes, source) = self
+                .artifacts
+                .read_exact(self.store.as_ref(), ctx, context, 8 * 1024 * 1024)
+                .map_err(crate::turn_error::artifact_read_fault)?;
+            let material: devworks_core::providers::context::ProviderContext =
+                serde_json::from_slice(&bytes).map_err(|_| StorageError::ScopeDenied)?;
+            if !tools.is_empty()
+                || targets.is_none_or(|t| !t.is_empty())
+                || ctx.root_id().is_some()
+                || ctx.worktree().is_some()
+                || material.validate().is_err()
+                || !material.instruction_stamps.is_empty()
+                || material.skill_stamp.is_some()
+                || material.lesson_stamp.is_some()
+                || source["principalKind"] != "Host"
+                || source["producedBy"].as_str() != Some(self.store.info().host_actor.0.as_str())
+                || source["derived"]
+                    != serde_json::json!({"kind":"EvaluationContext","sessionId":session_id,"suiteOperationId":operation_id,"requestId":request.request_id})
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            return Ok(None);
+        }
         if let InferenceInput::Generation { context, .. } = &request.input {
             self.verify_instruction_material(ctx, context, targets)
         } else {

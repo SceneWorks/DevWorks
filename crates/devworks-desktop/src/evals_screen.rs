@@ -2,6 +2,7 @@
 mod economics;
 mod opportunities;
 mod ops;
+mod optimization;
 mod policy;
 mod results;
 mod runs;
@@ -100,6 +101,7 @@ pub enum EvalsSlot {
     Results(u64),
     ReadTaskEconomics(u64, Id),
     ReadOpportunities(u64),
+    Optimization(u64),
     Asset(u64),
     Estimate(u64),
     StartRun(ProjectId),
@@ -137,6 +139,7 @@ pub struct EvalsScreen {
     results: Paged<EvalSuiteResult>,
     economics: economics::Details,
     opportunities: opportunities::Panel,
+    optimizer: optimization::Panel,
     related_exceptions: Option<EvalSuiteExceptionOverlay>,
     selected: Option<Id>,
     retained_id: String,
@@ -224,6 +227,9 @@ impl Screen for EvalsScreen {
 
     fn apply(&mut self, cx: &mut Cx, slot: EvalsSlot, reply: Reply) {
         match (slot, reply) {
+            (EvalsSlot::Optimization(ticket), Reply::Task(result)) => {
+                self.optimizer.apply(ticket, result);
+            }
             (EvalsSlot::ReadOpportunities(generation), Reply::Task(result)) => {
                 self.opportunities.apply(generation, result);
             }
@@ -478,7 +484,11 @@ impl Screen for EvalsScreen {
                     ui.separator();
                 }
                 if let Some(project) = &self.project {
-                    self.opportunities.ui(cx, ui, project);
+                    if let Some(id) = self.opportunities.ui(cx, ui, project) {
+                        self.optimizer.nominate(id);
+                    }
+                    self.optimizer
+                        .ui(cx, ui, project, &self.suites.items, self.record.as_ref());
                 }
                 self.suites_ui(cx, ui);
                 if self.suite_loading {
@@ -499,6 +509,7 @@ fn suite_page(page: EvalSuitePage) -> Page<EvalSuiteRecord> {
 impl EvalsScreen {
     fn clear_scope(&mut self) {
         self.opportunities.clear();
+        self.optimizer.clear();
         self.suites.reset();
         self.history.reset();
         self.results.reset();

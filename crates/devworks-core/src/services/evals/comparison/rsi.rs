@@ -9,7 +9,7 @@ use crate::ports::storage::{
 };
 use crate::protocol::{ActorId, Id, ProjectId, provider::Digest};
 use crate::services::evals::{economics, sealed_comparison as sealed, trial};
-pub use assess::{CaseResult, Contrast, Interval, Path, Report};
+pub use assess::{CaseResult, Contrast, Interval, Observation, Path, Report};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 
@@ -91,7 +91,7 @@ fn validate(plan: &Plan) -> Result<(), StorageError> {
             "native sampling cannot attest a required provider seed",
         ));
     }
-    let l = &plan.limits;
+    validate_limits(&plan.limits)?;
     if plan.max_turns == 0
         || plan.max_output_tokens == 0
         || plan.temperature.is_some_and(|t| !(0.0..=2.0).contains(&t))
@@ -100,18 +100,8 @@ fn validate(plan: &Plan) -> Result<(), StorageError> {
         || plan.cases.len() > super::MAX_RUNS_PER_ARM
         || plan.training_lineages.is_empty()
         || plan.validation_lineages.is_empty()
-        || l.min_pairs < 2
-        || l.max_resource == 0
-        || !(0.5..1.).contains(&l.confidence)
-        || !(0.0..=1.).contains(&l.min_quality_gain)
-        || l.min_quality_gain == 0.
-        || !(0.0..1.).contains(&l.quality_noninferiority)
-        || !(0.0..1.).contains(&l.subgroup_noninferiority)
-        || !(0.0..=f64::from(l.max_resource)).contains(&l.max_mean_increase)
-        || !(0.0..=f64::from(l.max_resource)).contains(&l.min_saving)
-        || l.min_saving == 0.
     {
-        return Err(invalid("invalid harness comparison design or limits"));
+        return Err(invalid("invalid optimization population or settings"));
     }
     let mut lineages = HashSet::new();
     let mut identities = HashSet::new();
@@ -291,6 +281,17 @@ pub fn preregister(
             {
                 return Err(invalid("sealed lineage used during development"));
             }
+            if tx
+                .evals()
+                .eval_evidence(
+                    &p,
+                    &ledger,
+                    &format!("rsi/development-case/{}", c.identity.as_str()),
+                )?
+                .is_some()
+            {
+                return Err(invalid("sealed case used during development"));
+            }
         }
         for key in keys.iter().chain(&development) {
             if tx.evals().eval_evidence(&p, &ledger, key)?.is_some() {
@@ -469,4 +470,64 @@ pub fn confirm(
         put(tx, &project, &run, REPORT, &report)?;
         Ok(report)
     })
+}
+
+/// Use the sealed scorer for development too, without allowing development rows
+/// into a confirmation. Caller supplies a receipt from its authorized run.
+pub fn development_observation(
+    read: &dyn crate::ports::storage::ReadSnapshot,
+    receipt: &trial::TrialReceipt,
+    resource: Resource,
+) -> Result<Observation, StorageError> {
+    let usage = economics::trial::arm(read, receipt)?;
+    assess::observation(receipt, &usage, resource)
+}
+
+/// Register development exposure before sending a single training example.
+/// A crashed/no-win campaign still consumes these lineages for future confirmation.
+pub fn expose_development(
+    tx: &mut dyn WriteTransaction,
+    project: &ProjectId,
+    cases: &[(Digest, Digest)],
+) -> Result<(), StorageError> {
+    let ledger = sealed::spent_split_ledger_run_id();
+    let projects = sealed::list_all_store_project_ids(tx.projects())?;
+    for (lineage, identity) in cases {
+        for p in &projects {
+            for key in [
+                format!("rsi/lineage/{}", lineage.as_str()),
+                format!("rsi/case/{}", identity.as_str()),
+            ] {
+                if tx.evals().eval_evidence(p, &ledger, &key)?.is_some() {
+                    return Err(invalid("sealed material cannot be used for development"));
+                }
+            }
+        }
+        for key in [
+            format!("rsi/development/{}", lineage.as_str()),
+            format!("rsi/development-case/{}", identity.as_str()),
+        ] {
+            if tx.evals().eval_evidence(project, &ledger, &key)?.is_none() {
+                put(tx, project, &ledger, &key, &true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_limits(l: &Limits) -> Result<(), StorageError> {
+    if l.min_pairs < 2
+        || l.max_resource == 0
+        || !(0.5..1.).contains(&l.confidence)
+        || !(0.0..=1.).contains(&l.min_quality_gain)
+        || l.min_quality_gain == 0.
+        || !(0.0..1.).contains(&l.quality_noninferiority)
+        || !(0.0..1.).contains(&l.subgroup_noninferiority)
+        || !(0.0..=f64::from(l.max_resource)).contains(&l.max_mean_increase)
+        || !(0.0..=f64::from(l.max_resource)).contains(&l.min_saving)
+        || l.min_saving == 0.
+    {
+        return Err(invalid("invalid harness comparison design or limits"));
+    }
+    Ok(())
 }

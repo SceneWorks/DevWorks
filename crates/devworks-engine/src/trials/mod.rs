@@ -29,7 +29,7 @@ use std::{
 };
 use tools::{Sandbox, Step};
 
-const MAX_TURNS: u8 = 64;
+pub(crate) const MAX_TURNS: u8 = 64;
 const LIMITATION: &str = "Contamination detection covers only recorded access.";
 pub type Files = BTreeMap<String, String>;
 
@@ -445,7 +445,7 @@ async fn run_trials(
 #[derive(Clone)]
 struct Workspace {
     instruction_resources: Arc<BTreeMap<String, Vec<u8>>>,
-    skills: Option<Arc<devworks_core::services::instructions::adoption::TrialSkillSet>>,
+    skills: Option<Arc<tools::SandboxSkills>>,
     git: PathBuf,
     storage: Arc<dyn GitTransportFiles>,
     processes: Arc<dyn devworks_core::ports::process::ProcessHost>,

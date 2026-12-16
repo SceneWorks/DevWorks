@@ -1,6 +1,9 @@
 use super::EvalsSlot;
 use crate::{backend::TaskOutput, decisions_screen::json_view, screen::Cx, theme};
-use devworks_core::{protocol::ProjectId, services::evals::opportunities::Opportunity};
+use devworks_core::{
+    protocol::{Id, ProjectId},
+    services::evals::opportunities::Opportunity,
+};
 use eframe::egui::{self, Ui};
 
 #[derive(Default)]
@@ -28,7 +31,8 @@ impl Panel {
         }));
     }
 
-    pub(super) fn ui(&mut self, cx: &mut Cx, ui: &mut Ui, project: &ProjectId) {
+    pub(super) fn ui(&mut self, cx: &mut Cx, ui: &mut Ui, project: &ProjectId) -> Option<Id> {
+        let mut selected = None;
         ui.collapsing("Improvement opportunities", |ui| {
             let online = !self.loading && cx.online().is_ok();
             if ui.add_enabled(online, egui::Button::new("Find recurring work")).clicked() {
@@ -53,16 +57,17 @@ impl Panel {
                 Some(Ok(rows)) => {
                     ui.label("These hypotheses need matched trials to establish savings. Associated model costs can overlap across opportunities.");
                     for row in rows {
-                        show_opportunity(cx, ui, row);
+                        if show_opportunity(cx, ui, row) { selected = Some(row.id.clone()); }
                     }
                 }
                 None => {}
             }
         });
+        selected
     }
 }
 
-fn show_opportunity(cx: &mut Cx, ui: &mut Ui, row: &Opportunity) {
+fn show_opportunity(cx: &mut Cx, ui: &mut Ui, row: &Opportunity) -> bool {
     let title = format!(
         "{} · {} · {} of {} tasks",
         row.pattern.label(),
@@ -98,6 +103,9 @@ fn show_opportunity(cx: &mut Cx, ui: &mut Ui, row: &Opportunity) {
                 ui.label(format!("Observed task window · {} ms", window));
             }
             ui.label(format!("Opportunity ID · {}", row.id.as_str()));
+            let selected = ui
+                .button("Configure optimization for this opportunity")
+                .clicked();
             for evidence in &row.evidence {
                 let grades: Vec<_> = evidence
                     .grades
@@ -124,5 +132,8 @@ fn show_opportunity(cx: &mut Cx, ui: &mut Ui, row: &Opportunity) {
                         }
                     });
             }
-        });
+            selected
+        })
+        .body_returned
+        == Some(true)
 }
