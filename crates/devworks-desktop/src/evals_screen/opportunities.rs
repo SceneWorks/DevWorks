@@ -78,6 +78,11 @@ fn show_opportunity(cx: &mut Cx, ui: &mut Ui, row: &Opportunity) -> bool {
     egui::CollapsingHeader::new(title)
         .id_salt(row.id.as_str())
         .show(ui, |ui| {
+            if let Some(feedback) = &row.production_feedback {
+                ui.label(format!("Production comparison included {} baseline tasks and {} tasks using the approved revision.", feedback.baseline_tasks, feedback.candidate_tasks));
+                json_view(ui, "Production comparison scope", &serde_json::json!(feedback));
+                return ui.button("Configure optimization for this opportunity").clicked();
+            }
             ui.label(format!(
                 "{} occurrences · {} of {} model attempts priced",
                 row.evidence.len(),

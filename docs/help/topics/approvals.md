@@ -8,6 +8,12 @@ Read the complete reviewed plan, settings, operation preview, or risk finding. L
 
 An approved saved operation returns through current admission and authorization as its original actor. Changed arguments, stale source, disabled tools, narrowed permissions, archived projects, and independent holds still matter. Approval does not clear a user pause or bypass a protected Git action. An uncertain result is reconciled using the same saved operation identity; do not issue a different command just to get a response.
 
+## Review an optimization
+
+Open Optimizations and select its project, or use **Open optimization reviews** in Evals. Select a run to inspect the baseline and candidate revisions, scope, limits, qualification results and recorded evaluation. Enter a reason to reject or approve a pending revision. When the evaluation requires an override, approve only after explicitly accepting the override. The recorded evaluation keeps its original label.
+
+Select an adopted revision to inspect production monitoring. A regression notification opens that run in its project. When the current evidence and revision permit a restore, inspect the baseline, enter a reason and confirm the restore. Managed updates open their signed installation review and require a separate restart confirmation.
+
 ## Notifications are separate
 
 Opening or reading a notification can mark it read. Explicit acknowledgment dismisses a completion card and retains it in history. Neither action approves a proposal, resolves a readiness finding, nor resumes execution. Completion cards represent verified feature/issue completion, newest first, and remain until explicitly dismissed.

@@ -156,6 +156,11 @@ pub enum Effect {
     OpenSuiteHelp(Box<crate::help_screen::SuiteHelp>),
     /// Inspects an approval (its ID), after any navigation asked for before it.
     InspectApproval(String),
+    OpenOptimizationReview(
+        devworks_core::protocol::ProjectId,
+        Option<devworks_core::protocol::Id>,
+    ),
+    ReviewOptimizationUpdate(devworks_core::protocol::Id),
     /// Selects a Knowledge entry, after any navigation asked for before it.
     SelectKnowledge(devworks_core::protocol::Id),
     /// An artifact was stored or deleted: the Artifacts screen re-reads its list.

@@ -14,7 +14,7 @@ use crate::{
 pub struct LessonWitness {
     decision: DecisionContext,
     connection: Id,
-    claim: Id,
+    pub(crate) claim: Id,
     revision: i64,
     generation: usize,
     baseline: Digest,
@@ -35,7 +35,7 @@ fn binding(
     adoption::knowledge::delivery_binding(claim, &subject).map(Some)
 }
 
-fn current_rule(
+pub(crate) fn current_rule(
     k: &dyn KnowledgeRead,
     row: &StoredClaim,
     threshold: i64,

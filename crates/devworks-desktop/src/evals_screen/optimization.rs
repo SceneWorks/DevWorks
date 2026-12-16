@@ -457,6 +457,18 @@ impl Panel {
             }
         }
         ui.heading("Optimization runs");
+        if ui.button("Open optimization reviews").clicked() {
+            let run = self
+                .run
+                .as_ref()
+                .and_then(|v| v["run"].as_str())
+                .and_then(frame::id);
+            cx.effects
+                .push(crate::screen::Effect::OpenOptimizationReview(
+                    project.clone(),
+                    run,
+                ));
+        }
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("Run ID");
             if ui

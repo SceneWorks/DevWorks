@@ -25,7 +25,7 @@ use serde_json::json;
 
 pub(crate) const VERSION_PREFIX: &str = "skopt-";
 
-fn binding(
+pub(crate) fn binding(
     read: &mut Reader<'_>,
     project: &ProjectId,
     skill: &EffectiveSkill,
@@ -38,7 +38,8 @@ fn binding(
         return Ok(None);
     };
     // A real saved or pending revision always owns its number.
-    if item.active_revision != Some(skill.revision)
+    if item.confined_project.is_some()
+        || item.active_revision != Some(skill.revision)
         || item.latest_revision != skill.revision
         || item
             .observed_digest
@@ -81,7 +82,7 @@ pub fn skill_binding_in(
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SkillWitness {
-    source: Id,
+    pub(crate) source: Id,
     version: Id,
     decision: applicability::DecisionContext,
     connection: Id,

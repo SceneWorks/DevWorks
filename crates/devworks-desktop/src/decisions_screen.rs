@@ -1,5 +1,6 @@
 //! Approval and notification view state. All eligibility, promotion, and wakeups are server-owned.
 mod eval_failures;
+pub(crate) mod optimization;
 use crate::paged::Paged;
 use crate::theme;
 use devworks_core::protocol::records::{
@@ -12,6 +13,7 @@ use eframe::egui::{self, RichText, Ui};
 pub struct DecisionsUi {
     pub project: Option<String>,
     pub tab: usize,
+    pub(crate) optimizations: optimization::Reviews,
     pub history_state: Option<String>,
     /// The approvals of the shown tab, every page read before they show.
     pub approvals: Paged<ApprovalViewRecord>,
@@ -206,6 +208,7 @@ impl DecisionsUi {
         }
         self.approvals.reset();
         self.reviews.reset();
+        self.optimizations.remove_project(&scope.project_id);
         self.failure_editor = Default::default();
         if self
             .trial
@@ -565,8 +568,9 @@ pub(crate) fn required_approval_text(
         _ => p.artifact.clone(),
     }
 }
-#[derive(Clone)]
 pub(crate) enum Action {
+    Optimization(Box<devworks_engine::evals::runs::optimization::Command>),
+    ReviewOptimizationUpdate(devworks_core::protocol::Id),
     AssessFailure(
         String,
         usize,

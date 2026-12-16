@@ -1,5 +1,8 @@
 //! Post-adoption monitoring reads the owner journal and the exact production measurement.
 //! A rollback recommendation is inert. Its owning command still requires human interaction.
+pub mod optimization;
+pub use optimization::latest_optimization;
+
 use super::{
     comparison::*,
     invalid,
@@ -277,6 +280,11 @@ pub fn rollback_proposal(
     tx: &mut dyn WriteTransaction,
     a: &Adoption,
 ) -> Result<RollbackProposal, StorageError> {
+    if a.event.payload["provenance"] == "optimization" {
+        return Ok(unavailable(
+            "Review the current scoped revision in Optimization Decisions",
+        ));
+    }
     let subject = &a.subject;
     let id = &subject.source_id;
     let candidate = subject.candidate.revision.get();

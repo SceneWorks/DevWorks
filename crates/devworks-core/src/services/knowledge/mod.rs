@@ -59,7 +59,7 @@
 pub(crate) mod dream_actions;
 mod fusion;
 mod scoped;
-pub(crate) use scoped::lesson_still_current;
+pub(crate) use scoped::{current_rule, lesson_still_current};
 pub use scoped::{LessonWitness, apply_scoped_lessons};
 mod graph;
 pub mod import;
@@ -348,7 +348,7 @@ pub(crate) fn thresholds(
     Ok(out)
 }
 
-fn recurrence_threshold(
+pub(crate) fn recurrence_threshold(
     config: &dyn ConfigurationRead,
     scope: &KnowledgeScope,
 ) -> Result<i64, StorageError> {

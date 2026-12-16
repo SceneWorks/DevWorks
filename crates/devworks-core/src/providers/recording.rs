@@ -84,6 +84,10 @@ pub struct RecordedProviderContext {
     pub sources: Vec<RecordedSkillSource>,
     pub token_estimate: u64,
     pub role_instruction_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_instruction_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lessons: Vec<super::instructions::LessonStampEntry>,
     #[serde(default)]
     pub repository_revisions: Vec<(Id, String)>,
     #[serde(default)]
@@ -193,6 +197,14 @@ impl RecordedProviderContext {
                 .iter()
                 .map(|block| (block.text.len() as u64).div_ceil(4))
                 .sum(),
+            first_instruction_digest: prefix
+                .first()
+                .map(|s| crate::fingerprint::sha256_hex(s.as_bytes())),
+            lessons: context
+                .lesson_stamp
+                .iter()
+                .flat_map(|s| s.rules.iter().cloned())
+                .collect(),
             role_instruction_digest,
             instruction_sources_complete: complete,
             tool_results,

@@ -1,9 +1,11 @@
 //! A human owns one immutable estimate. Each advance records one generation,
 //! validation selection or confirmation. Native request and receipt identities
-//! survive a lost reply. No stage here has a path to activate a revision.
+//! survive a lost reply. Only a separate, authenticated owner decision can activate a revision.
 mod applicability;
+mod decisions;
 mod drive;
 mod sampling;
+pub use decisions::ReviewAction;
 pub use drive::TrainingSample;
 pub use sampling::SampleRequest;
 mod funding;
@@ -74,6 +76,15 @@ pub enum Command {
         approve: bool,
     },
     Sample(Box<SampleRequest>),
+    Reviews(ProjectId),
+    Decide {
+        project: ProjectId,
+        run: Id,
+        binding: Digest,
+        action: ReviewAction,
+        reason: String,
+        accept_override: bool,
+    },
     Latest(ProjectId),
 }
 
@@ -516,6 +527,8 @@ impl crate::Runtime {
             | Command::Advance { project, .. }
             | Command::Training { project, .. }
             | Command::Inspect { project, .. }
+            | Command::Reviews(project)
+            | Command::Decide { project, .. }
             | Command::Latest(project) => project,
         }
         .clone();
@@ -549,6 +562,29 @@ impl crate::Runtime {
                 return Box::pin(self.sample_from_snapshot(&ctx, *sample)).await;
             }
             Command::Training { .. } => unreachable!(),
+            Command::Reviews(_) => return decisions::list(w, ctx, project).await,
+            Command::Decide {
+                run,
+                binding,
+                action,
+                reason,
+                accept_override,
+                ..
+            } => {
+                return decisions::decide(
+                    w,
+                    ctx,
+                    decisions::Decision {
+                        project,
+                        run,
+                        binding,
+                        action,
+                        reason,
+                        accept_override,
+                    },
+                )
+                .await;
+            }
             Command::Estimate(req) => {
                 let (c, m) = w.preview(&ctx, *req).await?;
                 let estimate = ticket(w, &ctx, &c).await?;

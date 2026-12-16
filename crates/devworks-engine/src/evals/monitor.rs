@@ -39,7 +39,67 @@ impl EvalSupervisor {
         }
         first_error.map_or(Ok(()), Err)
     }
+    async fn monitor_optimization(&self, adoption: Adoption) -> Result<(), StorageError> {
+        use devworks_core::{
+            locks::RwLockExt,
+            ports::storage::{read_snapshot, run_write},
+            services::evals::monitor::optimization,
+        };
+        let (store, service, stopping, fence) = (
+            self.store.clone(),
+            self.service.clone(),
+            self.ticker.flag(),
+            self.ticker.fence(),
+        );
+        store::blocking(move || {
+            let closed = fence.read_locked();
+            let stopped = || *closed || stopping.load(Ordering::SeqCst);
+            if stopped() {
+                return Ok(());
+            }
+            let measure = || {
+                read_snapshot(&*store, &Default::default(), |read| {
+                    Ok((
+                        optimization::observe(read, &adoption)?,
+                        read.stamp().committed_sequence,
+                    ))
+                })
+            };
+            let (Some(mut sample), mut sequence) = measure()? else {
+                return Ok(());
+            };
+            if !sample.ungraded.is_empty() {
+                if let Some(suite) = &sample.suite {
+                    for id in &sample.ungraded {
+                        if stopped() {
+                            return Ok(());
+                        }
+                        service.grade_monitored(&*store, id, suite, &stopped)?;
+                    }
+                }
+                let (Some(updated), current) = measure()? else {
+                    return Ok(());
+                };
+                sample = updated;
+                sequence = current;
+            }
+            if stopped() {
+                return Ok(());
+            }
+            run_write(&*store, WriteOptions::observed(), move |tx| {
+                if tx.committed_sequence()? == sequence {
+                    optimization::publish(tx, &adoption, sample)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
     async fn monitor_one(&self, adoption: Adoption) -> Result<(), StorageError> {
+        if adoption.event.payload["provenance"] == "optimization" {
+            return self.monitor_optimization(adoption).await;
+        }
         let target = adoption.clone();
         let suites = store::read(&self.store, move |s| {
             monitor::applicable_suites(s, &target.scope, &target.subject.subject)
