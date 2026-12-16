@@ -248,10 +248,26 @@ impl SandboxReads {
     fn observe(&mut self, step: &trial::TrialStepEvidence, delivery: &mut Value) {
         let action = &step.action;
         let result = &step.observation;
+        if let (Some(actions), Some(outcomes)) = (
+            action["actions"].as_array(),
+            result["guardedResults"].as_array(),
+        ) {
+            let (before, bytes) = (self.attempts, self.bytes);
+            for (call, receipt) in actions.iter().zip(outcomes) {
+                self.observe_one(call, &receipt["observation"], &mut json!({}));
+            }
+            delivery["refetchReads"] = json!(self.attempts - before);
+            delivery["refetchBytes"] = json!(self.bytes - bytes);
+            return;
+        }
+        self.observe_one(action, result, delivery);
+    }
+    fn observe_one(&mut self, action: &Value, result: &Value, delivery: &mut Value) {
         let describe = action
             .as_object()
             .is_some_and(|v| v.len() == 1 && v.get("describe").is_some_and(Value::is_string));
-        let query = sandbox_tool_attempt(step)
+        let query = action.get("operation").is_some_and(Value::is_string)
+            && action.get("arguments").is_some()
             && (matches!(result["kind"].as_str(), Some("Result" | "Rejected"))
                 && result.get("queryId").is_some()
                 || (action["operation"] == "process.execute"
