@@ -110,6 +110,12 @@ pub trait EvalRead {
         after: Option<&Id>,
         limit: u16,
     ) -> Result<Vec<Id>, StorageError>;
+    /// Optimizer campaigns that predate the training split ledger, in run ID order.
+    fn unindexed_optimization_campaigns(
+        &self,
+        project: &ProjectId,
+        limit: u16,
+    ) -> Result<Vec<Id>, StorageError>;
     /// Native rubric manifests for a project and metric, in exclusive ascending run order.
     fn rubric_runs(
         &self,

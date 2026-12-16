@@ -231,6 +231,17 @@ macro_rules! eval_reads {
                 db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(id_of).collect()
             }
 
+            fn unindexed_optimization_campaigns(&self, project: &ProjectId, limit: u16) -> Result<Vec<Id>, StorageError> {
+                page_limit(limit)?;
+                let mut query = db(self.conn.prepare_cached(
+                    "SELECT p.run_id FROM eval_evidence p WHERE p.project_id=?1 AND p.evidence_key='optimization/plan-v1'
+                     AND NOT EXISTS (SELECT 1 FROM eval_evidence s WHERE s.project_id=p.project_id AND s.run_id=p.run_id AND s.evidence_key='optimization/splits-v1' AND s.body='true')
+                     ORDER BY p.run_id LIMIT ?2"
+                ))?;
+                let rows = db(query.query_map(params![project.0.as_str(),limit], |r|r.get::<_,String>(0)))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(id_of).collect()
+            }
+
             fn rubric_runs(&self, project: &ProjectId, metric: &Id, after: Option<&Id>, limit: u16) -> Result<Vec<Id>, StorageError> {
                 page_limit(limit)?;
                 let mut query = db(self.conn.prepare_cached("SELECT run_id FROM eval_evidence WHERE project_id=?1 AND run_id>?2 AND evidence_key='manifest' AND json_extract(body,'$.run.rubric.id')=?3 ORDER BY run_id LIMIT ?4"))?;

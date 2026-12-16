@@ -3,7 +3,9 @@
 //! survive a lost reply. No stage here has a path to activate a revision.
 mod applicability;
 mod drive;
+mod sampling;
 pub use drive::TrainingSample;
+pub use sampling::SampleRequest;
 mod funding;
 mod journal;
 pub(crate) mod training;
@@ -68,6 +70,7 @@ pub enum Command {
         trial: Id,
         approve: bool,
     },
+    Sample(Box<SampleRequest>),
     Latest(ProjectId),
 }
 
@@ -488,6 +491,7 @@ impl crate::Runtime {
     ) -> Result<Value, StorageError> {
         let w = &self.suite_worker;
         let project = match &command {
+            Command::Sample(sample) => &sample.project,
             Command::Start { request, .. } | Command::Estimate(request) => &request.project,
             Command::Cancel { project, .. }
             | Command::Advance { project, .. }
@@ -522,6 +526,9 @@ impl crate::Runtime {
             return Ok(view);
         }
         let run = match command {
+            Command::Sample(sample) => {
+                return Box::pin(self.sample_from_snapshot(&ctx, *sample)).await;
+            }
             Command::Training { .. } => unreachable!(),
             Command::Estimate(req) => {
                 let (c, m) = w.preview(&ctx, *req).await?;

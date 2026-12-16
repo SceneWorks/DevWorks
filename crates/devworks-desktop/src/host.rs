@@ -1866,7 +1866,10 @@ impl Backend for DesktopBackend {
         use devworks_engine::evals::runs::optimization::Command;
         if matches!(
             &command,
-            Command::Start { .. } | Command::Advance { .. } | Command::Training { .. }
+            Command::Start { .. }
+                | Command::Advance { .. }
+                | Command::Training { .. }
+                | Command::Sample(_)
         ) && !self.host.runtime.control_quiet_since(received)
         {
             return Err("Release desktop control and review the optimization again.".into());

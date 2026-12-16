@@ -146,10 +146,169 @@ pub(super) fn register_splits(
     for project in &projects {
         index_historical_datasets(tx, project, &projects)?;
     }
+    index_training_keys(tx, p, splits, false)?;
     for (_, keys) in splits.iter().filter(|(train, _)| !train) {
         reserve_held_out(tx, p, &projects, keys)?;
     }
     put(tx, p, run, "optimization/splits-v1", json!(true))
+}
+
+// Older RSI ledgers did not distinguish training from validation. A new campaign
+// cannot retroactively classify an existing, unattributed development exposure.
+fn development_key(key: &str) -> Option<String> {
+    key.strip_prefix("lineage/")
+        .map(|s| format!("rsi/development/{s}"))
+        .or_else(|| {
+            key.strip_prefix("case/")
+                .map(|s| format!("rsi/development-case/{s}"))
+        })
+}
+
+fn index_training_keys(
+    tx: &mut dyn WriteTransaction,
+    project: &ProjectId,
+    splits: &[(bool, Vec<String>)],
+    historical: bool,
+) -> Result<(), StorageError> {
+    let ledger = sealed_comparison::spent_split_ledger_run_id();
+    for (_, keys) in splits.iter().filter(|(training, _)| *training) {
+        for key in keys {
+            if let Some(old) = development_key(key)
+                && (historical || tx.evals().eval_evidence(project, &ledger, &old)?.is_none())
+            {
+                put(
+                    tx,
+                    project,
+                    &ledger,
+                    &format!("optimization/training-split/{key}"),
+                    json!(true),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn missing_split() -> StorageError {
+    unavailable("Training split provenance is unavailable")
+}
+
+// Recovery only needs the suite pinned at Start. Later campaign settings and
+// proposer schemas may differ while the historical split is still provable.
+#[derive(Deserialize)]
+struct HistoricalCampaign {
+    run: Id,
+    contract: HistoricalContract,
+}
+#[derive(Deserialize)]
+struct HistoricalContract {
+    suite: Digest,
+    measurement: Digest,
+    request: HistoricalSuite,
+}
+#[derive(Deserialize)]
+struct HistoricalSuite {
+    project: ProjectId,
+    suite: Id,
+    revision: Revision,
+}
+
+async fn recover_historical_splits(
+    w: &Worker,
+    ctx: &InvocationContext,
+) -> Result<(), StorageError> {
+    let projects = store::read(&w.store, |read| {
+        sealed_comparison::list_all_store_project_ids(read.projects())
+    })
+    .await?;
+    for project in projects {
+        loop {
+            let p = project.clone();
+            let pending = store::read(&w.store, move |read| {
+                read.evals().unindexed_optimization_campaigns(&p, 32)
+            })
+            .await?;
+            if pending.is_empty() {
+                break;
+            }
+            for run in pending {
+                let p = project.clone();
+                let campaign_id = run.clone();
+                let (revision, suite) = store::read(&w.store, move |read| {
+                    let value = read
+                        .evals()
+                        .eval_evidence(&p, &campaign_id, "optimization/plan-v1")?
+                        .ok_or_else(missing_split)?;
+                    let campaign: HistoricalCampaign =
+                        serde_json::from_value(value).map_err(|_| missing_split())?;
+                    let c = campaign.contract;
+                    if campaign.run != campaign_id || c.request.project != p {
+                        return Err(missing_split());
+                    }
+                    let item = read
+                        .instructions()
+                        .instruction_item(&c.request.suite)?
+                        .ok_or_else(missing_split)?;
+                    let revision = read
+                        .instructions()
+                        .instruction_revision(&item.id, c.request.revision.get())?
+                        .ok_or_else(missing_split)?;
+                    let suite = measurement::resolve_pinned(&item, &revision)
+                        .map_err(|_| missing_split())?
+                        .ok_or_else(missing_split)?;
+                    if suite.unknown_case_projects != 0
+                        || suite.case_projects.is_empty()
+                        || revision.content_digest != c.suite.as_str()
+                        || suite.measurement.binding()? != c.measurement
+                    {
+                        return Err(missing_split());
+                    }
+                    Ok((revision, suite))
+                })
+                .await?;
+                let (store, artifacts, reader, p) = (
+                    w.store.clone(),
+                    w.artifacts.clone(),
+                    ctx.clone(),
+                    project.clone(),
+                );
+                let splits = tokio::task::spawn_blocking(move || {
+                    suite_cases(
+                        store.as_ref(),
+                        &artifacts,
+                        &reader,
+                        &revision,
+                        &suite.case_projects,
+                    )?
+                    .into_iter()
+                    .map(|case| {
+                        if case.origin != p {
+                            return Err(missing_split());
+                        }
+                        let input = split_case(case)?;
+                        Ok((input.split == Split::Train, keys(&input)?))
+                    })
+                    .collect::<Result<Vec<_>, StorageError>>()
+                })
+                .await
+                .map_err(|_| missing_split())?
+                .map_err(|_| missing_split())?;
+                let p = project.clone();
+                let principal = ctx.clone();
+                store::write(&w.store, WriteOptions::observed(), move |tx| {
+                    scope::authorize_tx(tx, &principal)?;
+                    let projects = sealed_comparison::list_all_store_project_ids(tx.projects())?;
+                    index_training_keys(tx, &p, &splits, true)?;
+                    for (_, keys) in splits.iter().filter(|(training, _)| !training) {
+                        reserve_held_out(tx, &p, &projects, keys)?;
+                    }
+                    put(tx, &p, &run, "optimization/splits-v1", json!(true))
+                })
+                .await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn reserve_held_out(
@@ -291,7 +450,23 @@ fn eligible_split(
     let projects = sealed_comparison::list_all_store_project_ids(tx.projects())?;
     for other in &projects {
         index_historical_datasets(tx, other, &projects)?;
+        if !tx
+            .evals()
+            .unindexed_optimization_campaigns(other, 1)?
+            .is_empty()
+        {
+            return Err(missing_split());
+        }
         for k in keys {
+            if let Some(old) = development_key(k)
+                && tx.evals().eval_evidence(other, &ledger, &old)?.is_some()
+                && tx
+                    .evals()
+                    .eval_evidence(other, &ledger, &format!("optimization/training-split/{k}"))?
+                    .is_none()
+            {
+                return Err(unavailable("A related case belongs to a held-out split"));
+            }
             if tx
                 .evals()
                 .eval_evidence(other, &ledger, &format!("optimization/held-out/{k}"))?
@@ -526,6 +701,7 @@ async fn prepare(
         })
         .ok_or_else(|| unavailable("Training case unavailable"))?;
     let lineage_keys = keys(&input)?;
+    recover_historical_splits(w, ctx).await?;
     let check_keys = lineage_keys.clone();
     let principal = ctx.clone();
     let project = p.clone();
@@ -582,6 +758,20 @@ async fn prepare(
         revision: c.request.revision.clone(),
         measurement: c.measurement.clone(),
     };
+    let build = if let Some(expected) = &c.build {
+        let source = w.builds.get().ok_or(StorageError::ViewUnavailable)?.clone();
+        let owner = ctx.clone();
+        let proposal = c.request.source.clone();
+        let (host, images) = tokio::task::spawn_blocking(move || source.prepare(&owner, &proposal))
+            .await
+            .map_err(|_| StorageError::ViewUnavailable)??;
+        if expected != &v.revision || r.build.as_ref().is_none_or(|e| e.artifact != images[1]) {
+            return Err(StorageError::ScopeDenied);
+        }
+        Some(host)
+    } else {
+        None
+    };
     let q = w
         .live
         .get()
@@ -595,24 +785,33 @@ async fn prepare(
             &c.baseline,
             &v.revision,
             v.replacement.as_deref(),
+            &r,
+            build.as_ref(),
         )
         .await?;
-    let replay = &q
-        .runs
-        .first()
-        .ok_or_else(|| unavailable("Control replay failed"))?
-        .1;
-    if replay.score != r.score
-        || replay.passed != r.passed
-        || replay.steps.len() != steps.len()
-        || replay.steps.iter().zip(&steps).any(|(actual, recorded)| {
-            actual.action != recorded.action
-                || actual.turn != recorded.turn
-                || json!(actual.resolved) != json!(recorded.resolved)
-        })
-    {
-        return Err(unavailable("Control replay failed"));
+    use devworks_core::services::evals::task_qualification::ControlArmKind;
+    for arm in [ControlArmKind::Reference, ControlArmKind::ReplayReference] {
+        let replay = &q
+            .runs
+            .iter()
+            .find(|(kind, _)| *kind == arm)
+            .ok_or_else(|| unavailable("Control replay failed"))?
+            .1;
+        if replay.score != r.score
+            || replay.passed != r.passed
+            || replay.git_version != r.configuration.git_version
+            || replay.steps.len() != steps.len()
+            || replay.steps.iter().zip(&steps).any(|(actual, recorded)| {
+                actual.action != recorded.action
+                    || actual.turn != recorded.turn
+                    || json!(actual.resolved) != json!(recorded.resolved)
+                    || actual.observation != recorded.observation
+            })
+        {
+            return Err(unavailable("Control replay failed"));
+        }
     }
+    let replay = &q.runs[0].1;
     let base_commit = replay
         .base_commit
         .clone()

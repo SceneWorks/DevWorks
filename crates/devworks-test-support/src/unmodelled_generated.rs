@@ -1432,6 +1432,13 @@ impl EvalRead for Unmodelled {
     ) -> Result<Vec<Id>, StorageError> {
         unmodelled()
     }
+    fn unindexed_optimization_campaigns(
+        &self,
+        _: &ProjectId,
+        _: u16,
+    ) -> Result<Vec<Id>, StorageError> {
+        unmodelled()
+    }
     fn rubric_runs(
         &self,
         _: &ProjectId,

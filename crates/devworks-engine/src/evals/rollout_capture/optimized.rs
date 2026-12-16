@@ -5,7 +5,7 @@ use super::*;
 use crate::evals::runs::optimization::training;
 use devworks_core::{
     fingerprint::canonical_digest,
-    ports::storage::{EvalEvidence, ReadSnapshot},
+    ports::storage::{EvalEvidence, EvalRead, ReadSnapshot, WriteTransaction},
     services::evals::{
         rollout_capture::{DataPermissionBinding, RolloutDestination},
         task_qualification, training_dataset, trial,
@@ -94,6 +94,12 @@ impl OptimizedTrialCapture {
             return Err(StorageError::ScopeDenied.into());
         }
         if let Some(obs) = &invocation.result.sampler_observation {
+            let expected = canonical_digest(&json!(self.recorder.policy))
+                .map_err(|_| StorageError::ScopeDenied)?;
+            if obs.policy_identity_sha256.as_deref() != Some(format!("sha256:{expected}").as_str())
+            {
+                return Err(StorageError::ScopeDenied.into());
+            }
             for ids in [&obs.prompt_token_ids, &obs.sampled_token_ids] {
                 let text = verifier
                     .tokenizer()
@@ -355,6 +361,38 @@ impl EvalSupervisor {
                     calibration: None,
                 })?;
             }
+            let ledger =
+                devworks_core::services::evals::sealed_comparison::spent_split_ledger_run_id();
+            let binding = ImportBinding::from(&bundle);
+            // An importer may replace every identifier while retaining the sampled data.
+            for digest in &binding.samples {
+                let key = format!("optimization/capture-samples/{digest}");
+                if tx.evals().eval_evidence(&project, &ledger, &key)?.is_none() {
+                    tx.evals().insert_eval_evidence(&EvalEvidence {
+                        project_id: project.clone(),
+                        run_id: ledger.clone(),
+                        key,
+                        body: json!(true),
+                        calibration: None,
+                    })?;
+                }
+            }
+            for origin in &binding.origins {
+                let key = format!("optimization/capture-origin/{origin}");
+                match tx.evals().eval_evidence(&project, &ledger, &key)? {
+                    Some(value) if value != json!(dataset) => {
+                        return Err(StorageError::ScopeDenied);
+                    }
+                    None => tx.evals().insert_eval_evidence(&EvalEvidence {
+                        project_id: project.clone(),
+                        run_id: ledger.clone(),
+                        key,
+                        body: json!(dataset),
+                        calibration: None,
+                    })?,
+                    _ => {}
+                }
+            }
             rollout_capture::persist_rollout_bundle(
                 tx,
                 &project,
@@ -437,45 +475,169 @@ impl LiveCapture {
     }
 }
 
-/// Revalidate a previously exported bundle at the training consumer. Look up the
-/// immutable manifest across projects so omitting the source project cannot bypass
-/// a revocation. Only the captured digest may enter the pilot.
+/// Digest references and independently indexed sampler identities from the supplied bundle.
+#[derive(Clone)]
+pub(crate) struct ImportBinding {
+    manifest: String,
+    fixture: String,
+    origins: BTreeSet<String>,
+    samples: BTreeSet<String>,
+    groups: BTreeSet<String>,
+}
+
+// The same sampled trace remains recognizable if an importer rewrites the episode,
+/// group, attempt and outer bundle identifiers. Hash streaming numeric arrays without
+/// copying the prompt or completion into the lookup record.
+fn sampled_trace(ep: &RolloutEpisode) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"optimized-sampled-trace-v1");
+    for turn in &ep.turns {
+        for ids in [&turn.prompt_token_ids, &turn.sampled_token_ids] {
+            h.update((ids.len() as u64).to_le_bytes());
+            for id in ids {
+                h.update(id.to_le_bytes());
+            }
+        }
+    }
+    h.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+impl From<&RolloutInterchangeBundle> for ImportBinding {
+    fn from(b: &RolloutInterchangeBundle) -> Self {
+        let mut origins = BTreeSet::new();
+        let mut groups = BTreeSet::new();
+        for ep in &b.episodes {
+            groups.insert(ep.group_id.clone());
+            for (kind, id) in [
+                ("group", &ep.group_id),
+                ("episode", &ep.episode_id),
+                ("attempt", &ep.attempt_id),
+            ]
+            .into_iter()
+            .chain(ep.turns.iter().map(|t| ("attempt", &t.attempt_id)))
+            {
+                origins.insert(format!("{kind}/{}", sha256_hex(id.as_bytes())));
+            }
+        }
+        Self {
+            manifest: b.dataset_manifest_digest.clone(),
+            fixture: b.fixture_digest.clone(),
+            origins,
+            samples: b.episodes.iter().map(sampled_trace).collect(),
+            groups,
+        }
+    }
+}
+
+fn import_grants(
+    evals: &dyn EvalRead,
+    projects: &[ProjectId],
+    sources: &[ProjectId],
+    bindings: &[ImportBinding],
+) -> Result<Vec<(ProjectId, Id)>, StorageError> {
+    let ledger = devworks_core::services::evals::sealed_comparison::spent_split_ledger_run_id();
+    let mut grants = std::collections::HashSet::new();
+    for binding in bindings {
+        let mut recognized_groups = BTreeSet::new();
+        let mut known_samples = false;
+        for p in projects {
+            let manifest = evals.eval_evidence(
+                p,
+                &ledger,
+                &format!("optimization/training-manifest/{}", binding.manifest),
+            )?;
+            for sample in &binding.samples {
+                known_samples |= evals
+                    .eval_evidence(
+                        p,
+                        &ledger,
+                        &format!("optimization/capture-samples/{sample}"),
+                    )?
+                    .is_some();
+            }
+            let mut origins = std::collections::HashSet::new();
+            for key in &binding.origins {
+                if let Some(id) = evals.eval_evidence(
+                    p,
+                    &ledger,
+                    &format!("optimization/capture-origin/{key}"),
+                )? {
+                    origins.insert(
+                        serde_json::from_value::<Id>(id).map_err(|_| StorageError::ScopeDenied)?,
+                    );
+                }
+            }
+            let Some(id) = manifest else {
+                if !origins.is_empty() {
+                    return Err(StorageError::ScopeDenied);
+                }
+                continue;
+            };
+            let dataset =
+                serde_json::from_value::<Id>(id).map_err(|_| StorageError::ScopeDenied)?;
+            if !sources.contains(p)
+                || origins.iter().any(|v| v != &dataset)
+                || evals.eval_evidence(
+                    p,
+                    &dataset,
+                    &format!("optimization/captured/{}", binding.fixture),
+                )? != Some(json!(true))
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            recognized_groups.insert(dataset.as_str().to_owned());
+            grants.insert((p.clone(), dataset));
+        }
+        // Existing optimized captures always use their dataset ID as the group.
+        if (known_samples && recognized_groups.is_empty())
+            || binding
+                .groups
+                .iter()
+                .any(|g| g.starts_with(training::PREFIX) && !recognized_groups.contains(g))
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+    }
+    Ok(grants.into_iter().collect())
+}
+
 pub(crate) fn verify_imports(
     read: &dyn ReadSnapshot,
     ctx: &InvocationContext,
     sources: &[ProjectId],
-    digests: &[(String, String)],
+    bindings: &[ImportBinding],
+) -> Result<bool, StorageError> {
+    let projects = devworks_core::services::evals::sealed_comparison::list_all_store_project_ids(
+        read.projects(),
+    )?;
+    let grants = import_grants(read.evals(), &projects, sources, bindings)?;
+    let guarded = !grants.is_empty();
+    for (p, dataset) in grants {
+        scope::project(read, ctx, &p)?;
+        training::authorize_read(read, ctx, &p, &dataset)?;
+    }
+    Ok(guarded)
+}
+
+pub(crate) fn verify_imports_tx(
+    tx: &mut dyn WriteTransaction,
+    ctx: &InvocationContext,
+    sources: &[ProjectId],
+    bindings: &[ImportBinding],
 ) -> Result<(), StorageError> {
-    use devworks_core::services::evals::sealed_comparison::{
-        list_all_store_project_ids, spent_split_ledger_run_id,
-    };
-    let ledger = spent_split_ledger_run_id();
-    let projects = list_all_store_project_ids(read.projects())?;
-    for (manifest, bundle) in digests {
-        for p in &projects {
-            let Some(v) = read.evals().eval_evidence(
-                p,
-                &ledger,
-                &format!("optimization/training-manifest/{manifest}"),
-            )?
-            else {
-                continue;
-            };
-            if !sources.contains(p) {
-                return Err(StorageError::ScopeDenied);
-            }
-            scope::project(read, ctx, p)?;
-            let dataset: Id = serde_json::from_value(v).map_err(|_| StorageError::ScopeDenied)?;
-            training::authorize_read(read, ctx, p, &dataset)?;
-            if read.evals().eval_evidence(
-                p,
-                &dataset,
-                &format!("optimization/captured/{bundle}"),
-            )? != Some(json!(true))
-            {
-                return Err(StorageError::ScopeDenied);
-            }
-        }
+    let projects = devworks_core::services::evals::sealed_comparison::list_all_store_project_ids(
+        tx.projects(),
+    )?;
+    for (p, dataset) in import_grants(tx.evals(), &projects, sources, bindings)? {
+        scope::project_tx(tx, ctx, &p)?;
+        let grant =
+            training::approval(tx.evals(), ctx, &p, &dataset)?.ok_or(StorageError::ScopeDenied)?;
+        grant.validate_project(tx.projects(), &p)?;
+        grant.active_suite(tx.instructions())?;
     }
     Ok(())
 }

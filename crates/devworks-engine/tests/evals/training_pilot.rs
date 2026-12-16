@@ -3432,3 +3432,115 @@ fn dw476_training_probe_rejects_duplicate_episode_and_attempt_ids_across_groups_
         TrainingPilotError::IntegrityViolation(_)
     ));
 }
+
+// An independent scope change during the backend call must fence evaluation,
+// later updates and the successful pilot receipt.
+#[test]
+fn optimized_training_pilot_rechecks_permission_after_backend_dispatch() {
+    struct RevokingBackend {
+        store: Arc<dyn ApplicationStore>,
+        steps: AtomicUsize,
+    }
+    impl TrainingPilotBackend for RevokingBackend {
+        fn backend_id(&self) -> &str {
+            "scope-change-fixture"
+        }
+        fn frozen_base_digest(&self) -> Result<String, TrainingPilotError> {
+            Ok(dref("frozen-fixture"))
+        }
+        fn execute_grouped_step(
+            &self,
+            _: &GroupedStepRequest,
+        ) -> Result<GroupedStepOutput, TrainingPilotError> {
+            self.steps.fetch_add(1, Ordering::SeqCst);
+            write(&*self.store, |tx| {
+                let mut project = tx
+                    .projects()
+                    .project(&ProjectId(id("proj-train")))?
+                    .unwrap();
+                let previous = project.revision;
+                project.lifecycle = ARCHIVED.into();
+                project.archived_at_ms = Some(T0 + 1);
+                project.revision += 1;
+                tx.projects().update_project(&project, previous)
+            })
+            .unwrap();
+            Err(TrainingPilotError::IntegrityViolation(
+                "scripted backend result".into(),
+            ))
+        }
+        fn evaluate_dev_candidate(
+            &self,
+            _: &DevEvaluationRequest,
+        ) -> Result<DevCandidateEvaluation, TrainingPilotError> {
+            panic!("dev candidate dispatched after revocation")
+        }
+    }
+
+    runtime().block_on(async {
+        let h = Harness::new();
+        let store = h.open();
+        seed_pilot_projects(&*store);
+        let evals = supervisor(&h, store.clone());
+        let ctx = principal(&*store, "pilot-operator", PrincipalKind::Human);
+        let policy = qwen4_policy("qwen4-35b-a3b-pol-v1");
+        let mut episodes = Vec::new();
+        for group in ["group-one", "group-two"] {
+            for (retry, reward) in [(0, 0.0), (1, 1.0), (2, 0.0), (3, 1.0)] {
+                episodes.push(make_episode(
+                    group,
+                    retry,
+                    group,
+                    &policy,
+                    reward,
+                    EpisodeOutcomeKind::Completed,
+                    true,
+                ));
+            }
+        }
+        let train = seal_bundle(DatasetSplit::Training, dref("dw476-train-ds"), episodes);
+        let backend = Arc::new(RevokingBackend {
+            store: store.clone(),
+            steps: AtomicUsize::new(0),
+        });
+        let output = h.root.join("guarded-outputs");
+        let result = evals
+            .run_bounded_training_pilot(
+                &ctx,
+                ProjectId(id("proj-owner")),
+                BoundedPilotRequest {
+                    run_id: id("revocation-race"),
+                    source_projects: vec![ProjectId(id("proj-train"))],
+                    config: qwen4_config("scope-race"),
+                    dev_bundle: dev_bundle_for(&policy),
+                    expected_policy: policy,
+                    train_bundles: vec![train],
+                    artifact_root: output.clone(),
+                    resume_from: None,
+                },
+                backend.clone(),
+                Redactor::new(),
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(EngineTrainingPilotError::Pilot(
+                    TrainingPilotError::UnauthorizedPermissions(_)
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(backend.steps.load(Ordering::SeqCst), 1);
+        assert!(!output.join("selected_peft").exists());
+        assert!(!output.join("provenance_manifest.json").exists());
+        assert!(
+            read(&*store, |s| s.evals().eval_evidence(
+                &ProjectId(id("proj-owner")),
+                &id("revocation-race"),
+                "training_pilot/receipt"
+            ))
+            .is_none()
+        );
+    });
+}

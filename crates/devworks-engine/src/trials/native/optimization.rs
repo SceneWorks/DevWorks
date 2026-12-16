@@ -432,8 +432,25 @@ impl NativeTrials {
         baseline: &ActiveBaseline,
         revision: &SubjectRevision,
         replacement: Option<&str>,
+        receipt: &TrialReceipt,
+        build: Option<&build::BuildTrials>,
     ) -> Result<crate::trials::qualification::TaskQualificationRun, StorageError> {
         let mut workspace = self.workspace.clone();
+        let build = match (build, &receipt.build, replacement, receipt.subject_field) {
+            (Some(host), Some(evidence), None, SubjectField::Build)
+                if host.native
+                    && evidence.role == BuildArm::Candidate
+                    && host.authority.revision(evidence.role)? == *revision
+                    && host
+                        .authority
+                        .proposal()
+                        .is_some_and(|(_, p)| Some(p) == receipt.proposal_preparation.as_ref()) =>
+            {
+                Some((host, evidence))
+            }
+            (None, None, Some(_), SubjectField::Instructions) => None,
+            _ => return Err(StorageError::ScopeDenied),
+        };
         if let Some(text) = replacement {
             let material = self
                 .active_material(ctx, &baseline.subject, &baseline.id)
@@ -454,7 +471,42 @@ impl NativeTrials {
         });
         let noop = ScriptedPolicy(|_| Ok(json!({"answer":"No changes made"})));
         let wrong = ScriptedPolicy(|_| Ok(json!({"answer":"Incorrect control answer"})));
-        Ok(qualify_with_workspace(
+        let cancel = Cancellation::new();
+        let open_worker = || async {
+            let Some((host, evidence)) = build else {
+                return Ok(None);
+            };
+            self.authorize_build_measurement(
+                host,
+                &receipt.check_id,
+                receipt.measurement_binding.as_ref(),
+                frozen,
+            )
+            .await?;
+            host.current(&receipt.project, &receipt.subject, evidence)
+                .map_err(invalid)?;
+            let opened = host
+                .open(
+                    self.store.clone(),
+                    self.artifacts.clone(),
+                    ctx.clone(),
+                    evidence,
+                    &cancel,
+                )
+                .await
+                .map_err(invalid)?;
+            if build_environment(
+                &trial_environment(&receipt.configuration.git_version),
+                host,
+                evidence,
+                Some(&opened.environment),
+            ) != receipt.settings.environment
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+            Ok(Some(opened.worker))
+        };
+        qualify_with_workspace(
             id,
             frozen,
             workspace,
@@ -466,9 +518,10 @@ impl NativeTrials {
                 known_wrong: &wrong,
                 extra_contamination_probes: vec![],
             },
-            Cancellation::new(),
+            cancel.clone(),
+            open_worker,
         )
-        .await)
+        .await
     }
 }
 

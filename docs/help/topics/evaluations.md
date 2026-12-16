@@ -101,3 +101,9 @@ Set the generation, time, output token and spending limits. One million USD mill
 Choose **Estimate calls and spend**. Review the exact request, estimated expense, maximum calls and case coverage. **Edit settings** returns to the form for a new estimate. **Authorize spending and start** creates the run under the reviewed limits.
 
 In **Optimization runs**, choose **Resume one optimization step** to advance the saved run. Inspect its generations, trial evidence, usage, scope and qualification result as it progresses. **Cancel optimization** requests a stop. After restarting DevWorks, select the same project and choose **Inspect latest optimization**, or enter the saved run ID and choose **Inspect run**. An optimization records proposed changes for separate review. Active instructions and builds continue to use their approved revisions.
+
+### Capture an optimized training example
+
+Under **Local training permissions**, select a successful training trial and approve its replay. A qualified example can supply a fresh draw through the original approved route. Select a trusted local directory with regular files named `policy.json` (the DW-F23 PolicyIdentity), `config.json` and `tokenizer.json`. Qwen 3.8 also uses `chat_template.jinja`. Qwen 4 uses the temporal patch size in its vision configuration. These files identify the sampler and verify its prompt. They do not load weights or switch the serving model.
+
+Set a draw number and a separate spending limit in millionths of a US dollar. Choose **Capture fresh scored example**. Keep the number unchanged when checking a completed draw. After a failed draw, inspect usage before choosing a new number. A provider must attest to the same policy and report scored tokens for each turn. Ordinary chat responses cannot supply training data. Refusal or revocation blocks further use of the example.

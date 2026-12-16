@@ -522,10 +522,7 @@ impl EvalSupervisor {
         let check_projects = source_projects.clone();
 
         // Pre-check caller, owner project, and every source project on a read snapshot.
-        let digests = vec![(
-            bundle.dataset_manifest_digest.clone(),
-            bundle.fixture_digest.clone(),
-        )];
+        let digests = [optimized::ImportBinding::from(&bundle)];
         let denied_source = store::read(&self.store, move |snapshot| {
             scope::authorize(snapshot, &auth_ctx)?;
             scope::project(snapshot, &auth_ctx, &auth_owner)?;
@@ -584,6 +581,12 @@ impl EvalSupervisor {
                     for project in &persist_projects {
                         scope::project_tx(tx, &write_ctx, project)?;
                     }
+                    optimized::verify_imports_tx(
+                        tx,
+                        &write_ctx,
+                        &persist_projects,
+                        &[optimized::ImportBinding::from(&to_persist)],
+                    )?;
                     rollout_capture::persist_rollout_bundle(
                         tx,
                         &owner_project,
@@ -653,10 +656,7 @@ impl EvalSupervisor {
                     snapshot,
                     &ctx,
                     &record.source_projects,
-                    &[(
-                        record.bundle.dataset_manifest_digest.clone(),
-                        record.bundle.fixture_digest.clone(),
-                    )],
+                    &[optimized::ImportBinding::from(&record.bundle)],
                 )?;
             }
             for project in &record.source_projects {

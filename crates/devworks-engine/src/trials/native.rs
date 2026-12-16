@@ -202,17 +202,35 @@ fn authorize_case(
     arm: &TrialArm,
     case: &FrozenTrial,
 ) -> Result<(), StorageError> {
+    authorize_case_measurement(
+        read,
+        scope,
+        subject,
+        arm.measurement_binding.as_ref(),
+        &arm.check_id,
+        case,
+    )
+}
+
+fn authorize_case_measurement(
+    read: &dyn devworks_core::ports::storage::ReadSnapshot,
+    scope: &devworks_core::ports::storage::ConfigScope,
+    subject: &devworks_core::protocol::records::EvalSubjectRef,
+    measurement: Option<&Digest>,
+    check: &Id,
+    case: &FrozenTrial,
+) -> Result<(), StorageError> {
     let snapshot = Digest::try_from(case.identity().to_owned()).map_err(invalid)?;
     devworks_core::services::evals::adoption::authorize_trial_case(
         read,
         scope,
         subject,
-        arm.measurement_binding.as_ref(),
+        measurement,
         &case.case_identity(),
         &snapshot,
         &case.fixture_digest(),
-        &arm.check_id,
-        &case.measurement_digest(&arm.check_id),
+        check,
+        &case.measurement_digest(check),
     )
 }
 
@@ -968,6 +986,21 @@ impl NativeTrials {
         arm: &TrialArm,
         case: &FrozenTrial,
     ) -> Result<(), StorageError> {
+        self.authorize_build_measurement(
+            host,
+            &arm.check_id,
+            arm.measurement_binding.as_ref(),
+            case,
+        )
+        .await
+    }
+    async fn authorize_build_measurement(
+        &self,
+        host: &build::BuildTrials,
+        check: &Id,
+        measurement: Option<&Digest>,
+        case: &FrozenTrial,
+    ) -> Result<(), StorageError> {
         let Some((change, prepared)) = host.authority.proposal().cloned() else {
             return host
                 .authority
@@ -975,14 +1008,15 @@ impl NativeTrials {
                 .then_some(())
                 .ok_or_else(|| invalid("the frozen input is not authorized for build workers"));
         };
-        if arm.measurement_binding.is_none()
+        if measurement.is_none()
             && case.case_identity() != build::public_case().map_err(invalid)?.case_identity()
         {
             return Err(invalid(
                 "a suite-free build trial requires the built-in public fixture",
             ));
         }
-        let arm = arm.clone();
+        let check = check.clone();
+        let measurement = measurement.cloned();
         let case = case.clone();
         store::read(&self.store, move |read| {
             let scope = devworks_core::ports::storage::ConfigScope::Workspace;
@@ -991,7 +1025,14 @@ impl NativeTrials {
             {
                 return Err(StorageError::ViewUnavailable);
             }
-            authorize_case(read, &scope, &change.subject, &arm, &case)
+            authorize_case_measurement(
+                read,
+                &scope,
+                &change.subject,
+                measurement.as_ref(),
+                &check,
+                &case,
+            )
         })
         .await
     }
@@ -1480,13 +1521,12 @@ impl NativeTrials {
                 .builds
                 .as_ref()
                 .ok_or_else(|| invalid("qualified build trial host unavailable"))?;
-            receipt.settings.environment = digest(&(
+            receipt.settings.environment = build_environment(
                 &receipt.settings.environment,
-                &host.profile,
-                &build.authorization,
-                worker::ARG,
-            ));
-            receipt.settings.environment = digest(&(&receipt.settings.environment, &enforced));
+                host,
+                build,
+                enforced.as_ref(),
+            );
             receipt.isolation_verified = host.native
                 && enforced.is_some()
                 && run.git_version.is_some()
@@ -1882,6 +1922,26 @@ fn read_skill_document(step: &TrialStep, instruction_id: &Id) -> bool {
         )
 }
 
+fn build_environment(
+    base: &Digest,
+    host: &build::BuildTrials,
+    evidence: &BuildEvidence,
+    enforced: Option<&Digest>,
+) -> Digest {
+    digest(&(
+        digest(&(base, &host.profile, &evidence.authorization, worker::ARG)),
+        enforced,
+    ))
+}
+fn trial_environment(git_version: &Option<String>) -> Digest {
+    digest(&(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        git_version,
+        include_str!("repository.rs"),
+    ))
+}
+
 fn receipt(
     m: &Manifest,
     case: &FrozenTrial,
@@ -1934,12 +1994,7 @@ fn receipt(
         },
         tools: tools::tool_digest(),
         budgets: digest(&(MAX_TURNS, arm.max_tokens)),
-        environment: digest(&(
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            &run.git_version,
-            include_str!("repository.rs"),
-        )),
+        environment: trial_environment(&run.git_version),
         other: digest(&(
             arm.temperature,
             if field_model

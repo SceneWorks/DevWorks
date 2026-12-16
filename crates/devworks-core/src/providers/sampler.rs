@@ -142,6 +142,8 @@ pub enum SamplerAttemptOutcome {
 /// Validated sampler-side turn observation captured at the serving boundary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SamplerTurnObservation {
+    /// Optional digest of the complete immutable policy identity attested by the serving backend.
+    pub policy_identity_sha256: Option<String>,
     pub policy_version: String,
     pub prompt_token_ids: Vec<u32>,
     pub sampled_token_ids: Vec<u32>,
@@ -270,6 +272,7 @@ pub struct SamplerBridgeDecoder {
     processed_logprobs: Vec<f32>,
     saw_logprobs: bool,
     policy_version: Option<String>,
+    policy_identity_sha256: Option<String>,
     sampling_support: Option<SamplingSupport>,
     finish_reason: Option<(RolloutFinishReason, String)>,
     error: Option<SamplerDecodeError>,
@@ -395,6 +398,31 @@ impl SamplerBridgeDecoder {
                     return;
                 }
             }
+        }
+
+        if let Some(value) = sampler_obj.and_then(|o| o.get("policy_identity_sha256")) {
+            let Some(digest) = value.as_str().filter(|s| {
+                s.strip_prefix("sha256:").is_some_and(|hex| {
+                    hex.len() == 64
+                        && hex
+                            .bytes()
+                            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                })
+            }) else {
+                self.error = Some(SamplerDecodeError::MalformedField(
+                    "invalid policy_identity_sha256".into(),
+                ));
+                return;
+            };
+            if self
+                .policy_identity_sha256
+                .as_deref()
+                .is_some_and(|prior| prior != digest)
+            {
+                self.error = Some(SamplerDecodeError::ConflictingPolicyVersion);
+                return;
+            }
+            self.policy_identity_sha256 = Some(digest.into());
         }
 
         // 3. sampling_support
@@ -655,6 +683,7 @@ impl SamplerBridgeDecoder {
         }
 
         Ok(SamplerTurnObservation {
+            policy_identity_sha256: self.policy_identity_sha256.clone(),
             policy_version,
             prompt_token_ids,
             sampled_token_ids: self.sampled_token_ids.clone(),
@@ -750,6 +779,17 @@ mod tests {
         }));
         assert!(!decoder.observed_any());
         assert_eq!(decoder.finish(SamplerAttemptOutcome::Completed), None);
+    }
+
+    #[test]
+    fn optimized_training_sampler_refuses_changes_to_served_policy_identity() {
+        let mut decoder = SamplerBridgeDecoder::new();
+        decoder.observe_chat_completion(&json!({"vllm_sampler":{"policy_identity_sha256":format!("sha256:{}", "a".repeat(64))}}));
+        decoder.observe_chat_completion(&json!({"vllm_sampler":{"policy_identity_sha256":format!("sha256:{}", "b".repeat(64))}}));
+        assert!(matches!(
+            decoder.finish(SamplerAttemptOutcome::Completed),
+            Some(SamplerTurnCapture::Rejected { .. })
+        ));
     }
 
     #[test]
