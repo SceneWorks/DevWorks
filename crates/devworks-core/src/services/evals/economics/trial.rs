@@ -229,6 +229,70 @@ fn sandbox_tool_attempt(step: &trial::TrialStepEvidence) -> bool {
     })
 }
 
+/// Count actual sandbox reads at the turn that performed them, including the last turn.
+/// Equal requests can be required verification, so this records repeated reads without
+/// attributing their cause or claiming their cost could have been avoided.
+#[derive(Default)]
+struct SandboxReads {
+    seen: BTreeSet<String>,
+    attempts: u64,
+    successful: u64,
+    bytes: u64,
+    recovery_actions: u64,
+}
+
+impl SandboxReads {
+    fn observe(&mut self, step: &trial::TrialStepEvidence, delivery: &mut Value) {
+        let action = &step.action;
+        let result = &step.observation;
+        let describe = action
+            .as_object()
+            .is_some_and(|v| v.len() == 1 && v.get("describe").is_some_and(Value::is_string));
+        let query = sandbox_tool_attempt(step)
+            && (matches!(result["kind"].as_str(), Some("Result" | "Rejected"))
+                && result.get("queryId").is_some()
+                || (action["operation"] == "process.execute"
+                    && action
+                        .pointer("/arguments/spec/executableRef")
+                        .and_then(Value::as_str)
+                        == Some("read-file")));
+        let repeat = (query || describe)
+            && !self
+                .seen
+                .insert(crate::fingerprint::canonical_digest_or_text(action));
+        // Earlier trial evidence called the optional explicit recovery byte count refetchBytes.
+        let recovery = action.get("recover").and_then(|_| {
+            delivery
+                .get("recoveryActionBytes")
+                .unwrap_or(&delivery["refetchBytes"])
+                .as_u64()
+        });
+        let succeeded = result.get("error").is_none()
+            && (result["kind"] == "Result"
+                || result
+                    .pointer("/receipt/decision/kind")
+                    .and_then(Value::as_str)
+                    == Some("Applied")
+                || (describe && result.get("schema").is_some()));
+        let bytes = recovery.unwrap_or_else(|| {
+            if repeat && succeeded {
+                result.to_string().len() as u64
+            } else {
+                0
+            }
+        });
+        let refetch = repeat || recovery.is_some();
+        self.attempts += u64::from(refetch);
+        self.successful += u64::from(bytes > 0);
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.recovery_actions += u64::from(recovery.is_some());
+        delivery["refetchReads"] = json!(u64::from(refetch));
+        delivery["refetchBytes"] = json!(bytes);
+        delivery["recoveryReads"] = json!(u64::from(recovery.is_some()));
+        delivery["recoveryBytes"] = json!(recovery.unwrap_or(0));
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TrialEconomics {
@@ -259,20 +323,14 @@ pub(in crate::services::evals) fn arm(
         }
         tools = measured.managed_tools;
     }
-    // Count actual recovery dispatches, including a final turn with no subsequent prompt.
-    let mut refetch_count = 0u64;
-    let mut refetch_success = 0u64;
-    let mut refetch_bytes = 0u64;
-    for delivery in measured.context_delivery.iter().flatten() {
-        if let Some(bytes) = delivery
-            .pointer("/delivery/refetchBytes")
-            .and_then(Value::as_u64)
-        {
-            refetch_count += 1;
-            refetch_success += u64::from(bytes > 0);
-            refetch_bytes = refetch_bytes.saturating_add(bytes);
-        }
-    }
+    let mut deliveries: BTreeMap<_, _> = measured
+        .context_delivery
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| Some((entry.get("requestId")?.as_str()?.to_owned(), entry)))
+        .collect();
+    let mut context_entries = Vec::new();
+    let mut reads = SandboxReads::default();
     // Actor tool use can appear in native tool-call frames or as a sandbox action.
     let mut steps = Vec::new();
     for id in &receipt.steps {
@@ -305,6 +363,15 @@ pub(in crate::services::evals) fn arm(
             None => (id, attribution.request(id, None)?),
         };
         tools = tools.and_then(|count| count.checked_add(u64::from(sandbox_tool_attempt(&step))));
+        if receipt.managed.is_none() {
+            let mut entry = deliveries.remove(id.as_str()).unwrap_or_else(|| {
+                json!({
+                    "requestId":id,"turn":step.turn,"delivery":{}
+                })
+            });
+            reads.observe(&step, &mut entry["delivery"]);
+            context_entries.push(entry);
+        }
         steps.push(json!({"stepId":id,"turn":step.turn,"requestId":request,"attemptIds":ids}));
     }
     let (_, outcome) = suite_run_evidence::trial_outcome(receipt);
@@ -313,15 +380,13 @@ pub(in crate::services::evals) fn arm(
         EvalOutcome::Failed => Some(false),
         _ => None,
     };
-    let tools = tools.and_then(|count| count.checked_add(refetch_count));
+    let tools = tools.and_then(|count| count.checked_add(reads.recovery_actions));
     let mut report = attribution.finish(Expense::Actor, tools, elapsed, passed)?;
-    if let Some(delivery) = measured
-        .context_delivery
-        .filter(|entries| !entries.is_empty())
-    {
-        report["contextDelivery"] = json!(delivery);
-        report["contextRefetches"] =
-            json!({"attempts":refetch_count, "successful":refetch_success, "bytes":refetch_bytes});
+    if !context_entries.is_empty() {
+        report["contextDelivery"] = json!(context_entries);
+        report["contextRefetches"] = json!({"attempts":reads.attempts,"successful":reads.successful,
+            "bytes":reads.bytes,"ordinaryRereads":reads.attempts-reads.recovery_actions,
+            "recoveryActions":reads.recovery_actions});
     }
     report["trial"] = json!({
         "id":receipt.id,"subject":receipt.subject,"subjectRevision":receipt.subject_revision,
@@ -386,6 +451,44 @@ mod tests {
             serde_json::from_value(json!({"elapsedMs":0,"managedTools":0})).unwrap();
         assert_eq!(receipt.elapsed_ms, Some(0));
         assert_eq!(receipt.managed_tools, Some(0));
+    }
+
+    #[test]
+    fn repeated_sandbox_reads_and_final_recovery_are_counted_in_both_arms() {
+        let mut step = trial::TrialStepEvidence {
+            id: Id::new("step").unwrap(),
+            run: Id::new("run").unwrap(),
+            turn: 1,
+            action: json!({"operation":"skills.read","arguments":{"id":"a"}}),
+            observation: json!({"kind":"Result","queryId":"q","result":{"value":"text"}}),
+            resolved: vec![],
+            inference: None,
+        };
+        for candidate in [false, true] {
+            let mut reads = SandboxReads::default();
+            let mut first = json!({});
+            reads.observe(&step, &mut first);
+            assert_eq!(first["refetchReads"], 0);
+            let mut repeated = json!({});
+            reads.observe(&step, &mut repeated);
+            assert_eq!(repeated["refetchReads"], 1);
+            assert_eq!(repeated["refetchBytes"], step.observation.to_string().len());
+            step.action["arguments"]["id"] = json!("b");
+            let mut other = json!({});
+            reads.observe(&step, &mut other);
+            assert_eq!(other["refetchReads"], 0);
+            step.action = json!({"recover":{"turn":1}});
+            let mut last = if candidate {
+                json!({"recoveryActionBytes":42})
+            } else {
+                json!({})
+            };
+            reads.observe(&step, &mut last);
+            assert_eq!(last["recoveryReads"], u64::from(candidate));
+            assert_eq!(reads.attempts, 1 + u64::from(candidate));
+            assert_eq!(reads.recovery_actions, u64::from(candidate));
+            step.action = json!({"operation":"skills.read","arguments":{"id":"a"}});
+        }
     }
 
     #[test]

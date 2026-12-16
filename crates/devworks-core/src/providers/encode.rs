@@ -124,8 +124,6 @@ pub fn prepare_with_context_policy(
             let mut context: ProviderContext = serde_json::from_slice(&bytes)
                 .map_err(|_| ProviderError::InvalidInput("provider_context"))?;
             context.validate()?;
-            recorded_context =
-                Some(crate::providers::recording::RecordedProviderContext::from_material(&context));
             required_betas = context
                 .parameters
                 .anthropic_betas
@@ -163,10 +161,10 @@ pub fn prepare_with_context_policy(
             } else {
                 super::context_policy::measure(&context, &tools)
             };
-            recorded_context
-                .as_mut()
-                .expect("generation context")
-                .context_delivery = Some(delivery);
+            let mut submitted =
+                crate::providers::recording::RecordedProviderContext::from_material(&context);
+            submitted.context_delivery = Some(delivery);
+            recorded_context = Some(submitted);
             encoder.materialize_document_results(
                 &mut context,
                 matches!(request.purpose, InferencePurpose::Compaction),

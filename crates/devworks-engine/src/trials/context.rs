@@ -12,7 +12,7 @@ pub struct TrialContextDelivery {
     pub delivery: ContextDelivery,
     pub prompt_bytes: usize,
     /// Present on a recovery attempt. A refusal returns zero original bytes.
-    pub refetch_bytes: Option<usize>,
+    pub recovery_action_bytes: Option<usize>,
 }
 
 pub(super) struct TrialContext {
@@ -68,17 +68,7 @@ impl TrialContext {
                 "Copy a readExact action verbatim to read that exact earlier sandbox observation. It never repeats an operation. Result IDs are turn ordinals. After a stale reference, inspect the current state."
             );
         }
-        let prefix = if policy.stable_cache_prefixes {
-            // Across scenarios, the first bytes depend only on the admitted trial protocol.
-            let protocol = json!({"instructions":scenario["instructions"].take(),
-                "operations":scenario["operations"].take()});
-            let fields = scenario.as_object_mut().expect("public scenario");
-            fields.remove("instructions");
-            fields.remove("operations");
-            format!(r#"{{"protocol":{protocol},"scenario":{scenario},"transcript":["#)
-        } else {
-            format!(r#"{{"scenario":{scenario},"transcript":["#)
-        };
+        let prefix = format!(r#"{{"scenario":{scenario},"transcript":["#);
         Self {
             prefix,
             task,
@@ -165,7 +155,7 @@ impl TrialContext {
                 recovery_read: step
                     .context_delivery
                     .as_ref()
-                    .is_some_and(|d| d.refetch_bytes.is_some_and(|n| n > 0)),
+                    .is_some_and(|d| d.recovery_action_bytes.is_some_and(|n| n > 0)),
                 skill: step.action["operation"] == "artifacts.read"
                     && step
                         .resolved
@@ -176,9 +166,7 @@ impl TrialContext {
                 text,
             });
         }
-        let mut delivery =
-            render_observations_for_task(&self.policy, &self.task, &mut observations);
-        delivery.cache_prefix_selected = self.policy.stable_cache_prefixes;
+        let delivery = render_observations_for_task(&self.policy, &self.task, &mut observations);
         let mut prompt = self.prefix.clone();
         for (index, (entry, step)) in observations.into_iter().zip(steps).enumerate() {
             if cancel.is_cancelled() {
@@ -208,7 +196,7 @@ impl TrialContext {
         let stats = TrialContextDelivery {
             delivery,
             prompt_bytes: prompt.len(),
-            refetch_bytes: None,
+            recovery_action_bytes: None,
         };
         Ok((prompt, stats))
     }
@@ -364,8 +352,45 @@ mod tests {
             .observation
     }
 
+    #[tokio::test]
+    async fn cache_only_preserves_the_complete_baseline_prompt_across_turns() {
+        use crate::trials::build::{Conversation, public_case};
+        let case = public_case().unwrap();
+        let make = |policy| {
+            Conversation::new(
+                worker::PublicScenario::from_case(case.private_snapshot()),
+                None,
+                policy,
+            )
+        };
+        let mut baseline = make(Default::default());
+        let mut candidate = make(ContextPolicy {
+            stable_cache_prefixes: true,
+            ..Default::default()
+        });
+        let mut history = Vec::new();
+        for turn in 1..=3 {
+            let cancel = Cancellation::new();
+            let private = BTreeSet::new();
+            let (original, _) = baseline
+                .prompt(turn, &history, &private, &cancel)
+                .await
+                .unwrap();
+            let (actual, stats) = candidate
+                .prompt(turn, &history, &private, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(original, actual);
+            assert!(stats.unwrap().delivery.policy.stable_cache_prefixes);
+            let step = read(turn);
+            baseline.observe(step.action.clone(), step.observation.clone());
+            candidate.observe(step.action.clone(), step.observation.clone());
+            history.push(step);
+        }
+    }
+
     #[test]
-    fn cache_prefix_precedes_scenario_and_errors_and_descriptions_stay_whole() {
+    fn errors_and_descriptions_stay_whole() {
         let ctx = context(ContextPolicy {
             stable_cache_prefixes: true,
             compaction_timing: true,
@@ -379,11 +404,11 @@ mod tests {
         let (raw, stats) = ctx
             .prompt(&steps, &BTreeSet::new(), &Cancellation::new())
             .unwrap();
-        assert!(stats.delivery.cache_prefix_selected);
-        assert!(raw.starts_with(r#"{"protocol":"#));
+        assert!(!stats.delivery.cache_prefix_selected);
+        assert!(raw.starts_with(r#"{"scenario":"#));
         let rendered: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(
-            rendered["protocol"]["instructions"],
+            rendered["scenario"]["instructions"],
             tools::scenario("", &[], &[], true)["instructions"]
         );
         assert_eq!(

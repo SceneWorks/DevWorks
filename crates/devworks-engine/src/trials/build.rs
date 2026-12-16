@@ -299,7 +299,10 @@ impl BuildTrials {
 }
 
 pub(super) enum Conversation {
-    Local(worker::Conversation),
+    Local(
+        worker::Conversation,
+        devworks_core::providers::context_policy::ContextPolicy,
+    ),
     Context(context::TrialContext),
     Worker {
         channel: Box<dyn BuildWorker>,
@@ -312,11 +315,15 @@ impl Conversation {
         channel: Option<Box<dyn BuildWorker>>,
         policy: devworks_core::providers::context_policy::ContextPolicy,
     ) -> Self {
+        let projection = devworks_core::providers::context_policy::ContextPolicy {
+            stable_cache_prefixes: false,
+            ..policy
+        };
         match channel {
-            None if policy.version == 1 && policy != Default::default() => Self::Context(
+            None if policy.version == 1 && projection != Default::default() => Self::Context(
                 context::TrialContext::new(worker::Conversation::new(scenario).scenario, policy),
             ),
-            None => Self::Local(worker::Conversation::new(scenario)),
+            None => Self::Local(worker::Conversation::new(scenario), policy),
             Some(channel) => Self::Worker {
                 channel,
                 next: Some(worker::HostMessage::Start { scenario }),
@@ -331,7 +338,21 @@ impl Conversation {
         cancel: &Cancellation,
     ) -> Result<(String, Option<context::TrialContextDelivery>), &'static str> {
         match self {
-            Self::Local(local) => local.prompt().map(|p| (p, None)),
+            Self::Local(local, policy) => {
+                let prompt = local.prompt()?;
+                let bytes = steps.iter().map(|s| s.observation.to_string().len()).sum();
+                let stats = context::TrialContextDelivery {
+                    delivery: devworks_core::providers::context_policy::ContextDelivery {
+                        policy: *policy,
+                        original_bytes: bytes,
+                        delivered_bytes: bytes,
+                        ..Default::default()
+                    },
+                    prompt_bytes: prompt.len(),
+                    recovery_action_bytes: None,
+                };
+                Ok((prompt, Some(stats)))
+            }
             Self::Context(ctx) => ctx
                 .prompt(steps, private, cancel)
                 .map(|(p, stats)| (p, Some(stats))),
@@ -355,7 +376,7 @@ impl Conversation {
         cancel: &Cancellation,
     ) -> Result<Value, &'static str> {
         match self {
-            Self::Local(_) | Self::Context(_) => Ok(worker::provider_action(text)),
+            Self::Local(..) | Self::Context(_) => Ok(worker::provider_action(text)),
             Self::Worker { channel, .. } => match bounded(
                 cancel,
                 channel.exchange(Some(worker::HostMessage::ProviderReply { text })),
@@ -388,7 +409,7 @@ impl Conversation {
     pub fn observe(&mut self, action: Value, observation: Value) {
         match self {
             Self::Context(_) => {}
-            Self::Local(local) => local.observe(action, observation),
+            Self::Local(local, _) => local.observe(action, observation),
             Self::Worker { next, .. } => {
                 *next = Some(worker::HostMessage::Observation { observation })
             }

@@ -392,6 +392,10 @@ struct TrialResponse {
     pub inference: Option<devworks_core::services::evals::trial::TrialInferenceEvidence>,
 }
 trait TrialInference: Sync {
+    fn cache_revision(&self) -> Option<&Digest> {
+        None
+    }
+
     fn context_policy(&self) -> devworks_core::providers::context_policy::ContextPolicy {
         Default::default()
     }
@@ -748,16 +752,20 @@ async fn execute(
                 turns_completed: turn.saturating_sub(1),
             };
         }
-        let digest =
-            match serde_json::to_vec(&(campaign, snapshot.identity(), run.repetition, turn)) {
-                Ok(bytes) => sha256_hex(&bytes),
-                Err(_) => {
-                    return RunExecution::InfrastructureFailure {
-                        class: InfraErrorClass::SandboxSetup,
-                        detail: "invalid request identity",
-                    };
-                }
-            };
+        let identity = (campaign, snapshot.identity(), run.repetition, turn);
+        let encoded = match inference.cache_revision() {
+            Some(revision) => serde_json::to_vec(&("frozen-trial-cache-v1", revision, identity)),
+            None => serde_json::to_vec(&identity),
+        };
+        let digest = match encoded {
+            Ok(bytes) => sha256_hex(&bytes),
+            Err(_) => {
+                return RunExecution::InfrastructureFailure {
+                    class: InfraErrorClass::SandboxSetup,
+                    detail: "invalid request identity",
+                };
+            }
+        };
         let request_id = match Id::new(format!("trial-{digest}")) {
             Ok(id) => id,
             Err(_) => {
@@ -925,11 +933,12 @@ async fn execute(
             conversation.recover(&selected, &run.steps, &effective_private)
         {
             if let Some(stats) = &mut context_delivery {
-                stats.refetch_bytes = Some(if recovery.observation.get("error").is_none() {
-                    recovery.observation.to_string().len()
-                } else {
-                    0
-                });
+                stats.recovery_action_bytes =
+                    Some(if recovery.observation.get("error").is_none() {
+                        recovery.observation.to_string().len()
+                    } else {
+                        0
+                    });
             }
             recovery
         } else {

@@ -65,6 +65,7 @@ impl ActiveBaseline {
                 "isolated-policy-v1",
                 include_str!("../context.rs"),
                 include_str!("../../../../devworks-core/src/providers/context_policy.rs"),
+                include_str!("../../../../devworks-core/src/providers/context_policy/native.rs"),
                 &self.subject,
                 &self.id,
                 &self.revision,

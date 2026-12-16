@@ -1977,9 +1977,103 @@ fn context_policy_preserves_native_calls_and_refuses_revoked_artifact_pages() {
                 .contains("unavailable")
         );
         assert!(!body["prompt_cache_key"].as_str().unwrap().is_empty());
-        let receipt = prepared.recorded_context.unwrap().context_delivery.unwrap();
+        let recorded = prepared.recorded_context.unwrap();
+        let submitted: Value =
+            serde_json::from_str(body["input"][3]["output"].as_str().unwrap()).unwrap();
+        assert_eq!(recorded.tool_results.len(), 1);
+        assert_eq!(
+            recorded.tool_results[0].1,
+            crate::fingerprint::sha256_hex(submitted["content"].as_str().unwrap().as_bytes())
+        );
+        let receipt = recorded.context_delivery.unwrap();
         assert_eq!(receipt.unavailable_results, 1);
         assert!(receipt.cache_prefix_selected);
+    }
+}
+
+#[test]
+fn text_only_trial_cache_uses_only_the_qualified_native_metadata() {
+    use super::context_policy::ContextPolicy;
+    for profile in [
+        EndpointProfile::EmbeddedLocal,
+        EndpointProfile::AnthropicMessages,
+        EndpointProfile::OpenAiResponses,
+    ] {
+        let mut materials = Material::new();
+        let req = request(&mut materials, &context());
+        let bound = binding(profile.clone());
+        let caps = caps(bound.clone());
+        let encode = |policy| {
+            prepare_with_context_policy(
+                identity(bound.clone()),
+                &req,
+                &caps,
+                &materials,
+                None,
+                &limits(),
+                &policy,
+            )
+            .unwrap()
+        };
+        let baseline = encode(ContextPolicy::default());
+        let trial = encode(ContextPolicy {
+            stable_cache_prefixes: true,
+            ..Default::default()
+        });
+        let selected = trial
+            .recorded_context
+            .as_ref()
+            .unwrap()
+            .context_delivery
+            .as_ref()
+            .unwrap()
+            .cache_prefix_selected;
+        assert_eq!(selected, profile != EndpointProfile::EmbeddedLocal);
+        if profile == EndpointProfile::EmbeddedLocal {
+            assert_eq!(baseline.body, trial.body);
+            let text = |req: &PreparedRequest| {
+                req.local
+                    .as_ref()
+                    .unwrap()
+                    .messages
+                    .iter()
+                    .map(|msg| {
+                        msg.content
+                            .iter()
+                            .filter_map(|part| match part {
+                                local::Content::Text(text) => Some(text.clone()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(text(&baseline), text(&trial));
+        } else {
+            let mut treated = body(&trial);
+            let original = body(&baseline);
+            match profile {
+                EndpointProfile::AnthropicMessages => {
+                    assert_eq!(treated["system"][0]["cache_control"]["type"], "ephemeral");
+                    treated["system"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("cache_control");
+                }
+                EndpointProfile::OpenAiResponses => {
+                    assert!(
+                        treated
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("prompt_cache_key")
+                            .unwrap()
+                            .is_string()
+                    );
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(treated, original);
+        }
     }
 }
 
@@ -2056,6 +2150,14 @@ fn context_policy_local_references_identify_a_visible_result_without_native_call
         })
         .collect();
     assert_eq!(*tool_results[0], original);
+    let witness = prepared.recorded_context.unwrap();
+    assert_eq!(witness.tool_results.len(), tool_results.len());
+    for ((_, digest), submitted) in witness.tool_results.iter().zip(&tool_results) {
+        assert_eq!(
+            *digest,
+            crate::fingerprint::sha256_hex(submitted.as_bytes())
+        );
+    }
     assert_eq!(
         serde_json::from_str::<Value>(tool_results[1]).unwrap()["sameAsResult"],
         "tool response 1, block 1"

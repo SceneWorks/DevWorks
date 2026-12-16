@@ -58,6 +58,7 @@ pub struct McpSampling {
     /// Who asked: an MCP server's sampling, or a package's brokered inference.
     origin: Origin,
     capture: Option<Arc<crate::evals::rollout_capture::optimized::LiveCapture>>,
+    trial_cache: Option<crate::trials::native::FrozenTrialCache>,
     evaluation_route: Option<devworks_core::services::router::AuxiliaryRoute>,
     evaluation_custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
 }
@@ -104,6 +105,7 @@ impl McpSampling {
             router,
             origin: Origin::Mcp,
             capture: None,
+            trial_cache: None,
             evaluation_route: None,
             evaluation_custody: None,
         }
@@ -200,6 +202,14 @@ impl McpSampling {
                 Id::new(format!("pkgi-{digest}")).expect("bounded digest ID")
             }
         }
+    }
+
+    pub(crate) fn with_frozen_trial_cache(
+        mut self,
+        cache: Option<crate::trials::native::FrozenTrialCache>,
+    ) -> Self {
+        self.trial_cache = cache;
+        self
     }
 
     pub(crate) fn with_evaluation_custody(
@@ -313,9 +323,13 @@ impl McpSampling {
                 }
             }
             let invocation = self.plan(grant, call)?;
-            let live = self
-                .providers
-                .produce_with_custody(invocation, cancel, self.evaluation_custody.clone())
+            let live = self.providers
+                .produce_evaluation_with_custody(
+                    invocation,
+                    cancel,
+                    self.evaluation_custody.clone(),
+                    self.trial_cache.as_ref(),
+                )
                 .await
                 .map_err(unavailable("routed sampling inference was refused"))?;
             if let Some(observer) = &self.capture {
@@ -556,7 +570,31 @@ impl McpSampling {
             qualified.is_some_and(|caps| caps.stop.supported()),
         );
         let context = self.publish_context(grant, &material)?;
-        self.invocation(grant, call, route, context)
+        let mut invocation = self.invocation(grant, call, route, context)?;
+        if self.trial_cache.is_some()
+            && let Some(caps) = qualified
+        {
+            use devworks_core::protocol::provider::EndpointProfile;
+            let pricing = &mut invocation.attempt.pricing;
+            match caps.binding.endpoint_profile {
+                EndpointProfile::AnthropicMessages
+                | EndpointProfile::ClaudeSubscriptionMessages
+                    if caps.cache_breakpoints.supported()
+                        && caps.cache_maximum_breakpoints != Some(0) =>
+                {
+                    pricing.cache_read_possible = true;
+                    pricing.cache_write_possible = true;
+                    pricing.cache_write_ttl_ms = Some(300_000);
+                }
+                EndpointProfile::OpenAiResponses | EndpointProfile::CodexSubscriptionResponses
+                    if caps.prompt_cache_key.supported() =>
+                {
+                    pricing.cache_read_possible = true
+                }
+                _ => {}
+            }
+        }
+        Ok(invocation)
     }
 
     pub(crate) fn managed_invocation(

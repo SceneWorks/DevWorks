@@ -385,9 +385,9 @@ pub(crate) fn apply(
         .collect();
     let mut withheld = Vec::new();
     if !artifact_observations.is_empty() {
-        let mut visible = materials.visible_references(&refs)?.into_iter();
+        let mut visible = materials.page_sources(&refs)?.into_iter();
         for (index, reference) in artifact_observations {
-            if reference.is_none() || visible.next() != Some(true) {
+            if reference.is_none() || visible.next().flatten().is_none() {
                 withheld.push(index);
             }
         }
