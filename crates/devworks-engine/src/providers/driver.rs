@@ -1907,7 +1907,18 @@ impl NativeProviders {
                 &registered_schemas
             },
         };
-        let mut prepared = encode::prepare(
+        let role = if matches!(
+            request.purpose,
+            InferencePurpose::Planning | InferencePurpose::Implementation
+        ) && context.assignment_id().is_some()
+        {
+            read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+                crate::evals::scoped_role(read, context, request, attempt)
+            })?
+        } else {
+            None
+        };
+        let mut prepared = encode::prepare_with_role(
             identity,
             request,
             &capabilities,
@@ -1918,6 +1929,8 @@ impl NativeProviders {
                 artifact_bytes: 32 * 1024 * 1024,
                 request_bytes: 32 * 1024 * 1024,
             },
+            role.as_ref()
+                .map(|(before, after)| (before.as_str(), after.as_str())),
         )
         .map_err(|error| {
             if connection.profile == "EmbeddedLocal" {

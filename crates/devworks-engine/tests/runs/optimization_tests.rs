@@ -803,3 +803,46 @@ fn optimization_resumes_the_retained_skill_after_reboot_and_keeps_holdouts_out_o
         app.shutdown().await;
     });
 }
+
+#[test]
+fn optimization_applicability_requires_active_approval_and_matching_current_inputs() {
+    use devworks_core::services::evals::applicability::*;
+    let _case = native_runtime_case();
+    let f = fixture();
+    f.tx(|_,tx| {
+        let source = id("scoped-procedure");
+        let conn = tx.router().connection(&id("watch-connection"))?.unwrap();
+        let model = tx.router().route_model(&id("watch-model"))?.unwrap();
+        let ctx = DecisionContext { project:project(), model:model.id.clone(), family:id("issue"), phase:id("implementation"), role:id("worker") };
+        let baseline = Digest::try_from("a".repeat(64)).unwrap();
+        let revision = ApprovedRevision {
+            run:id("confirmed-run"),scope:FrozenScope {groups:vec![ctx.clone()]}, build:tx.running_image().unwrap(),
+            baseline:baseline.clone(), treatment:Treatment::Text("reviewed".into()),
+            route: RouteBinding {model:model.id.clone(), model_revision:model.revision, connection:conn.id.clone(), connection_revision:conn.revision,account_revision:conn.account_revision}
+        };
+        assert!(resolve_in(tx,&source,Some(&ctx),&conn.id,&baseline,false)?.is_none());
+        append(tx,&project(),&source,0,Some(&revision))?;
+        assert!(matches!(resolve_in(tx,&source,Some(&ctx),&conn.id,&baseline,false)?,Some(Treatment::Text(t)) if t=="reviewed"));
+        assert!(resolve_in(tx,&source,None,&conn.id,&baseline,false)?.is_none());
+        assert!(resolve_in(tx,&source,Some(&ctx),&conn.id,&baseline,true)?.is_none());
+        for different in [
+            DecisionContext {project:ProjectId(id("held-out")),..ctx.clone()},
+            DecisionContext {model:id("unknown"),..ctx.clone()},
+            DecisionContext {role:id("codeReviewer"),..ctx.clone()},
+            DecisionContext {phase:id("planning"),..ctx.clone()},
+            DecisionContext {family:id("feature"),..ctx.clone()},
+        ] {
+            assert!(resolve_in(tx,&source,Some(&different),&conn.id,&baseline,false)?.is_none());
+        }
+        let other = Digest::try_from("b".repeat(64)).unwrap();
+        assert!(resolve_in(tx,&source,Some(&ctx),&conn.id,&other,false)?.is_none());
+        let mut drift = revision.clone();
+        drift.route.model_revision += 1;
+        append(tx,&project(),&source,1,Some(&drift))?;
+        assert!(resolve_in(tx,&source,Some(&ctx),&conn.id,&baseline,false)?.is_none());
+        assert!(append(tx,&project(),&source,1,Some(&revision)).is_err());
+        append(tx,&project(),&source,2,None)?;
+        assert!(resolve_in(tx,&source,Some(&ctx),&conn.id,&baseline,false)?.is_none());
+        Ok(())
+    });
+}

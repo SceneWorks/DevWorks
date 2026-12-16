@@ -1918,3 +1918,40 @@ fn compaction_keeps_document_bytes_out_of_the_summary_request() {
             .any(|reference| reference.sha256 == evidence.sha256)
     );
 }
+
+#[test]
+fn applicability_role_overlay_changes_only_the_matched_generation() {
+    let mut material = Material::new();
+    let request = request(&mut material, &context());
+    let binding = binding(EndpointProfile::CompatibleChat);
+    let capabilities = caps(binding.clone());
+    let render = |overlay| {
+        super::encode::prepare_with_role(
+            identity(binding.clone()),
+            &request,
+            &capabilities,
+            &material,
+            None,
+            &limits(),
+            overlay,
+        )
+        .unwrap()
+    };
+    let original = render(None);
+    let scoped = render(Some(("Rules", "Reviewed rules")));
+    assert_ne!(original.body, scoped.body);
+    assert!(
+        std::str::from_utf8(&scoped.body)
+            .unwrap()
+            .contains("Reviewed rules")
+    );
+    assert_ne!(
+        original.recorded_context.unwrap().role_instruction_digest,
+        scoped.recorded_context.unwrap().role_instruction_digest
+    );
+    assert_eq!(
+        original.body,
+        render(Some(("Old rules", "Reviewed rules"))).body
+    );
+    assert_eq!(original.body, render(None).body);
+}

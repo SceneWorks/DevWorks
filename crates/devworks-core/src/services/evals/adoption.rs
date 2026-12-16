@@ -56,7 +56,7 @@ pub(crate) struct ManagedReview<'a> {
     pub artifacts: Option<&'a crate::services::artifacts::ArtifactService>,
 }
 impl Reader<'_> {
-    fn running_image(&self) -> Option<Digest> {
+    pub(super) fn running_image(&self) -> Option<Digest> {
         match self {
             Self::Snapshot(s) => s.running_image(),
             Self::Write(t) => t.running_image(),

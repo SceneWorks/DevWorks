@@ -2,6 +2,7 @@
 //! the evaluator receives read ports, never work, Git, Knowledge or external-service writers.
 //! Supplied suite snapshots are measurements for this run, not activated or gating suites.
 pub mod adoption;
+pub mod applicability;
 pub mod attribution;
 pub mod automatic;
 pub mod builds;

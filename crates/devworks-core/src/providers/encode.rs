@@ -31,6 +31,28 @@ pub fn prepare(
     constraints: Option<&OpenRouterConstraints>,
     limits: &PreparationLimits,
 ) -> Result<PreparedRequest, ProviderError> {
+    prepare_with_role(
+        identity,
+        request,
+        capabilities,
+        materials,
+        constraints,
+        limits,
+        None,
+    )
+}
+
+/// Apply an owner-approved overlay to the matching role block for this physical request.
+/// The stored context head remains reusable when the next decision takes the baseline.
+pub fn prepare_with_role(
+    identity: RequestIdentity,
+    request: &InferenceRequest,
+    capabilities: &Capabilities,
+    materials: &dyn Materials,
+    constraints: Option<&OpenRouterConstraints>,
+    limits: &PreparationLimits,
+    role: Option<(&str, &str)>,
+) -> Result<PreparedRequest, ProviderError> {
     request.validate().map_err(ProviderError::InvalidInput)?;
     let tracked = materialize::TrackedMaterials {
         source: materials,
@@ -102,6 +124,13 @@ pub fn prepare(
             let mut context: ProviderContext = serde_json::from_slice(&bytes)
                 .map_err(|_| ProviderError::InvalidInput("provider_context"))?;
             context.validate()?;
+            if let Some((before, after)) = role
+                && let Some(block) = context.instructions.first_mut()
+                && block.text == before
+            {
+                block.text = after.to_owned();
+                context.validate()?;
+            }
             recorded_context =
                 Some(crate::providers::recording::RecordedProviderContext::from_material(&context));
             required_betas = context
