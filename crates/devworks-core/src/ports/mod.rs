@@ -189,6 +189,18 @@ pub enum AuthorityFence {
         generation: i64,
         request: Id,
     },
+    /// Transactional check for the role delivered in a derived native request context.
+    ScopedRole {
+        witness: Box<crate::services::evals::applicability::RoleWitness>,
+    },
+    /// The scoped skill catalog still belongs to this exact assignment and approval.
+    ScopedSkill {
+        witness: Box<crate::services::instructions::scoped::SkillWitness>,
+    },
+    /// A lesson treatment still belongs to this assignment and exact effective claim.
+    ScopedLesson {
+        witness: Box<crate::services::knowledge::LessonWitness>,
+    },
     /// Qualified selection required at native embedding admission and egress.
     QualifiedEmbedding { source_digest: String },
     /// The owner enabled routed document vision under this exact Settings revision.

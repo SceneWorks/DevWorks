@@ -7,24 +7,7 @@ fn key(i: usize) -> String {
 fn index(actor: &ActorId) -> Result<Id, StorageError> {
     identity("optimization-index", &json!(actor))
 }
-fn last(
-    mut lookup: impl FnMut(usize) -> Result<Option<Value>, StorageError>,
-) -> Result<(usize, Option<Value>), StorageError> {
-    let (mut lo, mut hi) = (0usize, 1usize);
-    while lookup(hi)?.is_some() {
-        lo = hi;
-        hi = hi.checked_mul(2).ok_or(StorageError::ScopeDenied)?;
-    }
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if lookup(mid)?.is_some() {
-            lo = mid
-        } else {
-            hi = mid
-        }
-    }
-    Ok((lo, if lo == 0 { None } else { lookup(lo)? }))
-}
+use devworks_core::services::evals::applicability::evidence_head;
 fn put(
     tx: &mut dyn WriteTransaction,
     p: &ProjectId,
@@ -137,7 +120,7 @@ pub(super) async fn start(
         };
         put(tx, &project, &run, PLAN, json!(body))?;
         let idx = index(ctx.principal())?;
-        let (seq, _) = last(|i| tx.evals().eval_evidence(&project, &idx, &key(i)))?;
+        let (seq, _) = evidence_head(|i| tx.evals().eval_evidence(&project, &idx, &key(i)))?;
         put(tx, &project, &idx, &key(seq + 1), json!(run))?;
         Ok(run)
     })
@@ -164,7 +147,8 @@ pub(super) async fn load(
             Some(id) => id,
             None => {
                 let idx = index(ctx.principal())?;
-                let Some(value) = last(|i| db.eval_evidence(&project, &idx, &key(i)))?.1 else {
+                let Some(value) = evidence_head(|i| db.eval_evidence(&project, &idx, &key(i)))?.1
+                else {
                     return Ok(None);
                 };
                 decode(value)?
@@ -252,7 +236,7 @@ impl Snapshot {
             return "cancelled";
         }
         match self.steps.last() {
-            Some(Step::Stop(_)) => "stopped",
+            Some(Step::Stop(_) | Step::ValidationRejected { .. }) => "stopped",
             Some(Step::Training(h)) if h.retained.is_none() && self.steps.len() == 1 => "unchanged",
             Some(Step::Confirmed { qualified: true }) => "qualified",
             Some(Step::Confirmed { qualified: false }) => "inconclusive",
@@ -274,8 +258,16 @@ impl Snapshot {
         let usage = funding::usage(w, ctx).await?;
         let generation = self.training().count();
         let projected = drive::projection(self, &usage);
+        let selected_scope = self.steps.iter().find_map(|s| match s {
+            Step::Selection { winner, .. } => winner.scope.as_ref(),
+            _ => None,
+        });
+        let binding = selected_scope
+            .map(FrozenScope::binding)
+            .transpose()?
+            .unwrap_or_else(|| c.scope.clone());
         Ok(
-            json!({"run":self.campaign.run,"status":self.status(),"generation":generation,"history":self.steps.iter().map(|step|match step{Step::Training(h)=>json!(h),_=>json!(step)}).collect::<Vec<_>>(),"usage":usage,"report":self.report,"request":c.request,"scope":{"binding":c.scope,"project":c.request.project,"model":c.request.model,"subject":c.request.subject,"fallback":"approved baseline"},"baseline":c.baseline,"maxCalls":c.max_calls,"estimatedMicroUsd":c.funding.estimated_micro_usd(),"deadlineMs":self.campaign.deadline,"economics":projected}),
+            json!({"run":self.campaign.run,"status":self.status(),"generation":generation,"history":self.steps.iter().map(|step|match step{Step::Training(h)=>json!(h),_=>json!(step)}).collect::<Vec<_>>(),"usage":usage,"report":self.report,"request":c.request,"scope":{"binding":binding,"eligibility":selected_scope,"route":c.funding.route_binding(),"project":c.request.project,"model":c.request.model,"subject":c.request.subject,"fallback":"approved baseline"},"baseline":c.baseline,"maxCalls":c.max_calls,"estimatedMicroUsd":c.funding.estimated_micro_usd(),"deadlineMs":self.campaign.deadline,"economics":projected}),
         )
     }
 }

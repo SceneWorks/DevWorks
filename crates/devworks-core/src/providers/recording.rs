@@ -39,6 +39,9 @@ impl PartialOrd for SkillRevision {
 pub struct SkillEligibility {
     pub project_id: Option<ProjectId>,
     pub revisions: Vec<SkillRevision>,
+    /// Exact digests of the catalog matched by the native send guard.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub content_digests: std::collections::BTreeMap<String, String>,
 }
 
 impl SkillEligibility {
@@ -48,6 +51,16 @@ impl SkillEligibility {
     ) -> Self {
         Self {
             project_id,
+            content_digests: stamp
+                .into_iter()
+                .flat_map(|s| &s.skills)
+                .map(|e| {
+                    (
+                        e.instruction_id.as_str().to_owned(),
+                        e.content_digest.clone(),
+                    )
+                })
+                .collect(),
             revisions: stamp
                 .into_iter()
                 .flat_map(|stamp| &stamp.skills)

@@ -38,6 +38,17 @@ pub fn record(
     outcome: &ToolOutcome,
     bytes: Option<&[u8]>,
 ) -> Result<(), StorageError> {
+    record_for(tx, None, session, key, outcome, bytes)
+}
+
+pub fn record_for(
+    tx: &mut dyn WriteTransaction,
+    ctx: Option<&crate::context::InvocationContext>,
+    session: &Id,
+    key: &ToolCallKey,
+    outcome: &ToolOutcome,
+    bytes: Option<&[u8]>,
+) -> Result<(), StorageError> {
     let Some(call) = tx
         .sessions()
         .tool_call(session, &key.attempt_id.0, &key.native_call_id)?
@@ -156,19 +167,34 @@ pub fn record(
                 });
             }
             OperationResult::SkillsRead { value } => {
-                let Some(row) = tx
-                    .instructions()
-                    .instruction_revision(&value.id, value.revision.get())?
-                else {
-                    return Ok(());
+                use crate::services::instructions::scoped;
+                let revision = if value
+                    .content
+                    .version_id
+                    .as_str()
+                    .starts_with(scoped::VERSION_PREFIX)
+                {
+                    let Some(ctx) = ctx else { return Ok(()) };
+                    let Some(exact) = scoped::recorded_revision_in(tx, ctx, value)? else {
+                        return Ok(());
+                    };
+                    exact
+                } else {
+                    let Some(row) = tx
+                        .instructions()
+                        .instruction_revision(&value.id, value.revision.get())?
+                    else {
+                        return Ok(());
+                    };
+                    if row.content != json!(value.content) {
+                        return Ok(());
+                    }
+                    super::adoption::revision(row.revision, &row.content_digest)?
                 };
-                if row.content != json!(value.content) {
-                    return Ok(());
-                }
                 loaded.push(LoadedRevision {
                     category: "eval.skill".into(),
                     id: value.id.clone(),
-                    revision: super::adoption::revision(row.revision, &row.content_digest)?,
+                    revision,
                 });
             }
             _ if known_without_instruction_sources(operation, desc.result_type) => {}

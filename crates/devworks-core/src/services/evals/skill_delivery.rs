@@ -33,7 +33,6 @@ const SKILL_READ_LIMIT: u64 = 64 * 1024;
 pub fn provider_role(role: &str) -> Option<Id> {
     AgentRole::ALL
         .into_iter()
-        .chain([AgentRole::PlanReviewer])
         .find(|candidate| format!("{candidate:?}") == role)
         .map(|candidate| Id::new(candidate.as_str()).expect("agent role ID"))
 }

@@ -35,6 +35,7 @@ impl InstructionGuard {
     /// The skill stamp a context must carry now (`None`: no skills in effect).
     pub(crate) fn current_skills(
         &self,
+        scoped: Option<&InvocationContext>,
         project: Option<&devworks_core::protocol::ProjectId>,
     ) -> Result<Option<devworks_core::providers::instructions::SkillStamp>, StorageError> {
         let Some(service) = &self.skills else {
@@ -44,11 +45,14 @@ impl InstructionGuard {
         let set = devworks_core::ports::storage::read_snapshot(
             self.store.as_ref(),
             &devworks_core::ports::storage::ReadOptions::default(),
-            |read| {
-                devworks_core::services::instructions::effective_skills_in(
+            |read| match scoped {
+                Some(ctx) => {
+                    devworks_core::services::instructions::scoped::effective_for(read, ctx, project)
+                }
+                None => devworks_core::services::instructions::effective_skills_in(
                     read.instructions(),
                     project,
-                )
+                ),
             },
         )?;
         Ok(set.stamp())
@@ -59,6 +63,16 @@ impl InstructionGuard {
         ctx: &InvocationContext,
         context: &devworks_core::providers::context::ProviderContext,
         expected: Option<&[(Id, Vec<String>)]>,
+    ) -> Result<Option<SkillEligibility>, StorageError> {
+        self.verify_scoped(ctx, context, expected, false)
+    }
+
+    pub(crate) fn verify_scoped(
+        &self,
+        ctx: &InvocationContext,
+        context: &devworks_core::providers::context::ProviderContext,
+        expected: Option<&[(Id, Vec<String>)]>,
+        allow_scoped: bool,
     ) -> Result<Option<SkillEligibility>, StorageError> {
         context
             .validate()
@@ -168,7 +182,8 @@ impl InstructionGuard {
         // Saved, approved or externally changed skills are adopted at a safe boundary: a context
         // bound to another skill set (or none while skills are in effect) is not dispatched.
         let eligibility = if self.skills.is_some() {
-            let selected = self.current_skills(skill_project.as_ref())?;
+            let selected =
+                self.current_skills(allow_scoped.then_some(ctx), skill_project.as_ref())?;
             if context.skill_stamp != selected {
                 return Err(StorageError::unavailable(
                     Unavailable::UnsupportedRuntime,

@@ -143,7 +143,15 @@ fn effective_skills_after(
             resources: revision.resources,
         });
     }
-    let digest = sha256_hex(
+    Ok(EffectiveSkills {
+        digest: set_digest(&skills, &conflicts),
+        skills,
+        conflicts,
+    })
+}
+
+pub(super) fn set_digest(skills: &[EffectiveSkill], conflicts: &[SkillConflict]) -> String {
+    sha256_hex(
         serde_json::to_string(
             &skills
                 .iter()
@@ -158,14 +166,9 @@ fn effective_skills_after(
                 .collect::<Vec<_>>(),
         )
         .expect("digest input")
-        .chain_conflicts(&conflicts)
+        .chain_conflicts(conflicts)
         .as_bytes(),
-    );
-    Ok(EffectiveSkills {
-        digest,
-        skills,
-        conflicts,
-    })
+    )
 }
 
 trait ChainConflicts {
@@ -233,7 +236,7 @@ impl TrialSkillSet {
     }
 }
 
-fn trial_error(failure: super::Failure) -> StorageError {
+pub(super) fn trial_error(failure: super::Failure) -> StorageError {
     match failure {
         super::Failure::Storage(error) => error,
         super::Failure::Refused(_) => StorageError::ViewUnavailable,

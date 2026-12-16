@@ -11,6 +11,8 @@ impl Contract {
         Variant {
             revision: self.baseline.revision.clone(),
             hypothesis: "Keep approved behavior".into(),
+            scope: None,
+            groups: vec![],
             replacement: None,
         }
     }
@@ -43,6 +45,8 @@ fn parse(text: &str, c: &Contract, previous: &[&History]) -> Result<Vec<Variant>
                 revision,
                 replacement: Some(d.replacement),
                 hypothesis: d.hypothesis,
+                scope: None,
+                groups: vec![],
             })
         })
         .collect()
@@ -69,6 +73,8 @@ impl Driver<'_> {
             return Ok(Some(vec![Variant {
                 revision: v.clone(),
                 hypothesis: "Compare reviewed application update with the installed build".into(),
+                scope: None,
+                groups: vec![],
                 replacement: None,
             }]));
         }
@@ -216,7 +222,15 @@ impl Driver<'_> {
         let resource = self.c().request.limits.resource;
         for i in self.materials.inputs.iter().filter(|i| i.split == split) {
             for (index, v) in variants.iter().enumerate() {
-                let r = Box::pin(self.execute(i, v, phase, index)).await?;
+                let original = self.c().original();
+                let effective = if v.scope.as_ref().is_some_and(|s| {
+                    !applicability::eligible(s, i, self.c(), split == Split::Validation)
+                }) {
+                    &original
+                } else {
+                    v
+                };
+                let r = Box::pin(self.execute(i, effective, phase, index)).await?;
                 if !r.isolation_verified
                     || r.configuration.effective_models != [self.c().request.model.clone()]
                 {
@@ -270,7 +284,7 @@ impl Driver<'_> {
             .find_map(|h| retained(h))
             .cloned()
             .unwrap_or_else(|| self.c().original());
-        let alternatives = match self.propose(history, &parent).await {
+        let mut alternatives = match self.propose(history, &parent).await {
             Ok(Some(v)) => v,
             Ok(None) if history.iter().any(|h| retained(h).is_some()) => {
                 return Box::pin(self.select(history)).await;
@@ -286,7 +300,30 @@ impl Driver<'_> {
         let scores = self
             .scores(Split::Train, &format!("train-{generation}"), &variants)
             .await?;
-        let (retained, reasons) = choose(&scores, &self.c().request.limits);
+        let contexts = self
+            .materials
+            .inputs
+            .iter()
+            .filter(|i| i.split == Split::Train)
+            .map(|i| applicability::context(i, self.c()))
+            .collect::<Vec<_>>();
+        let original_training = history.first().map_or(&scores[0], |h| &h.scores[0]);
+        if original_training.settings != scores[0].settings
+            || original_training.basis != scores[0].basis
+        {
+            return Err(unavailable("Training controls changed between generations"));
+        }
+        let mut effective = scores.clone();
+        for (index, alternative) in alternatives.iter_mut().enumerate() {
+            applicability::freeze(
+                alternative,
+                &contexts,
+                original_training,
+                &mut effective[index + 1],
+                &self.c().request.limits,
+            );
+        }
+        let (retained, reasons) = choose(&effective, &self.c().request.limits);
         Ok(Step::Training(Box::new(History {
             generation,
             parent,
@@ -311,10 +348,39 @@ impl Driver<'_> {
         if scores[0].settings != history[0].scores[0].settings {
             return Err(unavailable("Validation changed frozen controls"));
         }
-        let (Some(index), _) = choose(&scores, &c.request.limits) else {
-            return Ok(Step::Stop("No validated improvement".into()));
+        let validation = self
+            .materials
+            .inputs
+            .iter()
+            .filter(|i| i.split == Split::Validation)
+            .collect::<Vec<_>>();
+        let mut eligible_indices = vec![0];
+        let mut group_evidence = vec![];
+        for (index, variant) in variants.iter().enumerate().skip(1) {
+            let (eligible, groups) =
+                applicability::validate(variant, &validation, c, &scores[0], &scores[index]);
+            group_evidence.push(groups);
+            if eligible {
+                eligible_indices.push(index);
+            }
+        }
+        let local = validation
+            .iter()
+            .enumerate()
+            .filter_map(|(i, input)| (input.case.origin == c.request.project).then_some(i))
+            .collect::<Vec<_>>();
+        let supported = eligible_indices
+            .iter()
+            .map(|i| applicability::local_scores(&scores[*i], &local))
+            .collect::<Vec<_>>();
+        let (Some(index), _) = choose(&supported, &c.request.limits) else {
+            return Ok(Step::ValidationRejected {
+                reason: "No validated improvement".into(),
+                groups: group_evidence,
+                scores,
+            });
         };
-        let winner = Box::new(variants[index + 1].clone());
+        let winner = Box::new(variants[eligible_indices[index + 1]].clone());
         let selection = hash((
             &self.campaign.run,
             c.scope.clone(),
@@ -326,6 +392,7 @@ impl Driver<'_> {
             winner,
             scores,
             selection,
+            groups: group_evidence,
         })
     }
     async fn confirm(
@@ -339,12 +406,13 @@ impl Driver<'_> {
         // The approved incumbent remains the original until an explicit decision.
         let variants = [&baseline, &baseline, winner];
         let mut cases = Vec::new();
-        for i in self
-            .materials
-            .inputs
-            .iter()
-            .filter(|i| i.split == Split::Sealed)
-        {
+        for i in self.materials.inputs.iter().filter(|i| {
+            i.split == Split::Sealed
+                && winner
+                    .scope
+                    .as_ref()
+                    .is_none_or(|s| applicability::eligible(s, i, c, false))
+        }) {
             let mut runs = vec![];
             for (j, v) in variants.iter().enumerate() {
                 let arm = self.arm(i, v, "sealed", j)?;
@@ -359,7 +427,10 @@ impl Driver<'_> {
                 measurement: f.measurement_digest(&i.case.check),
                 check: i.case.check.clone(),
                 critical: i.critical,
-                workflow: i.workflow.clone(),
+                workflow: match winner.scope {
+                    Some(_) => identity("scope-group", &json!(applicability::context(i, c)))?,
+                    None => i.workflow.clone(),
+                },
                 repetition: 1,
                 runs: runs.try_into().map_err(|_| StorageError::ScopeDenied)?,
             });
@@ -372,6 +443,22 @@ impl Driver<'_> {
                 .map(|i| i.lineage.clone())
                 .collect::<Vec<_>>()
         };
+        if let Some(scope) = &winner.scope
+            && !scope.groups.iter().all(|g| {
+                self.materials
+                    .inputs
+                    .iter()
+                    .filter(|i| {
+                        i.split == Split::Sealed && applicability::context(i, c).as_ref() == Some(g)
+                    })
+                    .count()
+                    >= c.request.limits.min_pairs
+            })
+        {
+            return Ok(Step::Stop(
+                "The sealed suite lacks independent cases for every frozen context".into(),
+            ));
+        }
         let plan = rsi::Plan {
             owner: c.owner.clone(),
             producer: c.producer.clone(),
@@ -381,7 +468,12 @@ impl Driver<'_> {
             max_turns: MAX_TURNS,
             required_provider_seed: None,
             selection: selection.clone(),
-            scope: c.scope.clone(),
+            scope: winner
+                .scope
+                .as_ref()
+                .map(FrozenScope::binding)
+                .transpose()?
+                .unwrap_or_else(|| c.scope.clone()),
             policy: hash((&c.request, &c.baseline, &winner.revision))?,
             training_lineages: lineages(Split::Train),
             validation_lineages: lineages(Split::Validation),
@@ -410,12 +502,13 @@ impl Driver<'_> {
             rsi::preregister(tx, &p, &run, &plan)
         })
         .await?;
-        for i in self
-            .materials
-            .inputs
-            .iter()
-            .filter(|i| i.split == Split::Sealed)
-        {
+        for i in self.materials.inputs.iter().filter(|i| {
+            i.split == Split::Sealed
+                && winner
+                    .scope
+                    .as_ref()
+                    .is_none_or(|s| applicability::eligible(s, i, c, false))
+        }) {
             for (j, v) in variants.iter().enumerate() {
                 Box::pin(self.execute(i, v, "sealed", j)).await?;
             }
@@ -432,7 +525,7 @@ impl Driver<'_> {
     }
 }
 
-fn choose(scores: &[Score], limits: &rsi::Limits) -> (Option<usize>, Vec<String>) {
+pub(super) fn choose(scores: &[Score], limits: &rsi::Limits) -> (Option<usize>, Vec<String>) {
     let mut best = None;
     let mut reasons = Vec::new();
     let base = &scores[0];
@@ -538,6 +631,7 @@ pub(super) async fn advance(
         winner,
         scores,
         selection,
+        ..
     }) = state.steps.last()
     {
         Box::pin(driver.confirm(winner, selection, scores)).await

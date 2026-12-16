@@ -8,6 +8,8 @@ pub mod rollout_capture;
 pub mod rubric;
 pub mod runs;
 mod scope;
+pub(crate) mod scoped_role;
+
 pub mod sealed_comparison;
 pub mod task_qualification;
 pub mod training_dataset;

@@ -3303,7 +3303,7 @@ impl Runtime {
         }
         // The same project resolution as every other skill path decides what it is offered.
         let project = self.turn.skill_project(ctx)?;
-        let current = self.effective_skills_in(project.as_ref())?;
+        let current = self.current_skill_set(project.as_ref(), Some(ctx))?;
         if adopted.is_some_and(|a| a.digest == current.digest) {
             return Ok((current, false));
         }
@@ -3333,6 +3333,13 @@ impl Runtime {
         &self,
         project: Option<&devworks_core::protocol::ProjectId>,
     ) -> Result<devworks_core::services::instructions::EffectiveSkills, StorageError> {
+        self.current_skill_set(project, None)
+    }
+    fn current_skill_set(
+        &self,
+        project: Option<&devworks_core::protocol::ProjectId>,
+        ctx: Option<&InvocationContext>,
+    ) -> Result<devworks_core::services::instructions::EffectiveSkills, StorageError> {
         let service = self.instructions.as_ref().ok_or_else(|| {
             StorageError::unavailable(Unavailable::UnsupportedRuntime, "skills are not composed")
         })?;
@@ -3341,6 +3348,11 @@ impl Runtime {
             self.store.as_ref(),
             &devworks_core::ports::storage::ReadOptions::default(),
             |read| {
+                if let Some(ctx) = ctx {
+                    return devworks_core::services::instructions::scoped::effective_for(
+                        read, ctx, project,
+                    );
+                }
                 devworks_core::services::instructions::effective_skills_in(
                     read.instructions(),
                     project,

@@ -157,6 +157,7 @@ impl InstructionService {
                 {
                     return Err(invalid("skill_root"));
                 }
+                let change = super::scoped::replacement(read, ctx)?;
                 let mut records = Vec::new();
                 let mut fence = 0i64;
                 // Standing is computed for the project the caller works in even when the
@@ -181,7 +182,11 @@ impl InstructionService {
                     // can be selected and edited with its own revision. It is never effective.
                     fence = fence.max(item.version);
                     let revision = visible_current(instructions, ctx, &item)?;
-                    records.push(record(&item, &revision, Some(standing))?);
+                    let mut result = record(&item, &revision, Some(standing))?;
+                    if let Some(change) = change.as_ref().filter(|c| c.applies(&item.id, None)) {
+                        change.project_record(&mut result);
+                    }
+                    records.push(result);
                 }
                 let listed = crate::fingerprint::sha256_hex(
                     serde_json::to_string(
@@ -205,19 +210,34 @@ impl InstructionService {
                 ))
             }
             skill_ops::Input::Read(i) => {
-                let (record, revision) = self.read_record(
+                let requested = i.revision.as_ref().map(|r| r.get());
+                let change = super::scoped::replacement_for(read, ctx, &i.instruction_id)?
+                    .filter(|c| c.applies(&i.instruction_id, requested));
+                let (mut record, revision) = self.read_record(
                     read,
                     ctx,
                     &i.instruction_id,
                     InstructionKind::Skill,
-                    i.revision.as_ref().map(|r| r.get()),
+                    change.as_ref().map(|c| c.baseline_revision).or(requested),
                 )?;
+                if let Some(change) = change {
+                    change.project_record(&mut record);
+                }
                 Ok((OperationResult::SkillsRead { value: record }, revision))
             }
             skill_ops::Input::Resources(i) => {
                 let item =
                     visible_item(instructions, ctx, &i.instruction_id, InstructionKind::Skill)?;
-                let revision = visible_revision(instructions, ctx, &item, i.revision.get())?;
+                let change = super::scoped::replacement_for(read, ctx, &item.id)?
+                    .filter(|c| c.applies(&item.id, Some(i.revision.get())));
+                let revision = visible_revision(
+                    instructions,
+                    ctx,
+                    &item,
+                    change
+                        .as_ref()
+                        .map_or(i.revision.get(), |c| c.baseline_revision),
+                )?;
                 // Each resource keeps its skill-relative path; the gateway projects revision 1
                 // callers to the artifacts alone.
                 let resources: Vec<SkillResource> = revision
@@ -234,10 +254,14 @@ impl InstructionService {
                     })
                     .collect::<Result<_, _>>()
                     .map_err(|e| StorageError::InvalidRecord(format!("skill resource: {e}")))?;
+                let version_key = change.map_or_else(
+                    || revision.revision.to_string(),
+                    |c| c.reference.version_id.as_str().to_owned(),
+                );
                 let binding = CursorBinding::new(
                     ctx,
                     "skills.resources",
-                    &[item.id.as_str(), &revision.revision.to_string()],
+                    &[item.id.as_str(), &version_key],
                     1,
                 );
                 let page = cursor::slice(&binding, resources, &i.page)?;

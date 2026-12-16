@@ -584,6 +584,15 @@ fn agent_assignment_scope(
                     artifact_id,
                     version_id,
                 }
+                    if version_id.as_str().starts_with(crate::services::instructions::scoped::VERSION_PREFIX) => {
+                        let change = crate::services::instructions::scoped::replacement(s,ctx)
+                            .map_err(|_|DenialReason::AuthorityUnavailable)?;
+                        match change.filter(|c| &c.reference.artifact_id == artifact_id && &c.reference.version_id == version_id) {
+                            Some(c) => readable_artifact(artifact_id,&c.baseline.version_id)?,
+                            None => false,
+                        }
+                    }
+                ArtifactQuery::Read {artifact_id,version_id}
                 | ArtifactQuery::Preview {
                     artifact_id,
                     version_id,
@@ -1155,6 +1164,9 @@ pub fn fences_hold_with(
             }
             AuthorityFence::DocumentIndex { .. }
             | AuthorityFence::DreamingSweep { .. }
+            | AuthorityFence::ScopedLesson { .. }
+            | AuthorityFence::ScopedSkill { .. }
+            | AuthorityFence::ScopedRole { .. }
             | AuthorityFence::QualifiedEmbedding { .. }
             | AuthorityFence::DocumentVision { .. } => owners.holds_in(tx, ctx, fence)?,
             AuthorityFence::Policy { project_id, digest } => {
@@ -1242,6 +1254,9 @@ fn authority_holds_on_read(
             }
             AuthorityFence::DocumentIndex { .. }
             | AuthorityFence::DreamingSweep { .. }
+            | AuthorityFence::ScopedLesson { .. }
+            | AuthorityFence::ScopedSkill { .. }
+            | AuthorityFence::ScopedRole { .. }
             | AuthorityFence::QualifiedEmbedding { .. }
             | AuthorityFence::DocumentVision { .. } => owners.holds(s, fence)?,
             AuthorityFence::Policy { project_id, digest } => {

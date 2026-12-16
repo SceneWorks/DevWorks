@@ -1,6 +1,7 @@
 //! A human owns one immutable estimate. Each advance records one generation,
 //! validation selection or confirmation. Native request and receipt identities
 //! survive a lost reply. No stage here has a path to activate a revision.
+mod applicability;
 mod drive;
 mod funding;
 mod journal;
@@ -14,6 +15,7 @@ use devworks_core::{
     context::HostIngress,
     protocol::{ActorId, Revision, records::EvalSubjectRef},
     services::evals::{
+        applicability::{DecisionContext, FrozenScope},
         comparison::{SubjectComparison, SubjectRevision, TrialSettings, rsi},
         economics,
     },
@@ -88,6 +90,10 @@ struct Campaign {
 struct Variant {
     revision: SubjectRevision,
     hypothesis: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<FrozenScope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<applicability::GroupEvidence>,
     replacement: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -114,6 +120,13 @@ enum Step {
         winner: Box<Variant>,
         scores: Vec<Score>,
         selection: Digest,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        groups: Vec<Vec<applicability::GroupEvidence>>,
+    },
+    ValidationRejected {
+        reason: String,
+        groups: Vec<Vec<applicability::GroupEvidence>>,
+        scores: Vec<Score>,
     },
     Stop(String),
     Confirmed {
@@ -132,6 +145,8 @@ struct Input {
     lineage: Digest,
     workflow: Id,
     critical: bool,
+    phase: Option<Id>,
+    role: Option<Id>,
 }
 struct Materials {
     inputs: Vec<Input>,
@@ -149,12 +164,27 @@ fn split_case(case: Case) -> Result<Input, StorageError> {
         .strip_suffix(".json")
         .ok_or_else(|| unavailable("Expected a JSON optimization case"))?;
     let parts: Vec<_> = path.split('/').collect();
-    let ["cases", split, workflow, lineage] = parts.as_slice() else {
-        return Err(unavailable(
-            "Use cases/{train,validation,sealed}/workflow/lineage.json",
-        ));
+    let (split, workflow, phase, role, lineage) = match parts.as_slice() {
+        ["cases", split, workflow, lineage] => (*split, *workflow, None, None, *lineage),
+        ["cases", split, workflow, phase, role, lineage] => {
+            if devworks_core::settings::catalog::AgentRole::parse(role).is_none() {
+                return Err(unavailable("Unknown optimization role"));
+            }
+            (
+                *split,
+                *workflow,
+                Some(Id::new(*phase).map_err(unavailable)?),
+                Some(Id::new(*role).map_err(unavailable)?),
+                *lineage,
+            )
+        }
+        _ => {
+            return Err(unavailable(
+                "Use cases/split/workflow/[phase/role/]lineage.json",
+            ));
+        }
     };
-    let split = match *split {
+    let split = match split {
         "train" => Split::Train,
         "validation" => Split::Validation,
         "sealed" => Split::Sealed,
@@ -168,7 +198,7 @@ fn split_case(case: Case) -> Result<Input, StorageError> {
             .to_owned(),
     )
     .map_err(unavailable)?;
-    let name = Id::new((*lineage).to_owned()).map_err(unavailable)?;
+    let name = Id::new(lineage.to_owned()).map_err(unavailable)?;
     let lineage = hash(("task-lineage-v1", name))?;
     Ok(Input {
         case,
@@ -176,6 +206,8 @@ fn split_case(case: Case) -> Result<Input, StorageError> {
         workflow,
         lineage,
         critical,
+        phase,
+        role,
     })
 }
 impl Request {
@@ -244,19 +276,29 @@ impl Worker {
         let mut sources = BTreeSet::new();
         for i in &inputs {
             let frozen = &i.case.frozen;
-            if i.case.origin != req.project
+            if (i.case.origin != req.project
+                && (i.split != Split::Validation
+                    || !prepared
+                        .suite
+                        .case_projects
+                        .get(&i.case.path)
+                        .is_some_and(|c| c.share_with_build_workers)))
                 || !identities.insert(frozen.case_identity().as_str().to_owned())
                 || !lineages.insert(i.lineage.as_str())
                 || !sources.insert(frozen.private_snapshot().task.trim().to_lowercase())
             {
                 return Err(unavailable(
-                    "Use independent task lineages and distinct cases from the selected project.",
+                    "Use independent cases. Cross-project fixtures require explicit sharing and are only used for validation.",
                 ));
             }
         }
         if [Split::Train, Split::Validation, Split::Sealed]
             .into_iter()
-            .any(|s| !inputs.iter().any(|i| i.split == s))
+            .any(|s| {
+                !inputs
+                    .iter()
+                    .any(|i| i.split == s && i.case.origin == req.project)
+            })
         {
             return Err(unavailable(
                 "Training, validation and fresh confirmation cases are all required.",

@@ -58,6 +58,9 @@
 //! decisions never ask to be acknowledged).
 pub(crate) mod dream_actions;
 mod fusion;
+mod scoped;
+pub(crate) use scoped::lesson_still_current;
+pub use scoped::{LessonWitness, apply_scoped_lessons};
 mod graph;
 pub mod import;
 pub mod model;
@@ -340,10 +343,19 @@ pub(crate) fn thresholds(
 ) -> Result<BTreeMap<String, i64>, StorageError> {
     let mut out = BTreeMap::new();
     for s in scopes {
-        let value = scope_setting(config, THRESHOLD_KEY, s)?;
-        out.insert(s.key(), value.as_i64().unwrap_or(3).max(1));
+        out.insert(s.key(), recurrence_threshold(config, s)?);
     }
     Ok(out)
+}
+
+fn recurrence_threshold(
+    config: &dyn ConfigurationRead,
+    scope: &KnowledgeScope,
+) -> Result<i64, StorageError> {
+    Ok(scope_setting(config, THRESHOLD_KEY, scope)?
+        .as_i64()
+        .unwrap_or(3)
+        .max(1))
 }
 
 /// The effective value of the inherited Knowledge setting `key` for `scope`: the project's own
@@ -1616,6 +1628,21 @@ pub struct LessonSelection {
     pub truncated: bool,
 }
 
+fn delivery_rule(
+    c: &StoredClaim,
+    text: &str,
+    a: &Applicability,
+) -> crate::providers::instructions::LessonRule {
+    use crate::providers::instructions::LessonRule;
+    LessonRule {
+        claim_id: c.id.clone(),
+        revision: c.revision,
+        text: text.to_owned(),
+        activities: a.activities.0.iter().map(|v| v.0.clone()).collect(),
+        paths: a.paths.0.iter().map(|v| v.0.clone()).collect(),
+    }
+}
+
 /// The effective lesson rules a session's provider context carries (KNOW-06): its project's
 /// and general rules in newest-first order, without those restricted to repositories outside
 /// the session's captured scope, to another harness than [`NATIVE_HARNESS`], or to tools none
@@ -1627,7 +1654,7 @@ pub fn session_lesson_rules(
     session: &Id,
     offered_tools: &[String],
 ) -> Result<LessonSelection, StorageError> {
-    use crate::providers::instructions::{LessonRule, MAX_LESSON_TEXT_BYTES, MAX_STAMPED_LESSONS};
+    use crate::providers::instructions::{MAX_LESSON_TEXT_BYTES, MAX_STAMPED_LESSONS};
     let Some(stored) = snapshot.sessions().session(session)? else {
         return Ok(LessonSelection::default());
     };
@@ -1654,13 +1681,7 @@ pub fn session_lesson_rules(
             {
                 continue;
             }
-            let rule = LessonRule {
-                claim_id: c.id.clone(),
-                revision: c.revision,
-                text: text.clone(),
-                activities: a.activities.0.iter().map(|v| v.0.clone()).collect(),
-                paths: a.paths.0.iter().map(|v| v.0.clone()).collect(),
-            };
+            let rule = delivery_rule(c, text, &a);
             let line = rule.line().len();
             if out.rules.len() == MAX_STAMPED_LESSONS || bytes + line > MAX_LESSON_TEXT_BYTES {
                 out.truncated = true;

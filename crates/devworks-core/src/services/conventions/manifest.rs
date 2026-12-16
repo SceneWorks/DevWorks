@@ -202,6 +202,7 @@ impl ConventionService {
         })??;
         if request.owner.lifecycle == "Deleted" || request.owner.content_ref.is_none() {
             return Ok(PreparedDocument {
+                scoped_generation: None,
                 owner: request.owner,
                 resource: None,
                 scope_revision: revision,
@@ -452,6 +453,7 @@ impl ConventionService {
             None
         };
         Ok(PreparedDocument {
+            scoped_generation: None,
             owner: request.owner,
             resource: None,
             scope_revision: revision,

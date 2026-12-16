@@ -82,6 +82,17 @@ impl Funding {
         })
     }
 
+    pub fn route_binding(&self) -> crate::services::evals::applicability::RouteBinding {
+        let quote = &self.quote;
+        crate::services::evals::applicability::RouteBinding {
+            model: quote.model.clone(),
+            model_revision: quote.model_revision,
+            connection: quote.connection.clone(),
+            connection_revision: quote.connection_revision,
+            account_revision: quote.account_revision,
+        }
+    }
+
     pub fn exhausted(&self) -> bool {
         self.exhausted.load(std::sync::atomic::Ordering::Acquire)
     }

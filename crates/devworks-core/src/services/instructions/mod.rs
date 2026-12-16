@@ -64,6 +64,7 @@ pub(crate) mod package_suites;
 mod queries;
 pub(crate) use queries::{Standing, skill_items_considering};
 pub mod scan;
+pub mod scoped;
 pub mod suite;
 mod suite_ops;
 mod sync;
