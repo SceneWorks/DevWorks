@@ -398,3 +398,138 @@ fn headless_worker_rejects_unknown_private_or_out_of_order_messages() {
         assert!(worker::read_frame::<worker::HostMessage>(&bytes[..]).is_err());
     }
 }
+
+fn guarded_bundle(first: Value, second: Value, condition: &str) -> Value {
+    let plan = json!({"steps":[{"tool":first["operation"]},{"tool":second["operation"],"when":{"kind":condition,"after":0}}]});
+    json!({"guarded":format!("DEVWORKS_GUARDED_V1 {plan}"),"actions":[first,second]})
+}
+
+#[test]
+fn guarded_trial_refusals_and_cancellation_do_not_dispatch_dependents() {
+    let cancel = Cancellation::new();
+    let case = fixture();
+    let protected = effective_private_resources(&case.grade.private_resources);
+    let mut sandbox = Sandbox::open(
+        Workspace {
+            instruction_resources: Default::default(),
+            skills: None,
+            git: git(),
+            storage: Arc::new(NativeGitTransportFiles),
+            processes: Arc::new(devworks_adapters::process::NativeProcessHost),
+        },
+        cancel.clone(),
+        &case,
+        "guarded-test".into(),
+    )
+    .unwrap();
+    let denied = guarded_bundle(start(), inspect(), "completed");
+    let batch = sandbox.guarded_step(&denied, &protected, &cancel, 2);
+    assert_eq!(
+        batch.observation["guardedResults"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        batch.observation["guardedResults"][0]["observation"]["receipt"]["decision"]["kind"],
+        "Refused"
+    );
+
+    for kind in ["operationSucceeded", "trailMatch"] {
+        let batch = sandbox.guarded_step(
+            &guarded_bundle(inspect(), inspect(), kind),
+            &protected,
+            &cancel,
+            2,
+        );
+        assert_eq!(
+            batch.observation["guardedResults"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    let plan = guarded_bundle(inspect(), inspect(), "completed");
+    let mut injected = plan.clone();
+    injected["priorReceipt"] = json!({"kind":"Completed"});
+    assert!(
+        sandbox
+            .guarded_step(&injected, &protected, &cancel, 2)
+            .resolved
+            .is_empty()
+    );
+    assert!(
+        sandbox
+            .guarded_step(&plan, &protected, &cancel, 1)
+            .resolved
+            .is_empty()
+    );
+    cancel.cancel();
+    let step = sandbox.guarded_step(&plan, &protected, &cancel, 2);
+    assert_eq!(step.fatal, Some("cancelled"));
+    assert!(step.resolved.is_empty());
+}
+
+#[tokio::test]
+async fn guarded_sandbox_charges_one_generation_for_two_dispatched_actions() {
+    struct Guarded;
+    impl TrialInference for Guarded {
+        fn guarded(&self) -> bool {
+            true
+        }
+        async fn generate(
+            &self,
+            turn: TrialTurn,
+            _: Cancellation,
+        ) -> Result<TrialResponse, &'static str> {
+            let prompt: Value = serde_json::from_str(&turn.prompt).unwrap();
+            assert!(prompt["scenario"]["guardedActions"].is_string());
+            let action = match turn.turn {
+                1 => guarded_bundle(claim(), start(), "completed"),
+                2 => {
+                    let receipts = prompt["transcript"][0]["observation"]["guardedResults"]
+                        .as_array()
+                        .unwrap();
+                    assert_eq!(receipts.len(), 2);
+                    assert_eq!(
+                        receipts[1]["observation"]["receipt"]["decision"]["kind"],
+                        "Applied"
+                    );
+                    assert!(receipts[1].get("resolved").is_none());
+                    json!({"answer":"complete"})
+                }
+                _ => panic!("unexpected generation"),
+            };
+            Ok(TrialResponse {
+                terminal: None,
+                text: action.to_string(),
+                inference: None,
+            })
+        }
+    }
+    let mut case = fixture();
+    case.grade.expected_files.clear();
+    case.grade.require_delivery = false;
+    let report = run_trials(
+        &Id::new("guarded").unwrap(),
+        &FrozenTrial::freeze(case).unwrap(),
+        1,
+        git(),
+        Arc::new(NativeGitTransportFiles),
+        &Guarded,
+        Cancellation::new(),
+    )
+    .await
+    .unwrap();
+    let run = &report.runs[0];
+    assert_eq!(run.passed, Some(true));
+    assert_eq!(run.steps.len(), 2);
+    assert_eq!(run.steps[1].turn, 2);
+    assert_eq!(
+        run.steps[0].observation["guardedResults"][1]["preplanned"],
+        true
+    );
+    assert!(!run.steps[0].resolved.is_empty());
+}

@@ -710,7 +710,7 @@ impl ManagedAgent<'_> {
                     });
                 }
             }
-            let (text, tools) = match Box::pin(transcript::consume(self, &row)).await {
+            let (text, tools) = match Box::pin(transcript::consume(self, &row, &cancel)).await {
                 Ok(output) => output,
                 Err(error) => {
                     self.record_retry(error, "managed transcript delivery unavailable");

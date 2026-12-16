@@ -314,16 +314,24 @@ impl Conversation {
         scenario: worker::PublicScenario,
         channel: Option<Box<dyn BuildWorker>>,
         policy: devworks_core::providers::context_policy::ContextPolicy,
+        guarded: bool,
     ) -> Self {
         let projection = devworks_core::providers::context_policy::ContextPolicy {
             stable_cache_prefixes: false,
             ..policy
         };
         match channel {
-            None if policy.version == 1 && projection != Default::default() => Self::Context(
-                context::TrialContext::new(worker::Conversation::new(scenario).scenario, policy),
-            ),
-            None => Self::Local(worker::Conversation::new(scenario), policy),
+            None => {
+                let mut local = worker::Conversation::new(scenario);
+                if guarded {
+                    local.enable_guarded_actions();
+                }
+                if policy.version == 1 && projection != Default::default() {
+                    Self::Context(context::TrialContext::new(local.scenario, policy))
+                } else {
+                    Self::Local(local, policy)
+                }
+            }
             Some(channel) => Self::Worker {
                 channel,
                 next: Some(worker::HostMessage::Start { scenario }),

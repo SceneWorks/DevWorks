@@ -38,6 +38,7 @@ pub struct ProviderResult {
     /// Transcript position before this native turn's first durable entry. Replay uses it to
     /// select only this attempt's exchange, even after other turns append to the session.
     pub turn_start_sequence: Option<i64>,
+    pub(crate) guarded_plan: Option<crate::guarded_tools::BoundPlan>,
     pub source_context: Option<ArtifactRef>,
     /// Trusted host-selected instruction targets at the original generation admission.
     pub instruction_targets: Option<Vec<(devworks_core::protocol::Id, Vec<String>)>>,
@@ -95,6 +96,9 @@ impl ProviderResult {
             "faults": self.faults,
             "retryAtMs": self.retry_at_ms
         });
+        if let Some(plan) = &self.guarded_plan {
+            payload["guardedPlan"] = json!(plan);
+        }
         if let Some(tokens) = self.effective_output_reservation_tokens {
             payload["effectiveOutputReservationTokens"] = json!(tokens);
         }
@@ -779,7 +783,12 @@ pub(crate) fn validate(
     ctx: &InvocationContext,
     attempt: &StoredInferenceAttempt,
 ) -> Result<(), StorageError> {
-    validate_before_open(tx, ctx, attempt)?;
+    validate_attempt_owner(
+        tx,
+        ctx,
+        attempt,
+        devworks_core::ports::storage::AttemptState::Dispatched,
+    )?;
     devworks_core::services::approvals::disclosure::validate_publication(
         tx.router(),
         ctx.session_id().or(attempt.session_id.as_ref()),
@@ -787,10 +796,11 @@ pub(crate) fn validate(
     )
 }
 
-fn validate_before_open(
+pub(crate) fn validate_attempt_owner(
     tx: &mut dyn WriteTransaction,
     ctx: &InvocationContext,
     attempt: &StoredInferenceAttempt,
+    state: devworks_core::ports::storage::AttemptState,
 ) -> Result<(), StorageError> {
     let bound = accounting::snapshot(attempt)?;
     if &tx.store().store_id != ctx.store_id()
@@ -806,7 +816,7 @@ fn validate_before_open(
         .usage()
         .inference_attempt(&attempt.attempt_id)?
         .ok_or(StorageError::ScopeDenied)?;
-    if current.state != devworks_core::ports::storage::AttemptState::Dispatched
+    if current.state != state
         || current.request_id != attempt.request_id
         || current.actor_id != attempt.actor_id
         || current.pricing_snapshot != attempt.pricing_snapshot
@@ -1620,6 +1630,21 @@ impl ProviderSink {
             }
             self.result.locked().outcome = Some(outcome);
             return Ok(());
+        }
+        if outcome == AttemptEnd::ToolCallsReady {
+            self.result.locked().guarded_plan = crate::guarded_tools::BoundPlan::from_bodies(
+                self.content.values().flatten(),
+                |call| {
+                    self.prepared
+                        .tools
+                        .iter()
+                        .find(|t| {
+                            t.capability_id == call.capability_id
+                                && t.input_schema == call.input_schema
+                        })
+                        .map(|t| t.wire_name.clone())
+                },
+            );
         }
         let terminal = match outcome {
             AttemptEnd::Completed => TurnOutcome::Completed,

@@ -221,12 +221,15 @@ impl<'a> Attribution<'a> {
     }
 }
 
-fn sandbox_tool_attempt(step: &trial::TrialStepEvidence) -> bool {
-    step.action.as_object().is_some_and(|action| {
+fn sandbox_tool_attempts(step: &trial::TrialStepEvidence) -> u64 {
+    if let Some(results) = step.observation["guardedResults"].as_array() {
+        return results.len() as u64;
+    }
+    u64::from(step.action.as_object().is_some_and(|action| {
         action.len() == 2
             && action.get("operation").and_then(Value::as_str).is_some()
             && action.contains_key("arguments")
-    })
+    }))
 }
 
 /// Count actual sandbox reads at the turn that performed them, including the last turn.
@@ -245,10 +248,26 @@ impl SandboxReads {
     fn observe(&mut self, step: &trial::TrialStepEvidence, delivery: &mut Value) {
         let action = &step.action;
         let result = &step.observation;
+        if let (Some(actions), Some(outcomes)) = (
+            action["actions"].as_array(),
+            result["guardedResults"].as_array(),
+        ) {
+            let (before, bytes) = (self.attempts, self.bytes);
+            for (call, receipt) in actions.iter().zip(outcomes) {
+                self.observe_one(call, &receipt["observation"], &mut json!({}));
+            }
+            delivery["refetchReads"] = json!(self.attempts - before);
+            delivery["refetchBytes"] = json!(self.bytes - bytes);
+            return;
+        }
+        self.observe_one(action, result, delivery);
+    }
+    fn observe_one(&mut self, action: &Value, result: &Value, delivery: &mut Value) {
         let describe = action
             .as_object()
             .is_some_and(|v| v.len() == 1 && v.get("describe").is_some_and(Value::is_string));
-        let query = sandbox_tool_attempt(step)
+        let query = action.get("operation").is_some_and(Value::is_string)
+            && action.get("arguments").is_some()
             && (matches!(result["kind"].as_str(), Some("Result" | "Rejected"))
                 && result.get("queryId").is_some()
                 || (action["operation"] == "process.execute"
@@ -362,7 +381,7 @@ pub(in crate::services::evals) fn arm(
             None if receipt.managed.is_some() => (id, BTreeSet::new()),
             None => (id, attribution.request(id, None)?),
         };
-        tools = tools.and_then(|count| count.checked_add(u64::from(sandbox_tool_attempt(&step))));
+        tools = tools.and_then(|count| count.checked_add(sandbox_tool_attempts(&step)));
         if receipt.managed.is_none() {
             let mut entry = deliveries.remove(id.as_str()).unwrap_or_else(|| {
                 json!({
@@ -502,14 +521,19 @@ mod tests {
             resolved: vec![json!("first resource"), json!("second resource")],
             inference: None,
         };
-        assert!(sandbox_tool_attempt(&step));
+        assert_eq!(sandbox_tool_attempts(&step), 1);
         for action in [
             json!({"answer":"done"}),
             json!({"describe":"skills.read"}),
             Value::Null,
         ] {
             step.action = action;
-            assert!(!sandbox_tool_attempt(&step));
+            assert_eq!(sandbox_tool_attempts(&step), 0);
         }
+        step.action = json!({"guarded":"a proposal","actions":[{}, {}, {}]});
+        assert_eq!(sandbox_tool_attempts(&step), 0);
+        step.observation =
+            json!({"guardedResults":[{"ordinal":0},{"ordinal":1}],"stopped":"guard not satisfied"});
+        assert_eq!(sandbox_tool_attempts(&step), 2);
     }
 }

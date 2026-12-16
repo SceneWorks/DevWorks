@@ -30,6 +30,20 @@ use std::{
 };
 use tools::{Sandbox, Step};
 
+/// Both trial tool hosts expose synchronous receipts. Neither can turn a synchronous
+/// acknowledgement into a successful asynchronous operation or a Dreaming trail match.
+fn permits_sync_guard(
+    guard: Option<&crate::guarded_tools::GuardCondition>,
+    completed: &[bool],
+) -> bool {
+    guard.is_none_or(|guard| {
+        matches!(
+            guard,
+            crate::guarded_tools::GuardCondition::Completed { .. }
+        ) && completed.get(guard.after()) == Some(&true)
+    })
+}
+
 pub(crate) const MAX_TURNS: u8 = 64;
 const LIMITATION: &str = "Contamination detection covers only recorded access.";
 pub type Files = BTreeMap<String, String>;
@@ -399,6 +413,9 @@ trait TrialInference: Sync {
     fn context_policy(&self) -> devworks_core::providers::context_policy::ContextPolicy {
         Default::default()
     }
+    fn guarded(&self) -> bool {
+        false
+    }
     fn generate(
         &self,
         turn: TrialTurn,
@@ -744,8 +761,14 @@ async fn execute(
     public
         .files
         .extend(sandbox.instruction_resource_names().cloned());
-    let mut conversation = build::Conversation::new(public, channel, inference.context_policy());
-    for turn in 1..=max_turns {
+    let guarded = inference.guarded() && channel.is_none();
+    let mut conversation =
+        build::Conversation::new(public, channel, inference.context_policy(), guarded);
+    // A bundle spends one budget unit per dispatched action but is one
+    // provider turn. Keep the transcript and replay ordinals contiguous.
+    let mut spent = 0u8;
+    while spent < max_turns {
+        let turn = run.steps.len() as u8 + 1;
         if cancel.is_cancelled() {
             return RunExecution::Cancelled {
                 stage: CancellationStage::BeforeTurn,
@@ -943,8 +966,13 @@ async fn execute(
             recovery
         } else {
             let protected = effective_private.clone();
+            let stopping = cancel.clone();
             let (next, step) = match tokio::task::spawn_blocking(move || {
-                let step = sandbox.step(selected, &protected);
+                let step = if guarded && selected.get("guarded").is_some() {
+                    sandbox.guarded_step(&selected, &protected, &stopping, max_turns - spent)
+                } else {
+                    sandbox.step(selected, &protected)
+                };
                 (sandbox, step)
             })
             .await
@@ -965,6 +993,7 @@ async fn execute(
             resolved,
             answer,
             fatal,
+            ..
         } = step;
         let contaminated_resources: Vec<ContaminatedResourceEvidence> = resolved
             .iter()
@@ -1010,10 +1039,14 @@ async fn execute(
             return RunExecution::Completed {
                 passed,
                 total,
-                turns_used: turn,
+                turns_used: spent + 1,
             };
         }
-        conversation.observe(action, observation);
+        let consumed = observation["guardedResults"]
+            .as_array()
+            .map_or(1, |calls| calls.len().max(1));
+        conversation.observe(action, public_observation(observation));
+        spent += consumed as u8;
     }
     // Exhausted turn budget without producing a final answer: scored behavior failure with
     // distinct `TrialOutcome::BudgetExhausted` classification.
@@ -1056,3 +1089,18 @@ fn score(grade: &Grade, sandbox: &Sandbox, answer: Option<&String>) -> (usize, u
 
 #[cfg(test)]
 mod tests;
+
+fn public_observation(observation: Value) -> Value {
+    let mut public = observation;
+    if let Some(results) = public
+        .get_mut("guardedResults")
+        .and_then(Value::as_array_mut)
+    {
+        for result in results {
+            if let Some(object) = result.as_object_mut() {
+                object.remove("resolved");
+            }
+        }
+    }
+    public
+}

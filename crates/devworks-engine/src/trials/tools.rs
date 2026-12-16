@@ -104,6 +104,7 @@ pub(super) struct Step {
     pub resolved: Vec<Resource>,
     pub answer: Option<String>,
     pub fatal: Option<&'static str>,
+    pub(super) completed: bool,
 }
 impl Step {
     fn new() -> Self {
@@ -112,6 +113,7 @@ impl Step {
             resolved: vec![],
             answer: None,
             fatal: None,
+            completed: false,
         }
     }
     fn resolve(&mut self, resource: Resource, private: &BTreeSet<Resource>) -> bool {
@@ -401,6 +403,70 @@ impl Sandbox {
     pub fn instruction_resource_names(&self) -> impl Iterator<Item = &String> {
         self.instruction_resources.keys()
     }
+    pub fn guarded_step(
+        &mut self,
+        bundle: &Value,
+        private: &BTreeSet<Resource>,
+        cancel: &devworks_core::ports::storage::Cancellation,
+        remaining: u8,
+    ) -> Step {
+        use crate::guarded_tools::GuardPlan;
+        let mut batch = Step::new();
+        batch.observation = json!({"error":"invalid guarded action bundle"});
+        let Some((plan, actions)) = bundle
+            .get("guarded")
+            .and_then(Value::as_str)
+            .and_then(GuardPlan::parse)
+            .and_then(Result::ok)
+            .zip(bundle["actions"].as_array())
+        else {
+            return batch;
+        };
+        if bundle.as_object().is_none_or(|o| o.len() != 2)
+            || actions.len() != plan.steps.len()
+            || !actions.iter().all(|a| {
+                a.as_object().is_some_and(|o| o.len() == 2)
+                    && a["arguments"].is_object()
+                    && a["operation"].is_string()
+            })
+            || !plan.matches_tools(actions.iter().filter_map(|a| a["operation"].as_str()))
+        {
+            return batch;
+        }
+        if actions.len() > usize::from(remaining) {
+            batch.observation = json!({"error":"guarded actions exceed remaining turn budget"});
+            return batch;
+        }
+        let mut receipts = Vec::new();
+        let mut completed = Vec::new();
+        let mut stopped = None;
+        for (ordinal, (decision, action)) in plan.steps.iter().zip(actions).enumerate() {
+            if cancel.is_cancelled() {
+                batch.fatal = Some("cancelled");
+                break;
+            }
+            if !super::permits_sync_guard(decision.when.as_ref(), &completed) {
+                stopped = Some("guard not satisfied");
+                break;
+            }
+            let step = self.step(action.clone(), private);
+            receipts.push(json!({"ordinal":ordinal,"observation":step.observation,
+                "resolved":step.resolved,"preplanned":ordinal>0}));
+            completed.push(step.completed);
+            batch.resolved.extend(step.resolved);
+            batch.fatal = step.fatal;
+            if !step.completed
+                || batch.fatal.is_some()
+                || batch.resolved.iter().any(|r| private.contains(r))
+            {
+                stopped = Some("guarded dispatch stopped");
+                break;
+            }
+        }
+        batch.observation = json!({"guardedResults":receipts,"stopped":stopped});
+        batch
+    }
+
     pub fn step(&mut self, action: Value, private: &BTreeSet<Resource>) -> Step {
         let mut step = Step::new();
         let Some(obj) = action.as_object() else {
@@ -509,6 +575,9 @@ impl Sandbox {
         } else {
             self.dispatch(name, args, private, step, &mut no_change)
         };
+        // Only the synchronous sandbox dispatcher can establish completion. A projected
+        // Refused envelope is a valid reply, but cannot satisfy a prerequisite.
+        step.completed = value.is_ok();
         super::replies::Reply {
             operation: name,
             mode,

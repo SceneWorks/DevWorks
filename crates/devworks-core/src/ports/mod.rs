@@ -201,6 +201,10 @@ pub enum AuthorityFence {
     ScopedLesson {
         witness: Box<crate::services::knowledge::LessonWitness>,
     },
+    /// A frozen request includes instructions from this approval revision.
+    GuardedMaterial {
+        witness: Box<crate::services::evals::policy::GuardedMaterial>,
+    },
     /// Qualified selection required at native embedding admission and egress.
     QualifiedEmbedding { source_digest: String },
     /// The owner enabled routed document vision under this exact Settings revision.

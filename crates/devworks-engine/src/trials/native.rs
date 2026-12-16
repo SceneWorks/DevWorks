@@ -81,6 +81,8 @@ struct Manifest {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ManagedBinding {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    guarded: bool,
     campaign: Id,
     assignment: devworks_core::protocol::AssignmentId,
     policy: devworks_core::services::evals::managed_profile::Arm,
@@ -176,6 +178,7 @@ impl Repetitions {
 #[derive(Clone)]
 pub struct NativeTrials {
     training_capture: Option<Arc<crate::evals::rollout_capture::optimized::LiveCapture>>,
+    guarded: bool,
     suite_custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
     instructions: Option<Arc<devworks_core::services::instructions::InstructionService>>,
     builds: Option<build::BuildTrials>,
@@ -349,6 +352,12 @@ fn saved_managed_manifest(
     }
     Ok(manifest)
 }
+impl Manifest {
+    fn guarded(&self) -> bool {
+        self.managed_trial.as_ref().is_some_and(|b| b.guarded)
+            || self.optimization.as_ref().is_some_and(|o| o.policy.guarded)
+    }
+}
 impl NativeTrials {
     pub fn new(
         store: Arc<dyn ApplicationStore>,
@@ -362,6 +371,7 @@ impl NativeTrials {
         Self {
             training_capture: None,
             suite_custody: None,
+            guarded: false,
             instructions: None,
             builds: None,
             managed_assignments: None,
@@ -569,6 +579,7 @@ impl NativeTrials {
                 arm.id = id.clone();
                 arm.revision = setting.revision.clone();
                 let binding = ManagedBinding {
+                    guarded: self.guarded,
                     campaign: campaign.clone(),
                     assignment: assignment.clone(),
                     policy,
@@ -1832,6 +1843,9 @@ impl TrialInference for Agent<'_> {
     fn context_policy(&self) -> devworks_core::providers::context_policy::ContextPolicy {
         self.policy.context
     }
+    fn guarded(&self) -> bool {
+        self.policy.guarded
+    }
     async fn generate(
         &self,
         turn: TrialTurn,
@@ -1965,6 +1979,15 @@ impl TrialInference for Agent<'_> {
 }
 
 fn read_skill_document(step: &TrialStep, instruction_id: &Id) -> bool {
+    if let Some(results) = step.observation["guardedResults"].as_array() {
+        let skill = json!(Resource::Skill(instruction_id.as_str().into()));
+        return results.iter().any(|r| {
+            r["observation"]["result"]["kind"] == "artifacts.read"
+                && r["resolved"]
+                    .as_array()
+                    .is_some_and(|resolved| resolved.contains(&skill))
+        });
+    }
     step.observation["result"]["kind"] == "artifacts.read"
         && step.resolved.iter().any(
             |resource| matches!(resource, Resource::Skill(id) if id == instruction_id.as_str()),

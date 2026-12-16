@@ -1,4 +1,5 @@
 //! Execute selected private calls and retain their exact results before publishing continuation.
+use super::guards::{DreamGuard, action_id};
 use super::{NativeDreaming, RoundStep, invalid};
 use devworks_core::context::InvocationContext;
 use devworks_core::ports::storage::{
@@ -28,6 +29,7 @@ impl NativeDreaming {
         ctx: &InvocationContext,
         run: &DreamRunRow,
         bodies: Vec<ProviderBody>,
+        cancellation: &devworks_core::ports::storage::Cancellation,
     ) -> Result<RoundStep, StorageError> {
         let checkpoint = run
             .checkpoint
@@ -40,8 +42,28 @@ impl NativeDreaming {
         let bytes = self.exact(ctx, &request.frame, 2 * 1024 * 1024)?;
         let mut context: ProviderContext =
             serde_json::from_slice(&bytes).map_err(|_| invalid("invalid last Dreaming context"))?;
+        if request.guarded.is_some() {
+            // Only the saved request received this append. Its continuation must be sized
+            // and authorized independently under the policy current at the next turn.
+            if !context
+                .instructions
+                .pop()
+                .is_some_and(|b| b.text == crate::guarded_tools::INSTRUCTIONS)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+        }
+        let aliases = DreamTools::frozen().aliases();
+        let selected = |call: &devworks_core::protocol::provider::CompleteToolCall| {
+            aliases.iter().find(|a| {
+                a.capability_id == call.capability_id && a.input_schema == call.input_schema
+            })
+        };
+        let plan = crate::guarded_tools::BoundPlan::from_bodies(bodies.iter(), |call| {
+            selected(call).map(|a| a.wire_name.clone())
+        });
         let mut assistant = Vec::new();
-        let mut response = Vec::new();
+        let mut calls = Vec::new();
         for body in bodies {
             match body {
                 ProviderBody::TextDelta { text, .. } => {
@@ -51,76 +73,84 @@ impl NativeDreaming {
                     assistant.push(ContentBlock::Native { binding, artifact });
                 }
                 ProviderBody::ToolCallComplete { tool_call } => {
-                    let alias = DreamTools::frozen()
-                        .aliases()
-                        .into_iter()
-                        .find(|known| {
-                            known.capability_id == tool_call.capability_id
-                                && known.input_schema.sha256 == tool_call.input_schema.sha256
-                                && known.input_schema.revision == tool_call.input_schema.revision
-                                && known.input_schema.schema_id == tool_call.input_schema.schema_id
-                        })
-                        .ok_or(StorageError::ScopeDenied)?;
+                    let alias = selected(&tool_call).ok_or(StorageError::ScopeDenied)?;
                     if request.attempt_id.as_ref() != Some(&tool_call.call.attempt_id) {
                         return Err(StorageError::ScopeDenied);
                     }
-                    let raw = self.exact(ctx, &tool_call.arguments, 512 * 1024)?;
-                    let args = DreamTools::frozen().validate(self.validator.as_ref(), &alias, &raw);
-                    let identity = json!([
-                        request.logical_id,
-                        tool_call.call.ordinal,
-                        tool_call.call.native_call_id
-                    ]);
-                    let action = Id::new(format!(
-                        "dream-action-{}",
-                        devworks_core::fingerprint::sha256_hex(identity.to_string().as_bytes())
-                    ))
-                    .map_err(|_| invalid("invalid action identity"))?;
-                    let mut receipt = self.record_call(lease, ctx, run, &alias, &action, args)?;
-                    if receipt.action["result"]["reviewRequired"] == true {
-                        let original = &receipt.action["arguments"];
-                        let evidence = original["evidence"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter(|entry| entry["kind"] == "entry")
-                            .map(|entry| json!({"kind":"entry","id":entry["reference"]}))
-                            .collect::<Vec<_>>();
-                        let proposal = json!({
-                            "action":"merge", "target":original["id"],
-                            "expected_version":original["expected_version"], "other":original["same_as"],
-                            "other_expected_version":receipt.action["result"]["otherRevision"],
-                            "rationale":"Dreaming found conflicting evidence for a possible duplicate lesson.",
-                            "prevalence":original["prevalence"], "evidence":evidence
-                        });
-                        let proposal_action = Id::new(format!(
-                            "dream-review-{}",
-                            devworks_core::fingerprint::sha256_hex(action.as_str().as_bytes())
-                        ))
-                        .map_err(|_| invalid("invalid Dreaming review identity"))?;
-                        let review =
-                            self.record_proposal(lease, run, &proposal_action, &proposal)?;
-                        receipt = review;
-                    }
-                    let call_id = tool_call.call.native_call_id;
                     assistant.push(ContentBlock::ToolCall {
-                        call_id: call_id.clone(),
-                        wire_name: alias.wire_name,
-                        arguments: tool_call.arguments,
+                        call_id: tool_call.call.native_call_id.clone(),
+                        wire_name: alias.wire_name.clone(),
+                        arguments: tool_call.arguments.clone(),
                     });
-                    let is_error = receipt.action["result"].get("error").is_some();
-                    let rendered = result_text(&receipt)?;
-                    response.push(ContentBlock::ToolResult {
-                        call_id,
-                        operation_id: None,
-                        is_error,
-                        cache: None,
-                        content: vec![ResultBlock::Text { text: rendered }],
-                    });
+                    calls.push((calls.len(), tool_call, alias));
                 }
                 _ => return Err(invalid("unexpected Dreaming provider content")),
             }
         }
+        if plan.is_some() {
+            calls.sort_by_key(|(_, call, _)| call.call.ordinal.get());
+        }
+        let mut results = Vec::with_capacity(calls.len());
+        for (position, tool_call, alias) in calls {
+            let raw = self.exact(ctx, &tool_call.arguments, 512 * 1024)?;
+            let args = DreamTools::frozen().validate(self.validator.as_ref(), alias, &raw);
+            let action = action_id(&request.logical_id, &tool_call)?;
+            let guard = plan
+                .as_ref()
+                .map(|p| {
+                    DreamGuard::bind(
+                        p,
+                        &request.logical_id,
+                        request.result.clone(),
+                        ctx,
+                        &tool_call,
+                        cancellation,
+                    )
+                })
+                .transpose()?;
+            let mut receipt =
+                self.record_call(lease, ctx, run, alias, &action, args, guard.as_ref())?;
+            if receipt.action["result"]["reviewRequired"] == true {
+                let original = &receipt.action["arguments"];
+                let evidence = original["evidence"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|entry| entry["kind"] == "entry")
+                    .map(|entry| json!({"kind":"entry","id":entry["reference"]}))
+                    .collect::<Vec<_>>();
+                let proposal = json!({
+                    "action":"merge", "target":original["id"],
+                    "expected_version":original["expected_version"], "other":original["same_as"],
+                    "other_expected_version":receipt.action["result"]["otherRevision"],
+                    "rationale":"Dreaming found conflicting evidence for a possible duplicate lesson.",
+                    "prevalence":original["prevalence"], "evidence":evidence
+                });
+                let proposal_action = Id::new(format!(
+                    "dream-review-{}",
+                    devworks_core::fingerprint::sha256_hex(action.as_str().as_bytes())
+                ))
+                .map_err(|_| invalid("invalid Dreaming review identity"))?;
+                let review =
+                    self.record_proposal(lease, run, &proposal_action, &proposal, guard.as_ref())?;
+                receipt = review;
+            }
+            let call_id = tool_call.call.native_call_id;
+            let is_error = receipt.action["result"].get("error").is_some();
+            let rendered = result_text(&receipt)?;
+            results.push((
+                position,
+                ContentBlock::ToolResult {
+                    call_id,
+                    operation_id: None,
+                    is_error,
+                    cache: None,
+                    content: vec![ResultBlock::Text { text: rendered }],
+                },
+            ));
+        }
+        results.sort_by_key(|(position, _)| *position);
+        let response: Vec<_> = results.into_iter().map(|(_, block)| block).collect();
         if response.is_empty() {
             return Ok(RoundStep::Finish(
                 DreamPhase::Partial,
@@ -156,6 +186,7 @@ impl NativeDreaming {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_call(
         &self,
         lease: &SweepLease,
@@ -164,12 +195,33 @@ impl NativeDreaming {
         alias: &ToolSchema,
         action: &Id,
         args: Result<Value, StorageError>,
+        guard: Option<&DreamGuard>,
     ) -> Result<DreamActionRow, StorageError> {
         let tool = alias.wire_name.clone();
         if let Some(prior) = read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
             action_in_lineage(read.dreaming()?, run, action)
         })? {
             return Ok(prior);
+        }
+        if let Some(guard) = guard {
+            let (guard, lease, action, args) = (
+                guard.clone(),
+                lease.clone(),
+                action.clone(),
+                args.as_ref().ok().cloned().unwrap_or(Value::Null),
+            );
+            if let Some(refusal) =
+                run_write(self.store.as_ref(), WriteOptions::observed(), move |tx| {
+                    lease.context(tx)?;
+                    let row = lease.read(tx, true)?;
+                    if let Some(prior) = tx.dreaming()?.dream_action(&row.id, &action)? {
+                        return Ok(Some(prior));
+                    }
+                    guard.refuse(tx, &lease, &row, &action, &args)
+                })?
+            {
+                return Ok(refusal);
+            }
         }
         let graph = if let Ok(args) = &args
             && matches!(tool.as_str(), "dream_search_graph" | "dream_read_source")
@@ -181,12 +233,12 @@ impl NativeDreaming {
         if tool == "dream_propose"
             && let Ok(args) = &args
         {
-            return self.record_proposal(lease, run, action, args);
+            return self.record_proposal(lease, run, action, args, guard);
         }
         if tool == "dream_review_queue"
             && let Ok(args) = &args
         {
-            return self.record_review_page(lease, ctx, run, action, args);
+            return self.record_review_page(lease, ctx, run, action, args, guard);
         }
         let checked_sources = if let Ok(args) = &args {
             self.refresh_proofs(run, args)?
@@ -195,6 +247,7 @@ impl NativeDreaming {
         };
         let lease = lease.clone();
         let action = action.clone();
+        let guard = guard.cloned();
         run_write(self.store.as_ref(), WriteOptions::observed(), move |tx| {
             lease.context(tx)?;
             let row = lease.read(tx, true)?;
@@ -213,6 +266,11 @@ impl NativeDreaming {
                     );
                 }
             };
+            if let Some(g) = &guard
+                && let Some(refusal) = g.refuse(tx, &lease, &row, &action, &args)?
+            {
+                return Ok(refusal);
+            }
             let (graph, continuation) =
                 graph.map_or((None, None), |read| (Some(read.result), read.continuation));
             let result = match graph.or(lease.consolidate(tx, &tool, &args, &checked_sources)?) {
@@ -227,6 +285,9 @@ impl NativeDreaming {
                 },
             };
             let mut record = json!({"tool":tool,"arguments":args,"result":result});
+            if let Some(g) = guard {
+                record["guardedDecision"] = g.evidence(true);
+            }
             if let Some(continuation) = continuation {
                 record["sourceContinuation"] = continuation;
             }
@@ -241,6 +302,7 @@ impl NativeDreaming {
         run: &DreamRunRow,
         action: &Id,
         args: &Value,
+        guard: Option<&DreamGuard>,
     ) -> Result<DreamActionRow, StorageError> {
         if let Some(prior) = read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
             action_in_lineage(read.dreaming()?, run, action)
@@ -268,11 +330,17 @@ impl NativeDreaming {
             lease.clone(),
             self.artifacts.clone(),
         );
+        let guard = guard.cloned();
         let committed = run_write(self.store.as_ref(), WriteOptions::observed(), move |tx| {
             lease.context(tx)?;
             let row = lease.read(tx, true)?;
             if let Some(prior) = tx.dreaming()?.dream_action(&run, &action)? {
                 return Ok((prior, false));
+            }
+            if let Some(g) = &guard
+                && let Some(refusal) = g.refuse(tx, &lease, &row, &action, &args)?
+            {
+                return Ok((refusal, false));
             }
             let point = tx.savepoint()?;
             let artifact = publish_draft(tx, &artifacts, &pending, &row, &action)?;
@@ -292,12 +360,13 @@ impl NativeDreaming {
                         (json!({"error":"DreamingProposalPolicyRefused"}), false)
                     }
                 };
-            let receipt = tx.dreaming()?.put_dream_action(
-                &row.id,
-                row.generation,
-                &action,
-                &json!({"tool":"dream_propose","result":result}),
-            )?;
+            let mut record = json!({"tool":"dream_propose","result":result});
+            if let Some(g) = &guard {
+                record["guardedDecision"] = g.evidence(true);
+            }
+            let receipt =
+                tx.dreaming()?
+                    .put_dream_action(&row.id, row.generation, &action, &record)?;
             Ok((receipt, keep))
         });
         self.artifacts.settle_host_bytes(

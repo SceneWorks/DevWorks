@@ -194,6 +194,8 @@ pub struct DreamRequest {
     /// The accounting owner allocates it. It must be attached before transport admission.
     pub attempt_id: Option<AttemptId>,
     pub frame: ArtifactRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guarded: Option<crate::services::evals::policy::GuardedMaterial>,
     pub stage: DreamRequestStage,
     pub result: Option<ArtifactRef>,
 }

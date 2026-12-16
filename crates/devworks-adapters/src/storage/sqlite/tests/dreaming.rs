@@ -199,6 +199,86 @@ fn completion_promotes_only_the_frozen_window_and_atomically_retires_the_checkpo
 }
 
 #[test]
+fn guarded_full_read_after_interruption_uses_only_the_matching_parent_summary() {
+    use devworks_core::services::dreaming::windows::guarded_action_matches;
+    let h = Harness::new();
+    let s = h.store();
+    write(&s, |tx| {
+        let store = tx.dreaming()?;
+        let mut initial = run(
+            "guarded-parent",
+            DreamCutoffs {
+                sweep_started_at_ms: T0,
+                ..Default::default()
+            },
+        );
+        store.insert_dream_run(&initial)?;
+        initial =
+            store.advance_dream_run(&initial.id, 1, 1, &progress(DreamPhase::Running, None))?;
+        let hash = "a".repeat(64);
+        let summary = id("summary-action");
+        let request = id("original-request");
+        store.put_dream_action(
+            &initial.id,
+            initial.generation,
+            &summary,
+            &json!({
+                "tool":"dream_work_trail","guardedDecision":{"request":request},
+                "result":{"items":[{"kind":"review","id":"review","content_hash":hash}]}
+            }),
+        )?;
+        let parent = store.advance_dream_run(
+            &initial.id,
+            initial.revision,
+            initial.generation,
+            &progress(
+                DreamPhase::Partial,
+                Some(DreamCheckpoint {
+                    turn: 1,
+                    ..Default::default()
+                }),
+            ),
+        )?;
+        let mut child = run("guarded-child", parent.cutoffs);
+        child.trigger = DreamTrigger::Resume;
+        child.continued_from = Some(parent.id);
+        child.checkpoint = parent.checkpoint;
+        store.insert_dream_run(&child)?;
+        let child = store.advance_dream_run(
+            &child.id,
+            1,
+            1,
+            &progress(DreamPhase::Running, child.checkpoint),
+        )?;
+        let mut args = json!({"detail":"full","kind":"review","id":"review","expected_hash":hash});
+        assert!(guarded_action_matches(
+            store,
+            &child,
+            &summary,
+            &request,
+            Some(&args)
+        )?);
+        assert!(!guarded_action_matches(
+            store,
+            &child,
+            &summary,
+            &id("other-request"),
+            Some(&args)
+        )?);
+        args["expected_hash"] = json!("b".repeat(64));
+        assert!(!guarded_action_matches(
+            store,
+            &child,
+            &summary,
+            &request,
+            Some(&args)
+        )?);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn possibly_sent_identity_survives_reopen_and_requires_its_exact_observation() {
     let h = Harness::new();
     let s = h.store();
@@ -208,6 +288,7 @@ fn possibly_sent_identity_survives_reopen_and_requires_its_exact_observation() {
         store.insert_dream_run(&run)?;
         let mut cp = DreamCheckpoint {
             request: Some(DreamRequest {
+                guarded: None,
                 logical_id: id("logical-request"),
                 attempt_id: Some(AttemptId(id("attempt"))),
                 frame: artifact("frame"),

@@ -990,7 +990,11 @@ impl NativeProviders {
                     devworks_core::ports::AuthorityFence::ScopedRole { .. }
                         | devworks_core::ports::AuthorityFence::ScopedSkill { .. }
                         | devworks_core::ports::AuthorityFence::ScopedLesson { .. }
-                )
+                ) || (!dreaming
+                    && matches!(
+                        f,
+                        devworks_core::ports::AuthorityFence::GuardedMaterial { .. }
+                    ))
             }) {
                 return Err(StorageError::ScopeDenied);
             }
@@ -1507,6 +1511,8 @@ impl NativeProviders {
                     .map_err(|_| invalid("stored provider attempt identity"))?,
                 binding: serde_json::from_value(body["binding"].clone())
                     .map_err(|_| invalid("stored provider binding"))?,
+                guarded_plan: serde_json::from_value(body["guardedPlan"].clone())
+                    .map_err(|_| invalid("stored guarded plan"))?,
                 turn_start_sequence: body["turnStartSequence"].as_i64(),
                 source_context: serde_json::from_value(body["sourceContext"].clone())
                     .map_err(|_| invalid("stored provider source context"))?,
@@ -2307,6 +2313,12 @@ impl OwnedInferenceSource for LazySource {
                 _ => None,
             }),
             self.trial_cache,
+        )?;
+        crate::guard_material::verify(
+            &self.source_fences,
+            policy.as_ref(),
+            &attempt.catalog_model_id,
+            &attempt.connection_id,
         )?;
         if self.agent_turn
             && let Some(local) = &prepared.local
