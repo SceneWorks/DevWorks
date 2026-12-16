@@ -132,11 +132,19 @@ pub fn resolve(
     item: &StoredInstructionItem,
     revision: &StoredInstructionRevision,
 ) -> Result<Option<ResolvedSuite>, StorageError> {
+    if !item.enabled || !item.present || item.active_revision != Some(revision.revision) {
+        return Ok(None);
+    }
+    resolve_pinned(item, revision)
+}
+
+/// Reconstruct an approved historical measurement for reading its frozen inputs.
+pub fn resolve_pinned(
+    item: &StoredInstructionItem,
+    revision: &StoredInstructionRevision,
+) -> Result<Option<ResolvedSuite>, StorageError> {
     if item.kind != InstructionKind::Suite
-        || !item.enabled
-        || !item.present
         || item.confined_project.is_some()
-        || item.active_revision != Some(revision.revision)
         || revision.instruction_id != item.id
         || revision.state != InstructionRevisionState::Approved
     {

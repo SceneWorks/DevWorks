@@ -697,3 +697,136 @@ pub(super) fn projection(state: &Snapshot, usage: &funding::CampaignUsage) -> Va
     }
     out
 }
+
+/// Frozen inputs supplied by the DW-F23 sampler for a fresh draw. Its budget
+/// applies only to this draw. The existing native router owns admission.
+pub struct TrainingSample {
+    pub dataset: Id,
+    pub project: ProjectId,
+    pub retry_index: u32,
+    pub policy: devworks_core::services::evals::rollout_capture::PolicyIdentity,
+    pub verifier: Arc<crate::evals::rollout_capture::CoreLlmPromptVerifier>,
+    pub limit_micro_usd: i64,
+}
+
+impl crate::Runtime {
+    pub async fn sample_optimized_training_example(
+        &self,
+        ctx: &InvocationContext,
+        sample: TrainingSample,
+        cancel: Cancellation,
+    ) -> Result<Id, StorageError> {
+        use crate::evals::rollout_capture::optimized::{LiveCapture, bundle_id};
+        let w = &self.suite_worker;
+        let TrainingSample {
+            dataset,
+            project,
+            retry_index,
+            policy,
+            verifier,
+            limit_micro_usd,
+        } = sample;
+        if ctx.root_id().is_some()
+            || ctx.assignment_id().is_some()
+            || ctx.project_id().is_some_and(|p| p != &project)
+            || limit_micro_usd < 0
+            || &policy.template != verifier.template_identity()
+            || policy.base_family != verifier.family()
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        let actor = ctx.clone();
+        let p = project.clone();
+        let ds = dataset.clone();
+        let grant = store::read(&w.store, move |read| {
+            scope::authorize(read, &actor)?;
+            scope::project(read, &actor, &p)?;
+            let grant = training::approval(read.evals(), &actor, &p, &ds)?
+                .ok_or(StorageError::ScopeDenied)?;
+            grant.validate_project(read.projects(), &p)?;
+            grant.active_suite(read.instructions())?;
+            Ok(grant)
+        })
+        .await?;
+        let state = load(w, ctx, &project, Some(&grant.campaign))
+            .await?
+            .ok_or(StorageError::ScopeDenied)?;
+        let (_, variant) = training::selected(&state, &grant.trial)?;
+        let c = &state.campaign.contract;
+        let capture_id = identity("training-sample", &json!([dataset, retry_index]))?;
+        let owner = context(w, ctx, &capture_id, &project);
+        let (materials, suite, measurement, base, build) = w.materials(&owner, &c.request).await?;
+        if suite != c.suite
+            || measurement != c.measurement
+            || json!(base) != json!(c.baseline)
+            || build != c.build
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        let mut req = c.request.suite_request();
+        req.limit_micro_usd = Some(limit_micro_usd);
+        let quote = funding::quote(w, &owner, req, u32::from(MAX_TURNS)).await?;
+        let mut trials = w
+            .live
+            .get()
+            .ok_or(StorageError::ViewUnavailable)?
+            .trials
+            .clone()
+            .with_suite_custody(funding::scoped_custody(
+                &owner,
+                &quote,
+                i64::MAX,
+                funding::Class::Trial,
+                &cancel,
+                Some(dataset.clone()),
+            ));
+        if let Some((host, _)) = &materials.build {
+            trials = trials.with_builds(host.clone());
+        }
+        let mut driver = Driver {
+            worker: w,
+            ctx: &owner,
+            campaign: &state.campaign,
+            materials,
+            cancel: &cancel,
+            trials,
+        };
+        let case_index = driver
+            .materials
+            .inputs
+            .iter()
+            .position(|case| {
+                case.split == Split::Train && case.case.frozen.case_identity() == grant.case
+            })
+            .ok_or(StorageError::ScopeDenied)?;
+        let phase = capture_id.as_str();
+        let arm = driver.arm(&driver.materials.inputs[case_index], variant, phase, 0)?;
+        let fresh = driver.receipt(&arm, variant);
+        let bundle = bundle_id(&dataset, &fresh)?;
+        if let Some(existing) = self
+            .evals()
+            .load_rollout_bundle(&owner, project.clone(), bundle.clone())
+            .await?
+        {
+            return if existing
+                .episodes
+                .first()
+                .is_some_and(|e| e.policy == policy)
+            {
+                Ok(bundle)
+            } else {
+                Err(StorageError::ScopeDenied)
+            };
+        }
+        let capture = self
+            .evals()
+            .begin_optimized_trial_capture(&owner, project, dataset, fresh, policy, retry_index)
+            .await?;
+        let live = Arc::new(LiveCapture::new(capture, verifier));
+        driver.trials = driver.trials.with_training_capture(live.clone());
+        Box::pin(driver.execute(&driver.materials.inputs[case_index], variant, phase, 0)).await?;
+        self.evals()
+            .finish_optimized_trial_capture(&owner, live.take()?)
+            .await
+    }
+}

@@ -21,7 +21,12 @@
 //!   (`usable`) groups exist, recording exact `flat`/`invalid`/`unavailable` rejection counts and
 //!   explicit missing acceptance evidence.
 
-use super::{EvalSupervisor, scope};
+mod staging;
+use super::{
+    EvalSupervisor,
+    rollout_capture::optimized::{self, ImportBinding},
+    scope,
+};
 use crate::store;
 use devworks_core::{
     authority::redact::Redactor,
@@ -53,6 +58,7 @@ use devworks_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use staging::PilotStage;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -1019,9 +1025,11 @@ impl EvalSupervisor {
             &run_id,
             &config.pilot_id,
             &redactor,
+            bundle_digests(&bundles),
         )
         .await?;
 
+        let bindings = bundle_digests(&bundles);
         match probe_and_build_grpo_batch(&config, &bundles, &expected_policy, &redactor) {
             Ok(result) => {
                 let write_ctx = ctx.clone();
@@ -1036,6 +1044,7 @@ impl EvalSupervisor {
                     for p in &persist_projects {
                         scope::project_tx(tx, &write_ctx, p)?;
                     }
+                    optimized::verify_imports_tx(tx, &write_ctx, &persist_projects, &bindings)?;
                     training_pilot::persist_pilot_probe(
                         tx,
                         &persist_owner,
@@ -1079,6 +1088,7 @@ impl EvalSupervisor {
         bundles: Vec<RolloutInterchangeBundle>,
         redactor: Redactor,
     ) -> Result<GrpoTrainingBatch, EngineTrainingPilotError> {
+        let digests = bundle_digests(&bundles);
         let auth_ctx = ctx.clone();
         let auth_owner = owner_project.clone();
         let auth_projects = source_projects.clone();
@@ -1088,7 +1098,12 @@ impl EvalSupervisor {
             for p in &auth_projects {
                 scope::project(snapshot, &auth_ctx, p)?;
             }
-            Ok(())
+            super::rollout_capture::optimized::verify_imports(
+                snapshot,
+                &auth_ctx,
+                &auth_projects,
+                &digests,
+            )
         })
         .await?;
         let res = probe_and_build_grpo_batch(&config, &bundles, &expected_policy, &redactor)?;
@@ -1116,27 +1131,75 @@ impl EvalSupervisor {
         backend: Arc<dyn TrainingPilotBackend>,
         redactor: Redactor,
     ) -> Result<BoundedPilotExecution, EngineTrainingPilotError> {
-        self.verify_pilot_scope(
-            ctx,
-            &owner_project,
-            &request.source_projects,
-            &request.run_id,
-            &request.config.pilot_id,
-            &redactor,
-        )
-        .await?;
-
-        let exec_request = request.clone();
+        let bindings = bundle_digests(
+            request
+                .train_bundles
+                .iter()
+                .chain(std::iter::once(&request.dev_bundle)),
+        );
+        let guarded = self
+            .verify_pilot_scope(
+                ctx,
+                &owner_project,
+                &request.source_projects,
+                &request.run_id,
+                &request.config.pilot_id,
+                &redactor,
+                bindings.clone(),
+            )
+            .await?;
+        let mut exec_request = request.clone();
         let exec_redactor = redactor.clone();
+        let store = self.store.clone();
+        let actor = ctx.clone();
+        let owner = owner_project.clone();
+        let input_bindings = bindings.clone();
         let run_result = tokio::task::spawn_blocking(move || {
-            Self::execute_pilot_inner(&exec_request, backend.as_ref(), &exec_redactor)
+            let destination = exec_request.artifact_root.clone();
+            let stage = if guarded {
+                Some(PilotStage::new(&destination)?)
+            } else {
+                None
+            };
+            if let Some(staged) = &stage {
+                exec_request.artifact_root = staged.root.clone();
+            }
+            let check = || {
+                devworks_core::ports::storage::read_snapshot(&*store, &Default::default(), |s| {
+                    scope::authorize(s, &actor)?;
+                    scope::project(s, &actor, &owner)?;
+                    for p in &exec_request.source_projects {
+                        scope::project(s, &actor, p)?;
+                    }
+                    optimized::verify_imports(
+                        s,
+                        &actor,
+                        &exec_request.source_projects,
+                        &input_bindings,
+                    )
+                    .map(|_| ())
+                })
+                .map_err(|_| {
+                    TrainingPilotError::UnauthorizedPermissions(
+                        "pilot source authorization changed".into(),
+                    )
+                })
+            };
+            let result = Self::execute_pilot_inner(
+                &exec_request,
+                backend.as_ref(),
+                &exec_redactor,
+                &destination,
+                &check,
+            )?;
+            Ok::<_, TrainingPilotError>((result, stage))
         })
         .await
         .map_err(|e| {
             EngineTrainingPilotError::Backend(format!("blocking pilot execution task failed: {e}"))
         })?;
         match run_result {
-            Ok(execution) => {
+            Ok((execution, stage)) => {
                 let write_ctx = ctx.clone();
                 let persist_owner = owner_project.clone();
                 let persist_run = request.run_id.clone();
@@ -1145,37 +1208,48 @@ impl EvalSupervisor {
                 let persist_receipt = execution.receipt.clone();
                 let persist_prov = execution.provenance.clone();
                 let persist_redactor = redactor.clone();
-                store::write(&self.store, WriteOptions::host_state(), move |tx| {
-                    scope::authorize_tx(tx, &write_ctx)?;
-                    scope::project_tx(tx, &write_ctx, &persist_owner)?;
-                    for p in &persist_projects {
-                        scope::project_tx(tx, &write_ctx, p)?;
-                    }
-                    training_pilot::persist_pilot_probe(
-                        tx,
-                        &persist_owner,
-                        &persist_run,
-                        &persist_projects,
-                        &persist_probe,
-                        &persist_redactor,
-                    )?;
-                    training_pilot::persist_pilot_receipt(
-                        tx,
-                        &persist_owner,
-                        &persist_run,
-                        &persist_projects,
-                        &persist_receipt,
-                        &persist_redactor,
-                    )?;
-                    training_pilot::persist_pilot_provenance(
-                        tx,
-                        &persist_owner,
-                        &persist_run,
-                        &persist_projects,
-                        &persist_prov,
-                        &persist_redactor,
-                    )
-                })
+                store::write_then(
+                    &self.store,
+                    WriteOptions::host_state(),
+                    move |tx| {
+                        scope::authorize_tx(tx, &write_ctx)?;
+                        scope::project_tx(tx, &write_ctx, &persist_owner)?;
+                        for p in &persist_projects {
+                            scope::project_tx(tx, &write_ctx, p)?;
+                        }
+                        optimized::verify_imports_tx(tx, &write_ctx, &persist_projects, &bindings)?;
+                        training_pilot::persist_pilot_probe(
+                            tx,
+                            &persist_owner,
+                            &persist_run,
+                            &persist_projects,
+                            &persist_probe,
+                            &persist_redactor,
+                        )?;
+                        training_pilot::persist_pilot_receipt(
+                            tx,
+                            &persist_owner,
+                            &persist_run,
+                            &persist_projects,
+                            &persist_receipt,
+                            &persist_redactor,
+                        )?;
+                        training_pilot::persist_pilot_provenance(
+                            tx,
+                            &persist_owner,
+                            &persist_run,
+                            &persist_projects,
+                            &persist_prov,
+                            &persist_redactor,
+                        )?;
+                        stage.map(|s| s.publish(&persist_prov)).transpose()
+                    },
+                    |guard| {
+                        if let Some(guard) = guard {
+                            guard.commit();
+                        }
+                    },
+                )
                 .await?;
                 Ok(execution)
             }
@@ -1200,6 +1274,8 @@ impl EvalSupervisor {
         request: &BoundedPilotRequest,
         backend: &dyn TrainingPilotBackend,
         redactor: &Redactor,
+        destination: &Path,
+        check: &dyn Fn() -> Result<(), TrainingPilotError>,
     ) -> Result<BoundedPilotExecution, TrainingPilotError> {
         let config = &request.config;
         config.validate(redactor)?;
@@ -1212,6 +1288,7 @@ impl EvalSupervisor {
         check_train_dev_disjoint(&request.train_bundles, &request.dev_bundle)?;
 
         // Validate committed resume state and policy-version parity BEFORE dispatch.
+        check()?;
         let validated_resume = match &request.resume_from {
             Some(resume_paths) => {
                 if let Some(explicit_pv) = &resume_paths.expected_policy_version
@@ -1353,6 +1430,7 @@ impl EvalSupervisor {
             };
             provenance.provenance_digest = provenance.compute_digest()?;
             let provenance_path = request.artifact_root.join("provenance_manifest.json");
+            check()?;
             write_provenance_file(&provenance_path, &provenance, redactor)?;
 
             let mut receipt = PilotRunReceipt {
@@ -1384,7 +1462,7 @@ impl EvalSupervisor {
                 receipt,
                 provenance,
                 selected_peft_dir: None,
-                provenance_manifest_path: provenance_path,
+                provenance_manifest_path: destination.join("provenance_manifest.json"),
             });
         }
 
@@ -1433,6 +1511,7 @@ impl EvalSupervisor {
                 .saturating_sub(consumed_gpu_seconds);
             let remaining_spend_usd = (config.caps.max_spend_usd - consumed_spend_usd).max(0.0);
 
+            check()?;
             let step_output = backend.execute_grouped_step(&GroupedStepRequest {
                 config: config.clone(),
                 step: next_step,
@@ -1454,7 +1533,9 @@ impl EvalSupervisor {
                 consumed_spend_usd_so_far: consumed_spend_usd,
                 remaining_gpu_seconds,
                 remaining_spend_usd,
-            })?;
+            });
+            check()?;
+            let step_output = step_output?;
 
             // Validate backend-reported numeric outputs before trusting them.
             if !step_output.policy_loss.is_finite()
@@ -1499,7 +1580,7 @@ impl EvalSupervisor {
 
             // Independently verify the exported PEFT directory is clean (ONLY adapter_config.json +
             // adapter_model.safetensors, zero optimizer state, matching adapter_digest).
-            let verified_peft = verify_peft_checkpoint_dir(
+            let mut verified_peft = verify_peft_checkpoint_dir(
                 &peft_dir,
                 &config.base,
                 &config.lora,
@@ -1549,7 +1630,7 @@ impl EvalSupervisor {
                 });
             }
             // Derive persisted CommittedResumeReceipt strictly from verified on-disk state.
-            let verified_resume_receipt = CommittedResumeReceipt {
+            let mut verified_resume_receipt = CommittedResumeReceipt {
                 resume_dir: verified_resume.resume_dir.display().to_string(),
                 checkpoint_digest: verified_resume.manifest.checkpoint_digest.clone(),
                 job_identity_digest: verified_resume.state.job_identity_digest.clone(),
@@ -1559,6 +1640,7 @@ impl EvalSupervisor {
             };
 
             // Evaluate candidate strictly on the `development` split (never `sealed_final`).
+            check()?;
             let dev_eval = backend.evaluate_dev_candidate(&DevEvaluationRequest {
                 config: config.clone(),
                 step: next_step,
@@ -1580,6 +1662,19 @@ impl EvalSupervisor {
             current_opt_step = next_opt_step;
             accepted_groups_so_far = accepted_groups_so_far.saturating_add(1);
             rng_draw_counter = step_output.rng_draw_counter_after;
+            check()?;
+            let step_dir = format!("step-{next_step:04}");
+            verified_peft.peft_dir = destination
+                .join("candidates")
+                .join(&step_dir)
+                .join("peft")
+                .display()
+                .to_string();
+            verified_resume_receipt.resume_dir = destination
+                .join("resume")
+                .join(step_dir)
+                .display()
+                .to_string();
             final_resume_receipt = Some(verified_resume_receipt.clone());
             current_resume = Some(ResumeArtifactPaths {
                 peft_dir: peft_dir.clone(),
@@ -1661,16 +1756,23 @@ impl EvalSupervisor {
                             best.step
                         ))
                     })?;
-                let src_dir = PathBuf::from(&best_step_rec.peft_receipt.peft_dir);
+                check()?;
+                let src_dir = request
+                    .artifact_root
+                    .join("candidates")
+                    .join(format!("step-{:04}", best.step))
+                    .join("peft");
                 let dst_dir = request.artifact_root.join("selected_peft");
                 copy_verified_peft_dir(&src_dir, &dst_dir)?;
-                let verified_selected = verify_peft_checkpoint_dir(
+                let mut verified_selected = verify_peft_checkpoint_dir(
                     &dst_dir,
                     &config.base,
                     &config.lora,
                     Some(&best_step_rec.peft_receipt),
                 )?;
-                (Some(best.step), Some(dst_dir), Some(verified_selected))
+                let published = destination.join("selected_peft");
+                verified_selected.peft_dir = published.display().to_string();
+                (Some(best.step), Some(published), Some(verified_selected))
             } else {
                 (None, None, None)
             };
@@ -1721,6 +1823,7 @@ impl EvalSupervisor {
         };
         provenance.provenance_digest = provenance.compute_digest()?;
         let provenance_path = request.artifact_root.join("provenance_manifest.json");
+        check()?;
         write_provenance_file(&provenance_path, &provenance, redactor)?;
 
         let mut receipt = PilotRunReceipt {
@@ -1752,7 +1855,7 @@ impl EvalSupervisor {
             receipt,
             provenance,
             selected_peft_dir,
-            provenance_manifest_path: provenance_path,
+            provenance_manifest_path: destination.join("provenance_manifest.json"),
         })
     }
 
@@ -1853,6 +1956,7 @@ impl EvalSupervisor {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn verify_pilot_scope(
         &self,
         ctx: &InvocationContext,
@@ -1861,7 +1965,8 @@ impl EvalSupervisor {
         run_id: &Id,
         pilot_id: &str,
         redactor: &Redactor,
-    ) -> Result<(), EngineTrainingPilotError> {
+        digests: Vec<ImportBinding>,
+    ) -> Result<bool, EngineTrainingPilotError> {
         if source_projects.is_empty() {
             return Err(EngineTrainingPilotError::Pilot(
                 TrainingPilotError::MissingRequiredField("source_projects".into()),
@@ -1870,35 +1975,37 @@ impl EvalSupervisor {
         let auth_ctx = ctx.clone();
         let auth_owner = owner_project.clone();
         let check_projects = source_projects.to_vec();
-        let denied_source = store::read(&self.store, move |snapshot| {
+        let granted = store::read(&self.store, move |snapshot| {
             scope::authorize(snapshot, &auth_ctx)?;
             scope::project(snapshot, &auth_ctx, &auth_owner)?;
             for p in &check_projects {
                 match scope::project(snapshot, &auth_ctx, p) {
                     Ok(()) => {}
-                    Err(StorageError::ScopeDenied) => return Ok(Some(p.clone())),
+                    Err(StorageError::ScopeDenied) => return Ok(None),
                     Err(other) => return Err(other),
                 }
             }
-            Ok(None)
+            let guarded =
+                optimized::verify_imports(snapshot, &auth_ctx, &check_projects, &digests)?;
+            Ok(Some(guarded))
         })
         .await?;
 
-        if denied_source.is_some() {
-            self.persist_refusal_audit(
-                ctx,
-                owner_project,
-                run_id,
-                pilot_id,
-                source_projects,
-                "source_project_denied",
-                "one or more training pilot source projects are denied or archived",
-                redactor,
-            )
-            .await?;
-            return Err(EngineTrainingPilotError::Storage(StorageError::ScopeDenied));
+        if let Some(guarded) = granted {
+            return Ok(guarded);
         }
-        Ok(())
+        self.persist_refusal_audit(
+            ctx,
+            owner_project,
+            run_id,
+            pilot_id,
+            source_projects,
+            "source_project_denied",
+            "one or more training pilot source projects are denied or archived",
+            redactor,
+        )
+        .await?;
+        Err(EngineTrainingPilotError::Storage(StorageError::ScopeDenied))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1938,6 +2045,12 @@ impl EvalSupervisor {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+fn bundle_digests<'a>(
+    bundles: impl IntoIterator<Item = &'a RolloutInterchangeBundle>,
+) -> Vec<ImportBinding> {
+    bundles.into_iter().map(ImportBinding::from).collect()
+}
 
 fn validate_dev_bundle(
     config: &PilotRunConfig,

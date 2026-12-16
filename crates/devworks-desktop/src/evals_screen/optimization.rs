@@ -287,6 +287,10 @@ pub(super) struct Panel {
     draft: Option<Draft>,
     estimate: Option<Estimate>,
     run_id: String,
+    training_trial: String,
+    sample_dir: Option<std::path::PathBuf>,
+    sample_index: u32,
+    sample_spend: i64,
     run: Option<Value>,
     error: Option<String>,
     empty: bool,
@@ -359,12 +363,13 @@ impl Panel {
         let submitted = cx.online().is_ok()
             && cx.client.as_deref_mut().is_some_and(|client| {
                 let received = client.control_epoch();
+                let network = matches!(&command, Command::Sample(_));
                 let task = move |backend: &dyn crate::backend::Backend| {
                     backend
                         .optimize(&project, command, received)
                         .map(TaskOutput::Optimization)
                 };
-                if matches!(pending, Pending::Advance) {
+                if matches!(pending, Pending::Advance) || network {
                     client.network_task(slot.into(), "Advancing optimization", task)
                 } else {
                     client.task(slot.into(), "Optimization", task)
@@ -504,9 +509,88 @@ impl Panel {
                 }
             }
             json_view(ui, "Full run record", value);
-            if value["status"] == "running"
-                && let Some(run) = frame::id(&self.run_id)
-            {
+            let running = value["status"] == "running";
+            if let Some(result) = value.get("trainingDecision") {
+                json_view(ui, "Local training handoff", result);
+                if result["status"] == "Qualified for fresh capture"
+                    && let Some(dataset) = result["dataset"].as_str().and_then(frame::id)
+                    && let Some(run) = frame::id(&self.run_id)
+                {
+                    ui.label("Use this run’s approved route to draw a scored training example. Choose a local sampler snapshot with policy.json, config.json and tokenizer.json. The same draw number reuses a completed capture. A new number can incur a new charge.");
+                    if ui
+                        .add_enabled(idle, egui::Button::new("Choose sampler snapshot"))
+                        .clicked()
+                    {
+                        self.sample_dir = cx.dialogs.pick_folder(None);
+                    }
+                    if let Some(dir) = &self.sample_dir {
+                        ui.label(dir.display().to_string());
+                        ui.horizontal(|ui| {
+                            ui.label("Draw number");
+                            ui.add(egui::DragValue::new(&mut self.sample_index));
+                            ui.label("Maximum cost in micro-USD");
+                            ui.add(
+                                egui::DragValue::new(&mut self.sample_spend).range(0..=i64::MAX),
+                            );
+                        });
+                        if ui
+                            .add_enabled(idle, egui::Button::new("Capture fresh scored example"))
+                            .clicked()
+                        {
+                            let sample =
+                                devworks_engine::evals::runs::optimization::SampleRequest {
+                                    project: project.clone(),
+                                    run,
+                                    dataset,
+                                    snapshot: dir.clone(),
+                                    retry_index: self.sample_index,
+                                    limit_micro_usd: self.sample_spend,
+                                };
+                            self.send(
+                                cx,
+                                project,
+                                Pending::Inspect,
+                                Command::Sample(Box::new(sample)),
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+            let mut decision = None;
+            ui.collapsing("Local training permissions", |ui| {
+                ui.label("Choose a successful candidate trial from the training history. Approval permits local collection, retention and training on its public fixture, redacted actions, scores and fresh sampler output.");
+                let choices = successful_training_trials(value);
+                egui::ComboBox::from_label("Training trial")
+                    .selected_text(if self.training_trial.is_empty() { "Select a trial" } else { self.training_trial.as_str() })
+                    .show_ui(ui, |ui| {
+                        for &trial in &choices {
+                            ui.selectable_value(&mut self.training_trial, trial.to_owned(), trial);
+                        }
+                    });
+                let valid = choices.contains(&self.training_trial.as_str());
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(idle && valid, egui::Button::new("Approve example and verify replay")).clicked() {decision = Some(true);}
+                    if ui.add_enabled(idle && valid, egui::Button::new("Refuse or revoke example")).clicked() {decision = Some(false);}
+                });
+            });
+            if let (Some(approve), Some(trial), Some(run)) = (
+                decision,
+                frame::id(self.training_trial.trim()),
+                frame::id(&self.run_id),
+            ) {
+                self.send(
+                    cx,
+                    project,
+                    Pending::Inspect,
+                    Command::Training {
+                        project: project.clone(),
+                        run,
+                        trial,
+                        approve,
+                    },
+                );
+            } else if running && let Some(run) = frame::id(&self.run_id) {
                 if ui
                     .add_enabled(idle, egui::Button::new("Resume one optimization step"))
                     .clicked()
@@ -551,6 +635,30 @@ impl Panel {
             ui.colored_label(theme::RED, error);
         }
     }
+}
+
+fn successful_training_trials(run: &Value) -> Vec<&str> {
+    let mut choices = Vec::new();
+    for generation in run["history"].as_array().into_iter().flatten() {
+        let Some(scores) = generation["scores"].as_array() else {
+            continue;
+        };
+        for score in scores.iter().skip(1) {
+            let (Some(trials), Some(passed)) =
+                (score["trials"].as_array(), score["passed"].as_array())
+            else {
+                continue;
+            };
+            for (trial, pass) in trials.iter().zip(passed) {
+                if pass.as_bool() == Some(true)
+                    && let Some(id) = trial.as_str()
+                {
+                    choices.push(id);
+                }
+            }
+        }
+    }
+    choices
 }
 
 #[cfg(test)]

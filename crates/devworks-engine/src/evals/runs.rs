@@ -664,36 +664,13 @@ impl Worker {
             let suite = selection
                 .suite
                 .ok_or_else(|| unavailable("The suite has no approved cases."))?;
-            let resources = selection
-                .revision
-                .resources
-                .as_array()
-                .ok_or(StorageError::ScopeDenied)?;
-            let mut cases = Vec::new();
-            for (path, expected) in &suite.case_projects {
-                let resource = resources
-                    .iter()
-                    .find(|r| r["path"].as_str() == Some(path))
-                    .ok_or(StorageError::ScopeDenied)?;
-                let bytes = resource_bytes(&*store, &artifacts, &ctx, resource)?;
-                let trial: TrialCase = serde_json::from_slice(&bytes)
-                    .map_err(|_| unavailable("Invalid frozen trial case."))?;
-                let frozen = FrozenTrial::freeze(trial).map_err(unavailable)?;
-                let check = expected.check_id.clone().ok_or(StorageError::ScopeDenied)?;
-                if expected.case_identity != frozen.case_identity()
-                    || expected.snapshot.as_ref().map(Digest::as_str) != Some(frozen.identity())
-                    || expected.fixture.as_ref() != Some(&frozen.fixture_digest())
-                    || !expected.permits(&check, &frozen.measurement_digest(&check))
-                {
-                    return Err(StorageError::ScopeDenied);
-                }
-                cases.push(Case {
-                    path: path.clone(),
-                    check,
-                    origin: expected.project.clone(),
-                    frozen,
-                });
-            }
+            let cases = suite_cases(
+                &*store,
+                &artifacts,
+                &ctx,
+                &selection.revision,
+                &suite.case_projects,
+            )?;
             let rubrics = runs::load_rubrics(&*store, &artifacts, &ctx, &selection.revision)?;
             Ok(PreparedCases {
                 cases,
@@ -936,6 +913,48 @@ struct PreparedCases {
     cases: Vec<Case>,
     rubrics: Vec<rubric::Rubric>,
     suite: devworks_core::services::evals::measurement::ResolvedSuite,
+}
+
+fn suite_cases(
+    store: &dyn ApplicationStore,
+    artifacts: &ArtifactService,
+    ctx: &InvocationContext,
+    revision: &devworks_core::ports::storage::StoredInstructionRevision,
+    case_projects: &std::collections::BTreeMap<
+        String,
+        devworks_core::services::evals::measurement::SuiteCaseProject,
+    >,
+) -> Result<Vec<Case>, StorageError> {
+    let resources = revision
+        .resources
+        .as_array()
+        .ok_or(StorageError::ScopeDenied)?;
+    let mut cases = Vec::new();
+    for (path, expected) in case_projects {
+        let resource = resources
+            .iter()
+            .find(|r| r["path"].as_str() == Some(path))
+            .ok_or(StorageError::ScopeDenied)?;
+        let bytes = resource_bytes(store, artifacts, ctx, resource)?;
+        let trial: TrialCase = serde_json::from_slice(&bytes)
+            .map_err(|_| unavailable("Invalid frozen trial case."))?;
+        let frozen = FrozenTrial::freeze(trial).map_err(unavailable)?;
+        let check = expected.check_id.clone().ok_or(StorageError::ScopeDenied)?;
+        if expected.case_identity != frozen.case_identity()
+            || expected.snapshot.as_ref().map(Digest::as_str) != Some(frozen.identity())
+            || expected.fixture.as_ref() != Some(&frozen.fixture_digest())
+            || !expected.permits(&check, &frozen.measurement_digest(&check))
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        cases.push(Case {
+            path: path.clone(),
+            check,
+            origin: expected.project.clone(),
+            frozen,
+        });
+    }
+    Ok(cases)
 }
 
 fn resource_bytes(

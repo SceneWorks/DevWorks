@@ -3,8 +3,12 @@
 //! survive a lost reply. No stage here has a path to activate a revision.
 mod applicability;
 mod drive;
+mod sampling;
+pub use drive::TrainingSample;
+pub use sampling::SampleRequest;
 mod funding;
 mod journal;
+pub(crate) mod training;
 use super::*;
 use crate::evals::scope;
 use crate::trials::{
@@ -60,6 +64,13 @@ pub enum Command {
         project: ProjectId,
         run: Id,
     },
+    Training {
+        project: ProjectId,
+        run: Id,
+        trial: Id,
+        approve: bool,
+    },
+    Sample(Box<SampleRequest>),
     Latest(ProjectId),
 }
 
@@ -480,9 +491,11 @@ impl crate::Runtime {
     ) -> Result<Value, StorageError> {
         let w = &self.suite_worker;
         let project = match &command {
+            Command::Sample(sample) => &sample.project,
             Command::Start { request, .. } | Command::Estimate(request) => &request.project,
             Command::Cancel { project, .. }
             | Command::Advance { project, .. }
+            | Command::Training { project, .. }
             | Command::Inspect { project, .. }
             | Command::Latest(project) => project,
         }
@@ -497,7 +510,26 @@ impl crate::Runtime {
         let ctx = ctx.clone().with_lineage(Some(project.clone()), None, None);
         let cancel = matches!(command, Command::Cancel { .. });
         let advance = matches!(command, Command::Advance { .. });
+        if let Command::Training {
+            run,
+            trial,
+            approve,
+            ..
+        } = &command
+        {
+            let state = load(w, &ctx, &project, Some(run))
+                .await?
+                .ok_or(StorageError::ScopeDenied)?;
+            let result = training::decide(w, &ctx, &state, trial, *approve).await?;
+            let mut view = state.view(w, &ctx).await?;
+            view["trainingDecision"] = result;
+            return Ok(view);
+        }
         let run = match command {
+            Command::Sample(sample) => {
+                return Box::pin(self.sample_from_snapshot(&ctx, *sample)).await;
+            }
+            Command::Training { .. } => unreachable!(),
             Command::Estimate(req) => {
                 let (c, m) = w.preview(&ctx, *req).await?;
                 let estimate = ticket(w, &ctx, &c).await?;

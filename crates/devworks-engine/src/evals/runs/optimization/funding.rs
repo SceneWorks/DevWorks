@@ -49,6 +49,7 @@ fn class_key(attempt: &Id) -> String {
 struct CampaignCustody {
     owner: InvocationContext,
     funding: Funding,
+    training_dataset: Option<Id>,
     deadline_ms: i64,
     class: Class,
     cancel: Cancellation,
@@ -77,6 +78,21 @@ impl CampaignCustody {
         attempt: &StoredInferenceAttempt,
     ) -> Result<(), StorageError> {
         self.active(tx)?;
+        if let Some(id) = &self.training_dataset {
+            let p = &self.funding.request.project_id;
+            crate::evals::scope::authorize_tx(tx, &self.owner)?;
+            crate::evals::scope::project_tx(tx, &self.owner, p)?;
+            let grant = super::training::approval(tx.evals(), &self.owner, p, id)?
+                .ok_or(StorageError::ScopeDenied)?;
+            grant.validate_project(tx.projects(), p)?;
+            grant.active_suite(tx.instructions())?;
+            if super::training::route(attempt)? != grant.route
+                || tx.running_image() != Some(grant.producer)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+        }
+
         self.funding.authorize_attempt(tx, &self.owner, attempt)
     }
 }
@@ -132,7 +148,18 @@ pub(super) fn custody(
     class: Class,
     cancel: &Cancellation,
 ) -> Arc<dyn AttemptCustody> {
+    scoped_custody(ctx, funding, deadline_ms, class, cancel, None)
+}
+pub(super) fn scoped_custody(
+    ctx: &InvocationContext,
+    funding: &Funding,
+    deadline_ms: i64,
+    class: Class,
+    cancel: &Cancellation,
+    training_dataset: Option<Id>,
+) -> Arc<dyn AttemptCustody> {
     Arc::new(CampaignCustody {
+        training_dataset,
         owner: ctx.clone(),
         funding: funding.clone(),
         deadline_ms,
@@ -159,6 +186,7 @@ pub(super) async fn propose(
         return Err(StorageError::Cancelled);
     }
     let guard = Arc::new(CampaignCustody {
+        training_dataset: None,
         owner: ctx.clone(),
         funding: funding.clone(),
         deadline_ms,

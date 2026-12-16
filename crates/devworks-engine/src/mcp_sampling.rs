@@ -57,6 +57,7 @@ pub struct McpSampling {
     router: Arc<InferenceRouter>,
     /// Who asked: an MCP server's sampling, or a package's brokered inference.
     origin: Origin,
+    capture: Option<Arc<crate::evals::rollout_capture::optimized::LiveCapture>>,
     evaluation_route: Option<devworks_core::services::router::AuxiliaryRoute>,
     evaluation_custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
 }
@@ -102,6 +103,7 @@ impl McpSampling {
             providers,
             router,
             origin: Origin::Mcp,
+            capture: None,
             evaluation_route: None,
             evaluation_custody: None,
         }
@@ -136,6 +138,14 @@ impl McpSampling {
             origin: Origin::Evaluation { request, model },
             ..Self::new(store, artifacts, providers, router)
         }
+    }
+
+    pub(crate) fn with_training_capture(
+        mut self,
+        capture: Option<Arc<crate::evals::rollout_capture::optimized::LiveCapture>>,
+    ) -> Self {
+        self.capture = capture;
+        self
     }
 
     pub(crate) fn with_evaluation_route(
@@ -260,7 +270,13 @@ impl McpSampling {
             Ok(read.router().route_request(&request_id)?.is_some())
         })
         .map_err(unavailable("sampling journal unavailable"))?;
+        let mut observed_text = None;
         let produced = if recorded {
+            if self.capture.is_some() {
+                return Err(SamplingRefusal::Failed(
+                    "Fresh sampler observations are unavailable for a recorded attempt",
+                ));
+            }
             let result = self
                 .providers
                 .recorded_result(&request_id, &request_id)
@@ -285,12 +301,29 @@ impl McpSampling {
             }
             result
         } else {
+            if self.capture.is_some() {
+                let redactor = devworks_core::authority::redact::Redactor::new();
+                for text in call
+                    .system_prompt
+                    .iter()
+                    .chain(call.messages.iter().map(|m| &m.text))
+                {
+                    devworks_core::services::evals::rollout_capture::assert_canonical_redaction_clean(text,&redactor)
+                        .map_err(|_|SamplingRefusal::Failed("Sensitive training prompt"))?;
+                }
+            }
             let invocation = self.plan(grant, call)?;
-            self.providers
+            let live = self
+                .providers
                 .produce_with_custody(invocation, cancel, self.evaluation_custody.clone())
                 .await
-                .map_err(unavailable("routed sampling inference was refused"))?
-                .result
+                .map_err(unavailable("routed sampling inference was refused"))?;
+            if let Some(observer) = &self.capture {
+                observed_text = Some(observer.observe(&live, self.instructions(), call).map_err(
+                    |_| SamplingRefusal::Failed("Training sampler observation was refused"),
+                )?);
+            }
+            live.result
         };
         let truncated = match produced.outcome {
             Some(AttemptEnd::Completed) => false,
@@ -315,6 +348,11 @@ impl McpSampling {
                 MAX_RESULT_BYTES,
             )
             .map_err(|_| SamplingRefusal::Failed("sampled text is unavailable"))?;
+        if observed_text.is_some_and(|text| text.as_bytes() != bytes.as_slice()) {
+            return Err(SamplingRefusal::Failed(
+                "Sampled tokens do not reproduce the scored reply",
+            ));
+        }
         Ok((
             SampledText {
                 model: binding.model_id.as_str().into(),

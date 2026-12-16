@@ -212,6 +212,12 @@ impl EvalSupervisor {
         store::read(&self.store, move |snapshot| {
             scope::authorize(snapshot, &ctx)?;
             scope::project(snapshot, &ctx, &owner_project)?;
+            super::runs::optimization::training::authorize_read(
+                snapshot,
+                &ctx,
+                &owner_project,
+                &dataset_id,
+            )?;
             let Some(witness) = task_qualification::load_qualified_witness(
                 snapshot.evals(),
                 &owner_project,
