@@ -66,7 +66,7 @@ pub const FIXED: &str = "Fixed by DevWorks";
 
 /// The role instruction settings. The Roles and skills panel edits them, with their history and
 /// approvals, so they have no row of their own.
-pub const ROLE_KEYS: [&str; 7] = [
+pub const ROLE_KEYS: [&str; 8] = [
     "roles.workspaceCoordinator.instructions",
     "roles.featureCoordinator.instructions",
     "roles.issueCoordinator.instructions",
