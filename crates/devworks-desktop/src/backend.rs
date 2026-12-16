@@ -127,6 +127,14 @@ pub trait Backend: Send + Sync {
     ) -> Result<Vec<devworks_core::services::evals::opportunities::Opportunity>, String> {
         Err("Recorded opportunities are unavailable.".into())
     }
+    fn optimize(
+        &self,
+        _project: &devworks_core::protocol::ProjectId,
+        _command: devworks_engine::evals::runs::optimization::Command,
+        _received: ControlEpoch,
+    ) -> Result<serde_json::Value, String> {
+        Err("Optimization is unavailable.".into())
+    }
     fn eval_task_economics(
         &self,
         _project: Option<&devworks_core::protocol::ProjectId>,
@@ -916,6 +924,7 @@ pub enum TaskOutput {
     AnalysisEvidence(String),
     EvalRegression(serde_json::Value),
     EvalTaskEconomics(serde_json::Value),
+    Optimization(serde_json::Value),
     EvalOpportunities(Vec<devworks_core::services::evals::opportunities::Opportunity>),
     RepositoryDocumentation(String),
     EvalRollback(EvalRollbackOutcome),

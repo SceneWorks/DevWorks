@@ -1,3 +1,6 @@
+#[path = "optimization_tests.rs"]
+mod optimization_tests;
+
 use super::*;
 use devworks_core::protocol::results::DomainDecision;
 use devworks_core::services::evals::runs;
@@ -60,6 +63,10 @@ fn seed_suite(f: &Fx, rubric_target: bool) {
         metric["source"] = json!({"kind":"calibrated_rubric","configuration":"d".repeat(64)});
         comparison["metrics"].as_array_mut().unwrap().push(metric);
     }
+    insert_approved_suite(f, doc, suite_source, resources);
+}
+
+fn insert_approved_suite(f: &Fx, doc: Value, suite_source: Value, resources: Vec<Value>) {
     let root = f.h.root.to_string_lossy().into_owned();
     let source_path = f.h.root.join("paid-suite").to_string_lossy().into_owned();
     f.tx(move |_, tx| {
@@ -107,7 +114,7 @@ fn seed_suite(f: &Fx, rubric_target: bool) {
     });
 }
 
-fn native_suite_ports(f: &Fx, wire: Arc<JobWire>) -> Composition {
+fn native_suite_ports(f: &Fx, wire: Arc<dyn StreamingHttp>) -> Composition {
     let mut ports = job_ports(f, wire);
     // The scripted provider reports uncached input separately from output.
     ports

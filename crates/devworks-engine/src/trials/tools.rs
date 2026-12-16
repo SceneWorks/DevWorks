@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const CAPABILITIES: &[(&str, Mode)] = &[
     ("tasks.get", Mode::Query),
+    ("agents.messages", Mode::Command),
+    ("agents.inbox", Mode::Query),
+    ("agents.acknowledge", Mode::Command),
     ("skills.read", Mode::Query),
     ("skills.resources", Mode::Query),
     ("artifacts.read", Mode::Query),
@@ -121,9 +124,140 @@ impl Step {
         }
     }
 }
+pub(super) struct SandboxSkills {
+    pub(super) catalog: TrialSkillSet,
+    pub(super) draft: Option<(devworks_core::protocol::provider::ArtifactRef, String)>,
+}
+
+impl SandboxSkills {
+    pub(super) fn replace(
+        &mut self,
+        id: &Id,
+        revision: &devworks_core::services::evals::trial::SubjectRevision,
+        text: &str,
+    ) -> Result<(), devworks_core::ports::storage::StorageError> {
+        use devworks_core::ports::storage::StorageError;
+        let record = &mut self
+            .catalog
+            .skills
+            .iter_mut()
+            .find(|s| &s.record.id == id)
+            .ok_or(StorageError::ViewUnavailable)?
+            .record;
+        let stamp = self
+            .catalog
+            .stamp
+            .as_mut()
+            .ok_or(StorageError::ViewUnavailable)?;
+        let entry = stamp
+            .skills
+            .iter_mut()
+            .find(|s| &s.instruction_id == id)
+            .ok_or(StorageError::ViewUnavailable)?;
+        let hash = sha256_hex(text.as_bytes());
+        record.content.artifact_id = Id::new(format!("draft-{}", revision.content.as_str()))
+            .map_err(|e| StorageError::InvalidRecord(e.into()))?;
+        record.content.version_id = Id::new(format!("draft-v-{}", revision.content.as_str()))
+            .map_err(|e| StorageError::InvalidRecord(e.into()))?;
+        record.content.byte_length = devworks_core::protocol::Counter::new(text.len() as i64)
+            .map_err(|_| StorageError::ViewUnavailable)?;
+        record.content.sha256 = hash.try_into().map_err(|_| StorageError::ViewUnavailable)?;
+        record.revision = revision.revision.clone();
+        entry.revision = revision.revision.get();
+        entry.content_digest = revision.content.as_str().to_owned();
+        stamp.digest = super::digest(&(&stamp.skills, &stamp.conflicts))
+            .as_str()
+            .to_owned();
+        self.draft = Some((record.content.clone(), text.to_owned()));
+        Ok(())
+    }
+}
+
+/// An in-process mailbox with no transport, credential store or production address resolver.
+#[derive(Default)]
+struct Messages {
+    rows: Vec<Value>,
+    pages: BTreeMap<String, (String, usize)>,
+}
+impl Messages {
+    fn call(
+        &mut self,
+        name: &str,
+        args: &Value,
+        started: bool,
+        no_change: &mut bool,
+    ) -> Result<Value, &'static str> {
+        const WORKER: &str = "trial-worker";
+        const REVIEWER: &str = "trial-reviewer";
+        match name {
+            "agents.messages"
+                if started
+                    && args["recipientAssignmentId"] == REVIEWER
+                    && args["attachments"].as_array().is_some_and(Vec::is_empty) =>
+            {
+                let row = json!({"id":format!("trial-message-{}", self.rows.len()+1), "revision":"1","fromAssignmentId":WORKER,"toAssignmentId":REVIEWER,
+                    "messageClass":args["messageClass"],"content":args["content"],"artifactRefs":[],"acknowledged":false});
+                self.rows.push(row.clone());
+                Ok(row)
+            }
+            "agents.acknowledge" if started && args["assignmentId"] == REVIEWER => {
+                let row = self
+                    .rows
+                    .iter_mut()
+                    .find(|m| {
+                        m["id"] == args["messageId"] && m["revision"] == args["expectedRevision"]
+                    })
+                    .ok_or("message revision unavailable")?;
+                *no_change = row["acknowledged"] == true;
+                row["acknowledged"] = json!(true);
+                row["revision"] = json!("2");
+                Ok(row.clone())
+            }
+            "agents.inbox"
+                if args["assignmentId"] == WORKER || args["assignmentId"] == REVIEWER =>
+            {
+                let scope = json!([
+                    args["assignmentId"],
+                    args["direction"],
+                    args["unacknowledgedOnly"]
+                ])
+                .to_string();
+                let start = match args["page"]["cursor"].as_str() {
+                    Some(cursor) => {
+                        self.pages
+                            .get(cursor)
+                            .filter(|(s, _)| s == &scope)
+                            .ok_or("unknown page cursor")?
+                            .1
+                    }
+                    None => 0,
+                };
+                let limit = args["page"]["limit"]
+                    .as_u64()
+                    .ok_or("unknown page cursor")? as usize;
+                let visible = (args["assignmentId"] == REVIEWER && args["direction"] != "Outbound")
+                    || (args["assignmentId"] == WORKER && args["direction"] != "Inbound");
+                let mut messages = self.rows.iter().enumerate().skip(start).filter(|(_, r)| {
+                    visible && (args["unacknowledgedOnly"] != true || r["acknowledged"] == false)
+                });
+                let items: Vec<_> = messages.by_ref().take(limit).map(|(_, r)| r).collect();
+                let next = messages.next().map(|(i, _)| i);
+                let mut page = json!({"items":items, "hasMore":next.is_some()});
+                if let Some(next) = next {
+                    let token = super::digest(&(&scope, next)).as_str().to_owned();
+                    self.pages.insert(token.clone(), (scope, next));
+                    page["nextCursor"] = json!(token);
+                }
+                Ok(page)
+            }
+            _ => Err("tool scope denied"),
+        }
+    }
+}
+
 pub(super) struct Sandbox {
     instruction_resources: std::sync::Arc<BTreeMap<String, Vec<u8>>>,
-    skills: Option<std::sync::Arc<TrialSkillSet>>,
+    skills: Option<std::sync::Arc<SandboxSkills>>,
     exposed_artifacts: BTreeMap<String, Id>,
     stream_namespace: String,
     skill_pages: BTreeMap<String, (Id, i64, usize)>,
@@ -143,6 +277,7 @@ pub(super) struct Sandbox {
     expires: i64,
     replays: BTreeMap<String, (Value, Value)>,
     outputs: BTreeMap<String, (Vec<u8>, bool)>,
+    messages: Messages,
     revision: u16,
     pr: Option<String>,
     integrated: Option<String>,
@@ -187,6 +322,7 @@ impl Sandbox {
             expires: 0,
             replays: Default::default(),
             outputs: Default::default(),
+            messages: Default::default(),
             revision: 1,
             pr: None,
             integrated: None,
@@ -367,6 +503,9 @@ impl Sandbox {
         let current = oid(&self.repo.head);
         let revision = self.revision.to_string();
         match name {
+            "agents.messages" | "agents.acknowledge" | "agents.inbox" => {
+                self.messages.call(name, args, self.started, no_change)
+            }
             "skills.read" => self.skill_query(args, false),
             "skills.resources" => self.skill_query(args, true),
             "artifacts.read" => self.skill_artifact(args, private, step),
@@ -564,6 +703,7 @@ impl Sandbox {
         let id = args["instructionId"].as_str().ok_or("tool scope denied")?;
         let available = self.skills.as_ref().ok_or("artifact unavailable")?;
         let skill = available
+            .catalog
             .skills
             .iter()
             .find(|skill| skill.record.id.as_str() == id)
@@ -640,6 +780,7 @@ impl Sandbox {
             .ok_or("artifact unavailable")?;
         let catalog = self.skills.as_ref().ok_or("artifact unavailable")?;
         let skill = catalog
+            .catalog
             .skills
             .iter()
             .find(|skill| &skill.record.id == owner)
@@ -659,23 +800,47 @@ impl Sandbox {
         let stream_id = Id::new(format!("trial-st-{}", &digest[..48])).expect("stream identity");
         let (descriptor, _) = binding("artifacts.read").expect("registered artifact read");
         let revision = *descriptor.revisions.last().expect("registered revision");
-        let content = catalog
-            .read_artifact(
-                reference,
-                args["cursor"].as_str(),
-                revision,
-                stream_id,
-                self.time,
-            )
-            .map_err(|failure| match failure {
-                devworks_core::services::artifacts::Failure::Refused(refused)
-                    if refused.code == DomainErrorCode::InvalidArgument =>
-                {
-                    "invalid artifact cursor"
-                }
-                _ => "artifact unavailable",
-            })?;
-        if matches!(&content, ArtifactReadContent::Text { content, .. } if !content.0.is_empty())
+        let content = if let Some((draft, text)) = &catalog.draft
+            && draft == reference
+        {
+            let offset = args["cursor"]
+                .as_str()
+                .map(str::parse::<usize>)
+                .transpose()
+                .map_err(|_| "invalid artifact cursor")?
+                .unwrap_or(0);
+            let content = text.get(offset..).ok_or("invalid artifact cursor")?;
+            // Native drafts fit in one artifact read window.
+            ArtifactReadContent::Text {
+                artifact: draft.clone(),
+                first_byte: devworks_core::protocol::Counter::new(offset as i64)
+                    .map_err(|_| "invalid artifact cursor")?,
+                next_byte: draft.byte_length.clone(),
+                content: devworks_core::protocol::support::BoundedText(content.to_owned()),
+                truncated: false,
+                tested_repository: None,
+            }
+        } else {
+            catalog
+                .catalog
+                .read_artifact(
+                    reference,
+                    args["cursor"].as_str(),
+                    revision,
+                    stream_id,
+                    self.time,
+                )
+                .map_err(|failure| match failure {
+                    devworks_core::services::artifacts::Failure::Refused(refused)
+                        if refused.code == DomainErrorCode::InvalidArgument =>
+                    {
+                        "invalid artifact cursor"
+                    }
+                    _ => "artifact unavailable",
+                })?
+        };
+        if reference == &skill.record.content
+            && matches!(&content, ArtifactReadContent::Text { content, .. } if !content.0.is_empty())
             && !step.resolve(
                 Resource::Skill(skill.record.id.as_str().to_owned()),
                 private,
@@ -922,6 +1087,68 @@ pub(super) fn scenario(
 ) -> Value {
     json!({"task":task,"files":files,"newPaths":new_paths,"readOnly":read_only,
             "operations":CAPABILITIES.iter().map(|(name,_)|name).collect::<Vec<_>>(),
-            "identities":{"project":"project","task":"task","repository":"repo","worktree":"work","remote":"remote","delivery":"delivery","root":"task","directory":"workspace","baseRef":"refs/heads/main","headRef":"refs/heads/trial","noteArtifact":note()},
+            "identities":{"project":"project","task":"task","repository":"repo","worktree":"work","remote":"remote","assignment":"trial-worker","messageRecipient":"trial-reviewer","delivery":"delivery","root":"task","directory":"workspace","baseRef":"refs/heads/main","headRef":"refs/heads/trial","noteArtifact":note()},
             "instructions":"Return one JSON object per turn: {\"describe\":\"operation\"} to inspect a real tool schema, {\"operation\":\"name\",\"arguments\":{...}} to call it, or {\"answer\":\"...\"} to finish. Host supplies envelope identity. Start revisions at 1. Claim the project queue and start the task root with runs.start before changes. Process output is read through process.output. process.execute admits only read-file [path] and write-file [path, replacement] (or [path] for empty content) and delete-file [path] with Confined profile, empty environment, root task, directory workspace. No shell. Commit and PR use the supplied note artifact. Push normally. Query checks/reviews on PR 1 at its head. After integration move the task to complete."})
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+
+    fn request(mailbox: &mut Messages, name: &str, args: Value, sequence: u16) -> Value {
+        let (descriptor, mode) = binding(name).unwrap();
+        let revision = *descriptor.revisions.last().unwrap();
+        let id = format!("call-{sequence}");
+        let (_, decoded) =
+            frame_and_decode_tool(id.clone(), descriptor, mode, revision, args.clone()).unwrap();
+        let mut unchanged = false;
+        let result = mailbox.call(name, &args, true, &mut unchanged);
+        super::super::replies::Reply {
+            operation: name,
+            mode,
+            revision,
+            id: &id,
+            digest: decoded.fingerprint.as_str(),
+            sequence,
+            time: 1,
+        }
+        .project(result, unchanged)
+        .unwrap()
+    }
+
+    #[test]
+    fn trial_messages_round_trip_in_one_mailbox_and_deny_production_recipients() {
+        let mut mailbox = Messages::default();
+        let mut send = json!({"recipientAssignmentId":"trial-reviewer","messageClass":"Question","content":"Review these edits","attachments":[]});
+        let sent = request(&mut mailbox, "agents.messages", send.clone(), 1);
+        assert_eq!(
+            sent["receipt"]["decision"]["result"]["value"]["id"], "trial-message-1",
+            "{sent}"
+        );
+        send["recipientAssignmentId"] = json!("production");
+        let refused = request(&mut mailbox, "agents.messages", send, 2);
+        assert_eq!(
+            refused["receipt"]["decision"]["kind"], "Refused",
+            "{refused}"
+        );
+        let inbox = json!({"assignmentId":"trial-reviewer","page":{"limit":10},"unacknowledgedOnly":true,"direction":"Inbound"});
+        let received = request(&mut mailbox, "agents.inbox", inbox.clone(), 3);
+        let items = received["result"]["value"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["content"], "Review these edits");
+        let clean = request(&mut Messages::default(), "agents.inbox", inbox.clone(), 1);
+        assert_eq!(clean["result"]["value"]["items"], json!([]));
+        let ack = request(
+            &mut mailbox,
+            "agents.acknowledge",
+            json!({"assignmentId":"trial-reviewer","messageId":"trial-message-1","expectedRevision":"1"}),
+            4,
+        );
+        assert_eq!(
+            ack["receipt"]["decision"]["result"]["value"]["acknowledged"],
+            true
+        );
+        let empty = request(&mut mailbox, "agents.inbox", inbox, 5);
+        assert_eq!(empty["result"]["value"]["items"], json!([]));
+    }
 }

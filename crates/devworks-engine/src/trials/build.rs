@@ -136,7 +136,7 @@ pub trait BuildBoundary: Send + Sync {
 
 #[derive(Clone)]
 pub struct BuildTrials {
-    pub(super) authority: AuthorizedPair,
+    pub(crate) authority: AuthorizedPair,
     boundary: Arc<dyn BuildBoundary>,
     pub(super) profile: Digest,
     pub(super) native: bool,
