@@ -43,8 +43,6 @@ use devworks_core::services::sessions::{
 };
 use devworks_core::services::usage::accounting::AttemptRequest;
 use devworks_core::services::usage::auxiliary;
-use devworks_core::services::usage::meter::InputSemantics;
-use devworks_core::services::usage::pricing::PricingContext;
 use devworks_core::settings::catalog::AgentRole;
 
 use crate::Runtime;
@@ -2095,7 +2093,8 @@ fn measure(
                 .principal(ctx.principal())?
                 .and_then(|p| p.role);
             bind_planning_phase(read, &mut owner, role)?;
-            Ok(!scoped_material(read, ctx, &binding, &owner, &mut context)?.is_empty())
+            let (fences, _) = scoped_material(read, ctx, &binding, &owner, &mut context)?;
+            Ok(!fences.is_empty())
         })?;
         if changed {
             byte_count = serde_json::to_vec(&context)
@@ -3586,11 +3585,17 @@ fn scoped_material(
     binding: &NativeBinding,
     owner: &auxiliary::AuxiliaryOwnership,
     material: &mut ProviderContext,
-) -> Result<Vec<devworks_core::ports::AuthorityFence>, StorageError> {
+) -> Result<
+    (
+        Vec<devworks_core::ports::AuthorityFence>,
+        Option<devworks_core::services::evals::policy::Applied>,
+    ),
+    StorageError,
+> {
     let Some(role) = devworks_core::services::evals::skill_delivery::provider_role(&owner.role)
         .and_then(|id| AgentRole::parse(id.as_str()))
     else {
-        return Ok(vec![]);
+        return Ok((vec![], None));
     };
     let phase = if owner.dispatch.as_ref().is_some_and(|d| d.implementation) {
         "implementation"
@@ -3606,10 +3611,13 @@ fn scoped_material(
     fences.extend(devworks_core::services::knowledge::apply_scoped_lessons(
         read, ctx, phase, binding, material,
     )?);
+    let policy = crate::guard_material::assignment_policy(read, ctx, binding, phase)?;
     fences.extend(crate::guard_material::ordinary(
-        read, ctx, binding, phase, material,
+        policy.as_ref(),
+        binding,
+        material,
     )?);
-    Ok(fences)
+    Ok((fences, policy))
 }
 
 /// `window` selects the offered tools of a generation request; `None` plans a compaction.
@@ -3719,6 +3727,7 @@ fn plan_request(
         query,
         owner,
         quote,
+        pricing,
         price_generation,
         override_revision,
         rooted,
@@ -3807,7 +3816,7 @@ fn plan_request(
         {
             return Err(StorageError::ScopeDenied);
         }
-        let query = PriceQuery {
+        let mut query = PriceQuery {
             catalog_model_id: model.id,
             provider_model_id: pin.upstream_model_id,
             connection_id: connection.id,
@@ -3826,16 +3835,28 @@ fn plan_request(
             auxiliary::ownership(read, &info, ctx).map_err(|_| StorageError::ScopeDenied)?;
         let readiness_planning =
             bind_planning_phase(read, &mut owner, principal.and_then(|p| p.role))?;
-        let fences = if !compaction && ctx.assignment_id().is_some() {
+        let (fences, policy) = if !compaction && ctx.assignment_id().is_some() {
             scoped_material(read, ctx, binding, &owner, &mut provider_context)?
         } else {
-            vec![]
+            (vec![], None)
         };
+        let prefix = policy
+            .filter(|applied| applied.policy.context.stable_cache_prefixes)
+            .and_then(|_| engine.providers()?.registered_capabilities(binding))
+            .and_then(|caps| {
+                devworks_core::providers::context_policy::StableCachePrefix::select(
+                    &provider_context,
+                    caps,
+                )
+            });
+        let pricing = crate::providers::cache_pricing::pricing(prefix);
+        query.cache_write_ttl_ms = pricing.cache_write_ttl_ms;
         let quote = CatalogPriceResolver.quote(read, &query)?;
         Ok((
             query,
             owner,
             quote,
+            pricing,
             read.usage().price_revision()?,
             read.usage().price_override_revision(&route.model_id)?,
             rooted,
@@ -4017,12 +4038,7 @@ fn plan_request(
         quote,
         price_generation,
         override_revision,
-        pricing: PricingContext {
-            input_semantics: InputSemantics::Unknown,
-            cache_read_possible: false,
-            cache_write_possible: false,
-            cache_write_ttl_ms: None,
-        },
+        pricing,
         selection: AttemptSelection::Conversation {
             intent: route.intent.clone(),
             effort: route.requested_effort.clone(),

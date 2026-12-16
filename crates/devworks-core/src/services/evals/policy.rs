@@ -88,30 +88,40 @@ pub fn dream_scope(
     })
 }
 
+pub fn resolve(
+    read: &dyn ReadSnapshot,
+    decision: NativeDecision,
+) -> Result<Option<Applied>, StorageError> {
+    let Some((revision, approval)) = applicability::matched_approval(
+        read,
+        &Policy::source(),
+        &decision.context,
+        &decision.connection,
+        &Policy::baseline(),
+    )?
+    else {
+        return Ok(None);
+    };
+    let policy = Policy::decode(Some(approval.treatment));
+    Ok((!policy.unchanged()).then_some(Applied {
+        policy,
+        revision,
+        context: decision.context,
+    }))
+}
+
 impl GuardedMaterial {
     pub fn resolve(
         read: &dyn ReadSnapshot,
         decision: NativeDecision,
     ) -> Result<Option<Self>, StorageError> {
-        let Some((revision, approval)) = applicability::matched_approval(
-            read,
-            &Policy::source(),
-            &decision.context,
-            &decision.connection,
-            &Policy::baseline(),
-        )?
-        else {
-            return Ok(None);
-        };
-        let policy = Policy::decode(Some(approval.treatment));
-        Ok(policy.guarded.then_some(Self {
-            applied: Applied {
-                policy,
-                revision,
-                context: decision.context,
-            },
-            connection: decision.connection,
-        }))
+        let connection = decision.connection.clone();
+        Ok(resolve(read, decision)?
+            .filter(|applied| applied.policy.guarded)
+            .map(|applied| Self {
+                applied,
+                connection,
+            }))
     }
 
     pub fn current(
@@ -155,7 +165,7 @@ pub fn for_request(
     let Some(project) = ctx.project_id() else {
         return Ok(None);
     };
-    let (revision, active) = applicability::head(read.evals(), project, &Policy::source())?;
+    let (_, active) = applicability::head(read.evals(), project, &Policy::source())?;
     if active.is_none() {
         return Ok(None);
     }
@@ -193,19 +203,7 @@ pub fn for_request(
     }) else {
         return Ok(None);
     };
-    let policy = Policy::decode(applicability::resolve(
-        read,
-        &Policy::source(),
-        Some(&d.context),
-        &d.connection,
-        &Policy::baseline(),
-        false,
-    )?);
-    Ok((!policy.unchanged()).then_some(Applied {
-        policy,
-        revision,
-        context: d.context,
-    }))
+    resolve(read, d)
 }
 
 use crate::ports::storage::{EvalEvidence, WriteTransaction};

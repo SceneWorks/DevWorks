@@ -561,7 +561,7 @@ impl McpSampling {
         grant: &SamplingGrant,
         call: &SamplingCall,
     ) -> Result<NativeInvocation, SamplingRefusal> {
-        let route = self.route(grant, call, OutputBudget::Requested)?;
+        let mut route = self.route(grant, call, OutputBudget::Requested)?;
         // Temperature and stop sequences are hints the client may omit. They are sent only to a
         // model whose host registration qualifies them; otherwise encoding would refuse them.
         let qualified = self
@@ -590,31 +590,28 @@ impl McpSampling {
             qualified.is_some_and(|caps| caps.sampling.supported()),
             qualified.is_some_and(|caps| caps.stop.supported()),
         );
+        let prefix = qualified
+            .filter(|_| self.trial_cache.is_some())
+            .and_then(|caps| {
+                devworks_core::providers::context_policy::StableCachePrefix::select(&material, caps)
+            });
+        let pricing = crate::providers::cache_pricing::pricing(prefix);
+        if let Some(ttl) = pricing.cache_write_ttl_ms {
+            route.query.cache_write_ttl_ms = Some(ttl);
+            (route.quote, route.price_generation, route.override_revision) =
+                read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+                    Ok((
+                        CatalogPriceResolver.quote(read, &route.query)?,
+                        read.usage().price_revision()?,
+                        read.usage()
+                            .price_override_revision(&route.query.catalog_model_id)?,
+                    ))
+                })
+                .map_err(unavailable("sampling route unavailable"))?;
+        }
         let context = self.publish_context(grant, &material)?;
         let mut invocation = self.invocation(grant, call, route, context)?;
-        if self.trial_cache.is_some()
-            && let Some(caps) = qualified
-        {
-            use devworks_core::protocol::provider::EndpointProfile;
-            let pricing = &mut invocation.attempt.pricing;
-            match caps.binding.endpoint_profile {
-                EndpointProfile::AnthropicMessages
-                | EndpointProfile::ClaudeSubscriptionMessages
-                    if caps.cache_breakpoints.supported()
-                        && caps.cache_maximum_breakpoints != Some(0) =>
-                {
-                    pricing.cache_read_possible = true;
-                    pricing.cache_write_possible = true;
-                    pricing.cache_write_ttl_ms = Some(300_000);
-                }
-                EndpointProfile::OpenAiResponses | EndpointProfile::CodexSubscriptionResponses
-                    if caps.prompt_cache_key.supported() =>
-                {
-                    pricing.cache_read_possible = true
-                }
-                _ => {}
-            }
-        }
+        invocation.attempt.pricing = pricing;
         Ok(invocation)
     }
 

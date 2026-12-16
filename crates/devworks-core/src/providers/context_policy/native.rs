@@ -1,48 +1,33 @@
 //! Apply the selected policy to a transient copy of the provider frame.
 use super::*;
-use crate::protocol::provider::{ArtifactRef, EndpointProfile};
+use crate::protocol::provider::ArtifactRef;
 use crate::providers::{
     PreparedTool,
     capabilities::Capabilities,
     context::{CacheBreakpoint, ContentBlock, ProviderContext, ResultBlock},
+    recording::ToolSourceDigests,
 };
 
+pub(crate) struct Projection {
+    pub delivery: ContextDelivery,
+    pub dream_views: std::collections::HashSet<crate::kernel::dreaming_history::DreamGraphView>,
+    pub tool_source_digests: ToolSourceDigests,
+}
+
 fn cache_prefix(context: &mut ProviderContext, caps: &Capabilities, session: &str) -> bool {
-    if context.instructions.is_empty() {
-        return false;
-    }
-    match caps.binding.endpoint_profile {
-        EndpointProfile::AnthropicMessages | EndpointProfile::ClaudeSubscriptionMessages
-            if caps.cache_breakpoints.supported() && caps.cache_maximum_breakpoints != Some(0) =>
-        {
-            let existing = context.instructions.iter().any(|b| b.cache.is_some())
-                || context.parameters.tool_cache.is_some()
-                || context.messages.iter().flat_map(|m| &m.content).any(|b| {
-                    matches!(
-                        b,
-                        ContentBlock::ToolResult { cache: Some(_), .. }
-                            | ContentBlock::Image { cache: Some(_), .. }
-                            | ContentBlock::Text { cache: Some(_), .. }
-                    )
-                });
-            if !existing {
-                context.instructions.last_mut().expect("nonempty").cache =
-                    Some(CacheBreakpoint { ttl: None });
-                return true;
-            }
+    match StableCachePrefix::select(context, caps) {
+        Some(StableCachePrefix::AnthropicBreakpoint) => {
+            context.instructions.last_mut().expect("nonempty").cache =
+                Some(CacheBreakpoint { ttl: None });
         }
-        EndpointProfile::OpenAiResponses | EndpointProfile::CodexSubscriptionResponses
-            if caps.prompt_cache_key.supported()
-                && context.parameters.prompt_cache_key.is_none() =>
-        {
+        Some(StableCachePrefix::OpenAiPromptKey) => {
             let prefix: Vec<_> = context.instructions.iter().map(|i| &i.text).collect();
             context.parameters.prompt_cache_key =
                 Some(sha256_hex(json!([session, prefix]).to_string().as_bytes()));
-            return true;
         }
-        _ => {}
+        None => return false,
     }
-    false
+    true
 }
 
 fn artifact_window(data: &Value) -> Option<String> {
@@ -161,13 +146,7 @@ pub(crate) fn apply(
     session: &str,
     dream_operation: Option<&crate::protocol::OperationId>,
     materials: &dyn crate::providers::materialize::Materials,
-) -> Result<
-    (
-        ContextDelivery,
-        std::collections::HashSet<crate::kernel::dreaming_history::DreamGraphView>,
-    ),
-    crate::providers::ProviderError,
-> {
+) -> Result<Projection, crate::providers::ProviderError> {
     let dreaming = dream_operation.is_some();
     let mut dream_observations = Vec::new();
     let mut result_number = 0usize;
@@ -383,12 +362,12 @@ pub(crate) fn apply(
         .iter()
         .filter_map(|(_, r)| r.clone())
         .collect();
-    let mut withheld = Vec::new();
+    let mut withheld = BTreeSet::new();
     if !artifact_observations.is_empty() {
         let mut visible = materials.page_sources(&refs)?.into_iter();
         for (index, reference) in artifact_observations {
             if reference.is_none() || visible.next().flatten().is_none() {
-                withheld.push(index);
+                withheld.insert(index);
             }
         }
     }
@@ -405,12 +384,12 @@ pub(crate) fn apply(
         let mut visible = visible.into_iter();
         for (index, receipt) in dream_observations {
             if receipt.is_none() || visible.next() != Some(true) {
-                withheld.push(index);
+                withheld.insert(index);
             }
         }
     }
     let unavailable_results = withheld.len();
-    for index in withheld {
+    for &index in &withheld {
         let r = &mut observations[index];
         r.text="Evidence is unavailable in the current scope or revision. Request a fresh authorized read.".to_owned();
         r.is_error = true;
@@ -434,8 +413,23 @@ pub(crate) fn apply(
         })
         .unwrap_or_default();
     let mut delivery = render_observations_for_task(policy, task, &mut observations);
-    for (r, (m, b, p)) in observations.into_iter().zip(positions) {
-        if let ContentBlock::ToolResult { content, .. } = &mut context.messages[m].content[b] {
+    let mut tool_source_digests = ToolSourceDigests::new();
+    for (index, (r, (m, b, p))) in observations.into_iter().zip(positions).enumerate() {
+        if let ContentBlock::ToolResult {
+            content,
+            operation_id,
+            ..
+        } = &mut context.messages[m].content[b]
+        {
+            // A projection of authorized evidence still derives from the exact brokered result.
+            // An unavailable marker carries no source binding for the withheld content.
+            if !withheld.contains(&index)
+                && let ResultBlock::Text { text } = &content[p]
+                && text != &r.text
+                && (p == 0 || operation_id.is_some() && text.starts_with("Tool operation update: "))
+            {
+                tool_source_digests.insert((m, b, p), sha256_hex(text.as_bytes()));
+            }
             content[p] = ResultBlock::Text { text: r.text };
         }
     }
@@ -446,5 +440,9 @@ pub(crate) fn apply(
     delivery.cache_prefix_selected =
         policy.stable_cache_prefixes && cache_prefix(context, caps, session);
     delivery.unavailable_results = unavailable_results;
-    Ok((delivery, views))
+    Ok(Projection {
+        delivery,
+        dream_views: views,
+        tool_source_digests,
+    })
 }

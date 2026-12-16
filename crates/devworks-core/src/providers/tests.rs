@@ -2151,13 +2151,8 @@ fn context_policy_local_references_identify_a_visible_result_without_native_call
         .collect();
     assert_eq!(*tool_results[0], original);
     let witness = prepared.recorded_context.unwrap();
-    assert_eq!(witness.tool_results.len(), tool_results.len());
-    for ((_, digest), submitted) in witness.tool_results.iter().zip(&tool_results) {
-        assert_eq!(
-            *digest,
-            crate::fingerprint::sha256_hex(submitted.as_bytes())
-        );
-    }
+    let original_witness = super::recording::RecordedProviderContext::from_material(&context);
+    assert_eq!(witness.tool_results, original_witness.tool_results);
     assert_eq!(
         serde_json::from_str::<Value>(tool_results[1]).unwrap()["sameAsResult"],
         "tool response 1, block 1"

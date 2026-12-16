@@ -139,7 +139,9 @@ pub fn prepare_with_context_policy(
             let tools = materialize::tools(materials, tools, |tool| {
                 encoder.charge_json(&(&tool.schema, &tool.description, &tool.wire_name))
             })?;
-            let delivery = if policy.version == 1 && *policy != Default::default() {
+            let (delivery, tool_source_digests) = if policy.version == 1
+                && *policy != Default::default()
+            {
                 let operation = match (&request.purpose, &request.attribution) {
                     (
                         InferencePurpose::Dreaming,
@@ -147,7 +149,7 @@ pub fn prepare_with_context_policy(
                     ) => Some(operation_id),
                     _ => None,
                 };
-                let (delivery, views) = super::context_policy::apply(
+                let projection = super::context_policy::apply(
                     &mut context,
                     policy,
                     &tools,
@@ -156,13 +158,18 @@ pub fn prepare_with_context_policy(
                     operation,
                     materials,
                 )?;
-                dream_graph_views = views;
-                delivery
+                dream_graph_views = projection.dream_views;
+                (projection.delivery, projection.tool_source_digests)
             } else {
-                super::context_policy::measure(&context, &tools)
+                (
+                    super::context_policy::measure(&context, &tools),
+                    Default::default(),
+                )
             };
-            let mut submitted =
-                crate::providers::recording::RecordedProviderContext::from_material(&context);
+            let mut submitted = super::recording::RecordedProviderContext::from_projection(
+                &context,
+                &tool_source_digests,
+            );
             submitted.context_delivery = Some(delivery);
             recorded_context = Some(submitted);
             encoder.materialize_document_results(

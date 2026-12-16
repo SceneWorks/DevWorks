@@ -5,6 +5,9 @@ use crate::providers::context::ProviderContext;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+/// Original digests for projected result text, keyed by message, content block and result block.
+pub(crate) type ToolSourceDigests = std::collections::BTreeMap<(usize, usize, usize), String>;
+
 /// The settings source applied to the loaded role, admitted route, and running build.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -95,6 +98,7 @@ pub struct RecordedProviderContext {
     pub repository_revisions: Vec<(Id, String)>,
     #[serde(default)]
     pub instruction_sources_complete: bool,
+    /// Call binding and result digest. Authorized projections retain the original result digest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_results: Vec<(String, String)>,
 }
@@ -115,6 +119,10 @@ pub enum SkillDisposition {
 
 impl RecordedProviderContext {
     pub fn from_material(context: &ProviderContext) -> Self {
+        Self::from_projection(context, &ToolSourceDigests::new())
+    }
+
+    pub(crate) fn from_projection(context: &ProviderContext, original: &ToolSourceDigests) -> Self {
         let guide_count: usize = context
             .instruction_stamps
             .iter()
@@ -136,7 +144,18 @@ impl RecordedProviderContext {
         let mut calls = std::collections::HashMap::new();
         let mut tool_results = Vec::new();
         let mut complete = true;
-        for block in context.messages.iter().flat_map(|m| &m.content) {
+        let blocks = context
+            .messages
+            .iter()
+            .enumerate()
+            .flat_map(|(m, message)| {
+                message
+                    .content
+                    .iter()
+                    .enumerate()
+                    .map(move |(b, block)| (m, b, block))
+            });
+        for (message, block_index, block) in blocks {
             match block {
                 ContentBlock::Native { .. } => complete = false,
                 ContentBlock::ToolCall {
@@ -161,15 +180,19 @@ impl RecordedProviderContext {
                         complete = false;
                     }
                     for (index, block) in content.iter().enumerate() {
+                        let digest = original.get(&(message, block_index, index));
                         match block {
                             ResultBlock::Text { text }
                                 if index == 0
+                                    || digest.is_some()
                                     || (operation_id.is_some()
                                         && text.starts_with("Tool operation update: ")) =>
                             {
                                 tool_results.push((
                                     binding.clone(),
-                                    crate::fingerprint::sha256_hex(text.as_bytes()),
+                                    digest.cloned().unwrap_or_else(|| {
+                                        crate::fingerprint::sha256_hex(text.as_bytes())
+                                    }),
                                 ))
                             }
                             _ => complete = false,

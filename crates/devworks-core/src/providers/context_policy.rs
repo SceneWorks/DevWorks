@@ -294,6 +294,8 @@ pub fn render_observations_for_task(
     stats
 }
 
+mod cache;
+pub use cache::StableCachePrefix;
 mod native;
 pub(crate) use native::{apply, measure};
 

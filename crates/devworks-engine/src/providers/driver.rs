@@ -1749,7 +1749,7 @@ impl NativeProviders {
             },
         ))
     }
-    fn registered_capabilities(&self, binding: &NativeBinding) -> Option<&Capabilities> {
+    pub(crate) fn registered_capabilities(&self, binding: &NativeBinding) -> Option<&Capabilities> {
         self.composition.capabilities.iter().find(|c| {
             c.binding.connection_id == binding.connection_id
                 && c.binding.account_revision == binding.account_revision
@@ -2164,6 +2164,7 @@ impl NativeProviders {
                 invalid("provider request materialization refused")
             }
         })?;
+        super::cache_pricing::verify(&prepared, &bound.pricing)?;
         if matches!(
             request.purpose,
             InferencePurpose::Vision | InferencePurpose::Dreaming
