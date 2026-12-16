@@ -157,18 +157,26 @@ pub struct DecodedRequest {
 impl DecodedRequest {
     /// A guarded effect may replay its host-framed command only when the authoritative
     /// ledger still identifies that exact input and contract.
-    pub fn has_matching_receipt(
+    pub fn matching_receipt(
         &self,
         ledger: &dyn crate::ports::storage::CommandLedgerRead,
         ctx: &crate::context::InvocationContext,
-    ) -> Result<bool, crate::ports::storage::StorageError> {
+    ) -> Result<Option<crate::ports::StoredReceipt>, crate::ports::storage::StorageError> {
         let CallerKey::Command(key) = &self.key else {
-            return Ok(false);
+            return Ok(None);
         };
         let identity = crate::context::ReceiptIdentity::bind(ctx, key.clone());
-        Ok(
-            matches!(ledger.lookup(&identity)?,Some(crate::ports::storage::LedgerEntry::Current(r)) if r.operation == self.descriptor.name && r.schema_revision == self.revision && r.fingerprint == self.fingerprint),
-        )
+        Ok(match ledger.lookup(&identity)? {
+            Some(crate::ports::storage::LedgerEntry::Current(r))
+                if r.contract == crate::protocol::CONTRACT
+                    && r.operation == self.descriptor.name
+                    && r.schema_revision == self.revision
+                    && r.fingerprint == self.fingerprint =>
+            {
+                Some(r)
+            }
+            _ => None,
+        })
     }
 
     pub fn mode(&self) -> Mode {

@@ -488,7 +488,7 @@ async fn guarded_sandbox_charges_one_generation_for_two_dispatched_actions() {
             assert!(prompt["scenario"]["guardedActions"].is_string());
             let action = match turn.turn {
                 1 => guarded_bundle(claim(), start(), "completed"),
-                3 => {
+                2 => {
                     let receipts = prompt["transcript"][0]["observation"]["guardedResults"]
                         .as_array()
                         .unwrap();
@@ -526,6 +526,7 @@ async fn guarded_sandbox_charges_one_generation_for_two_dispatched_actions() {
     let run = &report.runs[0];
     assert_eq!(run.passed, Some(true));
     assert_eq!(run.steps.len(), 2);
+    assert_eq!(run.steps[1].turn, 2);
     assert_eq!(
         run.steps[0].observation["guardedResults"][1]["preplanned"],
         true

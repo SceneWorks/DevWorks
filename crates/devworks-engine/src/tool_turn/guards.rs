@@ -36,6 +36,8 @@ impl Drop for DispatchOwner {
 pub(super) struct GuardedCall {
     pub step: GuardStep,
     pub prerequisite: Option<CompleteToolCall>,
+    earlier: Vec<ToolCallKey>,
+    pub recovered_after_stop: bool,
     pub decision: EventId,
     pub epoch: i64,
     pub start: i64,
@@ -67,7 +69,16 @@ impl GuardedCall {
         let (step, prerequisite) = plan.bound(call)?;
         let binding: NativeBinding =
             serde_json::from_value(event.payload["binding"].clone()).ok()?;
+        let BoundPlan::Valid { calls, .. } = &plan else {
+            return None;
+        };
         Some(Self {
+            earlier: calls
+                .iter()
+                .take_while(|c| *c != call)
+                .map(|c| c.call.clone())
+                .collect(),
+            recovered_after_stop: false,
             step: step.clone(),
             prerequisite: prerequisite.cloned(),
             decision: event.id.clone(),
@@ -141,32 +152,78 @@ impl GuardedCall {
             .prerequisite
             .as_ref()
             .ok_or(StorageError::ScopeDenied)?;
-        let row = tx.sessions().tool_call(
-            &session.id,
-            &prior.call.attempt_id.0,
-            &prior.call.native_call_id,
-        )?;
-        let Some(row) = row else {
-            return Ok(Refuse("guarded_prerequisite_missing"));
+        let outcome = match self.prior_outcome(tx, &session.id, &prior.call)? {
+            Ok(outcome) => outcome,
+            Err(decision) => return Ok(decision),
         };
-        if row.ordinal != prior.call.ordinal.get() {
-            return Ok(Refuse("guarded_prerequisite_changed"));
+        let condition = self.condition(tx, condition, outcome)?;
+        if !matches!(condition, Allow) {
+            return Ok(condition);
+        }
+        for earlier in self.earlier.iter().filter(|k| *k != &prior.call) {
+            let outcome = match self.prior_outcome(tx, &session.id, earlier)? {
+                Ok(outcome) => outcome,
+                Err(decision) => return Ok(decision),
+            };
+            let condition = match outcome {
+                ToolOutcome::Completed { .. } => continue,
+                ToolOutcome::OperationAccepted { .. } => self.condition(
+                    tx,
+                    &GuardCondition::OperationSucceeded { after: 0 },
+                    outcome,
+                )?,
+                _ => Refuse("guarded_plan_stopped"),
+            };
+            if !matches!(condition, Allow) {
+                return Ok(condition);
+            }
+        }
+        Ok(Allow)
+    }
+
+    fn prior_outcome(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        session: &Id,
+        prior: &ToolCallKey,
+    ) -> Result<Result<ToolOutcome, Decision>, StorageError> {
+        let row = tx
+            .sessions()
+            .tool_call(session, &prior.attempt_id.0, &prior.native_call_id)?;
+        let Some(row) = row else {
+            return Ok(Err(Decision::Refuse("guarded_prerequisite_missing")));
+        };
+        if row.ordinal != prior.ordinal.get() {
+            return Ok(Err(Decision::Refuse("guarded_prerequisite_changed")));
         }
         let Some(sequence) = row.response_sequence else {
-            return Ok(Wait);
+            return Ok(Err(Decision::Wait));
         };
-        let Some(receipt) = tx.history().event(&receipt_id(&session.id, &prior.call))? else {
-            return Ok(Refuse("guarded_prerequisite_unverified"));
+        let Some(receipt) = tx.history().event(&receipt_id(session, prior))? else {
+            return Ok(Err(Decision::Refuse("guarded_prerequisite_unverified")));
         };
         if receipt.kind != "GuardedToolReceipt"
             || receipt.payload["decision"] != json!(self.decision)
-            || receipt.payload["call"] != json!(prior.call)
+            || receipt.payload["call"] != json!(prior)
             || receipt.payload["sequence"] != sequence
         {
-            return Ok(Refuse("guarded_prerequisite_unverified"));
+            return Ok(Err(Decision::Refuse("guarded_prerequisite_unverified")));
         }
         let outcome: ToolOutcome =
             serde_json::from_value(receipt.payload["outcome"].clone()).map_err(invalid)?;
+        if receipt.payload["recoveredAfterStop"] == true {
+            return Ok(Err(Decision::Refuse("guarded_plan_stopped")));
+        }
+        Ok(Ok(outcome))
+    }
+
+    fn condition(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        condition: &GuardCondition,
+        outcome: ToolOutcome,
+    ) -> Result<Decision, StorageError> {
+        use Decision::*;
         match (condition, outcome) {
             (GuardCondition::Completed { .. }, ToolOutcome::Completed { .. }) => Ok(Allow),
             (
@@ -206,7 +263,7 @@ impl GuardedCall {
         let payload = json!({
             "session":session.id, "call":call, "decision":self.decision, "step":self.step,
             "prerequisiteReceipt":prerequisite, "outcome":outcome, "sequence":session.next_sequence,
-            "avoidedModelDecision":dispatched && self.step.when.is_some()
+            "recoveredAfterStop":self.recovered_after_stop, "avoidedModelDecision":dispatched && self.step.when.is_some()
         });
         tx.history().append(NewEvent {
             id: id.clone(),
@@ -222,6 +279,106 @@ impl GuardedCall {
         })?;
         Ok(())
     }
+}
+
+/// Settle an already-started action from host evidence alone. Do not stage approvals,
+/// re-enter a command handler, or publish the private body of a revoked tool result.
+pub(super) fn settled_outcome(
+    store: &dyn ApplicationStore,
+    artifacts: &Arc<ArtifactService>,
+    schemas: &RegisteredSchemas,
+    ctx: &InvocationContext,
+    session: &Id,
+    call: &CompleteToolCall,
+) -> Result<Option<ToolOutcome>, StorageError> {
+    let arguments = || {
+        let (bytes, _) = artifacts
+            .read_exact(store, ctx, &call.arguments, 8 * 1024 * 1024)
+            .map_err(artifact_read_fault)?;
+        devworks_core::framing::parse(&bytes).map_err(|_| StorageError::ScopeDenied)
+    };
+    let operation = if let Ok((descriptor, mode, revision)) = selected_builtin(schemas, call) {
+        if mode != Mode::Command {
+            return Ok(None);
+        }
+        let raw = frame(
+            session,
+            &call.call,
+            descriptor,
+            mode,
+            revision,
+            arguments()?,
+        )
+        .map_err(invalid)?;
+        let request = admission::decode(
+            Selection {
+                mode,
+                operation: descriptor.name,
+            },
+            &raw,
+        )
+        .map_err(|_| StorageError::ScopeDenied)?;
+        let Some(receipt) = read_snapshot(store, &Default::default(), |r| {
+            request.matching_receipt(r.receipts(), ctx)
+        })?
+        else {
+            return Ok(None);
+        };
+        match receipt.receipt.decision {
+            DomainDecision::Applied { .. } | DomainDecision::NoChange { .. } => {
+                return Ok(Some(ToolOutcome::Completed { artifacts: vec![] }));
+            }
+            DomainDecision::Refused { fault } if fault.code == DomainErrorCode::OutcomeUnknown => {
+                let Some(id) = receipt.receipt.operation_id else {
+                    return Ok(None);
+                };
+                (id, None)
+            }
+            DomainDecision::Refused { fault } => {
+                return Ok(Some(failed(&format!("domain_{:?}", fault.code)).0));
+            }
+            DomainDecision::Accepted { operation_id } => (operation_id, None),
+        }
+    } else if call.capability_id.as_str().starts_with("mcp/") {
+        use devworks_core::services::mcp;
+        let canonical = devworks_core::jcs::canonicalize(&arguments()?).map_err(invalid)?;
+        (
+            mcp::tool_operation_id(session, &call.call),
+            Some((
+                "mcp.tool",
+                mcp::tool_call_digest(
+                    call.capability_id.as_str(),
+                    call.input_schema.sha256.as_str(),
+                    &canonical,
+                ),
+            )),
+        )
+    } else {
+        use devworks_core::services::packages::invoke;
+        (
+            invoke::tool_operation_id(session, &call.call),
+            Some((invoke::CAPABILITY, crate::package_tools::call_digest(call))),
+        )
+    };
+    let (id, binding) = operation;
+    let Some(op) = read_snapshot(store, &Default::default(), |r| {
+        r.operations().operation(&id)
+    })?
+    else {
+        return Ok(None);
+    };
+    if binding.is_some_and(|(cap, digest)| op.capability != cap || op.args_digest != digest) {
+        return Ok(None);
+    }
+    Ok(match op.state {
+        OperationState::ObservedComplete => Some(ToolOutcome::OperationAccepted {
+            operation_id: id,
+            artifacts: vec![],
+        }),
+        OperationState::Failed => Some(failed("guarded_operation_unsuccessful").0),
+        OperationState::CancelledBeforeDispatch => Some(failed("guarded_operation_cancelled").0),
+        _ => None,
+    })
 }
 
 fn operation_succeeded(op: &OperationRecord) -> bool {

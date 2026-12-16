@@ -98,26 +98,28 @@ impl DreamGuard {
                 self.prior.as_ref(),
             ) {
                 (None, None) => true,
-                (Some(cond), Some(id)) => {
-                    let prior = tx.dreaming()?.dream_action(&row.id, id)?;
-                    prior.is_some_and(|a| {
-                        let action = &a.action;
-                        if action["guardedDecision"]["request"] != json!(self.logical)
-                            || action["result"].get("error").is_some()
-                        {
-                            return false;
-                        }
-                        match cond {
-                            GuardCondition::Completed { .. } => true,
-                            GuardCondition::TrailMatch { .. } => {
-                                self.step
-                                    .as_ref()
-                                    .is_some_and(|s| s.tool == "dream_work_trail")
-                                    && trail_matches(action, args)
-                            }
-                            GuardCondition::OperationSucceeded { .. } => false,
-                        }
-                    })
+                (Some(GuardCondition::Completed { .. }), Some(id)) => {
+                    devworks_core::services::dreaming::windows::guarded_action_matches(
+                        tx.dreaming()?,
+                        row,
+                        id,
+                        &self.logical,
+                        None,
+                    )?
+                }
+                (Some(GuardCondition::TrailMatch { .. }), Some(id))
+                    if self
+                        .step
+                        .as_ref()
+                        .is_some_and(|s| s.tool == "dream_work_trail") =>
+                {
+                    devworks_core::services::dreaming::windows::guarded_action_matches(
+                        tx.dreaming()?,
+                        row,
+                        id,
+                        &self.logical,
+                        Some(args),
+                    )?
                 }
                 _ => false,
             }
@@ -131,35 +133,5 @@ impl DreamGuard {
         tx.dreaming()?
             .put_dream_action(&row.id, row.generation, action, &record)
             .map(Some)
-    }
-}
-fn trail_matches(action: &Value, args: &Value) -> bool {
-    action["tool"] == "dream_work_trail"
-        && args["detail"] == "full"
-        && args["expected_hash"]
-            .as_str()
-            .is_some_and(|s| s.len() == 64)
-        && args["id"].is_string()
-        && args["kind"].is_string()
-        && args.get("cursor").is_none()
-        && action["result"]["items"].as_array().is_some_and(|items| {
-            items.iter().any(|i| {
-                i["kind"] == args["kind"]
-                    && i["id"] == args["id"]
-                    && i["content_hash"] == args["expected_hash"]
-            })
-        })
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn guarded_trail_requires_exact_kind_id_and_hash() {
-        let hash = "a".repeat(64);
-        let item = json!({"tool":"dream_work_trail","result":{"items":[{"kind":"item","id":"a","content_hash":hash}]}});
-        let mut args = json!({"kind":"item","id":"a","expected_hash":hash,"detail":"full"});
-        assert!(trail_matches(&item, &args));
-        args["id"] = json!("b");
-        assert!(!trail_matches(&item, &args));
     }
 }

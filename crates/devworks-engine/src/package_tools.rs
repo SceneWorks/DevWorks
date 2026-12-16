@@ -138,6 +138,19 @@ pub fn queue(
 }
 
 /// The native dispatcher supplies the exact wire alias from the saved provider item.
+pub(crate) fn call_digest(call: &CompleteToolCall) -> String {
+    let capability = call.capability_id.as_str();
+    sha256_hex(
+        format!(
+            "{capability}\0{}\0{}\0{}",
+            call.input_schema.sha256.as_str(),
+            call.arguments.artifact_id.as_str(),
+            call.arguments.version_id.as_str()
+        )
+        .as_bytes(),
+    )
+}
+
 pub(crate) fn queue_bound(
     store: &dyn ApplicationStore,
     schemas: &RegisteredSchemas,
@@ -157,15 +170,7 @@ pub(crate) fn queue_bound(
     let key = &call.call;
     let operation = devworks_core::services::packages::invoke::tool_operation_id(session_id, key);
     let capability = call.capability_id.as_str().to_owned();
-    let digest = sha256_hex(
-        format!(
-            "{capability}\0{}\0{}\0{}",
-            call.input_schema.sha256.as_str(),
-            call.arguments.artifact_id.as_str(),
-            call.arguments.version_id.as_str()
-        )
-        .as_bytes(),
-    );
+    let digest = call_digest(call);
     let existing = read_snapshot(store, &ReadOptions::default(), |s| {
         s.operations().operation(&operation)
     })?;

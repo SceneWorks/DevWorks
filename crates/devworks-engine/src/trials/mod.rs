@@ -764,8 +764,11 @@ async fn execute(
     let guarded = inference.guarded() && channel.is_none();
     let mut conversation =
         build::Conversation::new(public, channel, inference.context_policy(), guarded);
-    let mut turn = 1;
-    while turn <= max_turns {
+    // A bundle spends one budget unit per dispatched action but is one
+    // provider turn. Keep the transcript and replay ordinals contiguous.
+    let mut spent = 0u8;
+    while spent < max_turns {
+        let turn = run.steps.len() as u8 + 1;
         if cancel.is_cancelled() {
             return RunExecution::Cancelled {
                 stage: CancellationStage::BeforeTurn,
@@ -966,7 +969,7 @@ async fn execute(
             let stopping = cancel.clone();
             let (next, step) = match tokio::task::spawn_blocking(move || {
                 let step = if guarded && selected.get("guarded").is_some() {
-                    sandbox.guarded_step(&selected, &protected, &stopping, max_turns - turn + 1)
+                    sandbox.guarded_step(&selected, &protected, &stopping, max_turns - spent)
                 } else {
                     sandbox.step(selected, &protected)
                 };
@@ -1036,14 +1039,14 @@ async fn execute(
             return RunExecution::Completed {
                 passed,
                 total,
-                turns_used: turn,
+                turns_used: spent + 1,
             };
         }
         let consumed = observation["guardedResults"]
             .as_array()
             .map_or(1, |calls| calls.len().max(1));
         conversation.observe(action, public_observation(observation));
-        turn += consumed as u8;
+        spent += consumed as u8;
     }
     // Exhausted turn budget without producing a final answer: scored behavior failure with
     // distinct `TrialOutcome::BudgetExhausted` classification.

@@ -90,8 +90,8 @@ impl TrialContext {
         }
         let original = action["recover"]["turn"]
             .as_u64()
-            .and_then(|turn| usize::try_from(turn).ok())
-            .and_then(|turn| turn.checked_sub(1))
+            .and_then(|turn| u8::try_from(turn).ok())
+            .and_then(|turn| steps.binary_search_by_key(&turn, |step| step.turn).ok())
             .and_then(|index| {
                 let step = steps.get(index)?;
                 (visible(step, private)
@@ -238,6 +238,29 @@ mod tests {
         (serde_json::from_str(&prompt).unwrap(), stats)
     }
 
+    #[test]
+    fn guarded_recovery_uses_durable_turn_after_two_actions() {
+        let ctx = context(ContextPolicy {
+            retrievable_references: true,
+            ..Default::default()
+        });
+        let mut bundle = read(1);
+        bundle.action = json!({"guarded":"two actions"});
+        bundle.observation =
+            json!({"guardedResults":[{"resolved":["internal"]},{"preplanned":true}]});
+        for turn in [2, 3] {
+            let history = vec![bundle.clone(), read(turn)];
+            let (rendered, _) = prompt(&ctx, &history);
+            assert!(!rendered.to_string().contains("internal"));
+            let action = &rendered["transcript"][1]["observation"]["readExact"];
+            assert_eq!(
+                ctx.recover(action, &history, &BTreeSet::new())
+                    .unwrap()
+                    .observation,
+                history[1].observation
+            );
+        }
+    }
     #[test]
     fn read_exact_is_bound_to_turn_run_digest_and_current_access() {
         let ctx = context(ContextPolicy {

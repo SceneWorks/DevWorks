@@ -40,7 +40,7 @@ impl StreamingHttp for GuardWire {
             for (i, (tool, after)) in [
                 (inspect, None),
                 (control, Some(0)),
-                (control, Some(1)),
+                (control, Some(0)),
                 (inspect, Some(0)),
                 (control, Some(3)),
                 (control, Some(0)),
@@ -153,6 +153,30 @@ fn image_store(h: &Harness) -> Arc<SqliteStore> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn guarded_native_read_stages_exact_approval_and_holds_its_dependent_action() {
+    guarded_agent(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guarded_later_effect_stops_after_a_denied_sibling_with_the_same_prerequisite() {
+    guarded_agent(true).await;
+}
+
+struct DenyControl(Arc<AtomicUsize>);
+impl devworks_core::ports::AuthorityPort for DenyControl {
+    fn authorize(
+        &self,
+        ctx: &InvocationContext,
+        request: &devworks_core::ports::AuthorityRequest<'_>,
+    ) -> Result<devworks_core::ports::Authorization, devworks_core::ports::AuthorityDenial> {
+        if request.descriptor.name == "desktop.request_control" {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            return Err(devworks_core::ports::AuthorityDenial::PermissionDenied);
+        }
+        devworks_core::ports::AuthorityPort::authorize(&Authority, ctx, request)
+    }
+}
+
+async fn guarded_agent(deny: bool) {
     let _permit = native_runtime_case();
     let h = Harness::new();
     drop(h.open()); // seed the shared migrated fixture before binding an image to this boot
@@ -162,7 +186,13 @@ async fn guarded_native_read_stages_exact_approval_and_holds_its_dependent_actio
     let wire = Arc::new(GuardWire {
         arguments: Mutex::new(None),
     });
-    let (app, ctx, primary, args) = approval_wait::takeover_with(&fx, wire.clone()).await;
+    let denials = Arc::new(AtomicUsize::new(0));
+    let (app, ctx, primary, args) = if deny {
+        approval_wait::takeover_authority(&fx, wire.clone(), Arc::new(DenyControl(denials.clone())))
+            .await
+    } else {
+        approval_wait::takeover_with(&fx, wire.clone()).await
+    };
     let owner = ctx.clone();
     fx.tx(move |service, tx| {
         let (exec, epoch) = owner.activation().unwrap();
@@ -177,7 +207,7 @@ async fn guarded_native_read_stages_exact_approval_and_holds_its_dependent_actio
             .map_err(|e| StorageError::InvalidRecord(format!("turn: {e:?}")))
     });
     approved_agent(&fx, &ctx);
-    *wire.arguments.lock().unwrap() = Some(args);
+    *wire.arguments.lock().unwrap() = Some(args.clone());
     use devworks_core::ports::IdKind;
     use devworks_core::protocol::provider::{InferenceInput, ToolOutcome, TranscriptBody};
     use devworks_core::services::sessions::{
@@ -238,10 +268,27 @@ async fn guarded_native_read_stages_exact_approval_and_holds_its_dependent_actio
     for key in &calls[..3] {
         app.dispatch_tool_call(&ctx, &session, key).unwrap();
     }
+    if deny {
+        assert_eq!(denials.load(Ordering::SeqCst), 1);
+        let entries = read(&*fx.store, |r| r.sessions().entries(&session, 0, 500));
+        assert!(entries.iter().any(|e| e.kind == "ToolResponseRecorded"
+            && e.body["call"]["nativeCallId"] == "guarded-1"
+            && e.body["outcome"]["kind"] == "Failed"));
+        assert!(entries.iter().any(|e| e.kind == "ToolResponseRecorded"
+            && e.body["call"]["nativeCallId"] == "guarded-2"
+            && e.body["outcome"]["code"] == "guarded_plan_stopped"));
+        assert!(
+            !entries.iter().any(|e| e.kind == "ToolDispatchStarted"
+                && e.body["call"]["nativeCallId"] == "guarded-2")
+        );
+        app.shutdown().await;
+        return;
+    }
     // Persist a fabricated prerequisite response, plus the last surviving marker of
     // a distinct, possibly-dispatched effect whose gateway/destination has no receipt.
     let forged = calls[3].clone();
     let unknown = calls[5].clone();
+    let recorded = calls[7].clone();
     let owner = ctx.clone();
     fx.tx(move |_, tx| {
         let id = owner.session_id().unwrap();
@@ -252,6 +299,7 @@ async fn guarded_native_read_stages_exact_approval_and_holds_its_dependent_actio
                 outcome: ToolOutcome::Completed { artifacts: vec![] },
             },
             TranscriptBody::ToolDispatchStarted { call: unknown },
+            TranscriptBody::ToolDispatchStarted { call: recorded },
         ];
         let batch = turn::batch_of(
             id,
@@ -267,6 +315,33 @@ async fn guarded_native_read_stages_exact_approval_and_holds_its_dependent_actio
         ));
         Ok(())
     });
+    // The gateway committed the exact command while the transcript kept only its marker.
+    let call = &calls[7];
+    let identity = format!(
+        "tool-{}",
+        devworks_core::fingerprint::sha256_hex(
+            format!(
+                "{}\0{}\0{}\0{}",
+                session.as_str(),
+                call.attempt_id.0.as_str(),
+                call.native_call_id,
+                call.ordinal.as_str()
+            )
+            .as_bytes()
+        )
+    );
+    let descriptor = devworks_core::registry::find("desktop.request_control").unwrap();
+    let raw = devworks_core::admission::frame_tool(
+        identity,
+        descriptor,
+        devworks_core::registry::Mode::Command,
+        *descriptor.revisions.last().unwrap(),
+        args,
+    )
+    .unwrap();
+    assert!(
+        matches!(app.command(&ctx,descriptor.name,&raw).unwrap(),CommandReply::Recorded {receipt,..} if matches!(receipt.decision,DomainDecision::Refused{fault} if fault.code == DomainErrorCode::ApprovalRequired))
+    );
     app.dispatch_tool_call(&ctx, &session, &calls[4]).unwrap();
     app.cancel_tool_call_before_dispatch(&ctx, &session, &calls[6])
         .unwrap();
@@ -306,6 +381,7 @@ async fn guarded_native_read_stages_exact_approval_and_holds_its_dependent_actio
         )
     });
     app.dispatch_tool_call(&ctx, &session, &calls[7]).unwrap();
+    assert!(app.dispatch_tool_call(&ctx, &session, &calls[7]).is_err());
     // Lose the running host after the dispatch marker and before a gateway receipt.
     drop(app);
     let (h, store) = fx.into_parts();
@@ -345,19 +421,29 @@ async fn guarded_native_read_stages_exact_approval_and_holds_its_dependent_actio
     assert_eq!(result("guarded-0").body["outcome"]["kind"], "Completed");
     assert_eq!(
         result("guarded-7").body["outcome"]["code"],
-        "guarded_policy_or_epoch_changed"
+        "domain_ApprovalRequired"
     );
-    assert!(
-        !entries
+    assert_eq!(
+        entries
             .iter()
-            .any(|r| r.kind == "ToolDispatchStarted"
+            .filter(|r| r.kind == "ToolDispatchStarted"
                 && r.body["call"]["nativeCallId"] == "guarded-7")
+            .count(),
+        1
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|r| r.kind == "ToolResponseRecorded"
+                && r.body["call"]["nativeCallId"] == "guarded-7")
+            .count(),
+        1
     );
     let (approval, _) = approval_wait::answered(&fx, &ctx, "guarded-1");
     assert!(read(&*fx.store, |s| s.decisions().approval(&approval)).is_some());
     assert_eq!(
         result("guarded-2").body["outcome"]["code"],
-        "guarded_condition_unmet"
+        "guarded_plan_stopped"
     );
     assert!(
         !entries

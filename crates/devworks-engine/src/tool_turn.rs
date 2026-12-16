@@ -2100,6 +2100,7 @@ pub(crate) fn dispatch_step(
                 .and_then(|p| GuardedCall::from_event(p, event, &call))
         })
     });
+    let mut instructions_current = true;
     if !started || plan.is_some() {
         let (source, targets) = read_snapshot(store, &ReadOptions::default(), |read| {
             let attempt = read
@@ -2131,7 +2132,7 @@ pub(crate) fn dispatch_step(
             if binding.connection_id != attempt.connection_id
                 || binding.model_id != attempt.catalog_model_id
                 || format!("{:?}", binding.endpoint_profile) != attempt.endpoint_profile
-                || binding.context_epoch.get() != context_epoch
+                || (!started && binding.context_epoch.get() != context_epoch)
             {
                 return Err(StorageError::ScopeDenied);
             }
@@ -2153,7 +2154,13 @@ pub(crate) fn dispatch_step(
                 "native provider unavailable",
             )
         })?;
-        providers.verify_instruction_material(ctx, &source, targets.as_deref())?;
+        match providers.verify_instruction_material(ctx, &source, targets.as_deref()) {
+            Ok(_) => {}
+            Err(StorageError::ScopeDenied | StorageError::ViewUnavailable) if started => {
+                instructions_current = false
+            }
+            Err(error) => return Err(error),
+        }
     }
 
     if cancellation.is_some_and(Cancellation::is_cancelled) {
@@ -2168,7 +2175,9 @@ pub(crate) fn dispatch_step(
     let guard = match plan {
         None => None,
         Some(guard) => {
-            let decision = if let Some(bound) = &guard {
+            let decision = if !instructions_current {
+                guards::Decision::Refuse("guarded_context_changed")
+            } else if let Some(bound) = &guard {
                 let (ctx, session_id, key, bound) =
                     (ctx.clone(), session_id.clone(), key.clone(), bound.clone());
                 run_write(store, WriteOptions::settlement(), move |tx| {
@@ -2185,13 +2194,40 @@ pub(crate) fn dispatch_step(
             };
             match decision {
                 guards::Decision::Allow => guard,
+                _ if started => {
+                    let Some(mut guard) = guard else {
+                        return Err(guards::hold_unknown(store, ctx, session_id, key)?);
+                    };
+                    let Some(outcome) =
+                        guards::settled_outcome(store, artifacts, schemas, ctx, session_id, &call)?
+                    else {
+                        return Err(guards::hold_unknown(store, ctx, session_id, key)?);
+                    };
+                    guard.recovered_after_stop = true;
+                    return record_response(
+                        store,
+                        artifacts,
+                        ctx,
+                        session_id,
+                        key,
+                        outcome,
+                        ResponsePayload {
+                            guard: Some(guard),
+                            bytes: None,
+                            document: None,
+                            skill_read: None,
+                            coordinator: None,
+                        },
+                    )
+                    .map(DispatchStep::Answered);
+                }
                 guards::Decision::Wait => {
                     return Err(StorageError::unavailable(
                         Unavailable::UnsupportedRuntime,
                         "guarded call awaits its prerequisite",
                     ));
                 }
-                guards::Decision::Refuse(code) if !started => {
+                guards::Decision::Refuse(code) => {
                     return record_response(
                         store,
                         artifacts,
@@ -2208,9 +2244,6 @@ pub(crate) fn dispatch_step(
                         },
                     )
                     .map(DispatchStep::Answered);
-                }
-                guards::Decision::Refuse(_) => {
-                    return Err(guards::hold_unknown(store, ctx, session_id, key)?);
                 }
             }
         }
@@ -2434,7 +2467,7 @@ pub(crate) fn dispatch_step(
                     )
                     .map_err(|_| StorageError::ScopeDenied)?;
                     if !read_snapshot(store, &ReadOptions::default(), |s| {
-                        request.has_matching_receipt(s.receipts(), ctx)
+                        Ok(request.matching_receipt(s.receipts(), ctx)?.is_some())
                     })? {
                         return Err(guards::hold_unknown(store, ctx, session_id, key)?);
                     }
