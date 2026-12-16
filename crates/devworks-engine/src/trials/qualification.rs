@@ -48,6 +48,9 @@ use devworks_core::services::evals::policy::Policy;
 struct PolicyAdapter<'a>(&'a dyn QualificationPolicy, Policy);
 
 impl TrialInference for PolicyAdapter<'_> {
+    fn guarded(&self) -> bool {
+        self.1.guarded
+    }
     fn context_policy(&self) -> devworks_core::providers::context_policy::ContextPolicy {
         self.1.context
     }

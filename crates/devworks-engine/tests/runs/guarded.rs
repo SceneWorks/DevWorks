@@ -153,12 +153,57 @@ fn image_store(h: &Harness) -> Arc<SqliteStore> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn guarded_native_read_stages_exact_approval_and_holds_its_dependent_action() {
-    guarded_agent(false).await;
+    guarded_agent(Scenario::Approval).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn guarded_later_effect_stops_after_a_denied_sibling_with_the_same_prerequisite() {
-    guarded_agent(true).await;
+    guarded_agent(Scenario::Denial).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guarded_applied_receipt_settles_after_revocation_without_repeating_its_effect() {
+    guarded_agent(Scenario::AppliedRecovery).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Approval,
+    Denial,
+    AppliedRecovery,
+}
+
+/// The scripted destination records a durable side effect in the same real gateway transaction
+/// as its Applied receipt. Its transcript response is deliberately lost.
+struct AppliedControl(devworks_core::protocol::records::DesktopRecord);
+impl devworks_core::ports::CommandHandler for AppliedControl {
+    fn decide(
+        &self,
+        ctx: &InvocationContext,
+        _: &devworks_core::gateway::AdmittedCommand,
+        tx: &mut dyn WriteTransaction,
+    ) -> Result<devworks_core::ports::Decided, devworks_core::ports::HandlerFailure> {
+        tx.history().append(NewEvent {
+            id: devworks_core::protocol::EventId(id("committed-guarded-effect")),
+            actor: ctx.principal().clone(),
+            project_id: ctx.project_id().cloned(),
+            root_id: ctx.root_id().cloned(),
+            operation_id: None,
+            aggregate_kind: "guarded_fixture_effect".into(),
+            aggregate_id: "effect".into(),
+            aggregate_revision: 1,
+            kind: "FixtureEffectApplied".into(),
+            payload: json!({}),
+        })?;
+        Ok(devworks_core::ports::Decided {
+            decision: DomainDecision::Applied {
+                result: devworks_core::protocol::results::OperationResult::DesktopRequestControl {
+                    value: self.0.clone(),
+                },
+            },
+            operation_id: None,
+        })
+    }
 }
 
 struct DenyControl(Arc<AtomicUsize>);
@@ -176,7 +221,7 @@ impl devworks_core::ports::AuthorityPort for DenyControl {
     }
 }
 
-async fn guarded_agent(deny: bool) {
+async fn guarded_agent(scenario: Scenario) {
     let _permit = native_runtime_case();
     let h = Harness::new();
     drop(h.open()); // seed the shared migrated fixture before binding an image to this boot
@@ -187,7 +232,7 @@ async fn guarded_agent(deny: bool) {
         arguments: Mutex::new(None),
     });
     let denials = Arc::new(AtomicUsize::new(0));
-    let (app, ctx, primary, args) = if deny {
+    let (app, ctx, primary, args) = if scenario == Scenario::Denial {
         approval_wait::takeover_authority(&fx, wire.clone(), Arc::new(DenyControl(denials.clone())))
             .await
     } else {
@@ -268,7 +313,7 @@ async fn guarded_agent(deny: bool) {
     for key in &calls[..3] {
         app.dispatch_tool_call(&ctx, &session, key).unwrap();
     }
-    if deny {
+    if scenario == Scenario::Denial {
         assert_eq!(denials.load(Ordering::SeqCst), 1);
         let entries = read(&*fx.store, |r| r.sessions().entries(&session, 0, 500));
         assert!(entries.iter().any(|e| e.kind == "ToolResponseRecorded"
@@ -339,9 +384,31 @@ async fn guarded_agent(deny: bool) {
         args,
     )
     .unwrap();
-    assert!(
-        matches!(app.command(&ctx,descriptor.name,&raw).unwrap(),CommandReply::Recorded {receipt,..} if matches!(receipt.decision,DomainDecision::Refused{fault} if fault.code == DomainErrorCode::ApprovalRequired))
-    );
+    if scenario == Scenario::AppliedRecovery {
+        let mut cases = UseCases::new();
+        let desktop =
+            serde_json::from_value(approval_wait::desktop_record(&app, &fx.user)).unwrap();
+        cases.register(
+            descriptor.name,
+            None,
+            Some(Arc::new(AppliedControl(desktop))),
+        );
+        let gateway = Gateway {
+            authority: &Authority,
+            store: &*fx.store,
+            ids: &*fx.h.ids,
+        };
+        let reply = cases
+            .command(&gateway, &ctx, descriptor.name, &raw)
+            .unwrap();
+        assert!(
+            matches!(reply,CommandReply::Recorded {receipt,..} if matches!(receipt.decision, DomainDecision::Applied {..}))
+        );
+    } else {
+        assert!(
+            matches!(app.command(&ctx,descriptor.name,&raw).unwrap(),CommandReply::Recorded {receipt,..} if matches!(&receipt.decision,DomainDecision::Refused{fault} if fault.code == DomainErrorCode::ApprovalRequired))
+        );
+    }
     app.dispatch_tool_call(&ctx, &session, &calls[4]).unwrap();
     app.cancel_tool_call_before_dispatch(&ctx, &session, &calls[6])
         .unwrap();
@@ -419,10 +486,20 @@ async fn guarded_agent(deny: bool) {
             .unwrap_or_else(|| panic!("missing native tool response for {id}"))
     };
     assert_eq!(result("guarded-0").body["outcome"]["kind"], "Completed");
-    assert_eq!(
-        result("guarded-7").body["outcome"]["code"],
-        "domain_ApprovalRequired"
-    );
+    if scenario == Scenario::AppliedRecovery {
+        assert_eq!(result("guarded-7").body["outcome"]["kind"], "Completed");
+        assert!(
+            read(&*fx.store, |r| r.history().event(
+                &devworks_core::protocol::EventId(id("committed-guarded-effect"))
+            ))
+            .is_some()
+        );
+    } else {
+        assert_eq!(
+            result("guarded-7").body["outcome"]["code"],
+            "domain_ApprovalRequired"
+        );
+    }
     assert_eq!(
         entries
             .iter()

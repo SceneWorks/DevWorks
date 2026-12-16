@@ -249,7 +249,8 @@ mod tests {
         bundle.observation =
             json!({"guardedResults":[{"resolved":["internal"]},{"preplanned":true}]});
         for turn in [2, 3] {
-            let history = vec![bundle.clone(), read(turn)];
+            // Only historical reads get a recovery reference. Keep the latest read intact.
+            let history = vec![bundle.clone(), read(turn), read(turn + 1)];
             let (rendered, _) = prompt(&ctx, &history);
             assert!(!rendered.to_string().contains("internal"));
             let action = &rendered["transcript"][1]["observation"]["readExact"];
@@ -392,6 +393,7 @@ mod tests {
                 worker::PublicScenario::from_case(case.private_snapshot()),
                 None,
                 policy,
+                false,
             )
         };
         let mut baseline = make(Default::default());

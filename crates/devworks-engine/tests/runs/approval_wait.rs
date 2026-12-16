@@ -557,7 +557,7 @@ fn with_desktop_id(value: &Value) -> Option<Value> {
     }
 }
 
-fn desktop_record(app: &devworks_engine::Runtime, user: &InvocationContext) -> Value {
+pub(super) fn desktop_record(app: &devworks_engine::Runtime, user: &InvocationContext) -> Value {
     let frame = json!({"protocol": PROTOCOL, "mode": "Query", "schemaRevision": 1,
         "queryId": "desktop-inspect", "body": {"kind": "desktop.inspect"}});
     let reply = app
