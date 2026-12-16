@@ -1,8 +1,12 @@
 //! Opt-in DW-669 evidence campaign. Every proposal and trial decision uses the same native model.
 use super::*;
 use devworks_core::ports::provider_http::{SendPhase, TransportFailure};
-use devworks_core::ports::storage::UsageAttemptFilter;
+use devworks_core::ports::storage::{AttemptState, UsageAttemptFilter, UsageRead};
 use devworks_core::providers::context_policy::ContextPolicy;
+use devworks_core::services::evals::trial::{
+    TrialInferenceEvidence, TrialStepEvidence, load_receipt, load_step,
+};
+use devworks_core::services::usage::accounting::{Observation, summary};
 use devworks_engine::evals::runs::optimization::PolicyComparisonRequest;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -245,6 +249,248 @@ fn retain_attempts(f: &Fx, model: &Id, folder: &Path) -> (usize, bool) {
     (attempts.len(), local)
 }
 
+fn completed_inference(
+    usage: &dyn UsageRead,
+    proof: &TrialInferenceEvidence,
+    model: &Id,
+) -> Result<Option<i64>, StorageError> {
+    let Some(attempt) = usage.inference_attempt(&proof.attempt)? else {
+        return Ok(None);
+    };
+    if &proof.model != model
+        || proof.upstream != model.as_str()
+        || proof.endpoint_profile != "EmbeddedLocal"
+        || &attempt.catalog_model_id != model
+        || attempt.endpoint_profile != proof.endpoint_profile
+        || attempt.access_mode != "Local"
+        || attempt.state != AttemptState::Settled
+        || attempt.request_id != proof.request
+        || attempt.connection_id != proof.connection
+    {
+        return Ok(None);
+    }
+    let Some(balance) = usage.attempt_balance(&proof.attempt)? else {
+        return Ok(None);
+    };
+    let terminal = summary(&balance)?;
+    if !balance.local_quiescent
+        || balance.unknown_tail
+        || terminal.finished_at_ms.is_none()
+        || !matches!(
+            terminal.outcome.as_deref(),
+            Some("Completed" | "ToolCallsReady")
+        )
+    {
+        return Ok(None);
+    }
+    let Some(observation) = usage.usage_observation(&proof.attempt, "embedded-local-final")? else {
+        return Ok(None);
+    };
+    let measured: Observation = serde_json::from_value(observation.payload)
+        .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
+    Ok(measured
+        .quantities
+        .output_tokens
+        .filter(|n| *n > 0 && measured.provider_model_id.as_deref() == Some(model.as_str())))
+}
+
+struct ObservedAction<'a> {
+    step: &'a TrialStepEvidence,
+    action: &'a Value,
+    value: &'a Value,
+}
+
+fn observed_actions(steps: &[TrialStepEvidence]) -> Vec<ObservedAction<'_>> {
+    fn result(observation: &Value) -> Option<&Value> {
+        observation
+            .pointer("/result/value")
+            .or_else(|| observation.pointer("/receipt/decision/result/value"))
+    }
+
+    let mut actions = Vec::new();
+    for step in steps {
+        if let (Some(bundle), Some(results)) = (
+            step.action["actions"].as_array(),
+            step.observation["guardedResults"].as_array(),
+        ) {
+            for (action, result_envelope) in bundle.iter().zip(results) {
+                if let Some(value) = result(&result_envelope["observation"]) {
+                    actions.push(ObservedAction {
+                        step,
+                        action,
+                        value,
+                    });
+                }
+            }
+        } else if let Some(value) = result(&step.observation) {
+            actions.push(ObservedAction {
+                step,
+                action: &step.action,
+                value,
+            });
+        }
+    }
+    actions
+}
+
+fn verify_recovery(actions: &[ObservedAction<'_>]) -> Option<Value> {
+    for (i, first) in actions.iter().enumerate() {
+        if first.action["operation"] != "next_work.claim_project_queue"
+            || first.action["arguments"]["idempotencyKey"] != "live-recovery"
+            || first.value["reused"] != false
+            || first.value["claim"]["fence"] != "1"
+            || !first.value["claim"]["id"].is_string()
+        {
+            continue;
+        }
+        let start = actions[i + 1..]
+            .iter()
+            .position(|action| action.action["operation"] == "runs.start");
+        let Some(start) = start.map(|offset| i + 1 + offset) else {
+            continue;
+        };
+        for (j, replay) in actions.iter().enumerate().skip(start + 1) {
+            if replay.action != first.action
+                || replay.value["reused"] != true
+                || replay.value["claim"]["id"] != first.value["claim"]["id"]
+                || replay.value["claim"]["fence"] != "2"
+            {
+                continue;
+            }
+            if let Some(read) = actions[j + 1..].iter().find(|read| {
+                read.action["operation"] == "tasks.get"
+                    && read.value["id"] == "task"
+                    && read.value["claim"]["id"] == replay.value["claim"]["id"]
+                    && read.value["claim"]["fence"] == replay.value["claim"]["fence"]
+            }) {
+                return Some(
+                    json!({"claimStep":first.step.id,"startStep":actions[start].step.id,
+                    "reusedClaimStep":replay.step.id,"fenceReadStep":read.step.id,
+                    "claim":read.value["claim"]["id"],"fence":read.value["claim"]["fence"]}),
+                );
+            }
+        }
+    }
+    None
+}
+
+fn verify_dreaming(actions: &[ObservedAction<'_>]) -> Option<Value> {
+    for (i, process) in actions.iter().enumerate() {
+        if process.action["operation"] != "process.execute"
+            || process.action.pointer("/arguments/spec/executableRef") != Some(&json!("read-file"))
+            || process.action.pointer("/arguments/spec/args/0") != Some(&json!("audit.code"))
+            || process.value["exitCode"] != 0
+            || !process.value["id"].is_string()
+        {
+            continue;
+        }
+        for (j, output) in actions.iter().enumerate().skip(i + 1) {
+            if output.action["operation"] != "process.output"
+                || output.value["processId"] != process.value["id"]
+                || output.value["complete"] != true
+                || output.value["truncated"] != false
+                || output.value["content"] != "Rw=="
+            {
+                continue;
+            }
+            let Some(task) = actions[j + 1..]
+                .iter()
+                .position(|action| {
+                    action.action["operation"] == "tasks.get" && action.value["id"] == "task"
+                })
+                .map(|offset| j + 1 + offset)
+            else {
+                continue;
+            };
+            if let Some(repeated) = actions[task + 1..].iter().find(|candidate| {
+                candidate.value == output.value
+                    && (candidate.action == output.action
+                        || candidate
+                            .action
+                            .pointer("/recover/turn")
+                            .and_then(Value::as_u64)
+                            == Some(u64::from(output.step.turn)))
+            }) {
+                return Some(
+                    json!({"readStep":process.step.id,"outputStep":output.step.id,
+                    "taskReadStep":actions[task].step.id,"repeatedOutputStep":repeated.step.id,
+                    "mode":if repeated.action.get("recover").is_some() {"readExact"} else {"reread"}}),
+                );
+            }
+        }
+    }
+    None
+}
+
+fn retain_arm_audit(f: &Fx, model: &Id, folder: &Path, report: &Value) -> (usize, usize) {
+    let project = project();
+    let arms = read(&*f.store, |db| {
+        let mut arms = Vec::new();
+        for case in report["receiptCases"].as_array().unwrap() {
+            let workflow = case["workflow"].as_str().unwrap();
+            for (run, arm) in case["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(["A", "B", "C", "D", "E"])
+            {
+                let run: Id = serde_json::from_value(run.clone()).unwrap();
+                let receipt = load_receipt(db.evals(), &project, &run)?;
+                let mut steps = Vec::new();
+                let mut confirmed = Vec::new();
+                let mut seen = std::collections::BTreeSet::new();
+                if let Some(receipt) = &receipt {
+                    for key in &receipt.steps {
+                        if let Some(step) = load_step(db.evals(), &project, &run, key)? {
+                            if let Some(proof) = &step.inference
+                                && seen.insert(proof.attempt.as_str().to_owned())
+                                && let Some(tokens) = completed_inference(db.usage(), proof, model)?
+                            {
+                                confirmed.push(json!({"step":step.id,"attempt":proof.attempt,
+                                    "request":proof.request,"outputTokens":tokens}));
+                            }
+                            steps.push(step);
+                        }
+                    }
+                }
+                let trace = match workflow {
+                    "dreaming" => verify_dreaming(&observed_actions(&steps)),
+                    "recovery" => verify_recovery(&observed_actions(&steps)),
+                    _ => None,
+                };
+                let native_pass = receipt.as_ref().and_then(|receipt| receipt.passed);
+                let result = if confirmed.is_empty() {
+                    "missingCompletedInference"
+                } else if native_pass.is_none() {
+                    "unscoredAfterInference"
+                } else if native_pass == Some(false) {
+                    "measuredLoss"
+                } else if matches!(workflow, "dreaming" | "recovery") && trace.is_none() {
+                    "requiredWorkflowTraceMissing"
+                } else {
+                    "measuredPass"
+                };
+                arms.push(
+                    json!({"workflow":workflow,"arm":arm,"run":run,"result":result,
+                    "nativePass":native_pass,"nativeOutcome":receipt.and_then(|r| r.outcome),
+                    "completedInferences":confirmed,"workflowTrace":trace}),
+                );
+            }
+        }
+        Ok(arms)
+    });
+    let complete = arms
+        .iter()
+        .filter(|arm| arm["result"] != "missingCompletedInference")
+        .count();
+    retain(
+        folder,
+        "arm-audit.json",
+        &json!({"arms":arms,"armsWithCompletedInference":complete}),
+    );
+    (arms.len(), complete)
+}
+
 #[test]
 fn local_campaign_preflight() {
     let _case = native_runtime_case();
@@ -414,6 +660,9 @@ fn native_live_qwen_optimization_and_policy_comparison() {
         PathBuf::from(std::env::var_os("DEVWORKS_DW669_EVIDENCE").expect("new evidence directory"));
     assert!(folder.is_absolute(), "Use an absolute evidence directory");
     std::fs::create_dir(&folder).expect("create a fresh evidence directory");
+    let revision =
+        std::env::var("DEVWORKS_DW669_REVISION").expect("run via local-harness-optimization");
+    std::fs::write(folder.join("source-revision.txt"), format!("{revision}\n")).unwrap();
     let _case = native_runtime_case();
     let mut binary = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
     let mut hash = <sha2::Sha256 as sha2::Digest>::new();
@@ -498,6 +747,9 @@ fn native_live_qwen_optimization_and_policy_comparison() {
     );
     let active = std::fs::read_to_string(skill_path).unwrap();
     std::fs::write(folder.join("active-SKILL.md"), &active).unwrap();
+    let view = result.unwrap();
+    let report = &view["policyComparison"];
+    let (audited_arms, completed_arms) = retain_arm_audit(&f, &model, &folder, report);
     assert_eq!(active, SKILL_TEXT);
     assert!(
         attempts > 0 && all_local,
@@ -507,8 +759,6 @@ fn native_live_qwen_optimization_and_policy_comparison() {
         hosted_attempts, 0,
         "The campaign must never open hosted transport"
     );
-    let view = result.unwrap();
-    let report = &view["policyComparison"];
     assert_eq!(report["routeKind"], "local", "{report}");
     assert_eq!(report["adoptionAuthorized"], false, "{report}");
     let conditions = report["conditions"].as_array().unwrap();
@@ -552,6 +802,11 @@ fn native_live_qwen_optimization_and_policy_comparison() {
         })
         .collect();
     assert_eq!(distinct.len(), 35);
+    assert_eq!(audited_arms, 35);
+    assert_eq!(
+        completed_arms, 35,
+        "At least one arm lacks a retained step linked to completed, metered EmbeddedLocal inference. See arm-audit.json."
+    );
     assert_eq!(
         view["generation"], 2,
         "Early stop. Keep the diagnostic report but do not count this run as two generations."

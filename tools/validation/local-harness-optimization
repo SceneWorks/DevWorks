@@ -28,7 +28,6 @@ cmd=(cargo test --locked -p devworks-engine --features local-inference --test ru
 if [[ "$1" == --run ]]; then
     revision=$(git rev-parse HEAD)
     echo "Starting DW-669 $revision MLX $DEVWORKS_DW669_BUILD"
-    DEVWORKS_DW669_LIVE=1 "${cmd[@]}" --ignored --exact "$test_name" --nocapture
+    DEVWORKS_DW669_REVISION="$revision" DEVWORKS_DW669_LIVE=1 "${cmd[@]}" --ignored --exact "$test_name" --nocapture
     test -s "$DEVWORKS_DW669_EVIDENCE/comparison.json"
-    printf '%s\n' "$revision" > "$DEVWORKS_DW669_EVIDENCE/source-revision.txt"
 fi
