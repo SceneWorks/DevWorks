@@ -155,6 +155,31 @@ impl SnapshotManager {
         &self.root
     }
 
+    /// Registers a prepared snapshot for an isolated live test after checking the same
+    /// inventory and bytes as a normal load. Only the fixture's store is written.
+    #[cfg(feature = "test-support")]
+    pub fn register_prepared_test_snapshot(
+        &self,
+        identity: &str,
+        cancellation: &Cancellation,
+    ) -> Result<(), SnapshotError> {
+        let _job = self.lock()?;
+        let snapshot = self.find(identity)?;
+        let cancel = [cancellation.clone(), self.stopping.clone()];
+        files::verify(&self.root.join(identity), snapshot, &cancel)?;
+        self.save(
+            StoredLocalSnapshot {
+                identity: identity.to_owned(),
+                enabled: true,
+                state: LocalSnapshotState::Ready,
+                publication: 1,
+                pin: pin(snapshot),
+                capabilities: capabilities(snapshot),
+            },
+            None,
+        )
+    }
+
     pub fn shutdown(&self) {
         self.stopping.cancel();
     }

@@ -1,7 +1,21 @@
 //! Drive optimization through the native owner API with real SQLite, a real skill
 //! directory, approved suite revisions and a scripted provider transport.
+#[cfg(all(
+    feature = "local-inference",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+#[path = "localruntime.rs"]
+mod localruntime;
 #[path = "optimization_decisions.rs"]
 mod optimization_decisions;
+#[cfg(all(
+    feature = "local-inference",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+#[path = "optimization_live.rs"]
+mod optimization_live;
 #[path = "optimization_policy_comparison.rs"]
 mod optimization_policy_comparison;
 
@@ -35,6 +49,10 @@ fn project() -> ProjectId {
 }
 
 fn fixture() -> Fx {
+    fixture_with_image(Digest::try_from("e".repeat(64)).unwrap())
+}
+
+fn fixture_with_image(image: Digest) -> Fx {
     let h = Harness::new();
     let mut config = SqliteConfig::new(
         h.root.clone(),
@@ -42,7 +60,7 @@ fn fixture() -> Fx {
         h.ids.clone(),
         ActorId(id("host")),
     );
-    config.running_image = Some(Digest::try_from("e".repeat(64)).unwrap());
+    config.running_image = Some(image);
     let store = Arc::new(SqliteStore::open(config).unwrap());
     seed(&h);
     let mut f = Fx::over(h, store);
@@ -137,6 +155,30 @@ fn named_split_suite_with_cases(
     sealed_lineage: Option<&str>,
     cases: &[(&str, &str, &str)],
 ) {
+    configured_split_suite(
+        f,
+        private_skill,
+        separate_graders,
+        suite,
+        sealed_lineage,
+        cases,
+        if suite == optimization_policy_comparison::SUITE {
+            optimization_policy_comparison::configure_case
+        } else {
+            |_, _| {}
+        },
+    );
+}
+
+fn configured_split_suite(
+    f: &Fx,
+    private_skill: Option<&Id>,
+    separate_graders: bool,
+    suite: &str,
+    sealed_lineage: Option<&str>,
+    cases: &[(&str, &str, &str)],
+    configure: fn(&str, &mut Value),
+) {
     let mut resources = Vec::new();
     let mut projects = json!({});
     let held_out = if suite == "paid-suite" {
@@ -171,9 +213,7 @@ fn named_split_suite_with_cases(
             .unwrap_or_else(|| format!("{suite}-{file}"));
             path = format!("{parent}/{file}");
         }
-        if suite == optimization_policy_comparison::SUITE {
-            optimization_policy_comparison::configure_case(&path, &mut case);
-        }
+        configure(&path, &mut case);
         let frozen = FrozenTrial::freeze(serde_json::from_value(case.clone()).unwrap()).unwrap();
         let check = if separate_graders && !path.starts_with("cases/train/") {
             held_out.as_str()
