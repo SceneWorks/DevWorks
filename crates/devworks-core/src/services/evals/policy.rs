@@ -98,26 +98,47 @@ pub fn dream_decision(
     ctx: &InvocationContext,
     attempt: &StoredInferenceAttempt,
 ) -> Option<NativeDecision> {
+    use crate::protocol::records::RouteIntent;
+    if attempt.actor_id != *ctx.principal()
+        || attempt.role != "Dreaming"
+        || attempt.project_id.as_ref() != ctx.project_id()
+    {
+        return None;
+    }
+    let bound = crate::services::usage::accounting::snapshot(attempt).ok()?;
+    if !matches!(
+        bound.selection.conversation_intent(),
+        Some(RouteIntent::Tier { .. })
+    ) || bound.selection.session_pin().is_some()
+    {
+        return None;
+    }
+    dream_scope(run, ctx, &attempt.catalog_model_id, &attempt.connection_id)
+}
+
+pub fn dream_scope(
+    run: &DreamRunRow,
+    ctx: &InvocationContext,
+    model: &Id,
+    connection: &Id,
+) -> Option<NativeDecision> {
     let KnowledgeScope::Project(project) = &run.scope else {
         return None;
     };
     if ctx.project_id() != Some(project)
         || run.initiator != *ctx.principal()
-        || attempt.actor_id != *ctx.principal()
         || run.policy.model_id.is_some()
         || run.policy.effort.is_some()
         || run.ended_at_ms.is_some()
-        || attempt.role != "Dreaming"
-        || attempt.project_id.as_ref() != Some(project)
     {
         return None;
     }
     let dreaming = Id::new("dreaming").expect("fixed role");
     Some(NativeDecision {
-        connection: attempt.connection_id.clone(),
+        connection: connection.clone(),
         context: DecisionContext {
             project: project.clone(),
-            model: attempt.catalog_model_id.clone(),
+            model: model.clone(),
             family: dreaming.clone(),
             phase: dreaming.clone(),
             role: dreaming,
@@ -132,6 +153,71 @@ pub struct Applied {
     pub revision: usize,
     pub context: DecisionContext,
 }
+/// The precise selection whose instructions were included when sizing and freezing a frame.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardedMaterial {
+    pub applied: Applied,
+    pub connection: Id,
+}
+
+impl GuardedMaterial {
+    pub fn resolve(
+        read: &dyn ReadSnapshot,
+        decision: NativeDecision,
+    ) -> Result<Option<Self>, StorageError> {
+        let Some((revision, approval)) = applicability::matched_approval(
+            read,
+            &Policy::source(),
+            &decision.context,
+            &decision.connection,
+            &Policy::baseline(),
+        )?
+        else {
+            return Ok(None);
+        };
+        let policy = Policy::decode(Some(approval.treatment));
+        Ok(policy.guarded.then_some(Self {
+            applied: Applied {
+                policy,
+                revision,
+                context: decision.context,
+            },
+            connection: decision.connection,
+        }))
+    }
+
+    pub fn current(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        ctx: &InvocationContext,
+    ) -> Result<bool, StorageError> {
+        let expected = &self.applied.context;
+        let decision = if expected.phase.as_str() == "dreaming" {
+            tx.dreaming()?
+                .dream_live_run(&KnowledgeScope::Project(expected.project.clone()))?
+                .and_then(|r| dream_scope(&r, ctx, &expected.model, &self.connection))
+        } else {
+            applicability::assignment_decision_in(tx, ctx, Some(expected.phase.as_str()))?
+        };
+        if !self.applied.policy.guarded
+            || !decision.is_some_and(|d| d.context == *expected && d.connection == self.connection)
+        {
+            return Ok(false);
+        }
+        Ok(applicability::matched_approval_in(
+            tx,
+            &Policy::source(),
+            expected,
+            &self.connection,
+            &Policy::baseline(),
+        )?
+        .is_some_and(|(generation, a)| {
+            generation == self.applied.revision
+                && Policy::decode(Some(a.treatment)) == self.applied.policy
+        }))
+    }
+}
+
 pub fn for_request(
     read: &dyn ReadSnapshot,
     ctx: &InvocationContext,

@@ -990,7 +990,11 @@ impl NativeProviders {
                     devworks_core::ports::AuthorityFence::ScopedRole { .. }
                         | devworks_core::ports::AuthorityFence::ScopedSkill { .. }
                         | devworks_core::ports::AuthorityFence::ScopedLesson { .. }
-                )
+                ) || (!dreaming
+                    && matches!(
+                        f,
+                        devworks_core::ports::AuthorityFence::GuardedMaterial { .. }
+                    ))
             }) {
                 return Err(StorageError::ScopeDenied);
             }
@@ -2309,6 +2313,12 @@ impl OwnedInferenceSource for LazySource {
                 _ => None,
             }),
             self.trial_cache,
+        )?;
+        crate::guard_material::verify(
+            &self.source_fences,
+            policy.as_ref(),
+            &attempt.catalog_model_id,
+            &attempt.connection_id,
         )?;
         if self.agent_turn
             && let Some(local) = &prepared.local

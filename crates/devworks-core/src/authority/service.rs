@@ -1167,6 +1167,7 @@ pub fn fences_hold_with(
             | AuthorityFence::ScopedLesson { .. }
             | AuthorityFence::ScopedSkill { .. }
             | AuthorityFence::ScopedRole { .. }
+            | AuthorityFence::GuardedMaterial { .. }
             | AuthorityFence::QualifiedEmbedding { .. }
             | AuthorityFence::DocumentVision { .. } => owners.holds_in(tx, ctx, fence)?,
             AuthorityFence::Policy { project_id, digest } => {
@@ -1257,6 +1258,7 @@ fn authority_holds_on_read(
             | AuthorityFence::ScopedLesson { .. }
             | AuthorityFence::ScopedSkill { .. }
             | AuthorityFence::ScopedRole { .. }
+            | AuthorityFence::GuardedMaterial { .. }
             | AuthorityFence::QualifiedEmbedding { .. }
             | AuthorityFence::DocumentVision { .. } => owners.holds(s, fence)?,
             AuthorityFence::Policy { project_id, digest } => {

@@ -42,6 +42,17 @@ impl NativeDreaming {
         let bytes = self.exact(ctx, &request.frame, 2 * 1024 * 1024)?;
         let mut context: ProviderContext =
             serde_json::from_slice(&bytes).map_err(|_| invalid("invalid last Dreaming context"))?;
+        if request.guarded.is_some() {
+            // Only the saved request received this append. Its continuation must be sized
+            // and authorized independently under the policy current at the next turn.
+            if !context
+                .instructions
+                .pop()
+                .is_some_and(|b| b.text == crate::guarded_tools::INSTRUCTIONS)
+            {
+                return Err(StorageError::ScopeDenied);
+            }
+        }
         let aliases = DreamTools::frozen().aliases();
         let selected = |call: &devworks_core::protocol::provider::CompleteToolCall| {
             aliases.iter().find(|a| {

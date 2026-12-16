@@ -38,6 +38,10 @@ impl ServiceFences for Owners {
                 let Some(ctx) = ctx else { return Ok(false) };
                 super::evals::applicability::role_still_current(tx, ctx, witness)?
             }
+            AuthorityFence::GuardedMaterial { witness } => {
+                let Some(ctx) = ctx else { return Ok(false) };
+                witness.current(tx, ctx)?
+            }
             AuthorityFence::QualifiedEmbedding { source_digest } => {
                 let Some(ctx) = ctx else { return Ok(false) };
                 let current = super::router::embedding_spaces::resolve_selected_in(tx, ctx)?;

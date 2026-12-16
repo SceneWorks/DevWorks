@@ -26,6 +26,15 @@ impl StreamingHttp for GuardWire {
             None
         };
         let (delta, finish) = if let Some(args) = args {
+            assert!(
+                req["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "system"
+                        && m["content"].to_string().contains("DEVWORKS_GUARDED_V1")),
+                "guard instructions must reach the actual provider"
+            );
             let mut steps = Vec::new();
             let mut calls = Vec::new();
             for (i, (tool, after)) in [
@@ -112,6 +121,7 @@ fn approved_agent(fx: &Fx, ctx: &InvocationContext) {
         };
         let approval = scope::ApprovedRevision {
             run: id("guarded-campaign"),
+            candidate: None,
             build: tx.running_image().unwrap(),
             scope: scope::FrozenScope { groups },
             route: scope::RouteBinding {
@@ -377,5 +387,132 @@ async fn guarded_native_read_stages_exact_approval_and_holds_its_dependent_actio
             .any(|r| r.kind == "ToolResponseRecorded"
                 && r.body["call"]["nativeCallId"] == "guarded-5")
     );
+    app.shutdown().await;
+}
+
+struct DreamInstructions {
+    received: Arc<Mutex<Vec<bool>>>,
+}
+
+impl StreamingHttp for DreamInstructions {
+    fn open(
+        &self,
+        request: &HttpRequest,
+        limits: &StreamLimits,
+        cancel: &Cancellation,
+    ) -> Result<Box<dyn HttpStream>, TransportError> {
+        let req: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        if req["tools"].as_array().is_some_and(|t| {
+            t.iter()
+                .any(|a| a["function"]["name"] == "dream_work_trail")
+        }) {
+            let guarded = req["messages"].as_array().unwrap().iter().any(|m| {
+                m["role"] == "system" && m["content"].to_string().contains("DEVWORKS_GUARDED_V1")
+            });
+            self.received.lock().unwrap().push(guarded);
+        }
+        dreaming::DreamWire(Arc::new(AtomicUsize::new(0))).open(request, limits, cancel)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guarded_dreaming_prompt_reaches_the_approved_low_model_and_skips_explicit_overrides() {
+    let _permit = native_runtime_case();
+    let h = Harness::new();
+    drop(h.open());
+    let store = image_store(&h);
+    seed(&h);
+    let fx = Fx::over(h, store);
+    seed_local_route(&fx);
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let wire = Arc::new(DreamInstructions {
+        received: received.clone(),
+    });
+    fx.tx(|_, tx| {
+        let schema = devworks_core::settings::catalog::descriptor("routing.tierLow.members")
+            .unwrap()
+            .schema_ref();
+        tx.configuration().append_revision(
+            &ConfigScope::Workspace,
+            "settings",
+            1,
+            1,
+            json!({"values":{"routing.tierLow.members":{"schema":schema,"value":["watch-model"]}}}),
+        )?;
+        Ok(())
+    });
+    let app = boot(dreaming::dream_ports(&fx, wire)).await.unwrap();
+    for (label, model_override) in [("project-a", false), ("project-b", true)] {
+        let project = ProjectId(id(label));
+        let location = KnowledgeScope::Project(project.clone());
+        fx.tx(move |_, tx| {
+            use devworks_core::services::evals::policy::Policy;
+            let decision = scope::DecisionContext {
+                project: project.clone(),
+                model: id("watch-model"),
+                family: id("dreaming"),
+                phase: id("dreaming"),
+                role: id("dreaming"),
+            };
+            let approval = scope::ApprovedRevision {
+                run: id("dreaming-campaign"),
+                candidate: None,
+                build: tx.running_image().unwrap(),
+                baseline: Policy::baseline(),
+                scope: scope::FrozenScope {
+                    groups: vec![decision],
+                },
+                route: scope::RouteBinding {
+                    model: id("watch-model"),
+                    model_revision: 1,
+                    connection: id("watch-connection"),
+                    connection_revision: 1,
+                    account_revision: 1,
+                },
+                treatment: scope::Treatment::Policy(json!(Policy {
+                    guarded: true,
+                    ..Default::default()
+                })),
+            };
+            scope::append(tx, &project, &Policy::source(), 0, Some(&approval))?;
+            tx.dreaming()?.set_dream_policy(
+                &KnowledgeScope::Project(project.clone()),
+                1,
+                &DreamPolicy {
+                    model_id: model_override.then(|| id("watch-model")),
+                    ..Default::default()
+                },
+            )?;
+            tx.history().append(NewEvent {
+                id: devworks_core::protocol::EventId(id(&format!("guard-dream-{label}"))),
+                actor: ActorId(id("user-a")),
+                project_id: Some(project),
+                root_id: None,
+                operation_id: None,
+                aggregate_kind: "feature".into(),
+                aggregate_id: if model_override { "root-b" } else { "root-f" }.into(),
+                aggregate_revision: 1,
+                kind: "PlanReviewSettled".into(),
+                payload: json!({"fixture":"review evidence"}),
+            })?;
+            Ok(())
+        });
+        assert!(
+            serde_json::to_value(dreaming::run(&app, &fx, label, 2))
+                .unwrap()
+                .to_string()
+                .contains("Accepted")
+        );
+        let finished = dreaming::settled(&fx, &location, 1).await;
+        assert_eq!(
+            finished.phase,
+            DreamPhase::Completed,
+            "{}",
+            finished.report.unwrap_or_default()
+        );
+        let checkpoint = finished.checkpoint.unwrap().request.unwrap();
+        assert_eq!(checkpoint.guarded.is_some(), !model_override);
+    }
+    assert_eq!(*received.lock().unwrap(), [true, false]);
     app.shutdown().await;
 }

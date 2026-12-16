@@ -239,7 +239,7 @@ impl NativeDreaming {
                 return self.finish(lease, DreamPhase::Cancelled, "CancellationRequested", None);
             }
 
-            let (logical_id, frame) = if let Some(original) = checkpoint.request {
+            let (logical_id, frame, guarded) = if let Some(original) = checkpoint.request {
                 if original.stage != DreamRequestStage::Prepared {
                     return self.finish(
                         lease,
@@ -248,7 +248,7 @@ impl NativeDreaming {
                         None,
                     );
                 }
-                (original.logical_id, original.frame)
+                (original.logical_id, original.frame, original.guarded)
             } else {
                 let material = match checkpoint.continuation {
                     Some(material) if run.continued_from.is_some() && checkpoint.turn == 0 => {
@@ -257,7 +257,9 @@ impl NativeDreaming {
                     Some(material) => Ok(material),
                     None => self.first_context(lease, &context, &run),
                 };
-                let frame = match material {
+                let (frame, guarded) = match material
+                    .and_then(|frame| self.guarded_frame(lease, &context, &run, frame))
+                {
                     Ok(frame) => frame,
                     Err(
                         StorageError::ViewUnavailable
@@ -283,18 +285,25 @@ impl NativeDreaming {
                 };
                 let lease = lease.clone();
                 let saved_frame = frame.clone();
+                let saved_guard = guarded.clone();
+                let guard_ctx = context.clone();
                 let request_id =
                     run_write(self.store.as_ref(), WriteOptions::host_state(), move |tx| {
                         let logical_id = tx.new_id(devworks_core::ports::IdKind::Operation);
-                        lease.prepare_request(tx, &logical_id, &saved_frame)?;
+                        if let Some(witness) = &saved_guard
+                            && !witness.current(tx, &guard_ctx)?
+                        {
+                            return Err(StorageError::ScopeDenied);
+                        }
+                        lease.prepare_with_material(tx, &logical_id, &saved_frame, saved_guard)?;
                         Ok(logical_id)
                     })?;
-                (request_id, frame)
+                (request_id, frame, guarded)
             };
 
             let elapsed = elapsed_at_start
                 .saturating_add(clock.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-            match self.round(&context, lease, &run, &logical_id, frame, elapsed)? {
+            match self.round(&context, lease, &run, &logical_id, frame, guarded, elapsed)? {
                 RoundGate::Budget => {
                     return self.finish(lease, DreamPhase::BudgetExhausted, "RunBudget", None);
                 }

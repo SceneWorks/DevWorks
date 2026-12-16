@@ -3,7 +3,7 @@ use super::workspace_reply::workspace_ports;
 use super::*;
 use devworks_core::ports::storage::DreamRunRow;
 
-struct DreamWire(Arc<AtomicUsize>);
+pub(super) struct DreamWire(pub(super) Arc<AtomicUsize>);
 
 impl StreamingHttp for DreamWire {
     fn open(
@@ -30,7 +30,7 @@ impl StreamingHttp for DreamWire {
     }
 }
 
-fn run(
+pub(super) fn run(
     app: &devworks_engine::Runtime,
     fx: &Fx,
     project: &str,
@@ -346,7 +346,7 @@ fn scheduled_and_manual_resume_keep_scoped_receipts_and_get_fresh_budgets() {
     });
 }
 
-async fn settled(fx: &Fx, scope: &KnowledgeScope, attempts: usize) -> DreamRunRow {
+pub(super) async fn settled(fx: &Fx, scope: &KnowledgeScope, attempts: usize) -> DreamRunRow {
     within("native Dreaming settlement", async {
         let start = std::time::Instant::now();
         loop {
@@ -767,7 +767,7 @@ impl HttpStream for ControlledStream {
     }
 }
 
-fn dream_ports(fx: &Fx, wire: Arc<dyn StreamingHttp>) -> Composition {
+pub(super) fn dream_ports(fx: &Fx, wire: Arc<dyn StreamingHttp>) -> Composition {
     let mut ports = workspace_ports(fx, wire);
     ports.config.providers = ports.config.providers.take().map(|mut providers| {
         providers.usage_semantics.insert(

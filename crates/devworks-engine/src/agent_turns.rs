@@ -3599,6 +3599,9 @@ fn scoped_material(
     fences.extend(devworks_core::services::knowledge::apply_scoped_lessons(
         read, ctx, phase, binding, material,
     )?);
+    fences.extend(crate::guard_material::ordinary(
+        read, ctx, binding, phase, material,
+    )?);
     Ok(fences)
 }
 

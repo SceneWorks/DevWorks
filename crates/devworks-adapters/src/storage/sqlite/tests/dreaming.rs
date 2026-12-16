@@ -208,6 +208,7 @@ fn possibly_sent_identity_survives_reopen_and_requires_its_exact_observation() {
         store.insert_dream_run(&run)?;
         let mut cp = DreamCheckpoint {
             request: Some(DreamRequest {
+                guarded: None,
                 logical_id: id("logical-request"),
                 attempt_id: Some(AttemptId(id("attempt"))),
                 frame: artifact("frame"),
