@@ -1070,6 +1070,13 @@ impl NativeTrials {
                         Value::String(chunk.clone()),
                     )?;
                 }
+                put(
+                    tx,
+                    &project,
+                    &id,
+                    "trial/start-tracking-v1".into(),
+                    json!(true),
+                )?;
                 put(tx, &project, &id, "trial/manifest".into(), body)?;
             }
             Ok(())
@@ -1200,6 +1207,15 @@ impl NativeTrials {
         {
             return Ok(old);
         }
+        let manifest = campaign.clone();
+        let (project, run, scope) = (m.project.clone(), id.clone(), ctx.clone());
+        store::write(&self.store, WriteOptions::observed(), move |tx| {
+            authorize(tx, &scope, &project)?;
+            devworks_core::services::evals::comparison::rsi::start_trial(
+                tx, &project, &run, &manifest,
+            )
+        })
+        .await?;
         if m.managed_trial.is_some() {
             return Box::pin(self.execute_managed_repetition(ctx, m, case, repetition, id, cancel))
                 .await;
@@ -1577,8 +1593,9 @@ impl NativeTrials {
                 put(tx, &project, &receipt.id, "trial/producer-v1".into(), json!(image))?;
             }
             // Keep volatile timing out of the frozen measurement and receipt identity.
+            let resumed=devworks_core::services::evals::comparison::rsi::trial_resumed(tx.evals(),&project,&receipt.id)?;
             put(tx,&project,&receipt.id,"trial/economics-v1".into(),
-                json!({"elapsedMs":elapsed.as_millis(),"managedTools":managed_tools}))?;
+                json!({"elapsedMs":(!resumed).then(||elapsed.as_millis()),"managedTools":managed_tools}))?;
             put(
                 tx,
                 &project,

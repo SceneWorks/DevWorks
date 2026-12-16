@@ -136,6 +136,24 @@ fn validate(plan: &Plan) -> Result<(), StorageError> {
             ));
         }
     }
+    // Each report repeats its case bindings, three compact observations, two changes and
+    // two workflow summaries. Allow for maximal integer and finite-f64 JSON lengths.
+    let size = serde_json::to_vec(plan)
+        .map_err(|_| invalid("invalid sealed plan"))?
+        .len();
+    let groups = plan
+        .cases
+        .iter()
+        .map(|c| &c.workflow)
+        .collect::<HashSet<_>>()
+        .len();
+    if size.saturating_add(plan.cases.len() * 1024 + groups * 1536 + 4096)
+        > crate::ports::storage::MAX_EVAL_REPORT_BYTES
+    {
+        return Err(invalid(
+            "plan and bounded confirmation must fit retained evidence",
+        ));
+    }
     Ok(())
 }
 
@@ -154,6 +172,54 @@ fn put(
         body,
         calibration: None,
     })
+}
+
+const START: &str = "trial/start-v1";
+const RESUMED: &str = "trial/resumed-v1";
+
+/// Native producer writes this before any trial effect. Absence of a sealed claim is
+/// durably recorded as an unreserved start. A later registration cannot adopt that run.
+pub fn start_trial(
+    tx: &mut dyn WriteTransaction,
+    p: &ProjectId,
+    run: &Id,
+    manifest: &Id,
+) -> Result<(), StorageError> {
+    let ledger = sealed::spent_split_ledger_run_id();
+    let claim = tx
+        .evals()
+        .eval_evidence(p, &ledger, &format!("rsi/trial/{}", run.as_str()))?;
+    let legacy = tx
+        .evals()
+        .eval_evidence(p, manifest, "trial/start-tracking-v1")?
+        .is_none();
+    if legacy && claim.is_some() {
+        return Err(invalid("cannot attest the start of a legacy native trial"));
+    }
+    let witness = serde_json::json!({"registration":claim});
+    if let Some(previous) = tx.evals().eval_evidence(p, run, START)? {
+        if previous != witness {
+            return Err(invalid("trial reservation changed after start"));
+        }
+        if tx.evals().eval_evidence(p, run, RESUMED)?.is_none() {
+            put(tx, p, run, RESUMED, &true)?;
+        }
+    } else {
+        put(tx, p, run, START, &witness)?;
+        if legacy {
+            put(tx, p, run, RESUMED, &true)?;
+        }
+    }
+    Ok(())
+}
+
+/// An execution resumed without a terminal receipt cannot attest total elapsed time.
+pub fn trial_resumed(
+    read: &dyn crate::ports::storage::EvalRead,
+    p: &ProjectId,
+    run: &Id,
+) -> Result<bool, StorageError> {
+    Ok(read.eval_evidence(p, run, RESUMED)?.is_some())
 }
 
 /// Caller has verified project owner authority and resolved the selection from the campaign.
@@ -182,12 +248,21 @@ pub fn preregister(
     }
     let ledger = sealed::spent_split_ledger_run_id();
     let mut keys = BTreeSet::new();
-    keys.insert(format!("rsi/manifest/{}", plan.sealed_manifest.as_str()));
+    sealed::reserve_manifest(
+        tx,
+        project,
+        run,
+        plan.sealed_manifest.as_str(),
+        "harness",
+        binding.as_str(),
+    )?;
     for c in &plan.cases {
         keys.insert(format!("rsi/lineage/{}", c.lineage.as_str()));
         keys.insert(format!("rsi/case/{}", c.identity.as_str()));
         for id in &c.runs {
-            if trial::load_receipt(tx.evals(), project, id)?.is_some() {
+            if trial::load_receipt(tx.evals(), project, id)?.is_some()
+                || tx.evals().eval_evidence(project, id, START)?.is_some()
+            {
                 return Err(invalid("sealed trial predates registration"));
             }
             keys.insert(format!("rsi/trial/{}", id.as_str()));
@@ -256,6 +331,7 @@ pub fn confirm(
             .ok_or_else(|| invalid("missing preregistration"))?;
         let plan: Plan =
             serde_json::from_value(value).map_err(|_| invalid("corrupt preregistration"))?;
+        let binding = digest(PLAN, &plan)?;
         let mut cases = Vec::new();
         let mut attempts = HashSet::new();
         let mut original = plan.subject.clone();
@@ -264,10 +340,28 @@ pub fn confirm(
             let mut arms = Vec::new();
             let mut receipts = Vec::new();
             for (index, id) in c.runs.iter().enumerate() {
+                if read.evals().eval_evidence(project, id, START)?
+                    != Some(serde_json::json!({"registration":binding}))
+                {
+                    return Err(invalid(
+                        "sealed trial did not start under this registration",
+                    ));
+                }
                 let receipt = trial::load_receipt(read.evals(), project, id)?
                     .ok_or_else(|| invalid("sealed trial has no terminal receipt"))?;
                 let candidate = index == 2;
                 let subject = if index == 0 { &original } else { &plan.subject };
+                let lost = receipt
+                    .outcome
+                    .as_ref()
+                    .is_some_and(|o| o.is_infrastructure_failure() || o.is_cancelled());
+                // Environment and provider bindings may be unavailable during setup. A
+                // typed loss never contributes a score or saving, but still belongs in coverage.
+                let expected = if candidate {
+                    &subject.candidate
+                } else {
+                    &subject.baseline
+                };
                 if read
                     .evals()
                     .eval_evidence(project, id, "trial/producer-v1")?
@@ -276,24 +370,37 @@ pub fn confirm(
                     || receipt.configuration.max_output_tokens != plan.max_output_tokens
                     || receipt.configuration.max_turns != plan.max_turns
                     || receipt.configuration.requested_model != plan.model
-                    || receipt.configuration.effective_models.as_slice()
-                        != std::slice::from_ref(&plan.model)
+                    || receipt
+                        .configuration
+                        .effective_models
+                        .iter()
+                        .any(|m| m != &plan.model)
+                    || (!lost && receipt.configuration.effective_models.is_empty())
                     || receipt.owner != plan.owner
-                    || !receipt.isolation_verified
-                    || !native::setup_matches(
-                        &receipt,
-                        subject,
-                        candidate,
-                        &c.snapshot,
-                        Some(&c.fixture),
-                        &plan.settings,
-                    )
+                    || receipt.subject != subject.source_id
+                    || &receipt.subject_revision != expected
+                    || receipt.snapshot != c.snapshot
+                    || receipt.fixture != c.fixture
+                    || receipt.settings.tools != plan.settings.tools
+                    || receipt.settings.budgets != plan.settings.budgets
+                    || receipt.settings.other != plan.settings.other
+                    || (!lost
+                        && (!receipt.isolation_verified
+                            || !native::setup_matches(
+                                &receipt,
+                                subject,
+                                candidate,
+                                &c.snapshot,
+                                Some(&c.fixture),
+                                &plan.settings,
+                            )))
                     || receipt.repetition != c.repetition
                     || receipt.check_id != c.check
                     || receipt.measurement != c.measurement
                     || receipt.measurement_binding.as_ref() != Some(&plan.measurement_binding)
                     || receipt.case_identity.as_ref() != Some(&c.identity)
-                    || (receipt.build.is_none()
+                    || (!lost
+                        && receipt.build.is_none()
                         && !receipt.verified_subject.as_ref().is_some_and(|s| {
                             std::mem::discriminant(&s.kind)
                                 == std::mem::discriminant(&subject.subject.kind)
@@ -315,27 +422,32 @@ pub fn confirm(
                     }
                 }
                 arms.push(assess::observation(&receipt, &usage, plan.limits.resource)?);
-                receipts.push(receipt);
+                if !lost {
+                    receipts.push((index, receipt));
+                }
             }
-            let baseline = &receipts[0].configuration;
-            if receipts[1..].iter().any(|r| {
-                let cfg = &r.configuration;
-                cfg.read_only != baseline.read_only
-                    || cfg.git_version != baseline.git_version
-                    || cfg.operating_system != baseline.operating_system
-                    || cfg.architecture != baseline.architecture
-                    || (r.subject_field != trial::TrialSubjectField::Instructions
-                        && cfg.instructions_digest != baseline.instructions_digest)
-            }) {
+            if let Some((_, first)) = receipts.first()
+                && receipts.iter().skip(1).any(|(_, r)| {
+                    let baseline = &first.configuration;
+                    let cfg = &r.configuration;
+                    cfg.read_only != baseline.read_only
+                        || cfg.git_version != baseline.git_version
+                        || cfg.operating_system != baseline.operating_system
+                        || cfg.architecture != baseline.architecture
+                        || (r.subject_field != trial::TrialSubjectField::Instructions
+                            && cfg.instructions_digest != baseline.instructions_digest)
+                })
+            {
                 return Err(invalid("native execution controls differ across arms"));
             }
-            if crate::services::evals::managed_profile::measures_managed_auto(&plan.subject.subject)
+            if let Some((_, candidate)) = receipts.iter().find(|(index, _)| *index == 2)
+                && crate::services::evals::managed_profile::measures_managed_auto(
+                    &plan.subject.subject,
+                )
             {
-                for baseline in &receipts[..2] {
+                for (_, baseline) in receipts.iter().filter(|(index, _)| *index != 2) {
                     if !crate::services::evals::managed_profile::evidence::matched_pair(
-                        read,
-                        baseline,
-                        &receipts[2],
+                        read, baseline, candidate,
                     )? {
                         return Err(invalid("managed trial evidence is unmatched"));
                     }

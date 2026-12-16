@@ -138,6 +138,7 @@ pub struct Summary {
     pub losses: usize,
     pub quality: Option<Interval>,
     pub saving: Option<Interval>,
+    pub success_adjusted_saving: Option<Interval>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -179,6 +180,13 @@ fn interval(values: &[f64], cap: f64, alpha: f64) -> Option<Interval> {
 fn summarize(cases: &[&CaseResult], base: usize, limits: &Limits, alpha: f64) -> Summary {
     let mut quality = Vec::new();
     let mut saving = Vec::new();
+    let mut conservative = Vec::new();
+    let basis = cases
+        .first()
+        .and_then(|c| c.arms[base].price_basis.as_ref());
+    let comparable = cases.iter().all(|c| {
+        c.arms[base].price_basis.as_ref() == basis && c.arms[2].price_basis.as_ref() == basis
+    });
     let mut wins = 0;
     let mut losses = 0;
     for c in cases {
@@ -190,9 +198,11 @@ fn summarize(cases: &[&CaseResult], base: usize, limits: &Limits, alpha: f64) ->
             quality.push(delta);
             if let (Some(x), Some(y)) = (b.resource, t.resource)
                 && x.max(y) <= u64::from(limits.max_resource)
-                && b.price_basis == t.price_basis
+                && comparable
             {
-                saving.push(x as f64 - y as f64);
+                let delta = x as f64 - y as f64;
+                saving.push(delta);
+                conservative.push(if after { delta } else { delta.min(0.) });
             }
         }
     }
@@ -203,6 +213,7 @@ fn summarize(cases: &[&CaseResult], base: usize, limits: &Limits, alpha: f64) ->
         losses,
         quality: interval(&quality, 1., alpha),
         saving: interval(&saving, f64::from(limits.max_resource), alpha),
+        success_adjusted_saving: interval(&conservative, f64::from(limits.max_resource), alpha),
     }
 }
 
@@ -236,20 +247,7 @@ fn contrast(cases: &[CaseResult], base: usize, limits: &Limits) -> Contrast {
                 .as_ref()
                 .is_some_and(|i| i.lower >= -limits.subgroup_noninferiority)
         });
-    // Cheap failed tasks must never manufacture a saving. Only credit reductions when
-    // the candidate succeeds; always debit increases including those on failed tasks.
-    let conservative: Vec<_> = cases
-        .iter()
-        .filter_map(|c| {
-            let delta = c.arms[base].resource? as f64 - c.arms[2].resource? as f64;
-            Some(if c.arms[2].passed == Some(true) {
-                delta
-            } else {
-                delta.min(0.)
-            })
-        })
-        .collect();
-    let success_adjusted_saving = interval(&conservative, f64::from(limits.max_resource), alpha);
+    let success_adjusted_saving = overall.success_adjusted_saving.clone();
     let path = match (&overall.quality, &overall.saving) {
         (Some(q), Some(s))
             if supported
@@ -375,5 +373,39 @@ mod tests {
         let result = contrast(&rows, 1, &limits);
         assert!(result.overall.saving.unwrap().lower > limits.min_saving);
         assert!(result.path.is_none());
+    }
+
+    #[test]
+    fn resource_intervals_share_coverage_and_refuse_mixed_monetary_bases() {
+        let (mut rows, mut limits) = fixture();
+        rows[0].arms[1].resource = Some(u64::MAX);
+        rows[1].arms[1].resource = None;
+        rows[2].arms[1].passed = None;
+        let partial = contrast(&rows, 1, &limits);
+        assert_eq!(partial.overall.covered, 509);
+        assert_eq!(
+            partial.overall.saving.unwrap().mean,
+            partial.success_adjusted_saving.unwrap().mean
+        );
+        assert!(partial.path.is_none());
+        limits.resource = Resource::PricedMicroUsd;
+        for (i, row) in rows.iter_mut().enumerate() {
+            for arm in &mut row.arms {
+                arm.price_basis = Some(
+                    if i == 3 {
+                        "SubscriptionApiEquivalent"
+                    } else {
+                        "ReportedCharge"
+                    }
+                    .into(),
+                );
+            }
+        }
+        let mixed = contrast(&rows, 1, &limits);
+        assert!(
+            mixed.overall.saving.is_none()
+                && mixed.success_adjusted_saving.is_none()
+                && mixed.path.is_none()
+        );
     }
 }

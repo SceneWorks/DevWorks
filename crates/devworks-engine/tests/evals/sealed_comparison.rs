@@ -1999,3 +1999,13 @@ async fn sealed_comparison_inconclusive_when_single_planned_workflow_has_full_in
         }
     )));
 }
+
+pub(super) fn harness_comparison_registration() -> SealedComparisonPreregistration {
+    let bf16 = native_build(BuildQuantizationTier::Bf16, "rsi-runtime", "mlx");
+    build_preregistration(
+        "rsi-reservation",
+        build_bindings("adapter", "rsi-reservation", bf16.clone(), bf16),
+        build_cases(32, DatasetSplit::SealedFinal),
+        default_thresholds(),
+    )
+}
