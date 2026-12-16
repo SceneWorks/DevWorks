@@ -14,6 +14,7 @@ mod mcp;
 pub mod measurement;
 pub mod monitor;
 pub mod opportunities;
+pub mod policy;
 pub mod production;
 pub mod production_tools;
 pub mod records;

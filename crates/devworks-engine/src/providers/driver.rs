@@ -1888,7 +1888,7 @@ impl NativeProviders {
         attempt: &StoredInferenceAttempt,
         targets: Option<&[(Id, Vec<String>)]>,
         scoped_skills: bool,
-    ) -> Result<(PreparedRequest, StoredConnection, Option<i64>), StorageError> {
+    ) -> Result<PreparedNative, StorageError> {
         let bound = devworks_core::services::usage::accounting::snapshot(attempt)?;
         let (connection, model) =
             read_snapshot(self.store.as_ref(), &ReadOptions::default(), |s| {
@@ -2002,7 +2002,16 @@ impl NativeProviders {
                 &registered_schemas
             },
         };
-        let mut prepared = encode::prepare(
+        let policy = if context.assignment_id().is_some()
+            || matches!(request.purpose, InferencePurpose::Dreaming)
+        {
+            read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+                devworks_core::services::evals::policy::for_request(read, context, request, attempt)
+            })?
+        } else {
+            Default::default()
+        };
+        let mut prepared = encode::prepare_with_context_policy(
             identity,
             request,
             &capabilities,
@@ -2013,6 +2022,10 @@ impl NativeProviders {
                 artifact_bytes: 32 * 1024 * 1024,
                 request_bytes: 32 * 1024 * 1024,
             },
+            &policy
+                .as_ref()
+                .map(|p| p.policy.context)
+                .unwrap_or_default(),
         )
         .map_err(|error| {
             if connection.profile == "EmbeddedLocal" {
@@ -2136,7 +2149,7 @@ impl NativeProviders {
             });
         }
         prepared.skill_eligibility = skill_eligibility;
-        Ok((prepared, connection, model_revision))
+        Ok((prepared, connection, model_revision, policy))
     }
 }
 struct DreamMaterialSchemas;
@@ -2159,6 +2172,12 @@ impl devworks_core::providers::materialize::SchemaDocuments for DreamMaterialSch
     }
 }
 
+type PreparedNative = (
+    PreparedRequest,
+    StoredConnection,
+    Option<i64>,
+    Option<devworks_core::services::evals::policy::Applied>,
+);
 type SharedPrepared = Arc<Mutex<Option<PreparedRequest>>>;
 struct LazySource {
     scoped_skills: bool,
@@ -2226,7 +2245,7 @@ impl OwnedInferenceSource for LazySource {
                 })?;
         }
         let scoped_skills = self.scoped_skills;
-        let (mut prepared, connection, model_revision) = self.owner.prepare(
+        let (mut prepared, connection, model_revision, policy) = self.owner.prepare(
             &self.context,
             &self.request,
             attempt,
@@ -2380,11 +2399,13 @@ impl OwnedInferenceSource for LazySource {
             let context_head_fence = context_head_fence.clone();
             let leased_adapter_pin = leased_adapter_pin.clone();
             let expected_snapshot_id = expected_snapshot_id.clone();
+            let policy = policy.clone();
             owner
                 .usage
                 .accounting_fence()
                 .write(owner.store.as_ref(), move |tx| {
                     super::sink::validate(tx, &context, &captured)?;
+                    if let Some(active)=policy { active.before_send(tx,&context,&captured)?; }
                     if let Some(custody) = &custody {
                         custody.before_send(tx, &captured)?;
                     }
@@ -2494,6 +2515,9 @@ impl OwnedInferenceSource for LazySource {
                         {
                             return Err(StorageError::ScopeDenied);
                         }
+                    }
+                    if !devworks_core::services::dreaming::windows::graph_views_current(tx,&publication.dream_graph_views)? {
+                        return Err(StorageError::ScopeDenied);
                     }
                     for reference in &publication.artifact_refs {
                         if !devworks_core::services::sessions::transcript::reference_resolves(

@@ -1918,3 +1918,206 @@ fn compaction_keeps_document_bytes_out_of_the_summary_request() {
             .any(|reference| reference.sha256 == evidence.sha256)
     );
 }
+
+#[test]
+fn context_policy_preserves_native_calls_and_refuses_revoked_artifact_pages() {
+    let mut m = Material::new();
+    let args = m.put(b"{}", "application/json");
+    let page = m.put(b"source material", "text/plain");
+    let opaque = json!({"type":"reasoning","id":"rs-1","encrypted_content":"opaque","summary":[]});
+    let native = m.put(&serde_json::to_vec(&opaque).unwrap(), "application/json");
+    let binding = binding(EndpointProfile::OpenAiResponses);
+    let mut c = context();
+    c.messages.push(Message {
+        role: MessageRole::Assistant,
+        content: vec![
+            ContentBlock::Native {
+                binding: binding.clone(),
+                artifact: native,
+            },
+            ContentBlock::ToolCall {
+                call_id: "read".into(),
+                wire_name: "artifact_read".into(),
+                arguments: args,
+            },
+        ],
+    });
+    c.messages.push(Message{role:MessageRole::User,content:vec![
+        ContentBlock::ToolResult{call_id:"read".into(),operation_id:None,is_error:false,cache:None,
+            content:vec![ResultBlock::Text{text:json!({"kind":"Result","result":{"kind":"artifacts.read","value":{
+                "kind":"Text","artifact":page,"firstByte":"0","nextByte":"15","content":"source material","truncated":false
+            }}}).to_string()}]},
+    ]});
+    let mut request = request(&mut m, &c);
+    let policy = super::context_policy::ContextPolicy {
+        retrievable_references: true,
+        stable_cache_prefixes: true,
+        ..Default::default()
+    };
+    for purpose in [InferencePurpose::Conversation, InferencePurpose::Dreaming] {
+        request.purpose = purpose;
+        let prepared = super::encode::prepare_with_context_policy(
+            identity(binding.clone()),
+            &request,
+            &caps(binding.clone()),
+            &m,
+            None,
+            &limits(),
+            &policy,
+        )
+        .unwrap();
+        let body = body(&prepared);
+        assert_eq!(body["input"][1], opaque);
+        assert_eq!(body["input"][2]["call_id"], "read");
+        assert_eq!(body["input"][3]["call_id"], "read");
+        assert!(!body.to_string().contains("source material"));
+        assert!(
+            body["input"][3]["output"]
+                .to_string()
+                .contains("unavailable")
+        );
+        assert!(!body["prompt_cache_key"].as_str().unwrap().is_empty());
+        let receipt = prepared.recorded_context.unwrap().context_delivery.unwrap();
+        assert_eq!(receipt.unavailable_results, 1);
+        assert!(receipt.cache_prefix_selected);
+    }
+}
+
+#[test]
+fn context_policy_local_references_identify_a_visible_result_without_native_call_ids() {
+    use super::context_policy::ContextPolicy;
+    let mut material = Material::new();
+    let original = "local prior output".repeat(100);
+    let args = material.put(b"{}", "application/json");
+    let native = material.put(
+        br#"{"localThinking":"retain reasoning"}"#,
+        "application/json",
+    );
+    let binding = binding(EndpointProfile::EmbeddedLocal);
+    let mut context = context();
+    for call in ["first", "second"] {
+        context.messages.push(Message {
+            role: MessageRole::Assistant,
+            content: vec![
+                ContentBlock::Native {
+                    binding: binding.clone(),
+                    artifact: native.clone(),
+                },
+                ContentBlock::ToolCall {
+                    call_id: call.into(),
+                    wire_name: "lookup".into(),
+                    arguments: args.clone(),
+                },
+            ],
+        });
+        context.messages.push(Message {
+            role: MessageRole::User,
+            content: vec![ContentBlock::ToolResult {
+                call_id: call.into(),
+                operation_id: None,
+                is_error: false,
+                cache: None,
+                content: vec![ResultBlock::Text {
+                    text: original.clone(),
+                }],
+            }],
+        });
+    }
+    let request = request(&mut material, &context);
+    let prepared = prepare_with_context_policy(
+        identity(binding.clone()),
+        &request,
+        &caps(binding),
+        &material,
+        None,
+        &limits(),
+        &ContextPolicy {
+            retrievable_references: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let local = prepared.local.unwrap();
+    assert_eq!(
+        local
+            .messages
+            .iter()
+            .filter(|m| m.thinking.as_deref() == Some("retain reasoning"))
+            .count(),
+        2
+    );
+    let tool_results: Vec<_> = local
+        .messages
+        .iter()
+        .filter(|m| matches!(m.role, local::Role::Tool))
+        .filter_map(|m| match &m.content[0] {
+            local::Content::Text(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(*tool_results[0], original);
+    assert_eq!(
+        serde_json::from_str::<Value>(tool_results[1]).unwrap()["sameAsResult"],
+        "tool response 1, block 1"
+    );
+}
+
+#[test]
+fn context_policy_refuses_an_unqualified_dream_graph_receipt_in_the_wire_context() {
+    let mut material = Material::new();
+    let arguments = material.put(b"{}", "application/json");
+    let mut context = context();
+    context.messages.push(Message {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::ToolCall {
+            call_id: "call".into(),
+            wire_name: "dream_read_source".into(),
+            arguments,
+        }],
+    });
+    let source = json!({"source": "revoked source bytes"});
+    let receipt = json!({"tool":"dream_read_source","action_index":1,
+        "expected_hash":crate::fingerprint::sha256_hex(source.to_string().as_bytes()), "result":source});
+    context.messages.push(Message {
+        role: MessageRole::User,
+        content: vec![ContentBlock::ToolResult {
+            call_id: "call".into(),
+            operation_id: None,
+            content: vec![ResultBlock::Text {
+                text: receipt.to_string(),
+            }],
+            is_error: false,
+            cache: None,
+        }],
+    });
+    let mut request = request(&mut material, &context);
+    request.purpose = InferencePurpose::Dreaming;
+    request.attribution = Attribution::Service {
+        operation_id: crate::protocol::OperationId(id("sweep")),
+        project_id: None,
+    };
+    let binding = binding(EndpointProfile::OpenAiResponses);
+    let prepared = prepare_with_context_policy(
+        identity(binding.clone()),
+        &request,
+        &caps(binding),
+        &material,
+        None,
+        &limits(),
+        &super::context_policy::ContextPolicy {
+            compaction_timing: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!body(&prepared).to_string().contains("revoked source bytes"));
+    assert_eq!(
+        prepared
+            .recorded_context
+            .unwrap()
+            .context_delivery
+            .unwrap()
+            .unavailable_results,
+        1
+    );
+}

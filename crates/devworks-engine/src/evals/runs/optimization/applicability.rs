@@ -152,6 +152,10 @@ pub(super) fn local_scores(score: &Score, local: &[usize]) -> Score {
     let mut out = score.clone();
     out.passed = local.iter().map(|i| score.passed[*i]).collect();
     out.resource = local.iter().map(|i| score.resource[*i]).collect();
+    out.economics = local
+        .iter()
+        .filter_map(|i| score.economics.get(*i).cloned())
+        .collect();
     out.trials = local
         .iter()
         .filter_map(|i| score.trials.get(*i).cloned())
@@ -191,6 +195,7 @@ mod tests {
     fn score(passed: Vec<bool>) -> Score {
         let d = hash("control").unwrap();
         Score {
+            economics: vec![],
             trials: vec![],
             resource: vec![1; passed.len()],
             passed,
@@ -233,6 +238,7 @@ mod tests {
                 revision: Revision::new(2).unwrap(),
                 content: hash("edit").unwrap(),
             },
+            policy: Default::default(),
             hypothesis: "improve".into(),
             replacement: Some("new".into()),
             scope: None,

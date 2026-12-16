@@ -47,6 +47,9 @@ impl NativeDreaming {
                 ProviderBody::TextDelta { text, .. } => {
                     assistant.push(ContentBlock::Text { text, cache: None })
                 }
+                ProviderBody::NativeContinuation { binding, artifact } => {
+                    assistant.push(ContentBlock::Native { binding, artifact });
+                }
                 ProviderBody::ToolCallComplete { tool_call } => {
                     let alias = DreamTools::frozen()
                         .aliases()
@@ -441,6 +444,16 @@ fn execute_read(
                 .as_i64()
                 .ok_or_else(|| invalid("invalid prior action"))?;
             let previous = prior_action(tx.dreaming()?, row, index)?;
+            let views = devworks_core::services::dreaming::windows::receipt_graph_views(
+                tx.dreaming()?,
+                row,
+                &previous,
+            )?;
+            if !devworks_core::services::dreaming::windows::graph_views_current(tx, &views)? {
+                return Ok(
+                    json!({"error":"SelectedEvidenceUnavailable","refresh":"Request the current graph selection."}),
+                );
+            }
             let raw = previous.action["result"].to_string();
             let digest = devworks_core::fingerprint::sha256_hex(raw.as_bytes());
             if args["expected_hash"]

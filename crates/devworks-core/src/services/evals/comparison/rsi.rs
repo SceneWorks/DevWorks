@@ -11,6 +11,7 @@ use crate::protocol::{ActorId, Id, ProjectId, provider::Digest};
 use crate::services::evals::{economics, sealed_comparison as sealed, trial};
 pub use assess::{CaseResult, Contrast, Interval, Observation, Path, Report};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 
 const PLAN: &str = "rsi/preregistration-v1";
@@ -479,8 +480,22 @@ pub fn development_observation(
     receipt: &trial::TrialReceipt,
     resource: Resource,
 ) -> Result<Observation, StorageError> {
+    development_evidence(read, receipt, resource).map(|(observation, _)| observation)
+}
+
+/// Keep the independent cost and delivery measurements alongside the selected
+/// objective, even when a policy fails to improve that objective.
+pub fn development_evidence(
+    read: &dyn crate::ports::storage::ReadSnapshot,
+    receipt: &trial::TrialReceipt,
+    resource: Resource,
+) -> Result<(Observation, Value), StorageError> {
     let usage = economics::trial::arm(read, receipt)?;
-    assess::observation(receipt, &usage, resource)
+    let observation = assess::observation(receipt, &usage, resource)?;
+    Ok((
+        observation,
+        json!({"totals":usage["totals"],"contextDelivery":usage["contextDelivery"],"attributionComplete":usage["attributionComplete"]}),
+    ))
 }
 
 /// Register development exposure before sending a single training example.

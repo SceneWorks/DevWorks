@@ -276,6 +276,7 @@ fn configured_request(
     Request {
         project: project(),
         opportunity: opportunity.id,
+        policy: Default::default(),
         suite: id("paid-suite"),
         revision: Revision::new(1).unwrap(),
         model: id("watch-model"),
@@ -711,6 +712,70 @@ impl StreamingHttp for SkillWire {
             body: Some(format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes()),
         }))
     }
+}
+
+#[test]
+fn optimization_policy_trials_measure_unchanged_instructions_without_a_text_proposal() {
+    let _case = native_runtime_case();
+    let f = fixture();
+    let wire = Arc::new(SkillWire::default());
+    runtime().block_on(async {
+        let app = boot(ports(&f, wire.clone())).await.unwrap();
+        let mut req = request(&f, &app);
+        req.policy.context.stable_cache_prefixes = true;
+        req.policy.context.deltas = true;
+        let run = start(&f, &app, req).await;
+        let view = app
+            .optimize(
+                &f.user,
+                Command::Advance {
+                    project: project(),
+                    run,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(view["status"], "unchanged", "{view}");
+        assert_eq!(wire.proposals.load(Ordering::SeqCst), 0);
+        let history = &view["history"][0];
+        let treatments = history["alternatives"].as_array().unwrap();
+        assert_eq!(treatments.len(), 3);
+        let scores = history["scores"].as_array().unwrap();
+        assert_eq!(scores.len(), 4);
+        let calls = wire.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 12);
+        for (i, score) in scores.iter().enumerate() {
+            let evidence = &score["economics"][0];
+            assert_eq!(evidence["totals"]["calls"], 3, "{evidence}");
+            let strategy = if i == 0 {
+                None
+            } else {
+                Some(&treatments[i - 1])
+            };
+            let prefix =
+                strategy.is_some_and(|v| v["policy"]["context"]["stableCachePrefixes"] == true);
+            let prompt: Value = serde_json::from_str(
+                calls[3 * i]["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(prompt.get("protocol").is_some(), prefix);
+            if let Some(variant) = strategy {
+                assert!(variant["replacement"].is_null());
+                assert_eq!(
+                    evidence["contextDelivery"][0]["delivery"]["policy"],
+                    variant["policy"]["context"]
+                );
+                assert_ne!(variant["revision"], view["baseline"]["revision"]);
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(f.h.root.join("skills/inspect/SKILL.md")).unwrap(),
+            SKILL
+        );
+        app.shutdown().await;
+    });
 }
 
 #[test]

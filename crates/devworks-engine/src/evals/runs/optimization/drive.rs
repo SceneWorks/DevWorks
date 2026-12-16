@@ -10,6 +10,7 @@ impl Contract {
     fn original(&self) -> Variant {
         Variant {
             revision: self.baseline.revision.clone(),
+            policy: Policy::default(),
             hypothesis: "Keep approved behavior".into(),
             scope: None,
             groups: vec![],
@@ -44,6 +45,7 @@ fn parse(text: &str, c: &Contract, previous: &[&History]) -> Result<Vec<Variant>
             Ok(Variant {
                 revision,
                 replacement: Some(d.replacement),
+                policy: Policy::default(),
                 hypothesis: d.hypothesis,
                 scope: None,
                 groups: vec![],
@@ -72,11 +74,32 @@ impl Driver<'_> {
         if let Some(v) = &c.build {
             return Ok(Some(vec![Variant {
                 revision: v.clone(),
+                policy: Policy::default(),
                 hypothesis: "Compare reviewed application update with the installed build".into(),
                 scope: None,
                 groups: vec![],
                 replacement: None,
             }]));
+        }
+        if !c.request.policy.unchanged() {
+            let mut revisions = Vec::new();
+            for (policy, label) in c.request.policy.competitors(parent.policy) {
+                if history
+                    .iter()
+                    .any(|h| h.alternatives.iter().any(|v| v.policy == policy))
+                {
+                    continue;
+                }
+                revisions.push(Variant {
+                    scope: None,
+                    groups: vec![],
+                    revision: c.baseline.treatment(None, policy)?,
+                    replacement: None,
+                    hypothesis: format!("Compare {label} with identical active instructions"),
+                    policy,
+                });
+            }
+            return Ok((!revisions.is_empty()).then_some(revisions));
         }
         // Never include a transcript, validation result, expected answer, private
         // resource, or model-generated tool output in proposal feedback.
@@ -191,6 +214,7 @@ impl Driver<'_> {
                     arm,
                     &self.c().baseline,
                     variant.replacement.as_deref(),
+                    variant.policy,
                     &case.case.frozen,
                     1,
                 )
@@ -241,8 +265,8 @@ impl Driver<'_> {
                 }
                 let id = r.id.clone();
                 let settings = r.settings.clone();
-                let obs = store::read(&self.worker.store, move |read| {
-                    rsi::development_observation(read, &r, resource).map_err(|e| match e {
+                let (obs, economics) = store::read(&self.worker.store, move |read| {
+                    rsi::development_evidence(read, &r, resource).map_err(|e| match e {
                         StorageError::InvalidRecord(_) => unavailable(&format!(
                             "Trial {} was contaminated or unverified",
                             r.id.as_str()
@@ -254,6 +278,7 @@ impl Driver<'_> {
                 if scores.is_empty() || scores.len() <= index {
                     scores.push(Score {
                         trials: vec![],
+                        economics: vec![],
                         passed: vec![],
                         resource: vec![],
                         basis: obs.price_basis.clone(),
@@ -265,6 +290,7 @@ impl Driver<'_> {
                 }
                 let score = &mut scores[index];
                 score.trials.push(id.clone());
+                score.economics.push(economics);
                 score.passed.push(
                     obs.passed.ok_or_else(|| {
                         unavailable(&format!("Trial {} has no grade", id.as_str()))

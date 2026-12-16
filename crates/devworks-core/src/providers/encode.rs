@@ -31,6 +31,26 @@ pub fn prepare(
     constraints: Option<&OpenRouterConstraints>,
     limits: &PreparationLimits,
 ) -> Result<PreparedRequest, ProviderError> {
+    prepare_with_context_policy(
+        identity,
+        request,
+        capabilities,
+        materials,
+        constraints,
+        limits,
+        &Default::default(),
+    )
+}
+
+pub fn prepare_with_context_policy(
+    identity: RequestIdentity,
+    request: &InferenceRequest,
+    capabilities: &Capabilities,
+    materials: &dyn Materials,
+    constraints: Option<&OpenRouterConstraints>,
+    limits: &PreparationLimits,
+    policy: &super::context_policy::ContextPolicy,
+) -> Result<PreparedRequest, ProviderError> {
     request.validate().map_err(ProviderError::InvalidInput)?;
     let tracked = materialize::TrackedMaterials {
         source: materials,
@@ -57,6 +77,7 @@ pub fn prepare(
         expanded_artifact_bytes: std::cell::Cell::new(0),
     };
     let mut required_betas = Vec::new();
+    let mut dream_graph_views = Default::default();
     let mut recorded_context = None;
     let mut local = None;
     let (body, tools, response_mode, embedding_dimensions) = match &request.input {
@@ -87,6 +108,7 @@ pub fn prepare(
         InferenceInput::Generation {
             context,
             context_epoch,
+            session_id,
             tools,
             response_headroom_tokens,
             requires_images,
@@ -119,6 +141,32 @@ pub fn prepare(
             let tools = materialize::tools(materials, tools, |tool| {
                 encoder.charge_json(&(&tool.schema, &tool.description, &tool.wire_name))
             })?;
+            let delivery = if policy.version == 1 && *policy != Default::default() {
+                let operation = match (&request.purpose, &request.attribution) {
+                    (
+                        InferencePurpose::Dreaming,
+                        crate::protocol::provider::Attribution::Service { operation_id, .. },
+                    ) => Some(operation_id),
+                    _ => None,
+                };
+                let (delivery, views) = super::context_policy::apply(
+                    &mut context,
+                    policy,
+                    &tools,
+                    capabilities,
+                    session_id.as_str(),
+                    operation,
+                    materials,
+                )?;
+                dream_graph_views = views;
+                delivery
+            } else {
+                super::context_policy::measure(&context, &tools)
+            };
+            recorded_context
+                .as_mut()
+                .expect("generation context")
+                .context_delivery = Some(delivery);
             encoder.materialize_document_results(
                 &mut context,
                 matches!(request.purpose, InferencePurpose::Compaction),
@@ -231,6 +279,7 @@ pub fn prepare(
             session_key
         },
         artifact_refs: tracked.references.into_inner(),
+        dream_graph_views,
     })
 }
 fn require(needed: bool, supported: bool, name: &'static str) -> Result<(), ProviderError> {

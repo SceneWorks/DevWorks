@@ -79,6 +79,8 @@ impl SkillEligibility {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RecordedProviderContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_delivery: Option<super::context_policy::ContextDelivery>,
     pub sources: Vec<RecordedSkillSource>,
     pub token_estimate: u64,
     pub role_instruction_digest: String,
@@ -171,6 +173,7 @@ impl RecordedProviderContext {
             }
         }
         Self {
+            context_delivery: None,
             sources: context
                 .skill_stamp
                 .iter()

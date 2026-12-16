@@ -234,6 +234,7 @@ fn sandbox_tool_attempt(step: &trial::TrialStepEvidence) -> bool {
 struct TrialEconomics {
     elapsed_ms: Option<u64>,
     managed_tools: Option<u64>,
+    context_delivery: Option<Vec<Value>>,
 }
 
 pub(in crate::services::evals) fn arm(
@@ -257,6 +258,20 @@ pub(in crate::services::evals) fn arm(
             managed_links.insert(effect.request.as_str(), ids);
         }
         tools = measured.managed_tools;
+    }
+    // Count actual recovery dispatches, including a final turn with no subsequent prompt.
+    let mut refetch_count = 0u64;
+    let mut refetch_success = 0u64;
+    let mut refetch_bytes = 0u64;
+    for delivery in measured.context_delivery.iter().flatten() {
+        if let Some(bytes) = delivery
+            .pointer("/delivery/refetchBytes")
+            .and_then(Value::as_u64)
+        {
+            refetch_count += 1;
+            refetch_success += u64::from(bytes > 0);
+            refetch_bytes = refetch_bytes.saturating_add(bytes);
+        }
     }
     // Actor tool use can appear in native tool-call frames or as a sandbox action.
     let mut steps = Vec::new();
@@ -298,7 +313,16 @@ pub(in crate::services::evals) fn arm(
         EvalOutcome::Failed => Some(false),
         _ => None,
     };
+    let tools = tools.and_then(|count| count.checked_add(refetch_count));
     let mut report = attribution.finish(Expense::Actor, tools, elapsed, passed)?;
+    if let Some(delivery) = measured
+        .context_delivery
+        .filter(|entries| !entries.is_empty())
+    {
+        report["contextDelivery"] = json!(delivery);
+        report["contextRefetches"] =
+            json!({"attempts":refetch_count, "successful":refetch_success, "bytes":refetch_bytes});
+    }
     report["trial"] = json!({
         "id":receipt.id,"subject":receipt.subject,"subjectRevision":receipt.subject_revision,
         "checkId":receipt.check_id,"caseDigest":receipt.case_identity,"repetition":receipt.repetition,

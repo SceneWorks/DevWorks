@@ -2,6 +2,7 @@
 //! tool results and agent messages cross the inference boundary. Each repetition starts
 //! with a fresh repository, remote and service state. No worker is started at boot.
 pub mod build;
+mod context;
 pub mod measurement;
 pub mod native;
 pub mod qualification;
@@ -323,6 +324,8 @@ fn portable_file(path: &str) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrialStep {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_delivery: Option<context::TrialContextDelivery>,
     pub turn: u8,
     pub request_id: Id,
     pub action: Value,
@@ -389,6 +392,9 @@ struct TrialResponse {
     pub inference: Option<devworks_core::services::evals::trial::TrialInferenceEvidence>,
 }
 trait TrialInference: Sync {
+    fn context_policy(&self) -> devworks_core::providers::context_policy::ContextPolicy {
+        Default::default()
+    }
     fn generate(
         &self,
         turn: TrialTurn,
@@ -734,7 +740,7 @@ async fn execute(
     public
         .files
         .extend(sandbox.instruction_resource_names().cloned());
-    let mut conversation = build::Conversation::new(public, channel);
+    let mut conversation = build::Conversation::new(public, channel, inference.context_policy());
     for turn in 1..=max_turns {
         if cancel.is_cancelled() {
             return RunExecution::Cancelled {
@@ -761,7 +767,10 @@ async fn execute(
                 };
             }
         };
-        let prompt = match conversation.prompt(turn, cancel).await {
+        let (prompt, mut context_delivery) = match conversation
+            .prompt(turn, &run.steps, &effective_private, cancel)
+            .await
+        {
             Ok(prompt) => prompt,
             Err(reason) => {
                 if cancel.is_cancelled() || reason == "cancelled" {
@@ -803,6 +812,7 @@ async fn execute(
             Ok(response) => response,
             Err(reason) => {
                 run.steps.push(TrialStep {
+                    context_delivery,
                     turn,
                     request_id,
                     action: Value::Null,
@@ -832,6 +842,7 @@ async fn execute(
             .or_else(|| (raw.len() > 65536).then_some("trial response exceeds bound"));
         if let Some(reason) = terminal {
             run.steps.push(TrialStep {
+                context_delivery,
                 turn,
                 request_id,
                 action: Value::Null,
@@ -854,6 +865,7 @@ async fn execute(
             Ok(action) => action,
             Err(reason) => {
                 run.steps.push(TrialStep {
+                    context_delivery,
                     turn,
                     request_id,
                     action: Value::Null,
@@ -880,6 +892,7 @@ async fn execute(
             Ok(None) => action.clone(),
             Err(reason) => {
                 run.steps.push(TrialStep {
+                    context_delivery,
                     turn,
                     request_id,
                     action,
@@ -893,22 +906,51 @@ async fn execute(
                 };
             }
         };
-        let protected = effective_private.clone();
-        let (next, step) = match tokio::task::spawn_blocking(move || {
-            let step = sandbox.step(selected, &protected);
-            (sandbox, step)
-        })
-        .await
+        if cancel.is_cancelled() {
+            run.steps.push(TrialStep {
+                context_delivery,
+                turn,
+                request_id,
+                action,
+                observation: json!({"unavailable":"cancelled"}),
+                resolved: vec![],
+                inference: binding,
+            });
+            return RunExecution::Cancelled {
+                stage: CancellationStage::DuringToolExecution,
+                turns_completed: turn.saturating_sub(1),
+            };
+        }
+        let step = if let Some(recovery) =
+            conversation.recover(&selected, &run.steps, &effective_private)
         {
-            Ok(pair) => pair,
-            Err(_) => {
-                return RunExecution::InfrastructureFailure {
-                    class: InfraErrorClass::WorkspaceIo,
-                    detail: "trial workspace unavailable",
-                };
+            if let Some(stats) = &mut context_delivery {
+                stats.refetch_bytes = Some(if recovery.observation.get("error").is_none() {
+                    recovery.observation.to_string().len()
+                } else {
+                    0
+                });
             }
+            recovery
+        } else {
+            let protected = effective_private.clone();
+            let (next, step) = match tokio::task::spawn_blocking(move || {
+                let step = sandbox.step(selected, &protected);
+                (sandbox, step)
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(_) => {
+                    return RunExecution::InfrastructureFailure {
+                        class: InfraErrorClass::WorkspaceIo,
+                        detail: "trial workspace unavailable",
+                    };
+                }
+            };
+            sandbox = next;
+            step
         };
-        sandbox = next;
         let Step {
             observation,
             resolved,
@@ -925,6 +967,7 @@ async fn execute(
             })
             .collect();
         run.steps.push(TrialStep {
+            context_delivery,
             turn,
             request_id,
             action: action.clone(),

@@ -300,14 +300,22 @@ impl BuildTrials {
 
 pub(super) enum Conversation {
     Local(worker::Conversation),
+    Context(context::TrialContext),
     Worker {
         channel: Box<dyn BuildWorker>,
         next: Option<worker::HostMessage>,
     },
 }
 impl Conversation {
-    pub fn new(scenario: worker::PublicScenario, channel: Option<Box<dyn BuildWorker>>) -> Self {
+    pub fn new(
+        scenario: worker::PublicScenario,
+        channel: Option<Box<dyn BuildWorker>>,
+        policy: devworks_core::providers::context_policy::ContextPolicy,
+    ) -> Self {
         match channel {
+            None if policy.version == 1 && policy != Default::default() => Self::Context(
+                context::TrialContext::new(worker::Conversation::new(scenario).scenario, policy),
+            ),
             None => Self::Local(worker::Conversation::new(scenario)),
             Some(channel) => Self::Worker {
                 channel,
@@ -318,17 +326,22 @@ impl Conversation {
     pub async fn prompt(
         &mut self,
         turn: u8,
+        steps: &[TrialStep],
+        private: &BTreeSet<Resource>,
         cancel: &Cancellation,
-    ) -> Result<String, &'static str> {
+    ) -> Result<(String, Option<context::TrialContextDelivery>), &'static str> {
         match self {
-            Self::Local(local) => local.prompt(),
+            Self::Local(local) => local.prompt().map(|p| (p, None)),
+            Self::Context(ctx) => ctx
+                .prompt(steps, private, cancel)
+                .map(|(p, stats)| (p, Some(stats))),
             Self::Worker { channel, next } => {
                 match bounded(cancel, channel.exchange(next.take())).await? {
                     worker::WorkerMessage::Generate {
                         turn: actual,
                         prompt,
                     } if actual == turn && !prompt.is_empty() && prompt.len() <= 512 * 1024 => {
-                        Ok(prompt)
+                        Ok((prompt, None))
                     }
                     _ => Err("invalid trial worker generation request"),
                 }
@@ -342,7 +355,7 @@ impl Conversation {
         cancel: &Cancellation,
     ) -> Result<Value, &'static str> {
         match self {
-            Self::Local(_) => Ok(worker::provider_action(text)),
+            Self::Local(_) | Self::Context(_) => Ok(worker::provider_action(text)),
             Self::Worker { channel, .. } => match bounded(
                 cancel,
                 channel.exchange(Some(worker::HostMessage::ProviderReply { text })),
@@ -361,8 +374,20 @@ impl Conversation {
             },
         }
     }
+    pub fn recover(
+        &self,
+        action: &Value,
+        steps: &[TrialStep],
+        private: &BTreeSet<Resource>,
+    ) -> Option<Step> {
+        match self {
+            Self::Context(ctx) => ctx.recover(action, steps, private),
+            _ => None,
+        }
+    }
     pub fn observe(&mut self, action: Value, observation: Value) {
         match self {
+            Self::Context(_) => {}
             Self::Local(local) => local.observe(action, observation),
             Self::Worker { next, .. } => {
                 *next = Some(worker::HostMessage::Observation { observation })

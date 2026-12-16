@@ -1479,6 +1479,11 @@ impl NativeTrials {
                     owner: self,
                     grant,
                     arm: &execution.arm,
+                    policy: execution
+                        .optimization
+                        .as_ref()
+                        .map(|d| d.policy)
+                        .unwrap_or_default(),
                     route: selected.clone(),
                     reviewed_material,
                     skill_catalog: workspace
@@ -1633,6 +1638,7 @@ impl NativeTrials {
                     }
                 }
             }
+            let context_delivery: Vec<_> = run.steps.iter().filter_map(|s| s.context_delivery.as_ref().map(|d|json!({"requestId":s.request_id,"turn":s.turn,"delivery":d}))).collect();
             for step in run.steps {
                 let entry = TrialStepEvidence {
                     id: step.request_id.clone(),
@@ -1671,7 +1677,7 @@ impl NativeTrials {
             )?;
             let elapsed_ms = (!resumed).then_some(elapsed.as_millis());
             put(tx,&project,&receipt.id,"trial/economics-v1".into(),
-                json!({"elapsedMs":elapsed_ms,"managedTools":managed_tools}))?;
+                json!({"elapsedMs":elapsed_ms,"managedTools":managed_tools,"contextDelivery":context_delivery}))?;
             put(
                 tx,
                 &project,
@@ -1776,6 +1782,7 @@ pub struct NativeTrialReport {
 }
 
 struct Agent<'a> {
+    policy: devworks_core::services::evals::policy::Policy,
     owner: &'a NativeTrials,
     grant: SamplingGrant,
     arm: &'a TrialArm,
@@ -1784,6 +1791,9 @@ struct Agent<'a> {
     reviewed_material: Option<Value>,
 }
 impl TrialInference for Agent<'_> {
+    fn context_policy(&self) -> devworks_core::providers::context_policy::ContextPolicy {
+        self.policy.context
+    }
     async fn generate(
         &self,
         turn: TrialTurn,
@@ -2152,6 +2162,7 @@ mod tests {
     fn denied_private_skill_access_cannot_prove_delivery() {
         let skill = Id::new("protected-skill").unwrap();
         let mut step = TrialStep {
+            context_delivery: None,
             turn: 1,
             request_id: Id::new("request").unwrap(),
             action: json!({"operation":"artifacts.read"}),
