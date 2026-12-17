@@ -36,9 +36,11 @@ pub enum HelperFault {
     Refused(String),
     /// The program could not be started.
     Spawn(String),
-    /// It exited unsuccessfully; `stderr` is bounded and redacted.
+    /// It exited unsuccessfully, or a signal ended it (`code` is `None`; `signal` names it where
+    /// the platform reports one); `stderr` is bounded and redacted.
     Failed {
         code: Option<i32>,
+        signal: Option<i32>,
         stderr: String,
     },
     /// The stop of a killed tree could not be verified.
@@ -53,9 +55,14 @@ impl std::fmt::Display for HelperFault {
             Self::OutputTooLarge => f.write_str("output exceeded its bound"),
             Self::Refused(r) => write!(f, "refused: {r}"),
             Self::Spawn(e) => write!(f, "could not start: {e}"),
-            Self::Failed { code, stderr } => match code {
-                Some(c) => write!(f, "exited with {c}: {stderr}"),
-                None => write!(f, "terminated: {stderr}"),
+            Self::Failed {
+                code,
+                signal,
+                stderr,
+            } => match (code, signal) {
+                (Some(c), _) => write!(f, "exited with {c}: {stderr}"),
+                (None, Some(s)) => write!(f, "terminated by signal {s}: {stderr}"),
+                (None, None) => write!(f, "terminated: {stderr}"),
             },
             Self::Uncertain(e) => write!(f, "stop not verified: {e}"),
             Self::Storage(e) => write!(f, "storage: {e}"),
@@ -331,9 +338,11 @@ impl SupervisedHelpers {
                 _ => why,
             }
         };
-        let exit = loop {
+        let (exit, signal) = loop {
             match self.supervisor.poll(&owned) {
-                Ok(Some(StopOutcome::Reaped { exit_code, .. })) => break exit_code,
+                Ok(Some(StopOutcome::Reaped {
+                    exit_code, signal, ..
+                })) => break (exit_code, signal),
                 Ok(Some(StopOutcome::Uncertain(e))) => return Err(HelperFault::Uncertain(e)),
                 Ok(None) => {}
                 Err(e) => return Err(kill(HelperFault::Storage(e.to_string()))),
@@ -370,6 +379,7 @@ impl SupervisedHelpers {
                 .collect();
             return Err(HelperFault::Failed {
                 code: exit,
+                signal,
                 stderr: text,
             });
         }
