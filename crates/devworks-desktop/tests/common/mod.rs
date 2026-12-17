@@ -266,6 +266,21 @@ pub fn has_text(h: &Harness<'_, Shell>, text: &str) -> bool {
     h.query_all_by_label_contains(text).next().is_some()
 }
 
+/// Steps frames (with a short pause) until `text` is on screen; fails after [`SETTLE_BOUND`].
+/// For text drawn from a background reply, or text a background refresh hides for a few
+/// frames (the Documents access re-check): a fixed frame count is too few on a loaded runner.
+pub fn wait_for_text(h: &mut Harness<'_, Shell>, text: &str) {
+    let deadline = std::time::Instant::now() + SETTLE_BOUND;
+    while !has_text(h, text) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{text:?} was not shown within {SETTLE_BOUND:?}"
+        );
+        h.step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// Whether a toggle-like control (selectable tab, toggle button) is on.
 pub fn is_on(n: &egui_kittest::Node<'_>) -> bool {
     n.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
