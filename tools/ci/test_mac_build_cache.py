@@ -161,6 +161,21 @@ class MacBuildCacheTests(unittest.TestCase):
         self.assertIn("retaining the existing cache", output)
         self.assert_neighbor_retained()
 
+    def test_prepare_with_an_empty_cache_recovers_space_from_an_idle_neighbor(self):
+        self.artifact.unlink()
+        idle = self.add_neighbor("runner-c", started=1_000)
+        floor = 1_000_000
+
+        def free(_target):
+            return floor if not idle.exists() else floor - 1
+
+        output, error = self.prepare_in_process(floor, busy={"runner-b"}, free=free)
+        self.assertIsNone(error, output)
+        self.assertIn("removed idle runner runner-c's cache", output)
+        self.assertFalse(idle.exists())
+        self.assertTrue(self.target.is_dir())
+        self.assert_neighbor_retained()
+
     def test_prepare_keeps_a_neighbor_whose_cargo_lock_is_held(self):
         building = self.add_neighbor("runner-c", started=1_000)
         lock_path = building / "debug" / ".cargo-lock"
