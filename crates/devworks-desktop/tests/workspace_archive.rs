@@ -1093,12 +1093,22 @@ fn settled_backup(b: &dyn Backend, root: &Root, id: &Id) -> StoredWorkspaceArchi
 
 #[test]
 fn settled_backups_reclaim_their_private_stages_and_keep_recovery_evidence() {
+    use devworks_adapters::fs::artifacts::NativeArtifactFiles;
+    use devworks_adapters::fs::workspace_archive::NativeWorkspaceArchives;
+    use devworks_adapters::packages::NativePackageFiles;
+    use devworks_core::ports::workspace_archive::WorkspaceArchiveFiles;
+
     let _case = native_runtime_case();
     let root = Root::new("workspace-archive-reclaim");
     let app = start(&root);
     let backend = app.backend();
     let b = backend.as_ref();
     let destination = root.dir("export");
+    let files = NativeWorkspaceArchives::new(
+        root.0.clone(),
+        Arc::new(NativeArtifactFiles::new(&root.0, root.0.join("cache"))),
+        Arc::new(NativePackageFiles::new(root.0.join("packages"))),
+    );
 
     // Repeated completed backups each keep only the sealed manifest of their private copy.
     let mut published = Vec::new();
@@ -1115,6 +1125,20 @@ fn settled_backups_reclaim_their_private_stages_and_keep_recovery_evidence() {
             read_manifest(&root.0.join("workspace-archives").join(op.0.as_str()))
         );
         assert!(export.join("workspace.sqlite").is_file());
+        // Restore reconciliation observes the original export from this manifest alone.
+        let ArchiveAction::Backup {
+            destination: folder,
+            ..
+        } = &record.action
+        else {
+            panic!("{record:?}")
+        };
+        let manifest = files.read_stage(&op.0).unwrap();
+        assert!(
+            files
+                .observe_publication(folder, &op.0, &manifest, &Cancellation::default())
+                .unwrap()
+        );
         published.push(op.0);
     }
 

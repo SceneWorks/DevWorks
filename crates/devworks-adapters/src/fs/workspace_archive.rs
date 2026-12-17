@@ -775,13 +775,26 @@ impl WorkspaceArchiveFiles for NativeWorkspaceArchives {
             else {
                 continue;
             };
-            if !entry.file_type().map_err(archive_io)?.is_dir() {
-                continue;
-            }
-            for member in std::fs::read_dir(entry.path()).map_err(archive_io)? {
-                if member.map_err(archive_io)?.file_name() != MANIFEST_MEMBER {
-                    found.push(id);
-                    break;
+            // A stage discarded while this scan runs no longer needs reclaiming.
+            let members = match entry.file_type().and_then(|kind| {
+                kind.is_dir()
+                    .then(|| std::fs::read_dir(entry.path()))
+                    .transpose()
+            }) {
+                Ok(Some(members)) => members,
+                Ok(None) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(archive_io(error)),
+            };
+            for member in members {
+                match member {
+                    Ok(member) if member.file_name() == MANIFEST_MEMBER => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) => return Err(archive_io(error)),
+                    Ok(_) => {
+                        found.push(id);
+                        break;
+                    }
                 }
             }
         }
@@ -797,27 +810,28 @@ impl WorkspaceArchiveFiles for NativeWorkspaceArchives {
             Ok(_) => {}
         }
         let stage = parent.child(id.as_str())?;
+        // Enumerate by path only while that path still resolves to the stage opened without
+        // following links, as discard_stage checks before it removes anything.
+        ArchiveDirectory::open(stage.location(), Some(stage.identity()))?;
         for entry in std::fs::read_dir(stage.location()).map_err(archive_io)? {
             let entry = entry.map_err(archive_io)?;
             if entry.file_name() == MANIFEST_MEMBER {
                 continue;
             }
             // A concurrent sweep may already have removed this member.
-            let removed = if entry.file_type().map_err(archive_io)?.is_dir() {
-                std::fs::remove_dir_all(entry.path())
-            } else {
-                std::fs::remove_file(entry.path())
-            };
+            let removed = entry.file_type().and_then(|kind| {
+                if kind.is_dir() {
+                    std::fs::remove_dir_all(entry.path())
+                } else {
+                    std::fs::remove_file(entry.path())
+                }
+            });
             match removed {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     return Err(archive_io(error));
                 }
                 _ => {}
             }
-        }
-        // The stage must still be the directory just emptied, not a replacement.
-        if parent.child(id.as_str())?.identity() != stage.identity() {
-            return Err(StorageError::ScopeDenied);
         }
         stage.flush()
     }

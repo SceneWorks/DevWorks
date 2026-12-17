@@ -160,9 +160,16 @@ impl WorkspaceArchiveService {
             }
             Ok(settled)
         })?;
-        settled
-            .iter()
-            .try_for_each(|stage| self.files.reclaim_stage(stage))
+        // One stage that cannot be reclaimed must not hold back the others.
+        let mut first = Ok(());
+        for stage in &settled {
+            if let Err(error) = self.files.reclaim_stage(stage)
+                && first.is_ok()
+            {
+                first = Err(error);
+            }
+        }
+        first
     }
 
     fn backup_record(
@@ -532,6 +539,8 @@ impl crate::services::queue::ConsumerHook for QueueHook {
         {
             return Err(StorageError::ScopeDenied);
         }
+        // This runs before commit, so the files stay. cancel_archive reclaims them after its
+        // commit; the generic queue resolution leaves them to the next settlement or boot sweep.
         let previous = record.revision;
         record.revision += 1;
         record.phase = ArchivePhase::Cancelled;
