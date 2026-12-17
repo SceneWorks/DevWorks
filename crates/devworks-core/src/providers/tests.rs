@@ -1992,6 +1992,108 @@ fn context_policy_preserves_native_calls_and_refuses_revoked_artifact_pages() {
 }
 
 #[test]
+fn context_policy_preserves_mcp_application_errors_in_native_operation_updates() {
+    for is_error in [false, true] {
+        let mut material = Material::new();
+        let arguments = material.put(b"{}", "application/json");
+        let operation = crate::protocol::OperationId(id("mcp-operation"));
+        let accepted = json!({"operationId":operation}).to_string();
+        let update = format!(
+            "Tool operation update: {}",
+            json!({"operationId":operation,"revision":3,"state":"ObservedComplete",
+                "untrustedRemoteContent":{"isError":is_error,"content":[{"type":"text",
+                    "text": "MCP application outcome and explanation. ".repeat(1000)}]}}),
+        );
+        let mut context = context();
+        for (call, name, operation_id, results) in [
+            (
+                "mcp-call",
+                "mcp_lookup",
+                Some(operation),
+                vec![accepted.clone(), update.clone()],
+            ),
+            (
+                "later-call",
+                "artifact_read",
+                None,
+                vec!["Later observation".into()],
+            ),
+        ] {
+            context.messages.push(Message {
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    call_id: call.into(),
+                    wire_name: name.into(),
+                    arguments: arguments.clone(),
+                }],
+            });
+            context.messages.push(Message {
+                role: MessageRole::User,
+                content: vec![ContentBlock::ToolResult {
+                    call_id: call.into(),
+                    operation_id,
+                    is_error: false,
+                    cache: None,
+                    content: results
+                        .into_iter()
+                        .map(|text| ResultBlock::Text { text })
+                        .collect(),
+                }],
+            });
+        }
+        let mut request = request(&mut material, &context);
+        if let InferenceInput::Generation { tools, .. } = &mut request.input {
+            for (capability, wire_name) in [
+                ("devworks-query/artifacts.read", "artifact_read"),
+                ("devworks-query/sessions.transcript", "session_transcript"),
+            ] {
+                tools.push(ToolSchema {
+                    capability_id: capability.to_owned().try_into().unwrap(),
+                    wire_name: wire_name.into(),
+                    input_schema: material.schema_ref(),
+                });
+            }
+        }
+        let b = binding(EndpointProfile::OpenAiResponses);
+        let prepared = prepare_with_context_policy(
+            identity(b.clone()),
+            &request,
+            &caps(b),
+            &material,
+            None,
+            &limits(),
+            &super::context_policy::ContextPolicy {
+                resolved_operation_summaries: true,
+                retrievable_references: true,
+                compaction_timing: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let wire = body(&prepared);
+        let output = wire["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["type"] == "function_call_output" && row["call_id"] == "mcp-call")
+            .unwrap()["output"]
+            .as_str()
+            .unwrap();
+        if is_error {
+            assert!(
+                output == format!("{accepted}\n{update}"),
+                "The continuation must deliver the complete MCP error flag and explanation"
+            );
+        } else {
+            assert!(output.contains("\"resolved\":"));
+            assert!(!output.contains("MCP application outcome and explanation."));
+        }
+        let delivery = prepared.recorded_context.unwrap().context_delivery.unwrap();
+        assert_eq!(delivery.operation_summaries, usize::from(!is_error));
+    }
+}
+
+#[test]
 fn text_only_trial_cache_uses_only_the_qualified_native_metadata() {
     use super::context_policy::ContextPolicy;
     for profile in [

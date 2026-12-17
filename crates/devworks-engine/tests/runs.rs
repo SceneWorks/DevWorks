@@ -200,6 +200,45 @@ fn seed_local_route(fx: &Fx) {
     });
 }
 
+fn approve_installed_skill(
+    f: &Fx,
+    app: &devworks_engine::Runtime,
+) -> devworks_core::services::instructions::EffectiveSkill {
+    app.instructions().unwrap().sync().unwrap();
+    // A folder discovered on disk first becomes a draft. Seed its approved revision
+    // before any optimization command, retaining the real captured artifacts.
+    f.tx(|_, tx| {
+        let mut skill = tx
+            .instructions()
+            .instruction_items(
+                &InstructionFilter {
+                    kind: Some(InstructionKind::Skill),
+                    scopes: vec![ConfigScope::Workspace],
+                    name: Some("inspect".into()),
+                },
+                None,
+                1,
+            )?
+            .pop()
+            .unwrap();
+        tx.instructions().set_instruction_revision_state(
+            &skill.id,
+            skill.latest_revision,
+            InstructionRevisionState::Draft,
+            InstructionRevisionState::Approved,
+            None,
+            Some(T0),
+        )?;
+        skill.active_revision = Some(skill.latest_revision);
+        skill.materialized_digest = skill.observed_digest.clone();
+        skill.version += 1;
+        tx.instructions().update_instruction_item(&skill)
+    });
+    let active = app.effective_skills().unwrap();
+    let skill = active.skills.iter().find(|s| s.name == "inspect").unwrap();
+    skill.clone()
+}
+
 fn seed_paid_model(f: &Fx) {
     use devworks_core::ports::usage::PublishedTariff;
     seed_local_route(f);

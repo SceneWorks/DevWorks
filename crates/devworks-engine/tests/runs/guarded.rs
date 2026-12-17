@@ -174,11 +174,17 @@ async fn guarded_applied_receipt_settles_after_revocation_without_repeating_its_
     guarded_agent(Scenario::AppliedRecovery).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn guarded_applied_receipt_settles_after_restart_with_skill_drift() {
+    guarded_agent(Scenario::AppliedRecoveryAfterSkillDrift).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     Approval,
     Denial,
     AppliedRecovery,
+    AppliedRecoveryAfterSkillDrift,
 }
 
 /// The scripted destination records a durable side effect in the same real gateway transaction
@@ -236,6 +242,7 @@ async fn guarded_agent(scenario: Scenario) {
         Scenario::Approval => "guarded-approval-store",
         Scenario::Denial => "guarded-denial-store",
         Scenario::AppliedRecovery => "guarded-applied-recovery-store",
+        Scenario::AppliedRecoveryAfterSkillDrift => "guarded-skill-drift-store",
     };
     let store = image_store(&h, store_id);
     seed(&h);
@@ -263,7 +270,8 @@ async fn guarded_agent(scenario: Scenario) {
             )?
             .map_err(|e| StorageError::InvalidRecord(format!("turn: {e:?}")))
     });
-    let references = scenario == Scenario::AppliedRecovery;
+    let after_drift = scenario == Scenario::AppliedRecoveryAfterSkillDrift;
+    let references = scenario == Scenario::AppliedRecovery || after_drift;
     approved_agent(&fx, &ctx, references);
     *wire.arguments.lock().unwrap() = Some(args.clone());
     use devworks_core::ports::IdKind;
@@ -411,7 +419,7 @@ async fn guarded_agent(scenario: Scenario) {
         args.clone(),
     )
     .unwrap();
-    if scenario == Scenario::AppliedRecovery {
+    if references {
         let mut cases = UseCases::new();
         let desktop =
             serde_json::from_value(approval_wait::desktop_record(&app, &fx.user)).unwrap();
@@ -436,7 +444,9 @@ async fn guarded_agent(scenario: Scenario) {
             matches!(app.command(&ctx,descriptor.name,&raw).unwrap(),CommandReply::Recorded {receipt,..} if matches!(&receipt.decision,DomainDecision::Refused{fault} if fault.code == DomainErrorCode::ApprovalRequired))
         );
     }
-    app.dispatch_tool_call(&ctx, &session, &calls[4]).unwrap();
+    if !after_drift {
+        app.dispatch_tool_call(&ctx, &session, &calls[4]).unwrap();
+    }
     app.cancel_tool_call_before_dispatch(&ctx, &session, &calls[6])
         .unwrap();
     assert!(app.dispatch_tool_call(&ctx, &session, &calls[6]).is_err());
@@ -464,19 +474,22 @@ async fn guarded_agent(scenario: Scenario) {
         format!("{missing}").contains("Human reconciliation"),
         "{missing}"
     );
-    let project = ctx.project_id().unwrap().clone();
-    fx.tx(move |_, tx| {
-        scope::append(
-            tx,
-            &project,
-            &devworks_core::services::evals::policy::Policy::source(),
-            1,
-            None,
-        )
-    });
-    app.dispatch_tool_call(&ctx, &session, &calls[7]).unwrap();
-    assert!(app.dispatch_tool_call(&ctx, &session, &calls[7]).is_err());
-    // Lose the running host after the dispatch marker and before a gateway receipt.
+    if !after_drift {
+        let project = ctx.project_id().unwrap().clone();
+        fx.tx(move |_, tx| {
+            scope::append(
+                tx,
+                &project,
+                &devworks_core::services::evals::policy::Policy::source(),
+                1,
+                None,
+            )
+        });
+        app.dispatch_tool_call(&ctx, &session, &calls[7]).unwrap();
+        assert!(app.dispatch_tool_call(&ctx, &session, &calls[7]).is_err());
+    }
+    // Lose the running host while one effect has no receipt and, in the drift case,
+    // the other effect has committed without a transcript response.
     drop(app);
     let (h, store) = fx.into_parts();
     drop(store);
@@ -484,13 +497,61 @@ async fn guarded_agent(scenario: Scenario) {
     let store = image_store(&h, store_id);
     let fx = Fx::over(h, store);
     let resumed_dispatches = Arc::new(AtomicUsize::new(0));
+    let skill_root = fx.h.root.join("drift-skills");
+    if after_drift {
+        let folder = skill_root.join("inspect");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("SKILL.md"),
+            "---\nname: inspect\ndescription: Inspect a task\n---\nReview the current task.",
+        )
+        .unwrap();
+    }
     let app = approval_wait::runtime_with(
         &fx,
         Arc::new(DenyControl(resumed_dispatches.clone())),
         wire,
-        |_| {},
+        |composed| {
+            if after_drift {
+                composed.config.desktop = Some(devworks_engine::runtime::DesktopComposition {
+                    platform: Arc::new(approval_wait::ScriptedDesktop),
+                });
+                composed.config.instructions =
+                    Some(devworks_engine::runtime::InstructionComposition {
+                        source: Arc::new(devworks_adapters::index::NativeSourceTree::new()),
+                        files: Arc::new(devworks_adapters::fs::skills::NativeSkillFiles::new(
+                            &skill_root,
+                        )),
+                        roots: devworks_core::services::instructions::SkillRoots {
+                            shared: None,
+                            harness: skill_root,
+                        },
+                        suites: None,
+                    });
+            }
+        },
     )
     .await;
+    if after_drift {
+        approve_installed_skill(&fx, &app);
+        let fresh = app
+            .dispatch_tool_call(&ctx, &session, &calls[4])
+            .unwrap_err();
+        assert!(
+            matches!(
+                &fresh,
+                StorageError::StorageUnavailable {
+                    cause: Unavailable::UnsupportedRuntime,
+                    ..
+                }
+            ) && fresh
+                .to_string()
+                .contains("skills changed before provider dispatch"),
+            "{fresh}"
+        );
+        app.dispatch_tool_call(&ctx, &session, &calls[7]).unwrap();
+        assert!(app.dispatch_tool_call(&ctx, &session, &calls[7]).is_err());
+    }
     for _ in 0..2 {
         let err = app
             .dispatch_tool_call(&ctx, &session, &calls[5])
@@ -521,7 +582,7 @@ async fn guarded_agent(scenario: Scenario) {
             .unwrap_or_else(|| panic!("missing native tool response for {id}"))
     };
     assert_eq!(result("guarded-0").body["outcome"]["kind"], "Completed");
-    if scenario == Scenario::AppliedRecovery {
+    if references {
         assert_eq!(result("guarded-7").body["outcome"]["kind"], "Completed");
         assert!(
             read(&*fx.store, |r| r.history().event(
@@ -574,10 +635,18 @@ async fn guarded_agent(scenario: Scenario) {
             .any(|r| r.kind == "ToolDispatchStarted"
                 && r.body["call"]["nativeCallId"] == "guarded-2")
     );
-    assert_eq!(
-        result("guarded-4").body["outcome"]["code"],
-        "guarded_prerequisite_unverified"
-    );
+    if after_drift {
+        assert!(!entries.iter().any(|entry| matches!(
+            entry.kind.as_str(),
+            "ToolDispatchStarted" | "ToolResponseRecorded"
+        ) && entry.body["call"]["nativeCallId"]
+            == "guarded-4"));
+    } else {
+        assert_eq!(
+            result("guarded-4").body["outcome"]["code"],
+            "guarded_prerequisite_unverified"
+        );
+    }
     assert_eq!(
         result("guarded-6").body["outcome"]["kind"],
         "CancelledBeforeDispatch"

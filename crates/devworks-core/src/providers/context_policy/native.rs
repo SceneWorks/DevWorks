@@ -298,7 +298,12 @@ pub(crate) fn apply(
                         let resolved = if let (Some(op), Some(raw)) =
                             (operation_id, text.strip_prefix("Tool operation update: "))
                         {
-                            serde_json::from_str::<Value>(raw).ok().filter(|d| d["state"]=="ObservedComplete" && d["operationId"]==op.0.as_str())
+                            serde_json::from_str::<Value>(raw).ok().filter(|d| {
+                                d["state"] == "ObservedComplete"
+                                    && d["operationId"] == op.0.as_str()
+                                    // Receipt of an MCP reply completes transport even when the tool failed.
+                                    && d["untrustedRemoteContent"]["isError"] != true
+                            })
                                 .map(|d|json!({"operationId":op,"revision":d["revision"],"state":"ObservedComplete"}))
                         } else if dreaming
                             && name == "dream_propose"

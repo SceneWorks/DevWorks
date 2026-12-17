@@ -508,7 +508,7 @@ impl NativeProviders {
         targets: Option<&[(Id, Vec<String>)]>,
     ) -> Result<
         Option<devworks_core::services::evals::skill_delivery::SkillEligibility>,
-        StorageError,
+        crate::instruction_guard::InstructionMaterialError,
     > {
         self.verify_material(ctx, context, targets, false)
     }
@@ -520,7 +520,7 @@ impl NativeProviders {
         scoped_skills: bool,
     ) -> Result<
         Option<devworks_core::services::evals::skill_delivery::SkillEligibility>,
-        StorageError,
+        crate::instruction_guard::InstructionMaterialError,
     > {
         let Some(guard) = &self.composition.instruction_guard else {
             return Ok(None);
@@ -666,6 +666,7 @@ impl NativeProviders {
         }
         if let InferenceInput::Generation { context, .. } = &request.input {
             self.verify_material(ctx, context, targets, scoped_skills)
+                .map_err(StorageError::from)
         } else {
             Ok(None)
         }

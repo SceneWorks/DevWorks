@@ -2154,12 +2154,17 @@ pub(crate) fn dispatch_step(
                 "native provider unavailable",
             )
         })?;
+        use crate::instruction_guard::InstructionMaterialError;
         match providers.verify_instruction_material(ctx, &source, targets.as_deref()) {
             Ok(_) => {}
-            Err(StorageError::ScopeDenied | StorageError::ViewUnavailable) if started => {
-                instructions_current = false
-            }
-            Err(error) => return Err(error),
+            Err(
+                InstructionMaterialError::SkillsChanged
+                | InstructionMaterialError::GuidanceChanged
+                | InstructionMaterialError::Storage(
+                    StorageError::ScopeDenied | StorageError::ViewUnavailable,
+                ),
+            ) if started => instructions_current = false,
+            Err(error) => return Err(error.into()),
         }
     }
 

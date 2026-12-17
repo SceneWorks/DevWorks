@@ -431,7 +431,7 @@ fn a_held_tool_call_is_submitted_once_and_again_only_after_a_state_change() {
 
 /// A desktop whose input can be taken over: `desktop.request_control` needs a person's OK, so a
 /// domain command refuses an agent's request `ApprovalRequired`.
-struct ScriptedDesktop;
+pub(super) struct ScriptedDesktop;
 impl DesktopPlatform for ScriptedDesktop {
     fn capabilities(&self) -> DesktopCapabilities {
         DesktopCapabilities {
