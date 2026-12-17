@@ -31,14 +31,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 controller!(ProjectsCtl, projects: ProjectsScreen);
 
-/// The delivery settings a repository may set for itself and the one it only inherits.
-const DELIVERY_KEYS: [&str; 4] = [
-    "delivery.autoMerge",
-    "delivery.mandatoryReview",
-    "delivery.maxReviewFixCycles",
-    "reviews.automationWaitSeconds",
-];
-
 impl Screen for ProjectsScreen {
     type Slot = ProjectsSlot;
     const ID: ScreenId = ScreenId::Projects;
@@ -248,7 +240,7 @@ impl ProjectsCtl<'_, '_> {
             ProjectsSlot::RepositoryDelivery(project.to_owned(), repository.to_owned()),
             "Reading repository delivery settings",
             "settings.read_effective",
-            move |b| ops::repository_settings_read(b, &p, &r, &DELIVERY_KEYS),
+            move |b| ops::repository_settings_read(b, &p, &r, &crate::repository_delivery::keys()),
         );
     }
     fn load_github(&mut self, repository: String, cursor: Option<String>) {
