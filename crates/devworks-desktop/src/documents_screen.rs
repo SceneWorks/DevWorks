@@ -209,40 +209,43 @@ impl DocumentsScreen {
         egui::ScrollArea::vertical()
             .id_salt("document-pane-results")
             .show(ui, |ui| {
-                if !self.validating_access
-                    && let Some(results) = &self.results
-                {
-                    widgets::caption(
-                        ui,
-                        match results.effective_mode {
-                            RetrievalMode::Lexical => "Lexical results",
-                            RetrievalMode::Hybrid => "Hybrid results",
-                            RetrievalMode::Vector => "Vector results",
-                        },
-                    );
-                    if results.completion != QueryCompletion::Complete {
-                        widgets::caption(ui, format!("Search ended with {:?}", results.completion));
-                    }
-                    if results.passages.is_empty() {
-                        ui.label("No matching passages.");
-                    }
-                    for passage in &results.passages {
-                        ui.push_id(passage.chunk_id.as_str(), |ui| {
-                            if ui
-                                .button(format!(
-                                    "Open citation · {}",
-                                    locator(&passage.citation.locator)
-                                ))
-                                .clicked()
-                            {
-                                actions.push(Action::Follow(passage.citation.clone()));
-                            }
+                if let Some(results) = &self.results {
+                    retained(ui, self.validating_access, |ui| {
+                        widgets::caption(
+                            ui,
+                            match results.effective_mode {
+                                RetrievalMode::Lexical => "Lexical results",
+                                RetrievalMode::Hybrid => "Hybrid results",
+                                RetrievalMode::Vector => "Vector results",
+                            },
+                        );
+                        if results.completion != QueryCompletion::Complete {
                             widgets::caption(
                                 ui,
-                                passage.text.chars().take(220).collect::<String>(),
+                                format!("Search ended with {:?}", results.completion),
                             );
-                        });
-                    }
+                        }
+                        if results.passages.is_empty() {
+                            ui.label("No matching passages.");
+                        }
+                        for passage in &results.passages {
+                            ui.push_id(passage.chunk_id.as_str(), |ui| {
+                                if ui
+                                    .button(format!(
+                                        "Open citation · {}",
+                                        locator(&passage.citation.locator)
+                                    ))
+                                    .clicked()
+                                {
+                                    actions.push(Action::Follow(passage.citation.clone()));
+                                }
+                                widgets::caption(
+                                    ui,
+                                    passage.text.chars().take(220).collect::<String>(),
+                                );
+                            });
+                        }
+                    });
                     ui.separator();
                 }
                 if self.list.loading() && !self.list.loaded {
@@ -294,17 +297,23 @@ impl DocumentsScreen {
         actions: &mut Vec<Action>,
     ) {
         egui::ScrollArea::vertical().id_salt("document-pane-detail").show(ui, |ui| {
-            if self.validating_access {
-                ui.label("Checking access to retained sources…");
-                return;
-            }
+            // A re-check keeps the pane's layout (DW-463): retained content stays in its space
+            // but invisible (unpainted, not interactive, absent from accessibility) until the
+            // check confirms it, and the controls stay where they are, disabled meanwhile. So
+            // the pane neither blanks nor moves, and the destination picker, which lists
+            // projects rather than content, stays open and usable.
+            let checking = self.validating_access;
+            // Its line is always there, so a check that comes and goes does not move the pane.
+            widgets::caption(ui, if checking { "Checking access to retained sources…" } else { " " });
             if let Some(citation) = &self.citation {
-                ui.heading("Exact citation");
-                widgets::caption(ui, locator(&citation.citation.locator));
-                if let CitationSource::Managed { version, extraction_revision } = &citation.citation.source {
-                    widgets::caption(ui, format!("Version {} · extraction {}", version.version_id.as_str(), extraction_revision.as_str()));
-                }
-                ui.label(&citation.text.0);
+                retained(ui, checking, |ui| {
+                    ui.heading("Exact citation");
+                    widgets::caption(ui, locator(&citation.citation.locator));
+                    if let CitationSource::Managed { version, extraction_revision } = &citation.citation.source {
+                        widgets::caption(ui, format!("Version {} · extraction {}", version.version_id.as_str(), extraction_revision.as_str()));
+                    }
+                    ui.label(&citation.text.0);
+                });
                 ui.separator();
             }
             let Some(detail) = &self.detail else {
@@ -315,73 +324,107 @@ impl DocumentsScreen {
                 }
                 return;
             };
-            ui.heading(&detail.title.0);
+            retained(ui, checking, |ui| ui.heading(&detail.title.0));
             let Some(version) = detail.selected_version.as_ref() else {
                 ui.label("This version is unavailable.");
                 return;
             };
-            document_provenance(ui, detail, projects);
-            widgets::caption(ui, format!("{} · {} bytes", version.media_type, version.byte_length.get()));
-            widgets::caption(ui, format!("Version {}", version.version_id.as_str()));
-            ui.label(version.sha256.as_str()).on_hover_text("Source SHA-256");
-            ui.horizontal_wrapped(|ui| {
-                if matches!(version.media_type.as_str(), "text/plain" | "text/markdown")
-                    && ui.button("View original text").clicked()
-                {
-                    actions.push(Action::ViewOriginal(version.clone()));
-                }
-                if ui.button("Save original…").clicked() {
-                    actions.push(Action::ExportOriginal(version.clone(), detail.title.0.clone()));
-                }
+            retained(ui, checking, |ui| {
+                document_provenance(ui, detail, projects);
+                widgets::caption(ui, format!("{} · {} bytes", version.media_type, version.byte_length.get()));
+                widgets::caption(ui, format!("Version {}", version.version_id.as_str()));
+                ui.label(version.sha256.as_str()).on_hover_text("Source SHA-256");
+            });
+            ui.add_enabled_ui(!checking, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if matches!(version.media_type.as_str(), "text/plain" | "text/markdown")
+                        && ui.button("View original text").clicked()
+                    {
+                        actions.push(Action::ViewOriginal(version.clone()));
+                    }
+                    if ui.button("Save original…").clicked() {
+                        actions.push(Action::ExportOriginal(version.clone(), detail.title.0.clone()));
+                    }
+                });
             });
             if let Some(original) = &self.original {
-                ui.label(original);
+                retained(ui, checking, |ui| ui.label(original));
             }
             ui.separator();
-            document_status(ui, detail, projects);
+            retained(ui, checking, |ui| document_status(ui, detail, projects));
             let owned = match &detail.scope {
                 DataScope::Workspace => self.project.is_none(),
                 DataScope::Project { project_id } => self.project.as_deref() == Some(project_id.0.as_str()),
             };
             ui.add_enabled_ui(!self.busy(), |ui| {
                 if owned {
-                    ui.horizontal_wrapped(|ui| {
-                        for change in [Change::Index, Change::Retry, Change::Reextract, Change::Disable, Change::Remove] {
-                            if ui.button(change.label()).clicked() { actions.push(Action::Change(change)); }
-                        }
-                        if detail.index_activity.as_ref().is_some_and(|a| matches!(a.stage.as_str(), "Queued" | "Indexing" | "Held"))
-                            && ui.button(Change::Cancel.label()).clicked()
-                        {
-                            actions.push(Action::Change(Change::Cancel));
-                        }
-                        if detail.current_version.is_some() && ui.button("Replace source…").clicked() {
-                            actions.push(Action::Pick { replacement: true });
-                        }
+                    ui.add_enabled_ui(!checking, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for change in [Change::Index, Change::Retry, Change::Reextract, Change::Disable, Change::Remove] {
+                                if ui.button(change.label()).clicked() { actions.push(Action::Change(change)); }
+                            }
+                            if detail.index_activity.as_ref().is_some_and(|a| matches!(a.stage.as_str(), "Queued" | "Indexing" | "Held"))
+                                && ui.button(Change::Cancel.label()).clicked()
+                            {
+                                actions.push(Action::Change(Change::Cancel));
+                            }
+                            if detail.current_version.is_some() && ui.button("Replace source…").clicked() {
+                                actions.push(Action::Pick { replacement: true });
+                            }
+                        });
                     });
                 }
-                project_picker(ui, "Destination project", &mut self.target_project, projects, "Choose a project");
+                destination_picker(ui, &mut self.target_project, projects);
                 if let Some(target) = &self.target_project
                     && !matches!(&detail.scope, DataScope::Project { project_id } if project_id.0.as_str() == target)
                 {
-                    ui.horizontal_wrapped(|ui| {
-                        for change in [Change::Share, Change::Move] {
-                            if ui.button(change.label()).clicked() { actions.push(Action::Change(change)); }
-                        }
+                    ui.add_enabled_ui(!checking, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for change in [Change::Share, Change::Move] {
+                                if ui.button(change.label()).clicked() { actions.push(Action::Change(change)); }
+                            }
+                        });
                     });
                 }
             });
             ui.separator();
-            widgets::caption(ui, format!("{} retained versions", detail.retained_version_count.get()));
-            for retained in &detail.retained_versions.0 {
-                if ui.selectable_label(retained.version_id == version.version_id, retained.version_id.as_str()).clicked() {
-                    actions.push(Action::Select(retained.clone()));
+            retained(ui, checking, |ui| {
+                widgets::caption(ui, format!("{} retained versions", detail.retained_version_count.get()));
+                for retained in &detail.retained_versions.0 {
+                    if ui.selectable_label(retained.version_id == version.version_id, retained.version_id.as_str()).clicked() {
+                        actions.push(Action::Select(retained.clone()));
+                    }
                 }
-            }
-            if detail.next_version_cursor.is_some() && ui.button("More versions").clicked() {
+            });
+            if detail.next_version_cursor.is_some()
+                && ui.add_enabled(!checking, egui::Button::new("More versions")).clicked()
+            {
                 actions.push(Action::MoreVersions);
             }
         });
     }
+}
+
+/// Draws retained document content in its own space. While its access is being checked it is
+/// invisible there: not painted, not interactive and absent from accessibility.
+fn retained<R>(ui: &mut Ui, checking: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope(|ui| {
+        if checking {
+            ui.set_invisible();
+        }
+        add(ui)
+    })
+    .inner
+}
+
+fn destination_picker(ui: &mut Ui, target: &mut Option<String>, projects: &[(String, String)]) {
+    project_picker(
+        ui,
+        "Destination project",
+        target,
+        projects,
+        "Choose a project",
+    );
 }
 
 fn project_picker(
