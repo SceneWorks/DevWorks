@@ -170,8 +170,8 @@ impl GitFault {
     pub fn cancelled(&self) -> bool {
         matches!(self, Self::Helper(HelperFault::Cancelled))
     }
-    /// Git did not exit on its own: a signal from outside this host's cancellation, deadline
-    /// and output bound ended it. Its answer is unknown, not a Git "no".
+    /// A signal ended Git while its run was not asked to stop and was within its deadline and
+    /// output bound. Its answer is unknown, not a Git "no".
     pub fn terminated(&self) -> bool {
         matches!(self, Self::Helper(HelperFault::Failed { code: None, .. }))
     }

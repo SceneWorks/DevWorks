@@ -179,7 +179,8 @@ fn source_selection(query: &GraphQuery) -> Option<CodeSourceSelection> {
 /// How long after a query's deadline the store still lets its answer finish. The budget ends the
 /// work at the deadline and publishes what it found (completion `Deadline`); an interrupt at the
 /// same instant would instead abort the snapshot, which callers see as `Cancelled`. The store's
-/// interrupt stays the bound for a single statement that never reaches a budget check.
+/// interrupt stays the bound for a single statement that never reaches a budget check. A
+/// snapshot that only opens after the deadline is still refused, up to this long later.
 const ANSWER_GRACE_MS: i64 = 2_000;
 fn metadata_query(query: &GraphQuery) -> bool {
     matches!(

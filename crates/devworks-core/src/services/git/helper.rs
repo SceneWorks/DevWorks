@@ -365,6 +365,11 @@ impl SupervisedHelpers {
             }
             std::thread::sleep(Duration::from_millis(5));
         };
+        // A signal that ended the tree while this run was asked to stop (the host stopping it)
+        // is that cancellation, not an outside signal.
+        if exit.is_none() && stop() {
+            return Err(HelperFault::Cancelled);
+        }
         let (stdout, over) = out.join().unwrap_or_default();
         let (stderr, _) = err.join().unwrap_or_default();
         if over {
