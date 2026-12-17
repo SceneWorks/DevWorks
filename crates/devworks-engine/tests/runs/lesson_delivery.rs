@@ -54,7 +54,13 @@ fn command(fx: &Fx, app: &Runtime, op: &str, mut body: Value) -> Value {
 }
 
 /// Records a lesson the person states in `project` under `applicability`; returns its id.
-fn record_lesson(fx: &Fx, app: &Runtime, project: &str, text: &str, applicability: Value) -> Id {
+pub(super) fn record_lesson(
+    fx: &Fx,
+    app: &Runtime,
+    project: &str,
+    text: &str,
+    applicability: Value,
+) -> Id {
     let value = command(
         fx,
         app,
@@ -71,7 +77,7 @@ fn record_lesson(fx: &Fx, app: &Runtime, project: &str, text: &str, applicabilit
 }
 
 /// Applicability restricted to `tools` and `harness` (empty and `None`: unrestricted).
-fn applying(tools: &[&str], harness: Option<&str>) -> Value {
+pub(super) fn applying(tools: &[&str], harness: Option<&str>) -> Value {
     let mut a = json!({"activities":[],"paths":[],"tools":tools,"repositoryIds":[]});
     if let Some(h) = harness {
         a["harness"] = json!(h);

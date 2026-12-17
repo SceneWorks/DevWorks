@@ -4,7 +4,8 @@ use devworks_core::protocol::provider::{CompleteToolCall, ProviderBody};
 use serde::{Deserialize, Serialize};
 
 const PREFIX: &str = "DEVWORKS_GUARDED_V1";
-pub(crate) const INSTRUCTIONS: &str = r#"To preplan dependent calls, emit the selected native tool calls with their final arguments in one response. Begin assistant text with DEVWORKS_GUARDED_V1 followed by JSON such as {"steps":[{"tool":"first_wire_name"},{"tool":"second_wire_name","when":{"kind":"completed","after":0}}]}. List every call in native ordinal order. Use 2 through 8 steps. Each step after the first needs one earlier zero-based dependency. Use completed for a successful synchronous receipt, operationSucceeded for a journaled process that exits successfully, or trailMatch for a Dreaming work-trail summary that contains the exact kind, id and expected_hash of the dependent full read. A skipped call returns control to you."#;
+pub(crate) const INSTRUCTIONS: &str =
+    devworks_core::services::evals::policy::Policy::GUARDED_INSTRUCTIONS;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

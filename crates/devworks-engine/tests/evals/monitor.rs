@@ -842,6 +842,8 @@ fn assert_projected_sources(
             &attempt,
             None,
             &delivery,
+            None,
+            &[],
             Some(&SkillEligibility::from_selection(
                 session.project_id.clone(),
                 None,
@@ -856,9 +858,11 @@ fn assert_projected_sources(
             },
         )
     });
+    let sources =
+        sources.expect("The projected continuation must resolve both original broker witnesses");
     assert!(
-        sources.is_some(),
-        "The projected continuation must resolve both original broker witnesses"
+        !sources.iter().any(|s| s.kind == "eval.policy"),
+        "an unguarded turn records no execution policy"
     );
 }
 

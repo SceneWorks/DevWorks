@@ -1995,12 +1995,17 @@ impl NativeProviders {
         capabilities.binding = binding.clone();
         Ok(capabilities)
     }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preparation records eval sources against the request's exact authority fences"
+    )]
     fn prepare(
         &self,
         context: &InvocationContext,
         request: &InferenceRequest,
         attempt: &StoredInferenceAttempt,
         targets: Option<&[(Id, Vec<String>)]>,
+        fences: &[devworks_core::ports::AuthorityFence],
         scoped_skill: Option<&devworks_core::services::instructions::scoped::SkillWitness>,
         trial_cache: bool,
     ) -> Result<PreparedNative, StorageError> {
@@ -2176,6 +2181,9 @@ impl NativeProviders {
             use devworks_core::services::evals::skill_delivery::{
                 RecordedNativeRevisions, provider_role,
             };
+            // Only the applied guarded policy authorizes the guarded instructions; the send
+            // gate requires the same policy's material fence.
+            let guarded = policy.as_ref().is_some_and(|p| p.policy.guarded);
             let role_revision =
                 read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
                     use devworks_core::settings::catalog::AgentRole;
@@ -2191,10 +2199,10 @@ impl NativeProviders {
                         attempt.project_id.as_ref(),
                     )
                     .ok();
-                    let digest = &delivery.role_instruction_digest;
                     if let Some(effective) =
-                        effective.filter(|role| sha256_hex(role.text.as_bytes()) == *digest)
+                        effective.filter(|role| delivery.role_prefix_is(Some(&role.text), guarded))
                     {
+                        let digest = sha256_hex(effective.text.as_bytes());
                         let scope = devworks_core::ports::storage::ConfigScope::from(
                             &effective.source.source_scope,
                         );
@@ -2220,7 +2228,7 @@ impl NativeProviders {
                     // The initial assignment may still be on the role saved at launch.
                     if let Some(assignment) = attempt.assignment_id.as_ref()
                         && let Some(source) = read.runs().agent_assignment_context(assignment)?
-                        && sha256_hex(source.role_instructions.as_bytes()) == *digest
+                        && delivery.role_prefix_is(Some(&source.role_instructions), guarded)
                     {
                         return Ok(Some(source.role_revisions.to_string()));
                     }
@@ -2268,6 +2276,8 @@ impl NativeProviders {
                         attempt,
                         role,
                         delivery,
+                        policy.as_ref(),
+                        fences,
                         skill_eligibility.as_ref(),
                         route.as_str(),
                         &tools_digest,
@@ -2387,6 +2397,7 @@ impl OwnedInferenceSource for LazySource {
             &self.request,
             attempt,
             self.instruction_targets.as_deref(),
+            &self.source_fences,
             self.source_fences.iter().find_map(|fence| match fence {
                 devworks_core::ports::AuthorityFence::ScopedSkill { witness } if scoped_skills => {
                     Some(witness.as_ref())
