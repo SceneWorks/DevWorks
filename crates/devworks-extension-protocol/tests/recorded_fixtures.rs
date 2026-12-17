@@ -106,7 +106,7 @@ fn check(case: &Fixture) -> Option<Result<(), String>> {
 fn package_and_codec_fixtures_match_recorded_outcomes() {
     let cases: Vec<Fixture> =
         serde_json::from_str(&contracts("provider-package-fixtures.json")).unwrap();
-    assert_eq!(cases.len(), 134);
+    assert_eq!(cases.len(), 135);
     let mut checked = BTreeMap::<&str, usize>::new();
     let mut failures = Vec::new();
     for case in &cases {
@@ -120,8 +120,8 @@ fn package_and_codec_fixtures_match_recorded_outcomes() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    // 66 public-protocol cases; the other 68 belong to devworks-core.
-    assert_eq!(checked.values().sum::<usize>(), 66, "{checked:?}");
+    // 67 public-protocol cases; the other 68 belong to devworks-core.
+    assert_eq!(checked.values().sum::<usize>(), 67, "{checked:?}");
 }
 
 #[test]
