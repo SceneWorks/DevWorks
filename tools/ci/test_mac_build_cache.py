@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Exercise real filesystem decisions in an isolated runner cache."""
 
+import contextlib
+import fcntl
+import io
 import os
 from pathlib import Path
 import plistlib
@@ -10,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -107,15 +111,111 @@ class MacBuildCacheTests(unittest.TestCase):
         self.assertTrue(self.artifact.is_file())
         self.assert_neighbor_retained()
 
+    def prepare_in_process(self, minimum_free, busy, free=None):
+        """Run prepare with the runners in busy (a set, or None) running jobs."""
+        helper = runpy.run_path(str(SCRIPT))
+        replaced = {"busy_runners": lambda: busy}
+        if free is not None:
+            replaced["available_kib"] = free
+        output = io.StringIO()
+        with mock.patch.dict(helper["enforce"].__globals__, replaced):
+            with contextlib.redirect_stdout(output):
+                try:
+                    helper["enforce"]("prepare", self.target, 4096, minimum_free)
+                except helper["CacheError"] as error:
+                    return output.getvalue(), str(error)
+        return output.getvalue(), None
+
+    def add_neighbor(self, name, started):
+        cache = self.root / name / "target-macos"
+        cache.mkdir(parents=True)
+        (cache / "artifact").write_bytes(os.urandom(64 * 1024))
+        (self.root / name / "last-prepare").touch()
+        os.utime(self.root / name / "last-prepare", (started, started))
+        return cache
+
     def test_prepare_fails_when_free_space_remains_below_the_floor(self):
         floor = (shutil.disk_usage(self.root).total // 1024) + 1024
-        result = self.invoke(minimum_free=floor)
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("volume is below its free-space minimum", result.stdout)
-        self.assertIn("available on the macOS build volume", result.stderr)
-        self.assertIn(f"need at least {floor} KiB", result.stderr)
+        output, error = self.prepare_in_process(floor, busy={"runner-b"})
+        self.assertIn("keeping runner-b's cache: that runner is running a job", output)
+        self.assertIn("volume is below its free-space minimum", output)
+        self.assertIn("available on the macOS build volume", error)
+        self.assertIn(f"need at least {floor} KiB", error)
         self.assertFalse(self.artifact.exists())
         self.assert_neighbor_retained()
+
+    def test_prepare_removes_idle_neighbors_least_recently_started_first(self):
+        older = self.add_neighbor("runner-c", started=1_000)
+        newer = self.add_neighbor("runner-d", started=2_000)
+        floor = 1_000_000
+
+        def free(_target):
+            return floor if not older.exists() else floor - 1
+
+        output, error = self.prepare_in_process(floor, busy={"runner-b"}, free=free)
+        self.assertIsNone(error, output)
+        self.assertIn("removed idle runner runner-c's cache", output)
+        self.assertFalse(older.exists())
+        self.assertTrue((newer / "artifact").is_file())
+        self.assertTrue(self.artifact.is_file())
+        self.assertIn("retaining the existing cache", output)
+        self.assert_neighbor_retained()
+
+    def test_prepare_keeps_a_neighbor_whose_cargo_lock_is_held(self):
+        building = self.add_neighbor("runner-c", started=1_000)
+        lock_path = building / "debug" / ".cargo-lock"
+        lock_path.parent.mkdir()
+        lock_path.touch()
+        held = os.open(lock_path, os.O_RDWR)
+        self.addCleanup(os.close, held)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        floor = (shutil.disk_usage(self.root).total // 1024) + 1024
+        output, error = self.prepare_in_process(floor, busy=set())
+        self.assertIn("keeping runner-c's cache: a cargo lock in it is held", output)
+        self.assertTrue((building / "artifact").is_file())
+        self.assertFalse(self.neighbor.exists())
+        self.assertIn("need at least", error)
+
+    def test_prepare_and_finish_wait_for_the_mac_lock_before_touching_a_cache(self):
+        helper = runpy.run_path(str(SCRIPT))
+        fresh = self.root / "runner-new" / "target-macos"
+        for phase in ("prepare", "finish"):
+            with self.subTest(phase=phase):
+                held = helper["lock_mac"](self.root)
+                worker = threading.Thread(
+                    target=helper["enforce"], args=(phase, fresh, 4096, 1)
+                )
+                with contextlib.redirect_stdout(io.StringIO()):
+                    worker.start()
+                    worker.join(0.5)
+                    self.assertTrue(worker.is_alive())
+                    self.assertFalse(fresh.exists())
+                    os.close(held)
+                    worker.join(10)
+                self.assertFalse(worker.is_alive())
+                self.assertTrue(fresh.is_dir())
+                shutil.rmtree(fresh.parent)
+
+    def test_prepare_removes_no_neighbor_when_workers_cannot_be_named(self):
+        floor = (shutil.disk_usage(self.root).total // 1024) + 1024
+        output, error = self.prepare_in_process(floor, busy=None)
+        self.assertIn("cannot tell which runners on this Mac are running jobs", output)
+        self.assertIn("need at least", error)
+        self.assert_neighbor_retained()
+
+    def test_busy_runners_names_each_live_worker_from_its_runner_settings(self):
+        helper = runpy.run_path(str(SCRIPT))
+        named = self.root / "install-a"
+        (named / "bin").mkdir(parents=True)
+        (named / ".runner").write_text('\ufeff{"agentName": "mac-a"}', encoding="utf-8")
+        listing = f"/sbin/launchd\n{named}/bin/Runner.Listener\n{named}/bin/Runner.Worker\n"
+        with mock.patch("subprocess.check_output", return_value=listing):
+            self.assertEqual(helper["busy_runners"](), {"mac-a"})
+        unnamed = self.root / "install-b" / "bin" / "Runner.Worker"
+        for extra in (str(unnamed), "Runner.Worker"):
+            with self.subTest(worker=extra):
+                with mock.patch("subprocess.check_output", return_value=f"{listing}{extra}\n"):
+                    self.assertIsNone(helper["busy_runners"]())
 
     def test_finish_warns_when_eviction_cannot_restore_volume_headroom(self):
         floor = (shutil.disk_usage(self.root).total // 1024) + 1024
