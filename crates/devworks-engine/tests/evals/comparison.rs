@@ -218,6 +218,12 @@ fn recorded_session_with_skill(
                 source_id: id("new-route-tool"), kind: "eval.tool".into(), source_revision: 1,
                 artifact: None, token_estimate: 1, disposition: SourceDisposition::Included,
             });
+            // An applied guarded policy is recorded only on the turns it governed.
+            sources.push(ContextSourceInput {
+                source_id: devworks_core::services::evals::policy::Policy::source(),
+                kind: "eval.policy".into(), source_revision: 1,
+                artifact: None, token_estimate: 1, disposition: SourceDisposition::Included,
+            });
         }
         if complete {sources.push(revision_manifest(&sources)?);}
         for (index, source) in sources.into_iter().enumerate() {
@@ -692,6 +698,9 @@ fn comparison_production_keeps_regrade_provenance_and_discloses_confounding() {
         let added = changes.iter().find(|change| change.source_id == id("new-route-tool")).unwrap();
         assert!(added.baseline.is_empty());
         assert_eq!(added.candidate.len(), 1);
+        let policy = changes.iter().find(|change| change.kind.0 == "eval.policy").unwrap();
+        assert!(policy.baseline.is_empty());
+        assert_eq!(policy.candidate.iter().map(Revision::get).collect::<Vec<_>>(), [1]);
     });
 }
 

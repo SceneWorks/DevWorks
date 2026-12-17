@@ -67,6 +67,8 @@ pub fn prepared_sources(
     attempt: &StoredInferenceAttempt,
     role: Option<AgentRole>,
     delivery: &RecordedProviderContext,
+    policy: Option<&super::policy::Applied>,
+    fences: &[crate::ports::AuthorityFence],
     eligibility: Option<&SkillEligibility>,
     route: &str,
     tools: &str,
@@ -172,14 +174,57 @@ pub fn prepared_sources(
             );
         }
     }
+    // The applied guarded policy changes the delivered instructions and tool dispatch.
+    let guarded = policy.filter(|p| p.policy.guarded);
+    if let Some(applied) = guarded {
+        let Ok(generation @ 1..) = i64::try_from(applied.revision) else {
+            return Ok(None);
+        };
+        let digest = serde_json::to_value(applied.policy)
+            .ok()
+            .and_then(|v| canonical_digest(&v).ok())
+            .ok_or_else(|| super::invalid("applied policy"))?;
+        add(
+            &mut out,
+            "eval.policy",
+            super::policy::Policy::source(),
+            generation,
+            &digest,
+        );
+    }
+    let guarded = guarded.is_some();
+    // Delivered lesson rules follow the role prefix, stamped by claim and revision.
+    for lesson in &delivery.lessons {
+        // An approved scoped replacement delivers other text under the same claim revision.
+        if fences.iter().any(|fence| {
+            matches!(fence, crate::ports::AuthorityFence::ScopedLesson { witness }
+                if witness.claim == lesson.claim_id)
+        }) {
+            return Ok(None);
+        }
+        let Some(record) = read
+            .knowledge()
+            .knowledge_history_at(&lesson.claim_id, lesson.revision)?
+        else {
+            return Ok(None);
+        };
+        add(
+            &mut out,
+            "eval.rule",
+            lesson.claim_id.clone(),
+            lesson.revision,
+            &super::adoption::knowledge::rule_content(&record.snapshot),
+        );
+    }
     if let Some(role) = role {
         let Ok(actual) = role_instructions(read.configuration(), role, attempt.project_id.as_ref())
         else {
             return Ok(None);
         };
-        if sha256_hex(actual.text.as_bytes()) != delivery.role_instruction_digest {
+        if !delivery.role_prefix_is(Some(&actual.text), guarded) {
             return Ok(None);
         }
+        let role_digest = sha256_hex(actual.text.as_bytes());
         let scope = ConfigScope::from(&actual.source.source_scope);
         let id = role_item_id(role, &scope);
         let row = if let Some(n) = read
@@ -189,7 +234,7 @@ pub fn prepared_sources(
         {
             read.instructions()
                 .instruction_revision(&id, n)?
-                .filter(|r| r.content["sha256"].as_str() == Some(&delivery.role_instruction_digest))
+                .filter(|r| r.content["sha256"].as_str() == Some(&role_digest))
         } else {
             None
         };
@@ -227,7 +272,7 @@ pub fn prepared_sources(
             (actual.source.revision.get(), setting_digest)
         };
         add(&mut out, "eval.role", id, rev, &digest);
-    } else if delivery.role_instruction_digest == sha256_hex(b"") {
+    } else if delivery.role_prefix_is(None, guarded) {
         out.push(absent("eval.role"));
     } else {
         return Ok(None);

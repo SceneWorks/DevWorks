@@ -493,18 +493,33 @@ pub(super) async fn takeover_with(
     AgentRecord,
     Value,
 ) {
+    takeover_with_composed(fx, wire, |_| {}).await
+}
+
+/// `takeover_with`, with a further adjustment of the runtime's composition.
+pub(super) async fn takeover_with_composed(
+    fx: &Fx,
+    wire: Arc<dyn StreamingHttp>,
+    adjust: impl FnOnce(&mut Composition),
+) -> (
+    Arc<devworks_engine::Runtime>,
+    InvocationContext,
+    AgentRecord,
+    Value,
+) {
     let authority = Arc::new(Counting {
         counted: TAKEOVER,
         submissions: Arc::new(AtomicUsize::new(0)),
         real: Some((fx.store.clone(), fx.h.clock())),
     });
-    takeover_authority(fx, wire, authority).await
+    takeover_composed(fx, wire, authority, adjust).await
 }
 
-pub(super) async fn takeover_authority(
+pub(super) async fn takeover_composed(
     fx: &Fx,
     wire: Arc<dyn StreamingHttp>,
     authority: Arc<dyn AuthorityPort>,
+    adjust: impl FnOnce(&mut Composition),
 ) -> (
     Arc<devworks_engine::Runtime>,
     InvocationContext,
@@ -528,6 +543,7 @@ pub(super) async fn takeover_authority(
         composed.config.desktop = Some(devworks_engine::runtime::DesktopComposition {
             platform: Arc::new(ScriptedDesktop),
         });
+        adjust(composed);
     })
     .await;
     let (context, primary) = pinned_agent_session(fx);
