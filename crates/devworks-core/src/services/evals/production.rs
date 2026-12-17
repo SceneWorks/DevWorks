@@ -67,6 +67,7 @@ pub fn prepared_sources(
     attempt: &StoredInferenceAttempt,
     role: Option<AgentRole>,
     delivery: &RecordedProviderContext,
+    guarded: bool,
     eligibility: Option<&SkillEligibility>,
     route: &str,
     tools: &str,
@@ -172,14 +173,31 @@ pub fn prepared_sources(
             );
         }
     }
+    // Delivered lesson rules follow the role prefix, stamped by claim and revision.
+    for lesson in &delivery.lessons {
+        let Some(record) = read
+            .knowledge()
+            .knowledge_history_at(&lesson.claim_id, lesson.revision)?
+        else {
+            return Ok(None);
+        };
+        add(
+            &mut out,
+            "eval.rule",
+            lesson.claim_id.clone(),
+            lesson.revision,
+            &super::adoption::knowledge::rule_content(&record.snapshot),
+        );
+    }
     if let Some(role) = role {
         let Ok(actual) = role_instructions(read.configuration(), role, attempt.project_id.as_ref())
         else {
             return Ok(None);
         };
-        if sha256_hex(actual.text.as_bytes()) != delivery.role_instruction_digest {
+        if !delivery.role_prefix_is(Some(&actual.text), guarded) {
             return Ok(None);
         }
+        let role_digest = sha256_hex(actual.text.as_bytes());
         let scope = ConfigScope::from(&actual.source.source_scope);
         let id = role_item_id(role, &scope);
         let row = if let Some(n) = read
@@ -189,7 +207,7 @@ pub fn prepared_sources(
         {
             read.instructions()
                 .instruction_revision(&id, n)?
-                .filter(|r| r.content["sha256"].as_str() == Some(&delivery.role_instruction_digest))
+                .filter(|r| r.content["sha256"].as_str() == Some(&role_digest))
         } else {
             None
         };
@@ -227,7 +245,7 @@ pub fn prepared_sources(
             (actual.source.revision.get(), setting_digest)
         };
         add(&mut out, "eval.role", id, rev, &digest);
-    } else if delivery.role_instruction_digest == sha256_hex(b"") {
+    } else if delivery.role_prefix_is(None, guarded) {
         out.push(absent("eval.role"));
     } else {
         return Ok(None);

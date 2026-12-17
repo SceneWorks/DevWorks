@@ -118,6 +118,15 @@ pub enum SkillDisposition {
 }
 
 impl RecordedProviderContext {
+    /// Whether the unstamped instruction prefix is exactly `role`, followed by the guarded
+    /// tool instructions only when an applied guarded policy inserted them.
+    pub fn role_prefix_is(&self, role: Option<&str>, guarded: bool) -> bool {
+        let guard = guarded.then_some(crate::kernel::optimization::Policy::GUARDED_INSTRUCTIONS);
+        let prefix: Vec<&str> = role.into_iter().chain(guard).collect();
+        crate::fingerprint::sha256_hex(prefix.join("\n\n").as_bytes())
+            == self.role_instruction_digest
+    }
+
     pub fn from_material(context: &ProviderContext) -> Self {
         Self::from_projection(context, &ToolSourceDigests::new())
     }
@@ -128,11 +137,12 @@ impl RecordedProviderContext {
             .iter()
             .map(|s| s.sources.len())
             .sum();
-        // The encoder has validated the suffix and catalog positions.
-        let prefix_count = context
-            .instructions
-            .len()
-            .saturating_sub(guide_count + usize::from(context.skill_stamp.is_some()));
+        // The encoder has validated the suffix, catalog and lesson positions.
+        let prefix_count = context.instructions.len().saturating_sub(
+            guide_count
+                + usize::from(context.skill_stamp.is_some())
+                + usize::from(context.lesson_stamp.is_some()),
+        );
         let prefix: Vec<_> = context.instructions[..prefix_count]
             .iter()
             .filter(|block| block.text != crate::providers::instructions::TOOL_WINDOW_NOTICE)

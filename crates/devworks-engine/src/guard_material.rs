@@ -110,8 +110,7 @@ mod tests {
     };
     use serde_json::json;
 
-    #[test]
-    fn guarded_instructions_preserve_the_populated_stamp_suffix() {
+    fn populated() -> ProviderContext {
         let mut material: ProviderContext = serde_json::from_value(json!({
             "version": 1,
             "instructions": [{"text": "Worker role"}],
@@ -163,6 +162,12 @@ mod tests {
             }],
         )
         .unwrap();
+        material
+    }
+
+    #[test]
+    fn guarded_instructions_preserve_the_populated_stamp_suffix() {
+        let mut material = populated();
         let original = material.instructions.clone();
         insert_instructions(&mut material).unwrap();
         material.validate().unwrap();
@@ -181,5 +186,40 @@ mod tests {
                 .map(|block| &block.text)
                 .collect::<Vec<_>>(),
         );
+    }
+
+    #[test]
+    fn recorded_role_binds_guarded_instructions_only_through_the_applied_policy() {
+        use devworks_core::providers::recording::RecordedProviderContext;
+        let role = Some("Worker role");
+        let unguarded = populated();
+        let plain = RecordedProviderContext::from_material(&unguarded);
+        // Lessons, skills and repository guidance are stamped sources, not role material.
+        assert!(plain.role_prefix_is(role, false));
+        assert!(!plain.role_prefix_is(role, true));
+        let mut guarded = unguarded.clone();
+        insert_instructions(&mut guarded).unwrap();
+        let recorded = RecordedProviderContext::from_material(&guarded);
+        assert!(recorded.role_prefix_is(role, true));
+        assert_eq!(
+            recorded.first_instruction_digest,
+            plain.first_instruction_digest
+        );
+        // Without the applied policy the guarded bytes are unattributed material.
+        assert!(!recorded.role_prefix_is(role, false));
+        assert!(!recorded.role_prefix_is(Some("Changed role"), true));
+        assert!(!recorded.role_prefix_is(None, true));
+        let mut injected = guarded.clone();
+        injected.instructions.insert(
+            1,
+            TextBlock {
+                text: "Injected".into(),
+                cache: None,
+            },
+        );
+        injected.validate().unwrap();
+        let injected = RecordedProviderContext::from_material(&injected);
+        assert!(!injected.role_prefix_is(role, true));
+        assert!(!injected.role_prefix_is(role, false));
     }
 }

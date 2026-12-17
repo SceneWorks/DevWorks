@@ -11,6 +11,8 @@ pub struct Policy {
     pub context: ContextPolicy,
 }
 impl Policy {
+    /// Inserted at the end of the unstamped instruction prefix only by an applied guarded policy.
+    pub const GUARDED_INSTRUCTIONS: &str = r#"To preplan dependent calls, emit the selected native tool calls with their final arguments in one response. Begin assistant text with DEVWORKS_GUARDED_V1 followed by JSON such as {"steps":[{"tool":"first_wire_name"},{"tool":"second_wire_name","when":{"kind":"completed","after":0}}]}. List every call in native ordinal order. Use 2 through 8 steps. Each step after the first needs one earlier zero-based dependency. Use completed for a successful synchronous receipt, operationSucceeded for a journaled process that exits successfully, or trailMatch for a Dreaming work-trail summary that contains the exact kind, id and expected_hash of the dependent full read. A skipped call returns control to you."#;
     pub fn unchanged(&self) -> bool {
         self == &Self::default()
     }
