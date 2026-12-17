@@ -82,7 +82,12 @@ impl StreamingHttp for GuardWire {
         ))))
     }
 }
-fn approved_agent(fx: &Fx, ctx: &InvocationContext, references: bool) {
+/// Configure the agent's tools and tier route, then approve `policy` for its native turn.
+fn approved_agent(
+    fx: &Fx,
+    ctx: &InvocationContext,
+    policy: Option<devworks_core::services::evals::policy::Policy>,
+) {
     let ctx = ctx.clone();
     fx.tx(move |_, tx| {
         use devworks_core::services::evals::policy::Policy;
@@ -116,15 +121,13 @@ fn approved_agent(fx: &Fx, ctx: &InvocationContext, references: bool) {
         // As the router does, record the tier setting the changed pin selects.
         let session = tx.sessions().session(ctx.session_id().unwrap())?.unwrap();
         devworks_core::services::evals::production::record_pin(tx, &session, &pin, &intent)?;
+        let Some(policy) = policy else {
+            return Ok(());
+        };
         let project = ctx.project_id().unwrap().clone();
         let decision = scope::assignment_decision_in(tx, &ctx, None)?
             .expect("the active assignment has a current native turn");
         let groups = vec![decision.context];
-        let mut policy = Policy {
-            guarded: true,
-            ..Default::default()
-        };
-        policy.context.retrievable_references = references;
         let approval = scope::ApprovedRevision {
             run: id("guarded-campaign"),
             // As an approved optimization decision does, name the candidate it adopts.
@@ -302,7 +305,12 @@ async fn guarded_agent(scenario: Scenario) {
     });
     let after_drift = scenario == Scenario::AppliedRecoveryAfterSkillDrift;
     let references = scenario == Scenario::AppliedRecovery || after_drift;
-    approved_agent(&fx, &ctx, references);
+    let mut policy = devworks_core::services::evals::policy::Policy {
+        guarded: true,
+        ..Default::default()
+    };
+    policy.context.retrievable_references = references;
+    approved_agent(&fx, &ctx, Some(policy));
     *wire.arguments.lock().unwrap() = Some(args.clone());
     use devworks_core::ports::IdKind;
     use devworks_core::protocol::provider::{InferenceInput, ToolOutcome, TranscriptBody};
@@ -763,24 +771,44 @@ impl StreamingHttp for ContinuationWire {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn guarded_continuation_attributes_the_configured_role_policy_and_tool_sources() {
-    guarded_continuation(false).await;
+    guarded_continuation(false, Applied::Guarded).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replaced_lesson_is_not_attributed_to_its_original_rule() {
-    guarded_continuation(true).await;
+    guarded_continuation(true, Applied::Guarded).await;
 }
 
-async fn guarded_continuation(replaced: bool) {
+#[tokio::test(flavor = "multi_thread")]
+async fn an_applied_context_policy_is_attributed_without_guarded_actions() {
+    guarded_continuation(false, Applied::Context).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_without_an_applied_policy_records_no_policy_source() {
+    guarded_continuation(false, Applied::None).await;
+}
+
+/// The execution policy approved for the continuation's native turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Applied {
+    Guarded,
+    /// Retrievable references only: the delivered context changes, the actions do not.
+    Context,
+    None,
+}
+
+async fn guarded_continuation(replaced: bool, applied: Applied) {
     use devworks_core::services::evals::{adoption, policy::Policy, production_scope};
     let _permit = native_runtime_case();
     let h = Harness::new();
     let store = image_store(
         &h,
-        if replaced {
-            "guarded-replaced-lesson-store"
-        } else {
-            "guarded-continuation-store"
+        match (replaced, applied) {
+            (true, _) => "guarded-replaced-lesson-store",
+            (false, Applied::Guarded) => "guarded-continuation-store",
+            (false, Applied::Context) => "context-policy-continuation-store",
+            (false, Applied::None) => "unapplied-policy-continuation-store",
         },
     );
     seed(&h);
@@ -835,7 +863,14 @@ async fn guarded_continuation(replaced: bool) {
             )?
             .map_err(|e| StorageError::InvalidRecord(format!("turn: {e:?}")))
     });
-    approved_agent(&fx, &ctx, false);
+    let policy = Policy {
+        guarded: applied == Applied::Guarded,
+        context: devworks_core::providers::context_policy::ContextPolicy {
+            retrievable_references: applied == Applied::Context,
+            ..Default::default()
+        },
+    };
+    approved_agent(&fx, &ctx, (applied != Applied::None).then_some(policy));
     if replaced {
         // An approved scoped replacement keeps the lesson's claim and revision.
         let owner = ctx.clone();
@@ -890,7 +925,11 @@ async fn guarded_continuation(replaced: bool) {
     let seen = wire.system.lock().unwrap().clone();
     assert!(seen.len() >= 2, "{seen:?}");
     for system in &seen {
-        assert!(system.contains("DEVWORKS_GUARDED_V1"), "{system}");
+        assert_eq!(
+            system.contains("DEVWORKS_GUARDED_V1"),
+            applied == Applied::Guarded,
+            "{system}"
+        );
         assert_eq!(system.contains("Replaced rule."), replaced, "{system}");
     }
     let entries = read(&*fx.store, |r| r.sessions().entries(&session, 0, 500));
@@ -917,7 +956,7 @@ async fn guarded_continuation(replaced: bool) {
             assert_eq!(kinds, ["eval.unresolved"]);
         }
     } else {
-        assert_attributed(&recorded, &boundaries, &lesson);
+        assert_attributed(&recorded, &boundaries, &lesson, applied, &policy);
     }
     // The send boundary records the approved policy for every attempt.
     let attempts = read(&*fx.store, |r| {
@@ -939,7 +978,18 @@ async fn guarded_continuation(replaced: bool) {
             .iter()
             .map(|s| s["id"].clone())
             .collect();
-        assert!(ids.contains(&json!(Policy::source())), "{ids:?}");
+        // An unapplied policy is sent as its baseline, without an approved run.
+        let policy = sent["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == json!(Policy::source()))
+            .expect("the send boundary binds the execution policy");
+        assert_eq!(
+            policy["run"].is_null(),
+            applied == Applied::None,
+            "{policy}"
+        );
         if let Some(role) = recorded.iter().find(|s| s.kind == "eval.role") {
             assert!(ids.contains(&json!(role.source_id)), "{ids:?}");
         }
@@ -959,7 +1009,11 @@ fn assert_attributed(
         Vec<&devworks_core::ports::storage::StoredContextSource>,
     >,
     lesson: &Id,
+    applied: Applied,
+    policy: &devworks_core::services::evals::policy::Policy,
 ) {
+    use devworks_core::services::evals::policy::Policy;
+    let digest = devworks_core::fingerprint::canonical_digest(&json!(policy)).unwrap();
     let role = recorded
         .iter()
         .find(|s| s.kind == "eval.role")
@@ -973,8 +1027,32 @@ fn assert_attributed(
                 .iter()
                 .any(|s| s.kind == "eval.role" && s.source_id == role)
         );
-        for kind in ["eval.skill", "eval.tools", "eval.app", "eval.policy"] {
+        for kind in ["eval.skill", "eval.tools", "eval.app"] {
             assert!(kinds.contains(&kind), "{kind}: {kinds:?}");
+        }
+        // Any applied policy is attributed with its approved generation and content digest.
+        let policies: Vec<_> = sources.iter().filter(|s| s.kind == "eval.policy").collect();
+        if applied == Applied::None {
+            assert!(policies.is_empty(), "{kinds:?}");
+            assert!(
+                !kinds
+                    .iter()
+                    .any(|k| k.starts_with("eval.digest.eval.policy.")),
+                "{kinds:?}"
+            );
+        } else {
+            let [policy] = policies.as_slice() else {
+                panic!("one applied policy: {kinds:?}");
+            };
+            assert_eq!(policy.source_id, Policy::source());
+            assert_eq!(policy.source_revision, 1);
+            let stamped = format!("eval.digest.eval.policy.{digest}");
+            assert!(
+                sources.iter().any(|s| s.kind == stamped
+                    && s.source_id == Policy::source()
+                    && s.source_revision == 1),
+                "{kinds:?}"
+            );
         }
         assert!(
             sources

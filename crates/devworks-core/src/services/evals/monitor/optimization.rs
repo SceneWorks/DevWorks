@@ -163,6 +163,17 @@ fn resource(usage: &Value, metric: Resource) -> Option<(u64, Option<String>)> {
     })
 }
 
+/// The dispatched physical attempts a task cost summary covers.
+fn physical(usage: &Value) -> BTreeSet<String> {
+    usage["attempts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["state"] != "CancelledBeforeDispatch")
+        .filter_map(|a| a["attemptId"].as_str().map(str::to_owned))
+        .collect()
+}
+
 enum Exposure {
     Outside,
     Unknown,
@@ -235,12 +246,24 @@ fn admitted_pricing(
     pricing_binding(&accounting::snapshot(a)?).map(Some)
 }
 
+/// The tariff an attempt was admitted under, whatever cache traffic it was admitted for.
+/// A stable cache prefix admits cache reads and writes and quotes only the cache-write rows of
+/// its lifetime, so those are outcomes of the treatment, not matching inputs. The publication
+/// and override revisions still change with any rate, cache writes included, and the input
+/// semantics still separate incompatible accounting. Each attempt keeps its own admitted
+/// quote and pricing for billing.
 fn pricing_binding(admitted: &AdmittedSnapshot) -> Result<String, StorageError> {
+    let mut quote = admitted.quote.clone();
+    quote.tariffs.retain(|t| t.charge_kind != "CacheWrite");
+    if let Some(rates) = &mut quote.rates {
+        rates.cache_write_usd_per_million = None;
+        rates.cache_writes.clear();
+    }
     canonical_digest(&json!([
         admitted.quoted_provider_model_id,
-        admitted.quote,
+        quote,
         admitted.override_revision,
-        admitted.pricing
+        admitted.pricing.input_semantics
     ]))
     .map_err(|_| invalid("production pricing digest"))
 }
@@ -404,6 +427,8 @@ impl Population {
     ) -> Result<(), StorageError> {
         let mut cursor = None;
         let mut count = 0;
+        // Workers of one task share its settled summary.
+        let mut settled_tasks = BTreeMap::new();
         loop {
             let rows = read.evals().eval_monitor_sessions(
                 Some(project),
@@ -481,7 +506,7 @@ impl Population {
                     continue;
                 }
                 let partial = |reason: &str, resource: Option<u64>| json!({"session":session.id,"candidate":candidate,"report":id,"passed":passed,"resource":resource,"reason":reason});
-                let Some(usage) = read.evals().eval_evidence(project, &id, economics::KEY)? else {
+                let Some(graded) = read.evals().eval_evidence(project, &id, economics::KEY)? else {
                     self.partial
                         .push(partial("Task economics unavailable", None));
                     self.coverage.unknown_sessions += 1;
@@ -492,24 +517,46 @@ impl Population {
                     .as_ref()
                     .map_or(&session.id, |r| &r.0)
                     .as_str();
-                let physical: BTreeSet<_> = usage["attempts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|a| a["state"] != "CancelledBeforeDispatch")
-                    .filter_map(|a| a["attemptId"].as_str().map(str::to_owned))
-                    .collect();
+                if graded["taskId"] != task
+                    || graded["reportId"] != json!(id)
+                    || graded["sourceWatermark"] != json!(report.source_watermark)
+                {
+                    self.partial.push(partial(
+                        "Task binding differs",
+                        resource(&graded, b.limits.resource).map(|(cost, _)| cost),
+                    ));
+                    self.coverage.unknown_sessions += 1;
+                    continue;
+                }
+                // A grade taken while a sibling still ran retains the task as it stood then.
+                // Once the task has settled, assess all of it; the grade keeps its snapshot.
+                let usage = if resource(&graded, b.limits.resource).is_some()
+                    && physical(&graded) == attempts
+                {
+                    graded
+                } else if let Some(settled) = match settled_tasks.get(task) {
+                    Some(settled) => Option::clone(settled),
+                    None => {
+                        let settled = economics::settled(read, &session)?;
+                        settled_tasks.insert(task.to_owned(), settled.clone());
+                        settled
+                    }
+                } && settled["taskId"] == task
+                {
+                    settled
+                } else {
+                    self.partial
+                        .push(partial("Task was still running or unsettled", None));
+                    self.coverage.unknown_sessions += 1;
+                    continue;
+                };
                 let Some((cost, basis)) = resource(&usage, b.limits.resource) else {
                     self.partial
                         .push(partial("Resource unavailable or incomparable", None));
                     self.coverage.unknown_sessions += 1;
                     continue;
                 };
-                if usage["taskId"] != task
-                    || usage["reportId"] != json!(id)
-                    || usage["sourceWatermark"] != json!(report.source_watermark)
-                    || attempts != physical
-                {
+                if attempts != physical(&usage) {
                     self.partial
                         .push(partial("Task binding differs", Some(cost)));
                     self.coverage.unknown_sessions += 1;
@@ -796,6 +843,7 @@ pub fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::meter::InputSemantics;
 
     fn limits() -> Limits {
         Limits {
@@ -878,12 +926,20 @@ mod tests {
 
     #[test]
     fn priced_context_changes_with_the_attempt_tariff_or_override() {
+        let row = |kind: &str, ttl: Option<i64>, amount: &str| {
+            json!({"upstream_model_id":"up","service_tier":"Standard","context_lower_exclusive":null,"context_upper_inclusive":null,
+                "modality":"Text","charge_kind":kind,"cache_ttl_seconds":ttl,"unit":"Token","units":1_000_000,"amount_usd":amount,
+                "region":null,"endpoint_profile":null})
+        };
         let mut admitted: AdmittedSnapshot = serde_json::from_value(json!({
             "admission_key":"request","intent_digest":"a",
-            "quote":{"classification":"ConfiguredEstimate","currency":"USD","connection_revision":1,"rates":{"input_usd_per_million":"1","cache_writes":[]},"tariffs":[]},
-            "query":{"catalog_model_id":"model","connection_id":"conn","endpoint_profile":"CompatibleChat","required_modalities":["Text"]},
+            "quote":{"classification":"ConfiguredEstimate","currency":"USD","connection_revision":1,
+                "rates":{"input_usd_per_million":"1","cache_read_usd_per_million":"0.1","cache_writes":[
+                    {"ttl_ms":300_000,"usd_per_million":"1.25"},{"ttl_ms":3_600_000,"usd_per_million":"2"}]},
+                "tariffs":[row("Input",None,"1"),row("CacheRead",None,"0.1"),row("CacheWrite",Some(300),"1.25"),row("CacheWrite",Some(3600),"2")]},
+            "query":{"catalog_model_id":"model","connection_id":"conn","endpoint_profile":"AnthropicMessages","required_modalities":["Text"]},
             "price_generation":1,"override_revision":1,
-            "pricing":{"input_semantics":"Inclusive","cache_read_possible":false,"cache_write_possible":false},
+            "pricing":{"input_semantics":"Disjoint","cache_read_possible":false,"cache_write_possible":false},
             "selection":{"Conversation":{"intent":{"kind":"DevWorksAuto"},"effort":"Default","required_capabilities":[]}},
             "admitted_boot_id":"boot","cache_diagnostics":[]
         }))
@@ -891,6 +947,23 @@ mod tests {
         let original = pricing_binding(&admitted).unwrap();
         admitted.price_generation += 1;
         assert_eq!(pricing_binding(&admitted).unwrap(), original);
+        // A stable Anthropic prefix admits cache traffic and quotes only its lifetime's writes.
+        let mut cached = admitted.clone();
+        cached.pricing.cache_read_possible = true;
+        cached.pricing.cache_write_possible = true;
+        cached.pricing.cache_write_ttl_ms = Some(300_000);
+        cached.query.cache_write_ttl_ms = Some(300_000);
+        cached.quote.tariffs.pop();
+        let rates = cached.quote.rates.as_mut().unwrap();
+        rates.cache_writes.pop();
+        rates.cache_write_usd_per_million = Some("1.25".into());
+        assert_eq!(pricing_binding(&cached).unwrap(), original);
+        let mut semantics = admitted.clone();
+        semantics.pricing.input_semantics = InputSemantics::Inclusive;
+        assert_ne!(pricing_binding(&semantics).unwrap(), original);
+        let mut publication = admitted.clone();
+        publication.quote.price_revision = Some(2);
+        assert_ne!(pricing_binding(&publication).unwrap(), original);
         admitted.quote.rates.as_mut().unwrap().input_usd_per_million = Some("2".into());
         assert_ne!(pricing_binding(&admitted).unwrap(), original);
         admitted.quote.rates.as_mut().unwrap().input_usd_per_million = Some("1".into());
