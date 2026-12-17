@@ -68,6 +68,7 @@ pub fn prepared_sources(
     role: Option<AgentRole>,
     delivery: &RecordedProviderContext,
     guarded: bool,
+    fences: &[crate::ports::AuthorityFence],
     eligibility: Option<&SkillEligibility>,
     route: &str,
     tools: &str,
@@ -175,6 +176,13 @@ pub fn prepared_sources(
     }
     // Delivered lesson rules follow the role prefix, stamped by claim and revision.
     for lesson in &delivery.lessons {
+        // An approved scoped replacement delivers other text under the same claim revision.
+        if fences.iter().any(|fence| {
+            matches!(fence, crate::ports::AuthorityFence::ScopedLesson { witness }
+                if witness.claim == lesson.claim_id)
+        }) {
+            return Ok(None);
+        }
         let Some(record) = read
             .knowledge()
             .knowledge_history_at(&lesson.claim_id, lesson.revision)?

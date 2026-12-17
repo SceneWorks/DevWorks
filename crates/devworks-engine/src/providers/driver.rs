@@ -1995,12 +1995,17 @@ impl NativeProviders {
         capabilities.binding = binding.clone();
         Ok(capabilities)
     }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preparation records eval sources against the request's exact authority fences"
+    )]
     fn prepare(
         &self,
         context: &InvocationContext,
         request: &InferenceRequest,
         attempt: &StoredInferenceAttempt,
         targets: Option<&[(Id, Vec<String>)]>,
+        fences: &[devworks_core::ports::AuthorityFence],
         scoped_skill: Option<&devworks_core::services::instructions::scoped::SkillWitness>,
         trial_cache: bool,
     ) -> Result<PreparedNative, StorageError> {
@@ -2272,6 +2277,7 @@ impl NativeProviders {
                         role,
                         delivery,
                         guarded,
+                        fences,
                         skill_eligibility.as_ref(),
                         route.as_str(),
                         &tools_digest,
@@ -2391,6 +2397,7 @@ impl OwnedInferenceSource for LazySource {
             &self.request,
             attempt,
             self.instruction_targets.as_deref(),
+            &self.source_fences,
             self.source_fences.iter().find_map(|fence| match fence {
                 devworks_core::ports::AuthorityFence::ScopedSkill { witness } if scoped_skills => {
                     Some(witness.as_ref())

@@ -711,9 +711,9 @@ async fn guarded_agent(scenario: Scenario) {
 }
 
 /// The first request makes one ordinary inspect call; every later request finishes, and the
-/// third stops the agent's run. Records whether each request carried the guarded instructions.
+/// third stops the agent's run. Keeps each request's system instructions.
 struct ContinuationWire {
-    guarded: Mutex<Vec<bool>>,
+    system: Mutex<Vec<String>>,
     stop: tokio::sync::watch::Sender<bool>,
 }
 impl StreamingHttp for ContinuationWire {
@@ -724,10 +724,16 @@ impl StreamingHttp for ContinuationWire {
         _: &Cancellation,
     ) -> Result<Box<dyn HttpStream>, TransportError> {
         let req: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
-        let mut seen = self.guarded.lock().unwrap();
-        seen.push(req["messages"].as_array().unwrap().iter().any(|m| {
-            m["role"] == "system" && m["content"].to_string().contains("DEVWORKS_GUARDED_V1")
-        }));
+        let mut seen = self.system.lock().unwrap();
+        seen.push(
+            req["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "system")
+                .map(|m| m["content"].to_string())
+                .collect(),
+        );
         if seen.len() == 3 {
             self.stop.send_replace(true);
         }
@@ -748,15 +754,31 @@ impl StreamingHttp for ContinuationWire {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn guarded_continuation_attributes_the_configured_role_policy_and_tool_sources() {
-    use devworks_core::services::evals::{policy::Policy, production_scope};
+    guarded_continuation(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_lesson_is_not_attributed_to_its_original_rule() {
+    guarded_continuation(true).await;
+}
+
+async fn guarded_continuation(replaced: bool) {
+    use devworks_core::services::evals::{adoption, policy::Policy, production_scope};
     let _permit = native_runtime_case();
     let h = Harness::new();
-    let store = image_store(&h, "guarded-continuation-store");
+    let store = image_store(
+        &h,
+        if replaced {
+            "guarded-replaced-lesson-store"
+        } else {
+            "guarded-continuation-store"
+        },
+    );
     seed(&h);
     let fx = Fx::over(h, store);
     let (stop_tx, stop) = tokio::sync::watch::channel(false);
     let wire = Arc::new(ContinuationWire {
-        guarded: Mutex::new(Vec::new()),
+        system: Mutex::new(Vec::new()),
         stop: stop_tx,
     });
     let skill_root = fx.h.root.join("continuation-skills");
@@ -805,6 +827,43 @@ async fn guarded_continuation_attributes_the_configured_role_policy_and_tool_sou
             .map_err(|e| StorageError::InvalidRecord(format!("turn: {e:?}")))
     });
     approved_agent(&fx, &ctx, false);
+    if replaced {
+        // An approved scoped replacement keeps the lesson's claim and revision.
+        let owner = ctx.clone();
+        let claim = lesson.clone();
+        fx.tx(move |_, tx| {
+            let row = tx.knowledge().knowledge_claim(&claim)?.unwrap();
+            let history = tx
+                .knowledge()
+                .knowledge_history_at(&claim, row.revision)?
+                .unwrap();
+            let revision = adoption::revision(
+                row.revision,
+                &adoption::knowledge::rule_content(&history.snapshot),
+            )?;
+            let d = scope::assignment_decision_in(tx, &owner, None)?.unwrap();
+            let model = tx.router().route_model(&d.context.model)?.unwrap();
+            let conn = tx.router().connection(&d.connection)?.unwrap();
+            let approved = scope::ApprovedRevision {
+                candidate: Some(revision.clone()),
+                run: id("lesson-replacement"),
+                scope: scope::FrozenScope {
+                    groups: vec![d.context.clone()],
+                },
+                build: tx.running_image().unwrap(),
+                baseline: adoption::knowledge::delivery_binding(&claim, &revision)?,
+                route: scope::RouteBinding {
+                    model: model.id,
+                    model_revision: model.revision,
+                    connection: conn.id,
+                    connection_revision: conn.revision,
+                    account_revision: conn.account_revision,
+                },
+                treatment: scope::Treatment::Text("Replaced rule.".into()),
+            };
+            scope::append(tx, &d.context.project, &claim, 0, Some(&approved))
+        });
+    }
     let session = ctx.session_id().unwrap().clone();
     let open = session.clone();
     fx.tx(move |_, tx| {
@@ -819,8 +878,12 @@ async fn guarded_continuation_attributes_the_configured_role_policy_and_tool_sou
     )
     .await
     .expect("the turn was not held");
-    let seen = wire.guarded.lock().unwrap().clone();
-    assert!(seen.len() >= 2 && seen.iter().all(|g| *g), "{seen:?}");
+    let seen = wire.system.lock().unwrap().clone();
+    assert!(seen.len() >= 2, "{seen:?}");
+    for system in &seen {
+        assert!(system.contains("DEVWORKS_GUARDED_V1"), "{system}");
+        assert_eq!(system.contains("Replaced rule."), replaced, "{system}");
+    }
     let entries = read(&*fx.store, |r| r.sessions().entries(&session, 0, 500));
     assert!(entries.iter().any(|e| e.kind == "ToolResponseRecorded"
         && e.body["call"]["nativeCallId"] == "inspect-0"
@@ -838,30 +901,16 @@ async fn guarded_continuation_attributes_the_configured_role_policy_and_tool_sou
         boundaries.entry(source.sequence).or_default().push(source);
     }
     assert!(boundaries.len() >= 2, "{recorded:?}");
-    let role = recorded
-        .iter()
-        .find(|s| s.kind == "eval.role")
-        .map(|s| s.source_id.clone())
-        .expect("configured role");
-    for sources in boundaries.values() {
-        let kinds: Vec<_> = sources.iter().map(|s| s.kind.as_str()).collect();
-        assert!(!kinds.contains(&"eval.unresolved"), "{kinds:?}");
-        assert!(
-            sources
-                .iter()
-                .any(|s| s.kind == "eval.role" && s.source_id == role)
-        );
-        for kind in ["eval.skill", "eval.tools", "eval.app"] {
-            assert!(kinds.contains(&kind), "{kind}: {kinds:?}");
+    if replaced {
+        // The original rule's content was not delivered, so nothing may claim it was.
+        for sources in boundaries.values() {
+            let kinds: Vec<_> = sources.iter().map(|s| s.kind.as_str()).collect();
+            assert_eq!(kinds, ["eval.unresolved"]);
         }
-        assert!(
-            sources
-                .iter()
-                .any(|s| s.kind == "eval.rule" && s.source_id == lesson),
-            "{kinds:?}"
-        );
+    } else {
+        assert_attributed(&recorded, &boundaries, &lesson);
     }
-    // The send boundary records the approved policy and the role for both attempts.
+    // The send boundary records the approved policy for every attempt.
     let attempts = read(&*fx.store, |r| {
         r.usage().task_attempts(None, &session, None, 50)
     });
@@ -882,13 +931,49 @@ async fn guarded_continuation_attributes_the_configured_role_policy_and_tool_sou
             .map(|s| s["id"].clone())
             .collect();
         assert!(ids.contains(&json!(Policy::source())), "{ids:?}");
-        assert!(ids.contains(&json!(role)), "{ids:?}");
+        if let Some(role) = recorded.iter().find(|s| s.kind == "eval.role") {
+            assert!(ids.contains(&json!(role.source_id)), "{ids:?}");
+        }
     }
     Arc::try_unwrap(app)
         .ok()
         .expect("runtime has one owner")
         .shutdown()
         .await;
+}
+
+/// Each boundary binds the configured role, the delivered skill and lesson, and the tools.
+fn assert_attributed(
+    recorded: &[devworks_core::ports::storage::StoredContextSource],
+    boundaries: &std::collections::BTreeMap<
+        i64,
+        Vec<&devworks_core::ports::storage::StoredContextSource>,
+    >,
+    lesson: &Id,
+) {
+    let role = recorded
+        .iter()
+        .find(|s| s.kind == "eval.role")
+        .map(|s| s.source_id.clone())
+        .expect("configured role");
+    for sources in boundaries.values() {
+        let kinds: Vec<_> = sources.iter().map(|s| s.kind.as_str()).collect();
+        assert!(!kinds.contains(&"eval.unresolved"), "{kinds:?}");
+        assert!(
+            sources
+                .iter()
+                .any(|s| s.kind == "eval.role" && s.source_id == role)
+        );
+        for kind in ["eval.skill", "eval.tools", "eval.app"] {
+            assert!(kinds.contains(&kind), "{kind}: {kinds:?}");
+        }
+        assert!(
+            sources
+                .iter()
+                .any(|s| s.kind == "eval.rule" && s.source_id == *lesson),
+            "{kinds:?}"
+        );
+    }
 }
 
 const DREAM_REVIEW: &str = "guard-dream-review";

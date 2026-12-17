@@ -843,6 +843,7 @@ fn assert_projected_sources(
             None,
             &delivery,
             false,
+            &[],
             Some(&SkillEligibility::from_selection(
                 session.project_id.clone(),
                 None,
