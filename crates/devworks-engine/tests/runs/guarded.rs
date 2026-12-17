@@ -386,6 +386,15 @@ async fn guarded_agent(scenario: Scenario) {
         kinds.contains(&"eval.role") && !kinds.contains(&"eval.unresolved"),
         "guarded turn sources: {kinds:?}"
     );
+    let policy = recorded
+        .iter()
+        .find(|s| s.kind == "eval.policy")
+        .expect("the applied guarded policy is attributed");
+    assert_eq!(
+        policy.source_id,
+        devworks_core::services::evals::policy::Policy::source()
+    );
+    assert_eq!(Some(policy.source_revision), sent["revision"].as_i64());
     for key in &calls[..3] {
         app.dispatch_tool_call(&ctx, &session, key).unwrap();
     }
@@ -964,7 +973,7 @@ fn assert_attributed(
                 .iter()
                 .any(|s| s.kind == "eval.role" && s.source_id == role)
         );
-        for kind in ["eval.skill", "eval.tools", "eval.app"] {
+        for kind in ["eval.skill", "eval.tools", "eval.app", "eval.policy"] {
             assert!(kinds.contains(&kind), "{kind}: {kinds:?}");
         }
         assert!(

@@ -67,7 +67,7 @@ pub fn prepared_sources(
     attempt: &StoredInferenceAttempt,
     role: Option<AgentRole>,
     delivery: &RecordedProviderContext,
-    guarded: bool,
+    policy: Option<&super::policy::Applied>,
     fences: &[crate::ports::AuthorityFence],
     eligibility: Option<&SkillEligibility>,
     route: &str,
@@ -174,6 +174,25 @@ pub fn prepared_sources(
             );
         }
     }
+    // The applied guarded policy changes the delivered instructions and tool dispatch.
+    let guarded = policy.filter(|p| p.policy.guarded);
+    if let Some(applied) = guarded {
+        let Ok(generation @ 1..) = i64::try_from(applied.revision) else {
+            return Ok(None);
+        };
+        let digest = serde_json::to_value(applied.policy)
+            .ok()
+            .and_then(|v| canonical_digest(&v).ok())
+            .ok_or_else(|| super::invalid("applied policy"))?;
+        add(
+            &mut out,
+            "eval.policy",
+            super::policy::Policy::source(),
+            generation,
+            &digest,
+        );
+    }
+    let guarded = guarded.is_some();
     // Delivered lesson rules follow the role prefix, stamped by claim and revision.
     for lesson in &delivery.lessons {
         // An approved scoped replacement delivers other text under the same claim revision.

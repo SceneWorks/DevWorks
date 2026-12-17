@@ -2276,7 +2276,7 @@ impl NativeProviders {
                         attempt,
                         role,
                         delivery,
-                        guarded,
+                        policy.as_ref(),
                         fences,
                         skill_eligibility.as_ref(),
                         route.as_str(),
