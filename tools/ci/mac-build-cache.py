@@ -1,7 +1,20 @@
 #!/usr/bin/env python3
-"""Bound the retained Cargo output for one self-hosted macOS runner."""
+"""Bound the retained Cargo output for one self-hosted macOS runner.
+
+Several runners on one Mac keep their caches on the same dev-host volume, under
+hosts/<host>/cache/devworks-ci/<runner>/target-macos. A job needs the volume's free-space
+minimum before it builds. When prepare finds less, it first removes other runners' caches on
+this Mac, least recently started first, until the minimum is met. It removes a cache only
+while it holds that runner's cache.lock and no Runner.Worker process of that runner is alive,
+so a job in progress keeps its cache; each runner's own prepare takes its lock first, so a
+job that starts meanwhile waits for the removal to finish. It then clears this runner's own
+cache. If the volume is still short (busy runners, or other data on the volume), prepare
+fails and an operator must free space on that Mac's dev-host volume.
+"""
 
 import argparse
+import fcntl
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -114,9 +127,105 @@ def available_kib(target):
     return shutil.disk_usage(target).free // 1024
 
 
+LOCK = "cache.lock"
+
+
+def lock_runner(runner_directory, wait):
+    """Lock one runner's cache; None when wait is false and another process holds it."""
+    descriptor = os.open(runner_directory / LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except BlockingIOError:
+        os.close(descriptor)
+        return None
+    return descriptor
+
+
+def last_started(runner_directory):
+    try:
+        return (runner_directory / LOCK).stat().st_mtime
+    except FileNotFoundError:
+        return 0
+
+
+def busy_runners():
+    """Names of this Mac's runners that are running a job, or None when one cannot be named.
+
+    A busy runner has a live bin/Runner.Worker; the runner folder above bin names it in .runner.
+    """
+    names = set()
+    for line in subprocess.check_output(["ps", "-axo", "comm="], text=True).splitlines():
+        executable = Path(line.strip())
+        if executable.name != "Runner.Worker":
+            continue
+        if not executable.is_absolute():
+            return None
+        try:
+            settings = (executable.parent.parent / ".runner").read_text(encoding="utf-8-sig")
+            names.add(json.loads(settings)["agentName"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+    return names
+
+
+def evict_idle_neighbors(target, device, minimum_free):
+    """Remove idle runners' caches on this volume until minimum_free KiB are available."""
+    free = available_kib(target)
+    neighbors = sorted(
+        (
+            path
+            for path in target.parent.parent.glob("*/target-macos")
+            if path != target and re.fullmatch(r"[A-Za-z0-9_-]+", path.parent.name)
+        ),
+        key=lambda path: last_started(path.parent),
+    )
+    for neighbor in neighbors:
+        if free >= minimum_free:
+            break
+        name = neighbor.parent.name
+        lock = lock_runner(neighbor.parent, wait=False)
+        if lock is None:
+            print(f"prepare: keeping {name}'s cache: that runner is preparing or being cleared")
+            continue
+        try:
+            busy = busy_runners()
+            if busy is None:
+                print("prepare: cannot tell which runners on this Mac are running jobs")
+                break
+            if name in busy:
+                print(f"prepare: keeping {name}'s cache: that runner is running a job")
+                continue
+            check_target(neighbor)
+            check_volume(neighbor, device)
+            has_symbolic_output(neighbor, device)
+            size = allocated_kib(neighbor)
+            shutil.rmtree(neighbor)
+            free = available_kib(target)
+            print(f"prepare: removed idle runner {name}'s cache ({size} KiB); {free} KiB available")
+        except (CacheError, OSError) as error:
+            print(f"prepare: keeping {name}'s cache: {error}")
+        finally:
+            os.close(lock)
+    return free
+
+
 def enforce(phase, target, limit, minimum_free):
     check_target(target)
-    target.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if phase != "prepare":
+        return retain(phase, target, limit, minimum_free)
+    # From here until the job ends, this runner's Runner.Worker keeps other runners from
+    # removing the cache.
+    lock = lock_runner(target.parent, wait=True)
+    try:
+        os.utime(target.parent / LOCK)
+        return retain(phase, target, limit, minimum_free)
+    finally:
+        os.close(lock)
+
+
+def retain(phase, target, limit, minimum_free):
+    target.mkdir(exist_ok=True)
     device = target.parent.stat().st_dev
     check_volume(target, device)
     temporary = target / "tmp"
@@ -131,6 +240,8 @@ def enforce(phase, target, limit, minimum_free):
     symbolic_output = has_symbolic_output(target, device)
     size = allocated_kib(target)
     free = available_kib(target)
+    if phase == "prepare" and free < minimum_free:
+        free = evict_idle_neighbors(target, device, minimum_free)
     print(
         f"{phase}: cache {size} KiB (cap {limit} KiB), "
         f"available on volume {free} KiB (minimum {minimum_free} KiB)"
@@ -158,7 +269,8 @@ def enforce(phase, target, limit, minimum_free):
     if free < minimum_free:
         detail = (
             f"{phase}: {free} KiB available on the macOS build volume, "
-            f"need at least {minimum_free} KiB. Free space on the runner volume and retry."
+            f"need at least {minimum_free} KiB after removing idle runners' caches. "
+            "Free space on this Mac's dev-host volume and retry."
         )
         if phase == "prepare":
             raise CacheError(detail)

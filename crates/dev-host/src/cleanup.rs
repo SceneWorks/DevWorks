@@ -1222,16 +1222,18 @@ mod tests {
         write_aged(&own.join("t/cwdhere1/f"), 10, days_ago(8));
         write_aged(&own.join("t/idle0001/f"), 10, days_ago(8));
         let _open = File::open(own.join("t/openfile/f")).unwrap();
+        // The child reads its stdin until the test closes it, so it outlives both scans
+        // however long a loaded machine makes them. A child with a fixed lifetime (it was
+        // `sleep 60`) could exit mid-scan, and cleanup then rightly removed its old folder.
         #[cfg(unix)]
-        let mut child = std::process::Command::new("sleep")
-            .arg("60")
-            .current_dir(own.join("t/cwdhere1"))
-            .spawn()
-            .unwrap();
+        let reader = "cat";
         #[cfg(windows)]
-        let mut child = std::process::Command::new("cmd")
-            .args(["/C", "ping -n 60 127.0.0.1 >NUL"])
+        let reader = "findstr";
+        let mut child = std::process::Command::new(reader)
+            .args(cfg!(windows).then_some("x"))
             .current_dir(own.join("t/cwdhere1"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
         // A Windows child opens its working folder while it starts, after `spawn` returns.
@@ -1249,9 +1251,11 @@ mod tests {
             &ProcessLiveness,
             &CargoLockProbe,
         );
+        let alive = child.try_wait().unwrap().is_none();
         let _ = child.kill();
         let _ = child.wait();
         assert!(started, "the child's working folder was never listed");
+        assert!(alive, "the child exited before cleanup finished its scan");
         let report = report.unwrap();
         assert!(!own.join("t/idle0001").exists(), "{}", report.render());
         assert!(own.join("t/openfile/f").exists(), "{}", report.render());
