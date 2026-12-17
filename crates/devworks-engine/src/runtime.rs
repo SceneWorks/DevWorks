@@ -2087,11 +2087,15 @@ pub async fn boot(composition: Composition) -> Result<Runtime, BootError> {
         .map_err(BootError::Artifacts)
         .map_err(failed)?;
     if let Some(service) = workspace_archives.clone() {
+        let reclaim = service.clone();
         tokio::task::spawn_blocking(move || service.complete_restored_workspace())
             .await
             .unwrap_or_else(|_| Err(panicked("workspace restore completion")))
             .map_err(BootError::Composition)
             .map_err(failed)?;
+        // Finish cleanup that an exit after a backup's settlement interrupted. A failure keeps
+        // the files for the next settlement or boot and does not stop the runtime.
+        let _ = tokio::task::spawn_blocking(move || reclaim.reclaim_settled_backups()).await;
     }
     let booted_at_ms = clock.now_ms().get();
     let recovered_resources = housekeeper

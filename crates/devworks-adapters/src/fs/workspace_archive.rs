@@ -763,6 +763,65 @@ impl WorkspaceArchiveFiles for NativeWorkspaceArchives {
         parent.flush()
     }
 
+    fn unreclaimed_stages(&self) -> Result<Vec<Id>, StorageError> {
+        let stages = self.stages()?;
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(stages.location()).map_err(archive_io)? {
+            let entry = entry.map_err(archive_io)?;
+            let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| Id::new(name).ok())
+            else {
+                continue;
+            };
+            if !entry.file_type().map_err(archive_io)?.is_dir() {
+                continue;
+            }
+            for member in std::fs::read_dir(entry.path()).map_err(archive_io)? {
+                if member.map_err(archive_io)?.file_name() != MANIFEST_MEMBER {
+                    found.push(id);
+                    break;
+                }
+            }
+        }
+        found.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        Ok(found)
+    }
+
+    fn reclaim_stage(&self, id: &Id) -> Result<(), StorageError> {
+        let parent = self.stages()?;
+        match std::fs::symlink_metadata(parent.location().join(id.as_str())) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(archive_io(error)),
+            Ok(_) => {}
+        }
+        let stage = parent.child(id.as_str())?;
+        for entry in std::fs::read_dir(stage.location()).map_err(archive_io)? {
+            let entry = entry.map_err(archive_io)?;
+            if entry.file_name() == MANIFEST_MEMBER {
+                continue;
+            }
+            // A concurrent sweep may already have removed this member.
+            let removed = if entry.file_type().map_err(archive_io)?.is_dir() {
+                std::fs::remove_dir_all(entry.path())
+            } else {
+                std::fs::remove_file(entry.path())
+            };
+            match removed {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(archive_io(error));
+                }
+                _ => {}
+            }
+        }
+        // The stage must still be the directory just emptied, not a replacement.
+        if parent.child(id.as_str())?.identity() != stage.identity() {
+            return Err(StorageError::ScopeDenied);
+        }
+        stage.flush()
+    }
+
     fn staged_database(&self, id: &Id) -> Result<PathBuf, StorageError> {
         Ok(self.stage(id)?.location().join(DATABASE_MEMBER))
     }

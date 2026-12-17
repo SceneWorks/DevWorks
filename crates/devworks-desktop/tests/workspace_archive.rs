@@ -1054,3 +1054,131 @@ fn cross_profile_restore_installs_graph_capture_without_an_artifact_version() {
     std::io::Read::read_to_end(&mut reader, &mut actual).unwrap();
     assert_eq!(actual, bytes);
 }
+
+fn stage_members(root: &Root, stage: &Id) -> Vec<String> {
+    let mut names = std::fs::read_dir(root.0.join("workspace-archives").join(stage.as_str()))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+fn reclaimed(root: &Root, stage: &Id) {
+    wait_progressing(
+        root,
+        "reclaiming the settled backup stage",
+        || match stage_members(root, stage).as_slice() {
+            [] => Ok(()),
+            [only] if only == "manifest.json" => Ok(()),
+            members => Err(format!("stage still holds {members:?}")),
+        },
+    );
+}
+
+fn settled_backup(b: &dyn Backend, root: &Root, id: &Id) -> StoredWorkspaceArchive {
+    wait_progressing(root, "settling the workspace backup", || {
+        let archive = b
+            .workspace_archive_status()
+            .unwrap()
+            .current
+            .filter(|archive| archive.id == *id)
+            .ok_or("backup not visible")?;
+        match archive.phase {
+            ArchivePhase::Published | ArchivePhase::Cancelled | ArchivePhase::Failed => Ok(archive),
+            phase => Err(format!("backup is {phase:?}")),
+        }
+    })
+}
+
+#[test]
+fn settled_backups_reclaim_their_private_stages_and_keep_recovery_evidence() {
+    let _case = native_runtime_case();
+    let root = Root::new("workspace-archive-reclaim");
+    let app = start(&root);
+    let backend = app.backend();
+    let b = backend.as_ref();
+    let destination = root.dir("export");
+
+    // Repeated completed backups each keep only the sealed manifest of their private copy.
+    let mut published = Vec::new();
+    for _ in 0..2 {
+        let (op, _) = accepted_backup(&root, b, &destination);
+        let record = published_backup(b, &root);
+        assert_eq!(record.id, op.0);
+        assert_eq!(record.stage_id, op.0);
+        reclaimed(&root, &op.0);
+        assert_eq!(stage_members(&root, &op.0), ["manifest.json"]);
+        let export = destination.join(format!("devworks-backup-{}", op.0.as_str()));
+        assert_eq!(
+            read_manifest(&export),
+            read_manifest(&root.0.join("workspace-archives").join(op.0.as_str()))
+        );
+        assert!(export.join("workspace.sqlite").is_file());
+        published.push(op.0);
+    }
+
+    // A cancellation confirmed before or during the copy settles the backup and reclaims it.
+    // The cancellation can lose the race to publication; either settlement reclaims the stage.
+    let (cancelled, _) = accepted_backup(&root, b, &destination);
+    let _ = b.cancel_workspace_archive(&cancelled.0, 1, b.control_epoch());
+    settled_backup(b, &root, &cancelled.0);
+    reclaimed(&root, &cancelled.0);
+
+    // A prepared restore keeps its complete candidate.
+    let bundle = destination.join(format!("devworks-backup-{}", published[1].as_str()));
+    let restore = b
+        .workspace_restore_plan(&bundle, b.control_epoch(), &Cancellation::default())
+        .unwrap();
+    assert_eq!(restore.phase, ArchivePhase::Prepared);
+    drop(backend);
+    drop(app);
+
+    // Simulate an exit after settlement but before cleanup, an export whose outcome is not
+    // known, and a stage still being prepared without a record.
+    let stages = root.0.join("workspace-archives");
+    for stage in &published {
+        std::fs::write(
+            stages.join(stage.as_str()).join("workspace.sqlite"),
+            b"copy",
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        stages.join(published[0].as_str()).join("stage-1.pending"),
+        b"x",
+    )
+    .unwrap();
+    let preparing = stages.join("preparing-stage");
+    std::fs::create_dir(&preparing).unwrap();
+    std::fs::write(preparing.join("workspace.sqlite"), b"copy").unwrap();
+    Connection::open(root.0.join("workspace.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE workspace_archive_runs SET phase='Unknown',
+             record_json=json_set(record_json,'$.phase','Unknown') WHERE id=?1",
+            [published[1].as_str()],
+        )
+        .unwrap();
+
+    let app = start(&root);
+    assert_eq!(stage_members(&root, &published[0]), ["manifest.json"]);
+    assert_eq!(
+        stage_members(&root, &published[1]),
+        ["manifest.json", "workspace.sqlite"]
+    );
+    assert_eq!(
+        stage_members(&root, &Id::new("preparing-stage").unwrap()),
+        ["workspace.sqlite"]
+    );
+    let candidate = stage_members(&root, &restore.stage_id);
+    assert!(
+        candidate.contains(&"workspace.sqlite".to_owned()),
+        "{candidate:?}"
+    );
+    assert!(
+        candidate.contains(&"manifest.json".to_owned()),
+        "{candidate:?}"
+    );
+    drop(app);
+}

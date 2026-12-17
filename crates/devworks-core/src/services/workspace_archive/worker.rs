@@ -125,7 +125,46 @@ fn result(archive: &StoredWorkspaceArchive) -> EffectOutcome {
     }
 }
 
+/// Only a backup's own stage is reclaimed, once its outcome no longer needs the staged copy.
+/// Restore, migration and prior-profile images and preparation without a record keep their files.
+fn settled_backup(record: &StoredWorkspaceArchive, stage: &Id) -> bool {
+    matches!(record.action, ArchiveAction::Backup { .. })
+        && record.id == *stage
+        && record.stage_id == *stage
+        && matches!(
+            record.phase,
+            ArchivePhase::Published | ArchivePhase::Cancelled | ArchivePhase::Failed
+        )
+}
+
 impl WorkspaceArchiveService {
+    /// Reclaim the private copy of every backup whose published, cancelled or failed outcome is
+    /// durably recorded, keeping each sealed manifest for later observation of the original
+    /// export. Each settlement and each boot repeat this sweep, so an interruption after a
+    /// settlement only defers the cleanup. Unresolved backups keep their files.
+    pub fn reclaim_settled_backups(&self) -> Result<(), StorageError> {
+        let stages = self.files.unreclaimed_stages()?;
+        if stages.is_empty() {
+            return Ok(());
+        }
+        let settled = read_snapshot(&*self.store, &ReadOptions::default(), |read| {
+            let archives = read.workspace_archives()?;
+            let mut settled = Vec::new();
+            for stage in stages {
+                if archives
+                    .workspace_archive(&stage)?
+                    .is_some_and(|record| settled_backup(&record, &stage))
+                {
+                    settled.push(stage);
+                }
+            }
+            Ok(settled)
+        })?;
+        settled
+            .iter()
+            .try_for_each(|stage| self.files.reclaim_stage(stage))
+    }
+
     fn backup_record(
         &self,
         operation: &OperationRecord,
@@ -306,34 +345,9 @@ impl JournaledEffect for WorkspaceArchiveService {
         let Ok(job) = decode(operation) else {
             return EffectOutcome::Failed("Invalid workspace backup effect".into());
         };
-        match self.execute_backup(operation, &job, cancellation) {
-            Ok(record) => result(&record),
-            Err(failure) => {
-                // Observation deliberately uses its own token. A cancelled copy may have
-                // crossed the publication boundary just before the cancellation arrived.
-                let observed = self.observe_cancellable(operation, &Cancellation::default());
-                if !matches!(observed, EffectOutcome::NotApplied(_)) {
-                    return observed;
-                }
-                let (phase, reason) = if matches!(failure, StorageError::Cancelled) {
-                    (
-                        ArchivePhase::Cancelled,
-                        "Backup cancelled before publication".into(),
-                    )
-                } else {
-                    (ArchivePhase::Failed, failure.to_string())
-                };
-                self.stop_before_publication(operation, &job, phase, reason)
-                    .map_or_else(
-                        |_| {
-                            EffectOutcome::Unknown(
-                                "The unpublished backup result could not be recorded".into(),
-                            )
-                        },
-                        |record| result(&record),
-                    )
-            }
-        }
+        let outcome = self.execute_settled(operation, &job, cancellation);
+        self.reclaim_after(&outcome);
+        outcome
     }
     fn observe(&self, operation: &OperationRecord) -> EffectOutcome {
         self.observe_cancellable(operation, &Cancellation::default())
@@ -346,6 +360,66 @@ impl JournaledEffect for WorkspaceArchiveService {
         let Ok(job) = decode(operation) else {
             return EffectOutcome::Failed("Invalid workspace backup effect".into());
         };
+        let outcome = self.observe_settled(operation, &job, cancellation);
+        self.reclaim_after(&outcome);
+        outcome
+    }
+}
+
+impl WorkspaceArchiveService {
+    /// Completed and failed outcomes are only returned after the archive record holds them.
+    fn reclaim_after(&self, outcome: &EffectOutcome) {
+        if matches!(
+            outcome,
+            EffectOutcome::Completed(_) | EffectOutcome::Failed(_)
+        ) {
+            // A failed cleanup keeps the files for the next settlement or boot to retry.
+            let _ = self.reclaim_settled_backups();
+        }
+    }
+
+    fn execute_settled(
+        &self,
+        operation: &OperationRecord,
+        job: &Job,
+        cancellation: &Cancellation,
+    ) -> EffectOutcome {
+        match self.execute_backup(operation, job, cancellation) {
+            Ok(record) => result(&record),
+            Err(failure) => {
+                // Observation deliberately uses its own token. A cancelled copy may have
+                // crossed the publication boundary just before the cancellation arrived.
+                let observed = self.observe_settled(operation, job, &Cancellation::default());
+                if !matches!(observed, EffectOutcome::NotApplied(_)) {
+                    return observed;
+                }
+                let (phase, reason) = if matches!(failure, StorageError::Cancelled) {
+                    (
+                        ArchivePhase::Cancelled,
+                        "Backup cancelled before publication".into(),
+                    )
+                } else {
+                    (ArchivePhase::Failed, failure.to_string())
+                };
+                self.stop_before_publication(operation, job, phase, reason)
+                    .map_or_else(
+                        |_| {
+                            EffectOutcome::Unknown(
+                                "The unpublished backup result could not be recorded".into(),
+                            )
+                        },
+                        |record| result(&record),
+                    )
+            }
+        }
+    }
+    fn observe_settled(
+        &self,
+        operation: &OperationRecord,
+        job: &Job,
+        cancellation: &Cancellation,
+    ) -> EffectOutcome {
+        let job = job.clone();
         let observed = (|| -> Result<EffectOutcome, StorageError> {
             let saved = self.backup_record(operation, &job)?;
             if !matches!(saved.phase, ArchivePhase::Queued | ArchivePhase::Unknown) {

@@ -22,6 +22,11 @@ pub trait WorkspaceArchiveFiles: Send + Sync {
     fn create_stage(&self, id: &Id) -> Result<PathBuf, StorageError>;
     /// Remove private, unreferenced preparation for this app-issued stage identity.
     fn discard_stage(&self, id: &Id) -> Result<(), StorageError>;
+    /// The stages that still hold files besides their sealed manifest.
+    fn unreclaimed_stages(&self) -> Result<Vec<Id>, StorageError>;
+    /// Remove every file of a settled stage except its sealed manifest, which observation of the
+    /// original export still reads. A stage already reclaimed or never created is left as it is.
+    fn reclaim_stage(&self, id: &Id) -> Result<(), StorageError>;
     fn staged_database(&self, id: &Id) -> Result<PathBuf, StorageError>;
 
     /// Freeze the exact captured package files while the owning package service holds collection.
