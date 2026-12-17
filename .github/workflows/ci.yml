@@ -393,7 +393,8 @@ jobs:
     needs: test_scope
     if: ${{ !cancelled() && needs.test_scope.outputs.foundation != 'false' }}
     runs-on: windows-latest
-    timeout-minutes: 45
+    # Both attempts of run 49941193938 reached 45 minutes during passing core tests.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install toolchain from rust-toolchain.toml

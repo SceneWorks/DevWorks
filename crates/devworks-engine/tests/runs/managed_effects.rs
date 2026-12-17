@@ -9,12 +9,14 @@ use devworks_adapters::storage::sqlite::{
 };
 use devworks_core::{
     protocol::provider::Digest,
-    services::evals::managed_profile::{Arm, ManagedEffectRef},
+    services::evals::managed_profile::{Arm, ManagedEffectRef, restart::RestartRequest},
 };
 use devworks_engine::trials::{
-    FrozenTrial, Grade, TrialCase, native::managed_effect::ManagedResponse,
+    FrozenTrial, Grade, TrialCase,
+    native::{managed_assignment::ManagedProfile, managed_effect::ManagedResponse},
 };
 pub(super) use execution::execute_code_reviewer;
+use std::{future::Future, pin::Pin};
 
 #[test]
 fn managed_classifier_dispatch_and_replay_share_the_native_parent_charge() {
@@ -410,6 +412,21 @@ fn exercise(scenario: Scenario) {
     runtime().block_on(Box::pin(run_case(scenario, f, ports, wire, gate)));
 }
 
+// The scenario driver polls several restart attempts. Construct their futures out of line
+// so the debug poll frame does not reserve a large temporary for each restart site.
+fn continue_managed<'a>(
+    profile: &'a Arc<ManagedProfile>,
+    human: &'a InvocationContext,
+    restart: &'a RestartRequest,
+) -> Pin<Box<impl Future<Output = Result<Arc<ManagedProfile>, StorageError>> + 'a>> {
+    Box::pin(async move {
+        profile
+            .continue_managed_before_send(human, restart)
+            .await
+            .map(Arc::new)
+    })
+}
+
 async fn run_case(
     scenario: Scenario,
     f: Fx,
@@ -702,12 +719,7 @@ async fn run_case(
                     .unwrap(),
                 );
                 let restart = reopened.restart_request().await.unwrap();
-                let resumed = Arc::new(
-                    reopened
-                        .continue_managed_before_send(&human, &restart)
-                        .await
-                        .unwrap(),
-                );
+                let resumed = continue_managed(&reopened, &human, &restart).await.unwrap();
                 assert_ne!(resumed.actor().session_id(), Some(&initial_session));
                 super::managed_profiles::pin_reviewer(&resumed);
                 let (new_ref, result) = owner
@@ -1177,12 +1189,7 @@ async fn run_case(
             .unwrap(),
         );
         let restart = reopened.restart_request().await.unwrap();
-        assert!(
-            reopened
-                .continue_managed_before_send(&human, &restart)
-                .await
-                .is_err()
-        );
+        assert!(continue_managed(&reopened, &human, &restart).await.is_err());
         assert_eq!(
             json!(
                 owner
@@ -1253,12 +1260,7 @@ async fn run_case(
                 .await
                 .is_err()
         );
-        let resumed = Arc::new(
-            reopened
-                .continue_managed_before_send(&human, &restart)
-                .await
-                .unwrap(),
-        );
+        let resumed = continue_managed(&reopened, &human, &restart).await.unwrap();
         let first = owner
             .managed_effect(resumed.clone(), ref_for(0), Cancellation::new())
             .await
@@ -1304,12 +1306,7 @@ async fn run_case(
             .unwrap(),
         );
         let restart = reopened.restart_request().await.unwrap();
-        assert!(
-            reopened
-                .continue_managed_before_send(&human, &restart)
-                .await
-                .is_err()
-        );
+        assert!(continue_managed(&reopened, &human, &restart).await.is_err());
         assert_eq!(
             json!(
                 owner
@@ -1323,12 +1320,7 @@ async fn run_case(
             .acknowledge_classifier_rejection(reopened.clone(), &ref_for(0))
             .await
             .unwrap();
-        let resumed = Arc::new(
-            reopened
-                .continue_managed_before_send(&human, &restart)
-                .await
-                .unwrap(),
-        );
+        let resumed = continue_managed(&reopened, &human, &restart).await.unwrap();
         let b = owner
             .managed_effect(resumed.clone(), ref_for(1), Cancellation::new())
             .await
