@@ -11,6 +11,7 @@
 //! send gate rechecks current ownership, pauses, artifact visibility and package publication.
 //! Instruction text is exactly the scoped context artifact; this module makes no independent
 //! claim that its caller assembled all currently active instructions.
+pub(crate) mod cache_pricing;
 pub mod driver;
 pub mod live;
 pub(crate) mod local;

@@ -23,6 +23,7 @@ impl NativeDreaming {
         run: &DreamRunRow,
         action: &Id,
         args: &Value,
+        guard: Option<&super::guards::DreamGuard>,
     ) -> Result<DreamActionRow, StorageError> {
         let cursor = args["cursor"].as_str().map(str::to_owned);
         let snapshot = if cursor.is_none() {
@@ -31,14 +32,20 @@ impl NativeDreaming {
             None
         };
         let limit = args["limit"].as_u64().unwrap_or(20) as usize;
+        let guard = guard.cloned().map(|g| (g, args.clone()));
         let (lease, action) = (lease.clone(), action.clone());
         run_write(self.store.as_ref(), WriteOptions::observed(), move |tx| {
             lease.context(tx)?;
             let run = lease.read(tx, true)?;
-            let repo = tx.dreaming()?;
-            if let Some(prior) = repo.dream_action(&run.id, &action)? {
+            if let Some(prior) = tx.dreaming()?.dream_action(&run.id, &action)? {
                 return Ok(prior);
             }
+            if let Some((g, args)) = &guard
+                && let Some(refusal) = g.refuse(tx, &lease, &run, &action, args)?
+            {
+                return Ok(refusal);
+            }
+            let repo = tx.dreaming()?;
             let key = run
                 .checkpoint
                 .as_ref()
@@ -83,6 +90,9 @@ impl NativeDreaming {
             } else {
                 json!({"error":"ReviewQueueUnavailable"})
             };
+            if let Some((g, _)) = guard {
+                envelope["guardedDecision"] = g.evidence(true);
+            }
             envelope["result"] = result;
             repo.put_dream_action(&run.id, run.generation, &action, &envelope)
         })

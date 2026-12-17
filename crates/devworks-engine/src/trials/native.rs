@@ -11,6 +11,7 @@ pub(crate) mod managed_code_review;
 pub mod managed_effect;
 #[path = "native/managed_pair.rs"]
 mod managed_pair;
+pub(crate) mod optimization;
 use super::*;
 use crate::{
     mcp_sampling::McpSampling, package_host::inference::person_grant,
@@ -21,8 +22,8 @@ use devworks_core::{
     ports::{
         mcp::{SamplingCall, SamplingMessage, SamplingRefusal},
         storage::{
-            ACTIVE, ApplicationStore, EvalEvidence, EvalRead, StorageError, WriteOptions,
-            WriteTransaction,
+            ACTIVE, ApplicationStore, EvalEvidence, EvalRead, ReadSnapshot, StorageError,
+            WriteOptions, WriteTransaction,
         },
     },
     protocol::{ActorId, OperationId, ProjectId, Revision, provider::Digest},
@@ -65,6 +66,8 @@ struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     instruction: Option<InstructionBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    optimization: Option<optimization::FrozenDraft>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     build: Option<BuildEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     build_preparation: Option<String>,
@@ -78,6 +81,8 @@ struct Manifest {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ManagedBinding {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    guarded: bool,
     campaign: Id,
     assignment: devworks_core::protocol::AssignmentId,
     policy: devworks_core::services::evals::managed_profile::Arm,
@@ -102,6 +107,7 @@ struct TierBinding {
 enum OwnerInput {
     Managed(devworks_core::services::evals::managed_profile::Arm),
     Instruction(Box<InstructionBinding>),
+    Optimization(Box<(InstructionBinding, optimization::FrozenDraft)>),
     Tier(TierBinding),
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -171,7 +177,10 @@ impl Repetitions {
 
 #[derive(Clone)]
 pub struct NativeTrials {
+    training_capture: Option<Arc<crate::evals::rollout_capture::optimized::LiveCapture>>,
+    guarded: bool,
     suite_custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
+    ordinary_suite: bool,
     instructions: Option<Arc<devworks_core::services::instructions::InstructionService>>,
     builds: Option<build::BuildTrials>,
     managed_assignments: Option<managed_assignment::ManagedAssignments>,
@@ -197,17 +206,35 @@ fn authorize_case(
     arm: &TrialArm,
     case: &FrozenTrial,
 ) -> Result<(), StorageError> {
+    authorize_case_measurement(
+        read,
+        scope,
+        subject,
+        arm.measurement_binding.as_ref(),
+        &arm.check_id,
+        case,
+    )
+}
+
+fn authorize_case_measurement(
+    read: &dyn devworks_core::ports::storage::ReadSnapshot,
+    scope: &devworks_core::ports::storage::ConfigScope,
+    subject: &devworks_core::protocol::records::EvalSubjectRef,
+    measurement: Option<&Digest>,
+    check: &Id,
+    case: &FrozenTrial,
+) -> Result<(), StorageError> {
     let snapshot = Digest::try_from(case.identity().to_owned()).map_err(invalid)?;
     devworks_core::services::evals::adoption::authorize_trial_case(
         read,
         scope,
         subject,
-        arm.measurement_binding.as_ref(),
+        measurement,
         &case.case_identity(),
         &snapshot,
         &case.fixture_digest(),
-        &arm.check_id,
-        &case.measurement_digest(&arm.check_id),
+        check,
+        &case.measurement_digest(check),
     )
 }
 
@@ -216,6 +243,13 @@ pub fn campaign(ctx: &InvocationContext, arm: &Id) -> Id {
         "trial-arm",
         &(ctx.project_id(), ctx.principal(), ctx.invocation_id(), arm),
     )
+}
+pub(crate) fn receipt_id(ctx: &InvocationContext, arm: &Id, repetition: u16) -> Id {
+    opaque("trial-run", &(campaign(ctx, arm), repetition))
+}
+
+pub(crate) fn build_arm_ids(controls: &Id) -> [Id; 2] {
+    [BuildArm::Baseline, BuildArm::Candidate].map(|role| opaque("build-arm", &(controls, role)))
 }
 fn project(
     ctx: &InvocationContext,
@@ -319,6 +353,12 @@ fn saved_managed_manifest(
     }
     Ok(manifest)
 }
+impl Manifest {
+    fn guarded(&self) -> bool {
+        self.managed_trial.as_ref().is_some_and(|b| b.guarded)
+            || self.optimization.as_ref().is_some_and(|o| o.policy.guarded)
+    }
+}
 impl NativeTrials {
     pub fn new(
         store: Arc<dyn ApplicationStore>,
@@ -330,7 +370,10 @@ impl NativeTrials {
         processes: Arc<dyn devworks_core::ports::process::ProcessHost>,
     ) -> Self {
         Self {
+            training_capture: None,
             suite_custody: None,
+            ordinary_suite: false,
+            guarded: false,
             instructions: None,
             builds: None,
             managed_assignments: None,
@@ -350,6 +393,18 @@ impl NativeTrials {
             },
         }
     }
+    pub(crate) fn with_training_capture(
+        mut self,
+        capture: Arc<crate::evals::rollout_capture::optimized::LiveCapture>,
+    ) -> Self {
+        self.training_capture = Some(capture);
+        self
+    }
+    pub(crate) fn with_ordinary_suite(mut self) -> Self {
+        self.ordinary_suite = true;
+        self
+    }
+
     pub(crate) fn with_suite_custody(
         mut self,
         custody: Arc<dyn devworks_core::services::usage::host::AttemptCustody>,
@@ -531,6 +586,7 @@ impl NativeTrials {
                 arm.id = id.clone();
                 arm.revision = setting.revision.clone();
                 let binding = ManagedBinding {
+                    guarded: self.guarded,
                     campaign: campaign.clone(),
                     assignment: assignment.clone(),
                     policy,
@@ -913,7 +969,7 @@ impl NativeTrials {
         let project = project(ctx, self.store.as_ref())?;
         self.authorize_build_case(host, &controls, case).await?;
         let roles = [BuildArm::Baseline, BuildArm::Candidate];
-        let ids = roles.map(|role| opaque("build-arm", &(&controls.id, role)));
+        let ids = build_arm_ids(&controls.id);
         let mut arms = Vec::new();
         for ((role, id), image) in roles.into_iter().zip(&ids).zip(images) {
             let bound = host
@@ -942,10 +998,25 @@ impl NativeTrials {
         self.begin_arms(ctx, arms, case, repetitions, None).await?;
         Ok(ids)
     }
-    async fn authorize_build_case(
+    pub(crate) async fn authorize_build_case(
         &self,
         host: &build::BuildTrials,
         arm: &TrialArm,
+        case: &FrozenTrial,
+    ) -> Result<(), StorageError> {
+        self.authorize_build_measurement(
+            host,
+            &arm.check_id,
+            arm.measurement_binding.as_ref(),
+            case,
+        )
+        .await
+    }
+    async fn authorize_build_measurement(
+        &self,
+        host: &build::BuildTrials,
+        check: &Id,
+        measurement: Option<&Digest>,
         case: &FrozenTrial,
     ) -> Result<(), StorageError> {
         let Some((change, prepared)) = host.authority.proposal().cloned() else {
@@ -955,14 +1026,15 @@ impl NativeTrials {
                 .then_some(())
                 .ok_or_else(|| invalid("the frozen input is not authorized for build workers"));
         };
-        if arm.measurement_binding.is_none()
+        if measurement.is_none()
             && case.case_identity() != build::public_case().map_err(invalid)?.case_identity()
         {
             return Err(invalid(
                 "a suite-free build trial requires the built-in public fixture",
             ));
         }
-        let arm = arm.clone();
+        let check = check.clone();
+        let measurement = measurement.cloned();
         let case = case.clone();
         store::read(&self.store, move |read| {
             let scope = devworks_core::ports::storage::ConfigScope::Workspace;
@@ -971,7 +1043,14 @@ impl NativeTrials {
             {
                 return Err(StorageError::ViewUnavailable);
             }
-            authorize_case(read, &scope, &change.subject, &arm, &case)
+            authorize_case_measurement(
+                read,
+                &scope,
+                &change.subject,
+                measurement.as_ref(),
+                &check,
+                &case,
+            )
         })
         .await
     }
@@ -1007,11 +1086,15 @@ impl NativeTrials {
         let source = serde_json::to_string(case.private_snapshot())
             .map_err(|_| invalid("snapshot unavailable"))?;
         let chunks = evidence_chunks(&source);
-        let (instruction, tier, managed) = match input {
-            Some(OwnerInput::Managed(policy)) => (None, None, Some(policy)),
-            Some(OwnerInput::Instruction(bound)) => (Some(*bound), None, None),
-            Some(OwnerInput::Tier(bound)) => (None, Some(bound), None),
-            None => (None, None, None),
+        let (instruction, tier, managed, optimization) = match input {
+            Some(OwnerInput::Managed(policy)) => (None, None, Some(policy), None),
+            Some(OwnerInput::Instruction(bound)) => (Some(*bound), None, None, None),
+            Some(OwnerInput::Tier(bound)) => (None, Some(bound), None, None),
+            Some(OwnerInput::Optimization(pair)) => {
+                let (instruction, draft) = *pair;
+                (Some(instruction), None, None, Some(draft))
+            }
+            None => (None, None, None, None),
         };
         let manifests: Vec<_> = arms
             .into_iter()
@@ -1033,6 +1116,7 @@ impl NativeTrials {
                         managed,
                         managed_trial,
                         instruction: instruction.clone(),
+                        optimization: optimization.clone(),
                         tier: tier.clone(),
                         snapshot: case.identity.clone().try_into().expect("snapshot digest"),
                         repetitions,
@@ -1070,6 +1154,13 @@ impl NativeTrials {
                         Value::String(chunk.clone()),
                     )?;
                 }
+                put(
+                    tx,
+                    &project,
+                    &id,
+                    "trial/start-tracking-v1".into(),
+                    json!(true),
+                )?;
                 put(tx, &project, &id, "trial/manifest".into(), body)?;
             }
             Ok(())
@@ -1168,7 +1259,7 @@ impl NativeTrials {
             return Err(invalid("repetition outside frozen configuration"));
         }
         let campaign = campaign(ctx, &m.arm.id);
-        let id = opaque("trial-run", &(&campaign, repetition));
+        let id = receipt_id(ctx, &m.arm.id, repetition);
         static OWNERS: std::sync::OnceLock<Repetitions> = std::sync::OnceLock::new();
         let slot = OWNERS
             .get_or_init(Repetitions::default)
@@ -1200,13 +1291,26 @@ impl NativeTrials {
         {
             return Ok(old);
         }
+        let manifest = campaign.clone();
+        let (project, run, scope) = (m.project.clone(), id.clone(), ctx.clone());
+        store::write(&self.store, WriteOptions::observed(), move |tx| {
+            authorize(tx, &scope, &project)?;
+            devworks_core::services::evals::comparison::rsi::start_trial(
+                tx, &project, &run, &manifest,
+            )
+        })
+        .await?;
         if m.managed_trial.is_some() {
             return Box::pin(self.execute_managed_repetition(ctx, m, case, repetition, id, cancel))
                 .await;
         }
+        let started = std::time::Instant::now();
         let mut workspace = self.workspace.clone();
         let mut reviewed_material = None;
-        if let Some(bound) = &m.instruction
+        if let Some(draft) = &m.optimization {
+            self.apply_optimization(ctx, m, draft, &mut workspace)
+                .await?;
+        } else if let Some(bound) = &m.instruction
             && let Some(w) = &bound.dreaming
         {
             let (verified, material) = self
@@ -1289,7 +1393,12 @@ impl NativeTrials {
                     .map(|r| (format!("instruction/{}", r.path), r.bytes))
                     .collect(),
             );
-            workspace.skills = material.skill.map(Arc::new);
+            workspace.skills = material.skill.map(|catalog| {
+                Arc::new(tools::SandboxSkills {
+                    catalog,
+                    draft: None,
+                })
+            });
         }
         let mut execution = m.clone();
         let selected = match &m.tier {
@@ -1385,15 +1494,27 @@ impl NativeTrials {
                 .map_err(|_| invalid("trial inference session unavailable"))?
                 .map_err(|_| StorageError::ScopeDenied)?;
                 let agent = Agent {
+                    suite_trial: self.ordinary_suite.then(|| OrdinarySuiteTrial {
+                        receipt: id.clone(),
+                        arm: execution.arm.id.clone(),
+                        snapshot: execution.snapshot.clone(),
+                        repetition,
+                    }),
+                    cache_revision: FrozenTrialCache::for_manifest(&execution, &id),
                     owner: self,
                     grant,
                     arm: &execution.arm,
+                    policy: execution
+                        .optimization
+                        .as_ref()
+                        .map(|d| d.policy)
+                        .unwrap_or_default(),
                     route: selected.clone(),
                     reviewed_material,
                     skill_catalog: workspace
                         .skills
                         .as_ref()
-                        .and_then(|set| set.stamp.as_ref())
+                        .and_then(|set| set.catalog.stamp.as_ref())
                         .map(|stamp| stamp.text_block().text),
                 };
                 run_one_with_worker(
@@ -1430,13 +1551,12 @@ impl NativeTrials {
                 .builds
                 .as_ref()
                 .ok_or_else(|| invalid("qualified build trial host unavailable"))?;
-            receipt.settings.environment = digest(&(
+            receipt.settings.environment = build_environment(
                 &receipt.settings.environment,
-                &host.profile,
-                &build.authorization,
-                worker::ARG,
-            ));
-            receipt.settings.environment = digest(&(&receipt.settings.environment, &enforced));
+                host,
+                build,
+                enforced.as_ref(),
+            );
             receipt.isolation_verified = host.native
                 && enforced.is_some()
                 && run.git_version.is_some()
@@ -1460,7 +1580,7 @@ impl NativeTrials {
             }
         }
         let dreaming_witness = execution.instruction.and_then(|binding| binding.dreaming);
-        self.persist_repetition(ctx, receipt, run, None, dreaming_witness)
+        self.persist_repetition(ctx, receipt, run, None, dreaming_witness, started.elapsed())
             .await
     }
 
@@ -1471,7 +1591,19 @@ impl NativeTrials {
         run: TrialRun,
         managed: Option<Arc<managed_assignment::ManagedProfile>>,
         dreaming_witness: Option<dreaming::Witness>,
+        elapsed: std::time::Duration,
     ) -> Result<TrialReceipt, StorageError> {
+        let managed_tools = if let (Some(profile), Some(binding)) = (&managed, &receipt.managed) {
+            let session = binding.child_session.clone();
+            Some(
+                store::read(profile.store(), move |read| {
+                    devworks_core::services::evals::economics::tool_count(read, &session, i64::MAX)
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
         let project = receipt.project.clone();
         let ctx = ctx.clone();
         store::write(&self.store, WriteOptions::observed(), move |tx| {
@@ -1531,6 +1663,21 @@ impl NativeTrials {
                     }
                 }
             }
+            let mut context_delivery = Vec::new();
+            for step in &run.steps {
+                let Some(stats) = &step.context_delivery else { continue };
+                let mut delivery = json!(stats);
+                if stats.delivery.policy.stable_cache_prefixes {
+                    let selected = if let Some(binding) = &step.inference {
+                        let page = tx.history().page(&devworks_core::ports::storage::EventFilter::Aggregate {
+                            kind:"provider_result".into(), id:binding.attempt.as_str().into()
+                        },0,1)?;
+                        page.events.first().and_then(|e| e.payload.pointer("/contextDelivery/cachePrefixSelected")).and_then(Value::as_bool)
+                    } else { None };
+                    delivery["cachePrefixSelected"] = json!(selected);
+                }
+                context_delivery.push(json!({"requestId":step.request_id,"turn":step.turn,"delivery":delivery}));
+            }
             for step in run.steps {
                 let entry = TrialStepEvidence {
                     id: step.request_id.clone(),
@@ -1558,6 +1705,18 @@ impl NativeTrials {
                     json!(witness),
                 )?;
             }
+            // Bind the executable that produced this receipt. Historical trials without this
+            // evidence remain readable but cannot confirm a frozen harness revision.
+            if let Some(image) = tx.running_image() {
+                put(tx, &project, &receipt.id, "trial/producer-v1".into(), json!(image))?;
+            }
+            // Keep volatile timing out of the frozen measurement and receipt identity.
+            let resumed = devworks_core::services::evals::comparison::rsi::trial_resumed(
+                tx.evals(), &project, &receipt.id,
+            )?;
+            let elapsed_ms = (!resumed).then_some(elapsed.as_millis());
+            put(tx,&project,&receipt.id,"trial/economics-v1".into(),
+                json!({"elapsedMs":elapsed_ms,"managedTools":managed_tools,"contextDelivery":context_delivery}))?;
             put(
                 tx,
                 &project,
@@ -1661,7 +1820,126 @@ pub struct NativeTrialReport {
     pub detection_limit: String,
 }
 
+/// Minted only after apply_optimization verified this exact persisted draft against
+/// its active source. The digest binds owner, project, arm, revision, fixture and receipt.
+#[derive(Clone)]
+pub(crate) struct FrozenTrialCache(Digest);
+
+impl FrozenTrialCache {
+    fn for_manifest(manifest: &Manifest, receipt: &Id) -> Option<Self> {
+        let draft = manifest.optimization.as_ref()?;
+        (manifest.build.is_none()
+            && draft.policy.context.version == 1
+            && draft.policy.context.stable_cache_prefixes)
+            .then(|| Self(digest(&("trial-cache-scope-v1", manifest, receipt))))
+    }
+
+    pub(crate) fn revision(&self) -> &Digest {
+        &self.0
+    }
+}
+
+/// A native trial run ID minted only after its persisted manifest and start are checked.
+pub(crate) struct OrdinarySuiteTrial {
+    receipt: Id,
+    arm: Id,
+    snapshot: Digest,
+    repetition: u16,
+}
+
+impl OrdinarySuiteTrial {
+    pub(crate) fn binding(&self, turn: u8) -> Value {
+        json!({"receipt":self.receipt,"arm":self.arm,"snapshot":self.snapshot,
+            "repetition":self.repetition,"turn":turn})
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrdinarySuiteTurn {
+    receipt: Id,
+    arm: Id,
+    snapshot: Digest,
+    repetition: u16,
+    turn: u8,
+}
+
+impl OrdinarySuiteTurn {
+    fn matches_request(
+        &self,
+        manifest: &Manifest,
+        owner: &ActorId,
+        campaign: &Id,
+        receipt: &Id,
+        request: &Id,
+    ) -> bool {
+        manifest.owner == *owner
+            && manifest.arm.id == self.arm
+            && manifest.snapshot == self.snapshot
+            && (1..=manifest.repetitions).contains(&self.repetition)
+            && (1..=MAX_TURNS).contains(&self.turn)
+            && self.receipt == *receipt
+            && trial_request_id(
+                campaign,
+                self.snapshot.as_str(),
+                self.repetition,
+                self.turn,
+                None,
+            )
+            .is_ok_and(|derived| derived == *request)
+    }
+}
+
+pub(crate) fn verify_ordinary_suite_trial(
+    read: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+    request: &devworks_core::protocol::provider::InferenceRequest,
+    binding: &Value,
+) -> Result<bool, StorageError> {
+    use devworks_core::{protocol::provider::ModelSelection, services::evals::runs};
+    let (Some(project), ModelSelection::Model { model_id }, Ok(binding)) = (
+        ctx.project_id(),
+        &request.options.selection,
+        serde_json::from_value::<OrdinarySuiteTurn>(binding.clone()),
+    ) else {
+        return Ok(false);
+    };
+    let campaign = campaign(ctx, &binding.arm);
+    let Some(manifest) = saved_manifest(read.evals(), project, &campaign)? else {
+        return Ok(false);
+    };
+    let Some(run) = runs::read_run(read.evals(), project, ctx.invocation_id())? else {
+        return Ok(false);
+    };
+    Ok(run.id == *ctx.invocation_id()
+        && run.runner == *ctx.principal()
+        && run.plan.request.project_id == *project
+        && manifest.project == *project
+        && manifest.arm.subject == run.plan.request.suite_id
+        && manifest.arm.revision == run.plan.request.suite_revision
+        && manifest.arm.model == *model_id
+        && manifest.arm.subject_field == SubjectField::Model
+        && manifest.arm.instructions.is_empty()
+        && manifest.arm.max_tokens == run.plan.request.max_tokens
+        && manifest.arm.temperature.is_none()
+        && manifest.repetitions == run.plan.request.repetitions
+        && binding.matches_request(
+            &manifest,
+            ctx.principal(),
+            &campaign,
+            &receipt_id(ctx, &binding.arm, binding.repetition),
+            &request.request_id,
+        )
+        && read
+            .evals()
+            .eval_evidence(project, &binding.receipt, "trial/start-v1")?
+            == Some(json!({"registration":null})))
+}
+
 struct Agent<'a> {
+    suite_trial: Option<OrdinarySuiteTrial>,
+    cache_revision: Option<FrozenTrialCache>,
+    policy: devworks_core::services::evals::policy::Policy,
     owner: &'a NativeTrials,
     grant: SamplingGrant,
     arm: &'a TrialArm,
@@ -1670,6 +1948,15 @@ struct Agent<'a> {
     reviewed_material: Option<Value>,
 }
 impl TrialInference for Agent<'_> {
+    fn cache_revision(&self) -> Option<&Digest> {
+        self.cache_revision.as_ref().map(FrozenTrialCache::revision)
+    }
+    fn context_policy(&self) -> devworks_core::providers::context_policy::ContextPolicy {
+        self.policy.context
+    }
+    fn guarded(&self) -> bool {
+        self.policy.guarded
+    }
     async fn generate(
         &self,
         turn: TrialTurn,
@@ -1684,8 +1971,11 @@ impl TrialInference for Agent<'_> {
             turn.request_id.clone(),
             self.arm.model.clone(),
         )
+        .with_training_capture(a.training_capture.clone())
         .with_evaluation_route(self.route.clone())
-        .with_evaluation_custody(a.suite_custody.clone());
+        .with_evaluation_custody(a.suite_custody.clone())
+        .with_ordinary_suite_trial(self.suite_trial.as_ref().map(|trial| (trial, turn.turn)))
+        .with_frozen_trial_cache(self.cache_revision.clone());
         let call = SamplingCall {
             ordinal: turn.turn,
             messages: vec![SamplingMessage {
@@ -1800,6 +2090,42 @@ impl TrialInference for Agent<'_> {
     }
 }
 
+fn read_skill_document(step: &TrialStep, instruction_id: &Id) -> bool {
+    if let Some(results) = step.observation["guardedResults"].as_array() {
+        let skill = json!(Resource::Skill(instruction_id.as_str().into()));
+        return results.iter().any(|r| {
+            r["observation"]["result"]["kind"] == "artifacts.read"
+                && r["resolved"]
+                    .as_array()
+                    .is_some_and(|resolved| resolved.contains(&skill))
+        });
+    }
+    step.observation["result"]["kind"] == "artifacts.read"
+        && step.resolved.iter().any(
+            |resource| matches!(resource, Resource::Skill(id) if id == instruction_id.as_str()),
+        )
+}
+
+fn build_environment(
+    base: &Digest,
+    host: &build::BuildTrials,
+    evidence: &BuildEvidence,
+    enforced: Option<&Digest>,
+) -> Digest {
+    digest(&(
+        digest(&(base, &host.profile, &evidence.authorization, worker::ARG)),
+        enforced,
+    ))
+}
+fn trial_environment(git_version: &Option<String>) -> Digest {
+    digest(&(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        git_version,
+        include_str!("repository.rs"),
+    ))
+}
+
 fn receipt(
     m: &Manifest,
     case: &FrozenTrial,
@@ -1852,12 +2178,7 @@ fn receipt(
         },
         tools: tools::tool_digest(),
         budgets: digest(&(MAX_TURNS, arm.max_tokens)),
-        environment: digest(&(
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            &run.git_version,
-            include_str!("repository.rs"),
-        )),
+        environment: trial_environment(&run.git_version),
         other: digest(&(
             arm.temperature,
             if field_model
@@ -1878,13 +2199,26 @@ fn receipt(
         )),
     };
     use devworks_core::services::instructions::adoption::TrialSkillSubject;
-    let skill_evidence = m.instruction.as_ref().and_then(|binding| binding.skill.as_ref()).map(|subject| match subject {
-        TrialSkillSubject::Absent => TrialSkillEvidence::Absent,
-        TrialSkillSubject::Present(instruction_id) if run.steps.iter().any(|step| {
-            step.resolved.iter().any(|access| matches!(access, Resource::Skill(id) if id == instruction_id.as_str()))
-        }) => TrialSkillEvidence::Read { instruction_id: instruction_id.clone() },
-        TrialSkillSubject::Present(instruction_id) => TrialSkillEvidence::Unread { instruction_id: instruction_id.clone() },
-    });
+    let skill_evidence = m
+        .instruction
+        .as_ref()
+        .and_then(|binding| binding.skill.as_ref())
+        .map(|subject| match subject {
+            TrialSkillSubject::Absent => TrialSkillEvidence::Absent,
+            TrialSkillSubject::Present(instruction_id)
+                if run
+                    .steps
+                    .iter()
+                    .any(|step| read_skill_document(step, instruction_id)) =>
+            {
+                TrialSkillEvidence::Read {
+                    instruction_id: instruction_id.clone(),
+                }
+            }
+            TrialSkillSubject::Present(instruction_id) => TrialSkillEvidence::Unread {
+                instruction_id: instruction_id.clone(),
+            },
+        });
     let unread = matches!(skill_evidence, Some(TrialSkillEvidence::Unread { .. }));
     let outcome = if unread && run.unavailable.is_none() {
         TrialOutcome::InfrastructureFailure {
@@ -1998,6 +2332,23 @@ impl crate::Runtime {
 mod tests {
     use super::*;
 
+    #[test]
+    fn denied_private_skill_access_cannot_prove_delivery() {
+        let skill = Id::new("protected-skill").unwrap();
+        let mut step = TrialStep {
+            context_delivery: None,
+            turn: 1,
+            request_id: Id::new("request").unwrap(),
+            action: json!({"operation":"artifacts.read"}),
+            observation: json!({"kind":"Rejected"}),
+            resolved: vec![Resource::Skill(skill.as_str().into())],
+            inference: None,
+        };
+        assert!(!read_skill_document(&step, &skill));
+        step.observation = json!({"kind":"Result","result":{"kind":"artifacts.read","value":{"kind":"Text","content":"text"}}});
+        assert!(read_skill_document(&step, &skill));
+    }
+
     fn test_case() -> FrozenTrial {
         FrozenTrial::freeze(TrialCase {
             source: "native receipt roundtrip".into(),
@@ -2040,12 +2391,39 @@ mod tests {
             repetitions: 5,
             chunks: 1,
             instruction: None,
+            optimization: None,
             build: None,
             build_preparation: None,
             tier: None,
             managed: None,
             managed_trial: None,
         }
+    }
+
+    #[test]
+    fn ordinary_suite_turn_refuses_forged_request_receipt_and_owner() {
+        let manifest = test_manifest(&test_case());
+        let campaign = Id::new("native-suite-campaign").unwrap();
+        let receipt = Id::new("native-suite-receipt").unwrap();
+        let other = Id::new("different-id").unwrap();
+        let witness = OrdinarySuiteTurn {
+            receipt: receipt.clone(),
+            arm: manifest.arm.id.clone(),
+            snapshot: manifest.snapshot.clone(),
+            repetition: 1,
+            turn: 2,
+        };
+        let request = trial_request_id(&campaign, witness.snapshot.as_str(), 1, 2, None).unwrap();
+        assert!(witness.matches_request(&manifest, &manifest.owner, &campaign, &receipt, &request));
+        assert!(!witness.matches_request(&manifest, &manifest.owner, &campaign, &receipt, &other));
+        assert!(!witness.matches_request(&manifest, &manifest.owner, &campaign, &other, &request));
+        assert!(!witness.matches_request(
+            &manifest,
+            &ActorId(other),
+            &campaign,
+            &receipt,
+            &request
+        ));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! prompt-token-ID parity verification, and scope/redaction-checked persistence & export
 //! (DW-475 / DW-F23 E3).
 
+pub mod optimized;
 use super::{EvalSupervisor, scope};
 use crate::{providers::driver::ProviderInvocation, store};
 use core_llm::{
@@ -504,6 +505,13 @@ impl EvalSupervisor {
         bundle: RolloutInterchangeBundle,
         redactor: Redactor,
     ) -> Result<RolloutInterchangeBundle, EngineRolloutCaptureError> {
+        if bundle_id.as_str().starts_with(optimized::PREFIX)
+            || bundle_id
+                .as_str()
+                .starts_with(super::runs::optimization::training::PREFIX)
+        {
+            return Err(StorageError::ScopeDenied.into());
+        }
         if source_projects.is_empty() {
             return Err(EngineRolloutCaptureError::Rollout(
                 RolloutCaptureError::MissingRequiredField("source_projects".into()),
@@ -514,6 +522,7 @@ impl EvalSupervisor {
         let check_projects = source_projects.clone();
 
         // Pre-check caller, owner project, and every source project on a read snapshot.
+        let digests = [optimized::ImportBinding::from(&bundle)];
         let denied_source = store::read(&self.store, move |snapshot| {
             scope::authorize(snapshot, &auth_ctx)?;
             scope::project(snapshot, &auth_ctx, &auth_owner)?;
@@ -524,6 +533,7 @@ impl EvalSupervisor {
                     Err(other) => return Err(other),
                 }
             }
+            optimized::verify_imports(snapshot, &auth_ctx, &check_projects, &digests)?;
             Ok(None)
         })
         .await?;
@@ -571,6 +581,12 @@ impl EvalSupervisor {
                     for project in &persist_projects {
                         scope::project_tx(tx, &write_ctx, project)?;
                     }
+                    optimized::verify_imports_tx(
+                        tx,
+                        &write_ctx,
+                        &persist_projects,
+                        &[optimized::ImportBinding::from(&to_persist)],
+                    )?;
                     rollout_capture::persist_rollout_bundle(
                         tx,
                         &owner_project,
@@ -634,6 +650,15 @@ impl EvalSupervisor {
             else {
                 return Ok(None);
             };
+            optimized::authorize_load(snapshot, &ctx, &owner_project, &bundle_id)?;
+            if !bundle_id.as_str().starts_with(optimized::PREFIX) {
+                optimized::verify_imports(
+                    snapshot,
+                    &ctx,
+                    &record.source_projects,
+                    &[optimized::ImportBinding::from(&record.bundle)],
+                )?;
+            }
             for project in &record.source_projects {
                 scope::project(snapshot, &ctx, project)?;
             }

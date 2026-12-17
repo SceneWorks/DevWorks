@@ -252,3 +252,6 @@ fn an_effective_lesson_reaches_the_provider_context_and_its_delivery_is_recorded
         app.shutdown().await;
     });
 }
+
+#[path = "scoped_knowledge.rs"]
+mod scoped_knowledge;

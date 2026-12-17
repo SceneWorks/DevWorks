@@ -2,6 +2,7 @@
 //! tool results and agent messages cross the inference boundary. Each repetition starts
 //! with a fresh repository, remote and service state. No worker is started at boot.
 pub mod build;
+mod context;
 pub mod measurement;
 pub mod native;
 pub mod qualification;
@@ -29,7 +30,21 @@ use std::{
 };
 use tools::{Sandbox, Step};
 
-const MAX_TURNS: u8 = 64;
+/// Both trial tool hosts expose synchronous receipts. Neither can turn a synchronous
+/// acknowledgement into a successful asynchronous operation or a Dreaming trail match.
+fn permits_sync_guard(
+    guard: Option<&crate::guarded_tools::GuardCondition>,
+    completed: &[bool],
+) -> bool {
+    guard.is_none_or(|guard| {
+        matches!(
+            guard,
+            crate::guarded_tools::GuardCondition::Completed { .. }
+        ) && completed.get(guard.after()) == Some(&true)
+    })
+}
+
+pub(crate) const MAX_TURNS: u8 = 64;
 const LIMITATION: &str = "Contamination detection covers only recorded access.";
 pub type Files = BTreeMap<String, String>;
 
@@ -323,6 +338,8 @@ fn portable_file(path: &str) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrialStep {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_delivery: Option<context::TrialContextDelivery>,
     pub turn: u8,
     pub request_id: Id,
     pub action: Value,
@@ -389,6 +406,16 @@ struct TrialResponse {
     pub inference: Option<devworks_core::services::evals::trial::TrialInferenceEvidence>,
 }
 trait TrialInference: Sync {
+    fn cache_revision(&self) -> Option<&Digest> {
+        None
+    }
+
+    fn context_policy(&self) -> devworks_core::providers::context_policy::ContextPolicy {
+        Default::default()
+    }
+    fn guarded(&self) -> bool {
+        false
+    }
     fn generate(
         &self,
         turn: TrialTurn,
@@ -445,7 +472,7 @@ async fn run_trials(
 #[derive(Clone)]
 struct Workspace {
     instruction_resources: Arc<BTreeMap<String, Vec<u8>>>,
-    skills: Option<Arc<devworks_core::services::instructions::adoption::TrialSkillSet>>,
+    skills: Option<Arc<tools::SandboxSkills>>,
     git: PathBuf,
     storage: Arc<dyn GitTransportFiles>,
     processes: Arc<dyn devworks_core::ports::process::ProcessHost>,
@@ -531,6 +558,22 @@ fn classify_fatal_step_error(
         class,
         detail: reason,
     }
+}
+
+pub(crate) fn trial_request_id(
+    campaign: &Id,
+    snapshot: &str,
+    repetition: u16,
+    turn: u8,
+    cache_revision: Option<&Digest>,
+) -> Result<Id, &'static str> {
+    let identity = (campaign, snapshot, repetition, turn);
+    let encoded = match cache_revision {
+        Some(revision) => serde_json::to_vec(&("frozen-trial-cache-v1", revision, identity)),
+        None => serde_json::to_vec(&identity),
+    }
+    .map_err(|_| "invalid request identity")?;
+    Id::new(format!("trial-{}", sha256_hex(&encoded))).map_err(|_| "invalid request identity")
 }
 
 async fn run_one_with_worker(
@@ -734,34 +777,39 @@ async fn execute(
     public
         .files
         .extend(sandbox.instruction_resource_names().cloned());
-    let mut conversation = build::Conversation::new(public, channel);
-    for turn in 1..=max_turns {
+    let guarded = inference.guarded() && channel.is_none();
+    let mut conversation =
+        build::Conversation::new(public, channel, inference.context_policy(), guarded);
+    // A bundle spends one budget unit per dispatched action but is one
+    // provider turn. Keep the transcript and replay ordinals contiguous.
+    let mut spent = 0u8;
+    while spent < max_turns {
+        let turn = run.steps.len() as u8 + 1;
         if cancel.is_cancelled() {
             return RunExecution::Cancelled {
                 stage: CancellationStage::BeforeTurn,
                 turns_completed: turn.saturating_sub(1),
             };
         }
-        let digest =
-            match serde_json::to_vec(&(campaign, snapshot.identity(), run.repetition, turn)) {
-                Ok(bytes) => sha256_hex(&bytes),
-                Err(_) => {
-                    return RunExecution::InfrastructureFailure {
-                        class: InfraErrorClass::SandboxSetup,
-                        detail: "invalid request identity",
-                    };
-                }
-            };
-        let request_id = match Id::new(format!("trial-{digest}")) {
+        let request_id = match trial_request_id(
+            campaign,
+            snapshot.identity(),
+            run.repetition,
+            turn,
+            inference.cache_revision(),
+        ) {
             Ok(id) => id,
-            Err(_) => {
+            Err(reason) => {
                 return RunExecution::InfrastructureFailure {
                     class: InfraErrorClass::SandboxSetup,
-                    detail: "invalid request identity",
+                    detail: reason,
                 };
             }
         };
-        let prompt = match conversation.prompt(turn, cancel).await {
+        let (prompt, mut context_delivery) = match conversation
+            .prompt(turn, &run.steps, &effective_private, cancel)
+            .await
+        {
             Ok(prompt) => prompt,
             Err(reason) => {
                 if cancel.is_cancelled() || reason == "cancelled" {
@@ -803,6 +851,7 @@ async fn execute(
             Ok(response) => response,
             Err(reason) => {
                 run.steps.push(TrialStep {
+                    context_delivery,
                     turn,
                     request_id,
                     action: Value::Null,
@@ -832,6 +881,7 @@ async fn execute(
             .or_else(|| (raw.len() > 65536).then_some("trial response exceeds bound"));
         if let Some(reason) = terminal {
             run.steps.push(TrialStep {
+                context_delivery,
                 turn,
                 request_id,
                 action: Value::Null,
@@ -854,6 +904,7 @@ async fn execute(
             Ok(action) => action,
             Err(reason) => {
                 run.steps.push(TrialStep {
+                    context_delivery,
                     turn,
                     request_id,
                     action: Value::Null,
@@ -880,6 +931,7 @@ async fn execute(
             Ok(None) => action.clone(),
             Err(reason) => {
                 run.steps.push(TrialStep {
+                    context_delivery,
                     turn,
                     request_id,
                     action,
@@ -893,27 +945,63 @@ async fn execute(
                 };
             }
         };
-        let protected = effective_private.clone();
-        let (next, step) = match tokio::task::spawn_blocking(move || {
-            let step = sandbox.step(selected, &protected);
-            (sandbox, step)
-        })
-        .await
+        if cancel.is_cancelled() {
+            run.steps.push(TrialStep {
+                context_delivery,
+                turn,
+                request_id,
+                action,
+                observation: json!({"unavailable":"cancelled"}),
+                resolved: vec![],
+                inference: binding,
+            });
+            return RunExecution::Cancelled {
+                stage: CancellationStage::DuringToolExecution,
+                turns_completed: turn.saturating_sub(1),
+            };
+        }
+        let step = if let Some(recovery) =
+            conversation.recover(&selected, &run.steps, &effective_private)
         {
-            Ok(pair) => pair,
-            Err(_) => {
-                return RunExecution::InfrastructureFailure {
-                    class: InfraErrorClass::WorkspaceIo,
-                    detail: "trial workspace unavailable",
-                };
+            if let Some(stats) = &mut context_delivery {
+                stats.recovery_action_bytes =
+                    Some(if recovery.observation.get("error").is_none() {
+                        recovery.observation.to_string().len()
+                    } else {
+                        0
+                    });
             }
+            recovery
+        } else {
+            let protected = effective_private.clone();
+            let stopping = cancel.clone();
+            let (next, step) = match tokio::task::spawn_blocking(move || {
+                let step = if guarded && selected.get("guarded").is_some() {
+                    sandbox.guarded_step(&selected, &protected, &stopping, max_turns - spent)
+                } else {
+                    sandbox.step(selected, &protected)
+                };
+                (sandbox, step)
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(_) => {
+                    return RunExecution::InfrastructureFailure {
+                        class: InfraErrorClass::WorkspaceIo,
+                        detail: "trial workspace unavailable",
+                    };
+                }
+            };
+            sandbox = next;
+            step
         };
-        sandbox = next;
         let Step {
             observation,
             resolved,
             answer,
             fatal,
+            ..
         } = step;
         let contaminated_resources: Vec<ContaminatedResourceEvidence> = resolved
             .iter()
@@ -925,6 +1013,7 @@ async fn execute(
             })
             .collect();
         run.steps.push(TrialStep {
+            context_delivery,
             turn,
             request_id,
             action: action.clone(),
@@ -958,10 +1047,14 @@ async fn execute(
             return RunExecution::Completed {
                 passed,
                 total,
-                turns_used: turn,
+                turns_used: spent + 1,
             };
         }
-        conversation.observe(action, observation);
+        let consumed = observation["guardedResults"]
+            .as_array()
+            .map_or(1, |calls| calls.len().max(1));
+        conversation.observe(action, public_observation(observation));
+        spent += consumed as u8;
     }
     // Exhausted turn budget without producing a final answer: scored behavior failure with
     // distinct `TrialOutcome::BudgetExhausted` classification.
@@ -1004,3 +1097,18 @@ fn score(grade: &Grade, sandbox: &Sandbox, answer: Option<&String>) -> (usize, u
 
 #[cfg(test)]
 mod tests;
+
+fn public_observation(observation: Value) -> Value {
+    let mut public = observation;
+    if let Some(results) = public
+        .get_mut("guardedResults")
+        .and_then(Value::as_array_mut)
+    {
+        for result in results {
+            if let Some(object) = result.as_object_mut() {
+                object.remove("resolved");
+            }
+        }
+    }
+    public
+}

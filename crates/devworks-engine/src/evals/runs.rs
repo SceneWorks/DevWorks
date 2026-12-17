@@ -1,5 +1,6 @@
 //! The effect worker for all suite run triggers. Trials, judgements and their usage retain the
 //! native execution owners; this worker only selects and sequences the exact suite inputs.
+pub mod optimization;
 use crate::effect_consumer::{PanicReasons, STANDARD_RETRY, effect_consumer};
 use crate::providers::driver::NativeProviders;
 use crate::trials::build::{BuildTrials, BundledManagedWorker};
@@ -45,6 +46,7 @@ fn unavailable(message: &str) -> StorageError {
 }
 
 pub(crate) struct Worker {
+    optimizations: optimization::Active,
     store: Arc<dyn ApplicationStore>,
     artifacts: Arc<ArtifactService>,
     grading: Arc<EvalService>,
@@ -82,6 +84,7 @@ impl Worker {
             artifacts,
             grading,
             live: OnceLock::new(),
+            optimizations: Default::default(),
             service: OnceLock::new(),
             builds: OnceLock::new(),
             managed_worker,
@@ -280,11 +283,32 @@ impl Worker {
         )
         .with_suite_custody(custody.clone());
         let prepared = self.prepare_cases(ctx, selected).await?;
+        let exposure = prepared
+            .cases
+            .iter()
+            .map(|case| {
+                Ok((
+                    comparison::rsi::suite_case_lineage(&case.path)?,
+                    case.frozen.case_identity(),
+                ))
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        let (guard, project, id) = (
+            custody.clone(),
+            run.plan.request.project_id.clone(),
+            run.id.clone(),
+        );
+        store::write(&self.store, WriteOptions::host_state(), move |tx| {
+            guard.qualify(tx)?;
+            comparison::rsi::expose_suite_cases(tx, &project, &id, &exposure)
+        })
+        .await?;
         if run.proposal.is_some() {
             return self
                 .measure_proposal(run, ctx, trials, &judges, prepared, custody, cancel, end)
                 .await;
         }
+        let trials = trials.with_ordinary_suite();
         let mut quality = TrialQuality::default();
         for case in &prepared.cases {
             let arm = TrialArm {
@@ -661,36 +685,13 @@ impl Worker {
             let suite = selection
                 .suite
                 .ok_or_else(|| unavailable("The suite has no approved cases."))?;
-            let resources = selection
-                .revision
-                .resources
-                .as_array()
-                .ok_or(StorageError::ScopeDenied)?;
-            let mut cases = Vec::new();
-            for (path, expected) in &suite.case_projects {
-                let resource = resources
-                    .iter()
-                    .find(|r| r["path"].as_str() == Some(path))
-                    .ok_or(StorageError::ScopeDenied)?;
-                let bytes = resource_bytes(&*store, &artifacts, &ctx, resource)?;
-                let trial: TrialCase = serde_json::from_slice(&bytes)
-                    .map_err(|_| unavailable("Invalid frozen trial case."))?;
-                let frozen = FrozenTrial::freeze(trial).map_err(unavailable)?;
-                let check = expected.check_id.clone().ok_or(StorageError::ScopeDenied)?;
-                if expected.case_identity != frozen.case_identity()
-                    || expected.snapshot.as_ref().map(Digest::as_str) != Some(frozen.identity())
-                    || expected.fixture.as_ref() != Some(&frozen.fixture_digest())
-                    || !expected.permits(&check, &frozen.measurement_digest(&check))
-                {
-                    return Err(StorageError::ScopeDenied);
-                }
-                cases.push(Case {
-                    path: path.clone(),
-                    check,
-                    origin: expected.project.clone(),
-                    frozen,
-                });
-            }
+            let cases = suite_cases(
+                &*store,
+                &artifacts,
+                &ctx,
+                &selection.revision,
+                &suite.case_projects,
+            )?;
             let rubrics = runs::load_rubrics(&*store, &artifacts, &ctx, &selection.revision)?;
             Ok(PreparedCases {
                 cases,
@@ -761,6 +762,39 @@ impl Worker {
         })
         .await
     }
+}
+
+/// An ordinary suite worker publishes its frozen case exposure before opening provider access.
+pub(crate) fn owns_isolated_suite_trial(
+    read: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+    operation: &devworks_core::protocol::OperationId,
+    selection: &devworks_core::protocol::provider::ModelSelection,
+) -> Result<bool, StorageError> {
+    use devworks_core::protocol::{OperationState, provider::ModelSelection};
+    let (Some(project), ModelSelection::Model { model_id }) = (ctx.project_id(), selection) else {
+        return Ok(false);
+    };
+    if ctx.root_id().is_some() || ctx.worktree().is_some() {
+        return Ok(false);
+    }
+    let Some(record) = read.operations().operation(operation)?.filter(|record| {
+        record.state == OperationState::Dispatching
+            && matches!(record.capability.as_str(), runs::START | runs::SCHEDULE)
+    }) else {
+        return Ok(false);
+    };
+    let Some(run) = runs::load_run_for_operation(read, &record)? else {
+        return Ok(false);
+    };
+    Ok(run.proposal.is_none()
+        && &run.runner == ctx.principal()
+        && &run.plan.request.project_id == project
+        && &run.plan.request.model_id == model_id
+        && read
+            .evals()
+            .eval_evidence(project, &run.id, comparison::rsi::SUITE_EXPOSURE)?
+            == Some(json!(true)))
 }
 
 #[allow(
@@ -933,6 +967,48 @@ struct PreparedCases {
     cases: Vec<Case>,
     rubrics: Vec<rubric::Rubric>,
     suite: devworks_core::services::evals::measurement::ResolvedSuite,
+}
+
+fn suite_cases(
+    store: &dyn ApplicationStore,
+    artifacts: &ArtifactService,
+    ctx: &InvocationContext,
+    revision: &devworks_core::ports::storage::StoredInstructionRevision,
+    case_projects: &std::collections::BTreeMap<
+        String,
+        devworks_core::services::evals::measurement::SuiteCaseProject,
+    >,
+) -> Result<Vec<Case>, StorageError> {
+    let resources = revision
+        .resources
+        .as_array()
+        .ok_or(StorageError::ScopeDenied)?;
+    let mut cases = Vec::new();
+    for (path, expected) in case_projects {
+        let resource = resources
+            .iter()
+            .find(|r| r["path"].as_str() == Some(path))
+            .ok_or(StorageError::ScopeDenied)?;
+        let bytes = resource_bytes(store, artifacts, ctx, resource)?;
+        let trial: TrialCase = serde_json::from_slice(&bytes)
+            .map_err(|_| unavailable("Invalid frozen trial case."))?;
+        let frozen = FrozenTrial::freeze(trial).map_err(unavailable)?;
+        let check = expected.check_id.clone().ok_or(StorageError::ScopeDenied)?;
+        if expected.case_identity != frozen.case_identity()
+            || expected.snapshot.as_ref().map(Digest::as_str) != Some(frozen.identity())
+            || expected.fixture.as_ref() != Some(&frozen.fixture_digest())
+            || !expected.permits(&check, &frozen.measurement_digest(&check))
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        cases.push(Case {
+            path: path.clone(),
+            check,
+            origin: expected.project.clone(),
+            frozen,
+        });
+    }
+    Ok(cases)
 }
 
 fn resource_bytes(

@@ -431,7 +431,7 @@ fn a_held_tool_call_is_submitted_once_and_again_only_after_a_state_change() {
 
 /// A desktop whose input can be taken over: `desktop.request_control` needs a person's OK, so a
 /// domain command refuses an agent's request `ApprovalRequired`.
-struct ScriptedDesktop;
+pub(super) struct ScriptedDesktop;
 impl DesktopPlatform for ScriptedDesktop {
     fn capabilities(&self) -> DesktopCapabilities {
         DesktopCapabilities {
@@ -493,6 +493,24 @@ pub(super) async fn takeover_with(
     AgentRecord,
     Value,
 ) {
+    let authority = Arc::new(Counting {
+        counted: TAKEOVER,
+        submissions: Arc::new(AtomicUsize::new(0)),
+        real: Some((fx.store.clone(), fx.h.clock())),
+    });
+    takeover_authority(fx, wire, authority).await
+}
+
+pub(super) async fn takeover_authority(
+    fx: &Fx,
+    wire: Arc<dyn StreamingHttp>,
+    authority: Arc<dyn AuthorityPort>,
+) -> (
+    Arc<devworks_engine::Runtime>,
+    InvocationContext,
+    AgentRecord,
+    Value,
+) {
     let descriptor = devworks_core::settings::catalog::descriptor("tools.overrides").unwrap();
     let schema = descriptor.schema_ref();
     fx.tx(move |_, tx| {
@@ -506,20 +524,11 @@ pub(super) async fn takeover_with(
         )?;
         Ok(())
     });
-    let app = runtime_with(
-        fx,
-        Arc::new(Counting {
-            counted: TAKEOVER,
-            submissions: Arc::new(AtomicUsize::new(0)),
-            real: Some((fx.store.clone(), fx.h.clock())),
-        }),
-        wire,
-        |composed| {
-            composed.config.desktop = Some(devworks_engine::runtime::DesktopComposition {
-                platform: Arc::new(ScriptedDesktop),
-            });
-        },
-    )
+    let app = runtime_with(fx, authority, wire, |composed| {
+        composed.config.desktop = Some(devworks_engine::runtime::DesktopComposition {
+            platform: Arc::new(ScriptedDesktop),
+        });
+    })
     .await;
     let (context, primary) = pinned_agent_session(fx);
     let offered = offered(&app, &context);
@@ -548,7 +557,7 @@ fn with_desktop_id(value: &Value) -> Option<Value> {
     }
 }
 
-fn desktop_record(app: &devworks_engine::Runtime, user: &InvocationContext) -> Value {
+pub(super) fn desktop_record(app: &devworks_engine::Runtime, user: &InvocationContext) -> Value {
     let frame = json!({"protocol": PROTOCOL, "mode": "Query", "schemaRevision": 1,
         "queryId": "desktop-inspect", "body": {"kind": "desktop.inspect"}});
     let reply = app

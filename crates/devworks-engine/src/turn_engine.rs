@@ -365,6 +365,7 @@ impl TurnEngine {
         // A bounded worker set allows independent gateway calls to finish out of order. Each
         // writer reads the current sequence in its own serialized transaction, so a slow sibling
         // cannot reserve a transcript position or cancel completed results.
+        let groups = crate::tool_turn::dispatch_groups(self.store.as_ref(), &calls)?;
         let next = std::sync::atomic::AtomicUsize::new(0);
         let results = std::sync::Mutex::new(
             std::iter::repeat_with(|| None)
@@ -372,43 +373,51 @@ impl TurnEngine {
                 .collect::<Vec<Option<PendingCall>>>(),
         );
         std::thread::scope(|scope| {
-            for _ in 0..calls.len().min(8) {
+            for _ in 0..groups.len().min(8) {
+                let groups = &groups;
                 let calls = &calls;
                 let next = &next;
                 let results = &results;
                 scope.spawn(move || {
                     loop {
-                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(call) = calls.get(index) else { break };
-                        let done = |outcome| {
-                            PendingCall::Done(ToolDispatch {
-                                call: call.clone(),
-                                outcome,
-                            })
+                        let group = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(indices) = groups.get(group) else {
+                            break;
                         };
-                        let result = if cancellation.is_some_and(Cancellation::is_cancelled) {
-                            done(self.cancel_tool_call_before_dispatch(ctx, session_id, call))
-                        } else {
-                            match self.dispatch_tool_call_step(
-                                ctx,
-                                session_id,
-                                call,
-                                cancellation,
-                                defer_receive,
-                            ) {
-                                Ok(crate::tool_turn::DispatchStep::Answered(outcome)) => {
-                                    done(Ok(outcome))
+                        for &index in indices {
+                            let call = &calls[index];
+                            let done = |outcome| {
+                                PendingCall::Done(ToolDispatch {
+                                    call: call.clone(),
+                                    outcome,
+                                })
+                            };
+                            let result = if cancellation.is_some_and(Cancellation::is_cancelled) {
+                                done(self.cancel_tool_call_before_dispatch(ctx, session_id, call))
+                            } else {
+                                match self.dispatch_tool_call_step(
+                                    ctx,
+                                    session_id,
+                                    call,
+                                    cancellation,
+                                    defer_receive,
+                                ) {
+                                    Ok(crate::tool_turn::DispatchStep::Answered(outcome)) => {
+                                        done(Ok(outcome))
+                                    }
+                                    Ok(crate::tool_turn::DispatchStep::Parked(parked)) => {
+                                        PendingCall::Parked(parked)
+                                    }
+                                    Err(StorageError::Cancelled) => {
+                                        done(self.cancel_tool_call_before_dispatch(
+                                            ctx, session_id, call,
+                                        ))
+                                    }
+                                    Err(error) => done(Err(error)),
                                 }
-                                Ok(crate::tool_turn::DispatchStep::Parked(parked)) => {
-                                    PendingCall::Parked(parked)
-                                }
-                                Err(StorageError::Cancelled) => done(
-                                    self.cancel_tool_call_before_dispatch(ctx, session_id, call),
-                                ),
-                                Err(error) => done(Err(error)),
-                            }
-                        };
-                        results.locked()[index] = Some(result);
+                            };
+                            results.locked()[index] = Some(result);
+                        }
                     }
                 });
             }
@@ -935,7 +944,7 @@ impl TurnEngine {
         };
         let base = match crate::instruction_guard::InstructionGuard::new(self.store.clone(), None)
             .with_skills(self.instructions.clone())
-            .current_skills(self.skill_project(ctx)?.as_ref())?
+            .current_skills(None, self.skill_project(ctx)?.as_ref())?
         {
             Some(stamp) => devworks_core::providers::instructions::bind_skills(base, stamp)
                 .map_err(|e| StorageError::InvalidRecord(format!("skill binding: {e:?}")))?,

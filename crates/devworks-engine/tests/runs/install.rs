@@ -317,7 +317,7 @@ fn planning_feature_agents_need_current_readiness_for_git_commit_and_process_exe
         let app = boot(composition).await.unwrap();
         applied(&fx.start(&fx.user, "root-f", 1, 1));
         assert_eq!(fx.live("root-f").unwrap().purpose, ActivationPurpose::Planning);
-        let (agent, _) = super::watch_tests::bind(&fx, "readiness-fixture");
+        let (agent, _) = super::bind_primary_agent(&fx, "readiness-fixture");
         let create = decide(&app, &agent, "git.worktree", json!({
             "repositoryId": "install-repository", "workId": "root-f", "expectedRevision": "1",
             "action": "Create", "base": head, "registeredRootId": "readiness-root",

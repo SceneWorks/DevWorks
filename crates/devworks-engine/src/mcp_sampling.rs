@@ -34,7 +34,7 @@ use devworks_core::services::usage::accounting::{AttemptEnd, AttemptRequest};
 use devworks_core::services::usage::auxiliary;
 use devworks_core::services::usage::meter::InputSemantics;
 use devworks_core::services::usage::pricing::PricingContext;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::{Arc, Weak};
 
 const INSTRUCTIONS: &str = "You are answering a text request from an external MCP server \
@@ -57,6 +57,9 @@ pub struct McpSampling {
     router: Arc<InferenceRouter>,
     /// Who asked: an MCP server's sampling, or a package's brokered inference.
     origin: Origin,
+    capture: Option<Arc<crate::evals::rollout_capture::optimized::LiveCapture>>,
+    trial_cache: Option<crate::trials::native::FrozenTrialCache>,
+    ordinary_suite_trial: Option<Value>,
     evaluation_route: Option<devworks_core::services::router::AuxiliaryRoute>,
     evaluation_custody: Option<Arc<dyn devworks_core::services::usage::host::AttemptCustody>>,
 }
@@ -76,6 +79,16 @@ enum Origin {
     Package {
         action_key: String,
     },
+}
+
+impl Origin {
+    fn deadline_ms(&self, endpoint: &str) -> u32 {
+        if matches!(self, Self::Evaluation { .. }) && endpoint == "EmbeddedLocal" {
+            crate::providers::local::COLD_LOAD_DEADLINE_MS
+        } else {
+            SAMPLE_DEADLINE_MS
+        }
+    }
 }
 
 fn unavailable(reason: &'static str) -> impl Fn(StorageError) -> SamplingRefusal {
@@ -102,6 +115,9 @@ impl McpSampling {
             providers,
             router,
             origin: Origin::Mcp,
+            capture: None,
+            trial_cache: None,
+            ordinary_suite_trial: None,
             evaluation_route: None,
             evaluation_custody: None,
         }
@@ -136,6 +152,14 @@ impl McpSampling {
             origin: Origin::Evaluation { request, model },
             ..Self::new(store, artifacts, providers, router)
         }
+    }
+
+    pub(crate) fn with_training_capture(
+        mut self,
+        capture: Option<Arc<crate::evals::rollout_capture::optimized::LiveCapture>>,
+    ) -> Self {
+        self.capture = capture;
+        self
     }
 
     pub(crate) fn with_evaluation_route(
@@ -190,6 +214,22 @@ impl McpSampling {
                 Id::new(format!("pkgi-{digest}")).expect("bounded digest ID")
             }
         }
+    }
+
+    pub(crate) fn with_ordinary_suite_trial(
+        mut self,
+        trial: Option<(&crate::trials::native::OrdinarySuiteTrial, u8)>,
+    ) -> Self {
+        self.ordinary_suite_trial = trial.map(|(trial, turn)| trial.binding(turn));
+        self
+    }
+
+    pub(crate) fn with_frozen_trial_cache(
+        mut self,
+        cache: Option<crate::trials::native::FrozenTrialCache>,
+    ) -> Self {
+        self.trial_cache = cache;
+        self
     }
 
     pub(crate) fn with_evaluation_custody(
@@ -260,7 +300,13 @@ impl McpSampling {
             Ok(read.router().route_request(&request_id)?.is_some())
         })
         .map_err(unavailable("sampling journal unavailable"))?;
+        let mut observed_text = None;
         let produced = if recorded {
+            if self.capture.is_some() {
+                return Err(SamplingRefusal::Failed(
+                    "Fresh sampler observations are unavailable for a recorded attempt",
+                ));
+            }
             let result = self
                 .providers
                 .recorded_result(&request_id, &request_id)
@@ -285,12 +331,34 @@ impl McpSampling {
             }
             result
         } else {
+            if self.capture.is_some() {
+                let redactor = devworks_core::authority::redact::Redactor::new();
+                for text in call
+                    .system_prompt
+                    .iter()
+                    .chain(call.messages.iter().map(|m| &m.text))
+                {
+                    devworks_core::services::evals::rollout_capture::assert_canonical_redaction_clean(text,&redactor)
+                        .map_err(|_|SamplingRefusal::Failed("Sensitive training prompt"))?;
+                }
+            }
             let invocation = self.plan(grant, call)?;
-            self.providers
-                .produce_with_custody(invocation, cancel, self.evaluation_custody.clone())
+            let live = self
+                .providers
+                .produce_evaluation_with_custody(
+                    invocation,
+                    cancel,
+                    self.evaluation_custody.clone(),
+                    self.trial_cache.as_ref(),
+                )
                 .await
-                .map_err(unavailable("routed sampling inference was refused"))?
-                .result
+                .map_err(unavailable("routed sampling inference was refused"))?;
+            if let Some(observer) = &self.capture {
+                observed_text = Some(observer.observe(&live, self.instructions(), call).map_err(
+                    |_| SamplingRefusal::Failed("Training sampler observation was refused"),
+                )?);
+            }
+            live.result
         };
         let truncated = match produced.outcome {
             Some(AttemptEnd::Completed) => false,
@@ -315,6 +383,11 @@ impl McpSampling {
                 MAX_RESULT_BYTES,
             )
             .map_err(|_| SamplingRefusal::Failed("sampled text is unavailable"))?;
+        if observed_text.is_some_and(|text| text.as_bytes() != bytes.as_slice()) {
+            return Err(SamplingRefusal::Failed(
+                "Sampled tokens do not reproduce the scored reply",
+            ));
+        }
         Ok((
             SampledText {
                 model: binding.model_id.as_str().into(),
@@ -488,7 +561,7 @@ impl McpSampling {
         grant: &SamplingGrant,
         call: &SamplingCall,
     ) -> Result<NativeInvocation, SamplingRefusal> {
-        let route = self.route(grant, call, OutputBudget::Requested)?;
+        let mut route = self.route(grant, call, OutputBudget::Requested)?;
         // Temperature and stop sequences are hints the client may omit. They are sent only to a
         // model whose host registration qualifies them; otherwise encoding would refuse them.
         let qualified = self
@@ -517,8 +590,29 @@ impl McpSampling {
             qualified.is_some_and(|caps| caps.sampling.supported()),
             qualified.is_some_and(|caps| caps.stop.supported()),
         );
+        let prefix = qualified
+            .filter(|_| self.trial_cache.is_some())
+            .and_then(|caps| {
+                devworks_core::providers::context_policy::StableCachePrefix::select(&material, caps)
+            });
+        let pricing = crate::providers::cache_pricing::pricing(prefix);
+        if let Some(ttl) = pricing.cache_write_ttl_ms {
+            route.query.cache_write_ttl_ms = Some(ttl);
+            (route.quote, route.price_generation, route.override_revision) =
+                read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+                    Ok((
+                        CatalogPriceResolver.quote(read, &route.query)?,
+                        read.usage().price_revision()?,
+                        read.usage()
+                            .price_override_revision(&route.query.catalog_model_id)?,
+                    ))
+                })
+                .map_err(unavailable("sampling route unavailable"))?;
+        }
         let context = self.publish_context(grant, &material)?;
-        self.invocation(grant, call, route, context)
+        let mut invocation = self.invocation(grant, call, route, context)?;
+        invocation.attempt.pricing = pricing;
+        Ok(invocation)
     }
 
     pub(crate) fn managed_invocation(
@@ -575,7 +669,7 @@ impl McpSampling {
                 },
                 effort: None,
                 output_schema: None,
-                deadline_ms: SAMPLE_DEADLINE_MS,
+                deadline_ms: self.origin.deadline_ms(&route.query.endpoint_profile),
             },
             authority_revision: ctx.policy_revision().clone(),
             control_generation: revision(generation)?,
@@ -726,7 +820,7 @@ impl McpSampling {
         let bytes = serde_json::to_vec(material)
             .map_err(|_| SamplingRefusal::InvalidRequest("sampling request is invalid"))?;
         let failed = |_| SamplingRefusal::Failed("sampling context could not be saved");
-        let (title, provenance) = match &self.origin {
+        let (title, mut provenance) = match &self.origin {
             Origin::Evaluation { request, .. } => (
                 "Evaluation context",
                 json!({
@@ -740,6 +834,9 @@ impl McpSampling {
                 "toolOperationId":grant.operation_id}),
             ),
         };
+        if let Some(trial) = &self.ordinary_suite_trial {
+            provenance["suiteTrial"] = trial.clone();
+        }
         let staged = self
             .artifacts
             .stage_host_bytes(self.store.as_ref(), &bytes, provenance.clone())
@@ -883,5 +980,21 @@ impl McpSampler for EngineSampler {
         );
         self.runtime
             .block_on(sampling.sample(&grant, &call, Some(cancel.clone())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_load_allowance_is_specific_to_embedded_evaluations() {
+        let evaluation = Origin::Evaluation {
+            request: Id::new("evaluation").unwrap(),
+            model: Id::new("model").unwrap(),
+        };
+        assert_eq!(evaluation.deadline_ms("EmbeddedLocal"), 900_000);
+        assert_eq!(evaluation.deadline_ms("OpenAiResponses"), 60_000);
+        assert_eq!(Origin::Mcp.deadline_ms("EmbeddedLocal"), 60_000);
     }
 }

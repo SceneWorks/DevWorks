@@ -330,7 +330,9 @@ impl ProviderContext {
                                     || artifact.media_type == "application/json"
                                 {
                                     ResultBlock::Text {
-                                        text: read_text(&artifact)?,
+                                        text: crate::kernel::scoped_skill_artifact::history_text(
+                                            read_text(&artifact)?,
+                                        )?,
                                     }
                                 } else {
                                     return Err(StorageError::InvalidRecord(

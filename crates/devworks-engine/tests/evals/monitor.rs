@@ -43,7 +43,11 @@ pub(super) fn seed_revisions(
     Ok(())
 }
 
-fn setup(h: &Harness, store: &dyn ApplicationStore, confounded: bool) -> InvocationContext {
+fn setup_at_adoption(
+    h: &Harness,
+    store: &dyn ApplicationStore,
+    confounded: bool,
+) -> InvocationContext {
     seed_work(store);
     let ctx = comparison_context(store);
     h.advance(2);
@@ -67,6 +71,10 @@ fn setup(h: &Harness, store: &dyn ApplicationStore, confounded: bool) -> Invocat
             if confounded { 2 } else { 1 },
         );
     }
+    ctx
+}
+fn setup(h: &Harness, store: &dyn ApplicationStore, confounded: bool) -> InvocationContext {
+    let ctx = setup_at_adoption(h, store, confounded);
     h.advance(5);
     ctx
 }
@@ -660,14 +668,18 @@ fn official_native_tool_outcomes_bind_empty_provenance_to_the_exact_call() {
     let store = h.open();
     seed_work(&*store);
     let session = recorded_session(&*store, "tool-provenance", true, 1, 1);
-    write(&*store,move|tx|{
-        let argument=json!({"artifactId":"arguments","versionId":"version","sha256":digest("args"),"byteLength":"5","mediaType":"application/json"});
+    let retained_session = session.clone();
+    let messages = write(&*store,move|tx|{
+        let argument=json!({"artifactId":"arguments","versionId":"version","sha256":digest("{}"),"byteLength":"2","mediaType":"application/json"});
+        let mut messages = vec![json!({"role":"User","content":[{"kind":"Text","text":"Continue after the history reads"}]})];
         for (index,(capability,operation,failure)) in [
             ("devworks-query/history.events","history.events",false),
             ("devworks-query/issues.list","issues.list",false),
             ("devworks-command/issues.edit","issues.edit",true),
             ("mcp/unverified","history.events",false),
             ("devworks-query/issues.list","history.events",false),
+            ("devworks-query/history.events","history.events",false),
+            ("devworks-query/history.events","history.events",false),
         ].into_iter().enumerate(){
             let n=index as i64+2;
             let native=format!("call-{n}");
@@ -681,7 +693,8 @@ fn official_native_tool_outcomes_bind_empty_provenance_to_the_exact_call() {
             production_tools::record(tx,&session.id,&call.call,&outcome,(!failure).then_some(bytes.as_slice()))?;
             let binding=canonical_digest(&json!(["native-tool-call-arguments",native,argument])).unwrap();
             let actual=tx.history().event(&production_tools::event_id(&session.id,&binding,&sha256_hex(&bytes)))?;
-            assert_eq!(actual.as_ref().map(|e|e.payload["sources"].clone()),(index<3).then(||json!([])),"{capability}");
+            let has_witness = !(3..5).contains(&index);
+            assert_eq!(actual.as_ref().map(|e|e.payload["sources"].clone()),has_witness.then(||json!([])),"{capability}");
             let mut blocks=vec![json!({"kind":"Text","text":std::str::from_utf8(&bytes).unwrap()})];
             let op=devworks_core::protocol::OperationId(id("operation"));
             if failure {
@@ -696,16 +709,157 @@ fn official_native_tool_outcomes_bind_empty_provenance_to_the_exact_call() {
                 }
             }
             let context=serde_json::from_value(json!({"version":1,"instructions":[],"messages":[{"role":"Assistant","content":[{"kind":"ToolCall","callId":native,"wireName":operation,"arguments":argument}]},{"role":"User","content":[{"kind":"ToolResult","callId":native,"operationId":if failure{Some(&op)}else{None},"isError":failure,"content":blocks}]}],"parameters":{}})).unwrap();
+            if index >= 5 {
+                messages.extend(serde_json::to_value(&context).unwrap()["messages"].as_array().unwrap().iter().cloned());
+            }
             let projection=devworks_core::services::evals::skill_delivery::RecordedProviderContext::from_material(&context);
             assert!(projection.instruction_sources_complete);
             assert_eq!(projection.tool_results.len(),blocks.len());
             for (call,digest) in projection.tool_results {
                 assert_eq!(call,binding);
-                assert_eq!(tx.history().event(&production_tools::event_id(&session.id,&call,&digest))?.is_some(),index < 3);
+                assert_eq!(tx.history().event(&production_tools::event_id(&session.id,&call,&digest))?.is_some(),has_witness);
             }
         }
-        Ok(())
+        Ok(messages)
     }).unwrap();
+    assert_projected_sources(&*store, &retained_session, messages);
+}
+
+fn assert_projected_sources(
+    store: &dyn ApplicationStore,
+    session: &StoredSession,
+    messages: Vec<Value>,
+) {
+    use devworks_core::protocol::provider::{
+        ArtifactRef, EndpointProfile, NativeBinding, SchemaRef,
+    };
+    use devworks_core::providers::{
+        ProviderError, RequestIdentity,
+        capabilities::{Capabilities, Support},
+        context_policy::ContextPolicy,
+        encode::{PreparationLimits, prepare_with_context_policy},
+        materialize::Materials,
+        recording::SkillEligibility,
+    };
+    use devworks_core::services::{
+        evals::production::prepared_sources, router::accounting::AttemptSelection,
+    };
+
+    struct Continuation(Vec<u8>);
+    impl Materials for Continuation {
+        fn artifact(&self, reference: &ArtifactRef, _: u64) -> Result<Vec<u8>, ProviderError> {
+            match reference.artifact_id.as_str() {
+                "context" => Ok(self.0.clone()),
+                "arguments" => Ok(b"{}".to_vec()),
+                _ => Err(ProviderError::MaterialUnavailable),
+            }
+        }
+        fn schema(&self, _: &SchemaRef) -> Result<Value, ProviderError> {
+            Err(ProviderError::MaterialUnavailable)
+        }
+    }
+    let bytes = serde_json::to_vec(
+        &json!({"version":1,"instructions":[],"messages":messages,"parameters":{}}),
+    )
+    .unwrap();
+    let context = json!({"artifactId":"context","versionId":"context-version","sha256":sha256_hex(&bytes),"byteLength":bytes.len().to_string(),"mediaType":"application/json"});
+    let request = serde_json::from_value(json!({
+        "protocol":"1.0-draft.1","requestId":"request","purpose":"Conversation",
+        "attribution":{"kind":"Workspace","sessionId":session.id},"authorityRevision":"1","controlGeneration":"1","instructionRevision":"1","cancellationRevision":"1",
+        "options":{"selection":{"kind":"Model","modelId":"model"},"deadlineMs":30000},
+        "input":{"kind":"Generation","sessionId":session.id,"context":context,"contextEpoch":"0","tools":[],"responseHeadroomTokens":"1024","requiresImages":false,"requiresParallelTools":false}
+    })).unwrap();
+    let binding = NativeBinding {
+        connection_id: id("connection"),
+        account_revision: Revision::new(1).unwrap(),
+        endpoint_profile: EndpointProfile::OpenAiResponses,
+        model_id: id("model"),
+        context_epoch: Counter::new(0).unwrap(),
+    };
+    let mut caps = Capabilities::unknown(binding.clone());
+    caps.tools = Support::Supported;
+    let prepared = prepare_with_context_policy(
+        RequestIdentity {
+            request_id: id("request"),
+            attempt_id: devworks_core::protocol::AttemptId(id("attempt")),
+            binding,
+            upstream_model: "test-model".into(),
+        },
+        &request,
+        &caps,
+        &Continuation(bytes),
+        None,
+        &PreparationLimits {
+            context_bytes: 32_768,
+            artifact_bytes: 32_768,
+            request_bytes: 32_768,
+        },
+        &ContextPolicy {
+            retrievable_references: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let delivery = prepared.recorded_context.unwrap();
+    assert_eq!(delivery.context_delivery.as_ref().unwrap().references, 1);
+    assert!(
+        String::from_utf8(prepared.body)
+            .unwrap()
+            .contains("sameAsResult")
+    );
+    assert_eq!(delivery.tool_results.len(), 2);
+    let attempt = StoredInferenceAttempt {
+        attempt_id: id("attempt"),
+        request_id: id("request"),
+        operation_id: devworks_core::protocol::OperationId(id("operation")),
+        attempt_number: 1,
+        project_id: session.project_id.clone(),
+        feature_id: None,
+        work_id: None,
+        assignment_id: None,
+        execution_root_id: None,
+        execution_id: None,
+        session_id: Some(session.id.clone()),
+        job_run_id: None,
+        actor_id: session.agent_id.clone(),
+        role: "test".into(),
+        purpose: "Conversation".into(),
+        catalog_model_id: id("model"),
+        connection_id: id("connection"),
+        endpoint_profile: "OpenAiResponses".into(),
+        access_mode: "ApiKey".into(),
+        provider_model_id: Some("test-model".into()),
+        pricing_snapshot: Value::Null,
+        state: AttemptState::Dispatched,
+        revision: 1,
+        created_at_ms: T0,
+    };
+    let route = digest("route");
+    let tools = digest("tools");
+    let sources = read(store, |db| {
+        prepared_sources(
+            db,
+            &attempt,
+            None,
+            &delivery,
+            Some(&SkillEligibility::from_selection(
+                session.project_id.clone(),
+                None,
+            )),
+            route.as_str(),
+            tools.as_str(),
+            &[],
+            &AttemptSelection::TierClassifier {
+                model_revision: 1,
+                account_revision: 1,
+                required_capabilities: vec![],
+            },
+        )
+    });
+    assert!(
+        sources.is_some(),
+        "The projected continuation must resolve both original broker witnesses"
+    );
 }
 
 #[test]
@@ -763,3 +917,6 @@ fn unrelated_complete_work_is_excluded_but_missing_eligible_evidence_stays_visib
         });
     }
 }
+
+#[path = "optimization_monitor.rs"]
+mod optimization_monitor;

@@ -14,8 +14,9 @@ import tempfile
 import threading
 import tomllib
 
-# Use the earlier updater reader with the same ordered migration ledger for rollback.
-BASE = "94d8fc586d87a9f17ce8f7013fd3d807ae006733"
+# DW-661 added migration 96. Use its integration commit as the older updater
+# build with that exact ledger, before the rest of DW-F27 changed the app.
+BASE = "7e3bee0b3f3b4eb44f86fbd0b9dab897fbf37308"
 HERE = Path(__file__).resolve().parent
 qualify = runpy.run_path(str(HERE / "qualify.py"))
 
@@ -226,6 +227,7 @@ def main():
     run("/usr/bin/python3", "-I", "-c", 'import gi; gi.require_version("Atspi","2.0"); from gi.repository import Atspi')  # dev-host: allow-path Ubuntu system introspection runtime
     subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], check=True)
     current = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    assert current != BASE, "signed rollback needs a distinct predecessor"
     run("git", "merge-base", "--is-ancestor", BASE, current)
     target = Path(json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--locked",
                                                       "--format-version", "1"]))["target_directory"])
@@ -240,8 +242,13 @@ def main():
         env = {**os.environ, "DEVWORKS_RELEASE_PUBLIC_KEYS": encoded[-32:].hex()}
         sources = {role: qualify["checkout"](root, role, commit, cleanup)
                    for role, commit in [("predecessor", BASE), ("candidate", current)]}
+        predecessor_source = sources["predecessor"]
+        predecessor_env = qualify["bundled_worker_env"](
+            predecessor_source, target, root / "predecessor-worker",
+            {**env, "DEVWORKS_RELEASE_BUILD": BASE},
+        )
         predecessor_image = qualify["build_desktop"](
-            sources["predecessor"], target, root / "predecessor", {**env, "DEVWORKS_RELEASE_BUILD": BASE},
+            predecessor_source, target, root / "predecessor", predecessor_env,
         )
         baseline_version = tomllib.loads((sources["candidate"] / "Cargo.toml").read_text())["workspace"]["package"]["version"]
         # The running baseline owns the forward evaluation. Build it from the reviewed source

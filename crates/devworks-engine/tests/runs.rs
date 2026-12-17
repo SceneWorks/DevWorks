@@ -200,6 +200,45 @@ fn seed_local_route(fx: &Fx) {
     });
 }
 
+fn approve_installed_skill(
+    f: &Fx,
+    app: &devworks_engine::Runtime,
+) -> devworks_core::services::instructions::EffectiveSkill {
+    app.instructions().unwrap().sync().unwrap();
+    // A folder discovered on disk first becomes a draft. Seed its approved revision
+    // before any optimization command, retaining the real captured artifacts.
+    f.tx(|_, tx| {
+        let mut skill = tx
+            .instructions()
+            .instruction_items(
+                &InstructionFilter {
+                    kind: Some(InstructionKind::Skill),
+                    scopes: vec![ConfigScope::Workspace],
+                    name: Some("inspect".into()),
+                },
+                None,
+                1,
+            )?
+            .pop()
+            .unwrap();
+        tx.instructions().set_instruction_revision_state(
+            &skill.id,
+            skill.latest_revision,
+            InstructionRevisionState::Draft,
+            InstructionRevisionState::Approved,
+            None,
+            Some(T0),
+        )?;
+        skill.active_revision = Some(skill.latest_revision);
+        skill.materialized_digest = skill.observed_digest.clone();
+        skill.version += 1;
+        tx.instructions().update_instruction_item(&skill)
+    });
+    let active = app.effective_skills().unwrap();
+    let skill = active.skills.iter().find(|s| s.name == "inspect").unwrap();
+    skill.clone()
+}
+
 fn seed_paid_model(f: &Fx) {
     use devworks_core::ports::usage::PublishedTariff;
     seed_local_route(f);
@@ -8984,6 +9023,47 @@ fn boot_binds_configured_workspace_coordinator_before_opening_the_human_chat() {
 #[path = "runs/auxiliary.rs"]
 mod auxiliary_tests;
 
+/// Claims the root's current activation and binds the primary agent's context to it (after a
+/// restart the earlier boot's activation is no longer the one that may run a turn).
+fn bind_primary_agent(
+    fx: &Fx,
+    owner: &str,
+) -> (
+    InvocationContext,
+    devworks_core::protocol::records::AgentRecord,
+) {
+    let activation = fx.launch(owner);
+    let host = principal(&*fx.store, "watch-host", PrincipalKind::Host);
+    let agents = AgentService::new(fx.h.ids.clone(), fx.service.clone());
+    let execution_id = activation.id.clone();
+    let epoch = activation.owner_epoch;
+    let primary = fx.tx(move |_, tx| {
+        agents
+            .materialize_primary(tx, &host, &execution_id, epoch)
+            .map_err(|error| StorageError::InvalidRecord(format!("primary: {error:?}")))
+    });
+    let assignment = read(&*fx.store, |s| s.runs().assignment(&primary.assignment_id)).unwrap();
+    let session = read(&*fx.store, |s| s.sessions().session(&assignment.session_id)).unwrap();
+    assert_eq!(session.project_id, Some(ProjectId(id("project-a"))));
+    let context = devworks_core::context::HostIngress::new(&*fx.store)
+        .context(
+            session.agent_id.clone(),
+            PrincipalKind::Agent,
+            id("watch-invocation"),
+            id("watch-ingress"),
+            devworks_core::protocol::Counter::new(fx.store.info().restore_epoch).unwrap(),
+            Revision::new(1).unwrap(),
+        )
+        .with_session(session.id.clone())
+        .with_lineage(
+            session.project_id.clone(),
+            session.root_id.clone(),
+            Some(primary.assignment_id.clone()),
+        )
+        .with_activation(activation.id.clone(), epoch);
+    (context, primary)
+}
+
 #[path = "runs/watch.rs"]
 mod watch_tests;
 
@@ -8997,6 +9077,8 @@ mod mcp_agent_tool;
 mod approval_wait;
 #[path = "runs/document_tools.rs"]
 mod document_tools;
+#[path = "runs/guarded.rs"]
+mod guarded;
 
 #[path = "runs/compaction.rs"]
 mod compaction;

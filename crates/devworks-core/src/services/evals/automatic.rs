@@ -13,29 +13,57 @@ pub fn automatically_eligible(
     runs: &dyn RunRead,
     session: &StoredSession,
 ) -> Result<bool, StorageError> {
+    Ok(terminal_work(runs, session)?.is_some())
+}
+
+pub(super) struct TerminalWork {
+    pub at_ms: Option<i64>,
+    pub outcome: &'static str,
+}
+
+pub(super) fn terminal_work(
+    runs: &dyn RunRead,
+    session: &StoredSession,
+) -> Result<Option<TerminalWork>, StorageError> {
+    let mut boundary = session.closed_at_ms.map(|at| TerminalWork {
+        at_ms: Some(at),
+        outcome: "closed",
+    });
     let Some(root) = &session.root_id else {
-        return Ok(session.closed());
+        return Ok(boundary);
     };
     let mut after = None;
-    let mut stopped = false;
     loop {
         let page = runs.assignments(root, false, after.as_ref(), PAGE)?;
         let more = page.len() == usize::from(PAGE);
         after = page.last().map(|a| a.id.clone());
         for a in page.into_iter().filter(|a| a.session_id == session.id) {
             if a.state == AssignmentState::Active {
-                return Ok(false);
+                return Ok(None);
             }
             if let Some(execution) = a.execution_id {
                 match runs.activation(&execution)? {
-                    Some(a) if a.phase == ActivationPhase::Stopped => stopped = true,
-                    Some(_) => return Ok(false),
+                    Some(a) if a.phase == ActivationPhase::Stopped => {
+                        if boundary
+                            .as_ref()
+                            .is_none_or(|b| b.outcome == "closed" || a.stopped_at_ms > b.at_ms)
+                        {
+                            boundary = Some(TerminalWork {
+                                at_ms: a.stopped_at_ms,
+                                outcome: a.outcome.map_or("stopped", |o| o.as_str()),
+                            });
+                        }
+                    }
+                    Some(_) => return Ok(None),
                     None => {}
                 }
             }
         }
         if !more {
-            return Ok(session.closed() || stopped);
+            if let Some(end) = &mut boundary {
+                end.at_ms = end.at_ms.max(session.closed_at_ms);
+            }
+            return Ok(boundary);
         }
     }
 }

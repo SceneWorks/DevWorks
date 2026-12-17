@@ -38,6 +38,17 @@ pub fn record(
     outcome: &ToolOutcome,
     bytes: Option<&[u8]>,
 ) -> Result<(), StorageError> {
+    record_for(tx, None, session, key, outcome, bytes)
+}
+
+pub fn record_for(
+    tx: &mut dyn WriteTransaction,
+    ctx: Option<&crate::context::InvocationContext>,
+    session: &Id,
+    key: &ToolCallKey,
+    outcome: &ToolOutcome,
+    bytes: Option<&[u8]>,
+) -> Result<(), StorageError> {
     let Some(call) = tx
         .sessions()
         .tool_call(session, &key.attempt_id.0, &key.native_call_id)?
@@ -108,6 +119,7 @@ pub fn record(
         return Ok(());
     }
     let mut loaded = Vec::new();
+    let mut scoped_convention = None;
     let mut claims: Vec<&KnowledgeClaim> = vec![];
     if let Some(result) = &result {
         match result {
@@ -149,26 +161,87 @@ pub fn record(
                 else {
                     return Ok(());
                 };
+                let mut revision = knowledge::convention_revision(tx.conventions(), &actual)?;
+                if let ConventionReadOutcome::Document { view } = outcome
+                    && matches!(view.format, ConventionFormat::Markdown)
+                    && view.passage.is_some()
+                {
+                    let baseline = knowledge::delivery_binding(&actual.id, &revision)?;
+                    if let Some(reason) = &view.reason {
+                        let Some(ctx) = ctx else { return Ok(()) };
+                        let Some(d) = super::applicability::assignment_decision_in(tx, ctx, None)?
+                        else {
+                            return Ok(());
+                        };
+                        let Some((generation, a)) = super::applicability::matched_approval_in(
+                            tx,
+                            &actual.id,
+                            &d.context,
+                            &d.connection,
+                            &baseline,
+                        )?
+                        else {
+                            return Ok(());
+                        };
+                        if reason.0
+                            != crate::services::conventions::scoped_passage_reason(generation)
+                        {
+                            return Ok(());
+                        }
+                        let Some(candidate) = a.candidate else {
+                            return Ok(());
+                        };
+                        revision = candidate;
+                        scoped_convention = Some(super::production_scope::Source {
+                            id: actual.id.clone(),
+                            baseline,
+                            run: Some(a.run),
+                            generation,
+                        });
+                    } else {
+                        scoped_convention = Some(super::production_scope::Source {
+                            id: actual.id.clone(),
+                            baseline,
+                            run: None,
+                            generation: 0,
+                        });
+                    }
+                }
                 loaded.push(LoadedRevision {
                     category: "eval.convention".into(),
                     id: actual.id.clone(),
-                    revision: knowledge::convention_revision(tx.conventions(), &actual)?,
+                    revision,
                 });
             }
             OperationResult::SkillsRead { value } => {
-                let Some(row) = tx
-                    .instructions()
-                    .instruction_revision(&value.id, value.revision.get())?
-                else {
-                    return Ok(());
+                use crate::services::instructions::scoped;
+                let revision = if value
+                    .content
+                    .version_id
+                    .as_str()
+                    .starts_with(scoped::VERSION_PREFIX)
+                {
+                    let Some(ctx) = ctx else { return Ok(()) };
+                    let Some(exact) = scoped::recorded_revision_in(tx, ctx, value)? else {
+                        return Ok(());
+                    };
+                    exact
+                } else {
+                    let Some(row) = tx
+                        .instructions()
+                        .instruction_revision(&value.id, value.revision.get())?
+                    else {
+                        return Ok(());
+                    };
+                    if row.content != json!(value.content) {
+                        return Ok(());
+                    }
+                    super::adoption::revision(row.revision, &row.content_digest)?
                 };
-                if row.content != json!(value.content) {
-                    return Ok(());
-                }
                 loaded.push(LoadedRevision {
                     category: "eval.skill".into(),
                     id: value.id.clone(),
-                    revision: super::adoption::revision(row.revision, &row.content_digest)?,
+                    revision,
                 });
             }
             _ if known_without_instruction_sources(operation, desc.result_type) => {}
@@ -203,7 +276,14 @@ pub fn record(
     if call.ordinal != key.ordinal.get() {
         return Ok(());
     }
-    seal(tx, session, &call, bytes, &loaded)
+    seal(
+        tx,
+        session,
+        &call,
+        bytes,
+        &loaded,
+        scoped_convention.as_ref(),
+    )
 }
 
 /// Only the host's state-only update of a registered native command has empty
@@ -235,7 +315,7 @@ pub fn record_operation_status(
     {
         return Ok(());
     }
-    seal(tx, session, call, rendered.as_bytes(), &[])
+    seal(tx, session, call, rendered.as_bytes(), &[], None)
 }
 
 fn seal(
@@ -244,6 +324,7 @@ fn seal(
     call: &StoredToolCall,
     bytes: &[u8],
     loaded: &[LoadedRevision],
+    scoped_convention: Option<&super::production_scope::Source>,
 ) -> Result<(), StorageError> {
     let Some(entry) = tx
         .sessions()
@@ -286,7 +367,7 @@ fn seal(
         aggregate_id: session.as_str().into(),
         aggregate_revision: call.call_sequence,
         kind: "EvaluationToolMaterialDelivered".into(),
-        payload: json!({"sources":loaded,"call":tool_call.call}),
+        payload: json!({"sources":loaded,"call":tool_call.call,"scopedConvention":scoped_convention}),
     })?;
     Ok(())
 }

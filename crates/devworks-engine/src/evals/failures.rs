@@ -109,6 +109,23 @@ pub struct ImprovementDrafts {
 }
 
 impl Runtime {
+    pub fn eval_opportunities(
+        &self,
+        ctx: &InvocationContext,
+        project: &ProjectId,
+    ) -> Result<Vec<devworks_core::services::evals::opportunities::Opportunity>, StorageError> {
+        read_snapshot(&**self.store(), &Default::default(), |read| {
+            scope::authorize(read, ctx)?;
+            scope::project(read, ctx, project)?;
+            devworks_core::services::evals::opportunities::discover(
+                read,
+                self.artifacts(),
+                ctx,
+                project,
+            )
+        })
+    }
+
     pub fn draft_eval_improvements(
         &self,
         ctx: &InvocationContext,

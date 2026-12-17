@@ -3,6 +3,7 @@
 pub mod capabilities;
 pub mod chat_reply;
 pub mod context;
+pub mod context_policy;
 pub mod decode;
 pub mod effort;
 pub mod encode;
@@ -93,6 +94,8 @@ pub struct PreparedRequest {
     pub session_key: Option<String>,
     /// Every exact source read, for the host's final current-visibility/metadata fence.
     pub artifact_refs: Vec<crate::protocol::provider::ArtifactRef>,
+    pub dream_graph_views:
+        std::collections::HashSet<crate::kernel::dreaming_history::DreamGraphView>,
 }
 impl std::fmt::Debug for PreparedRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

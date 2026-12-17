@@ -8,6 +8,8 @@ pub mod rollout_capture;
 pub mod rubric;
 pub mod runs;
 mod scope;
+pub(crate) mod scoped_role;
+
 pub mod sealed_comparison;
 pub mod task_qualification;
 pub mod training_dataset;
@@ -475,5 +477,39 @@ impl EvalSupervisor {
                 tokio::task::yield_now().await;
             }
         }
+    }
+}
+
+impl EvalSupervisor {
+    pub async fn task_economics(
+        &self,
+        ctx: &InvocationContext,
+        report: Id,
+    ) -> Result<serde_json::Value, StorageError> {
+        let ctx = ctx.clone();
+        store::read(&self.store, move |read| {
+            scope::authorize(read, &ctx)?;
+            let row = read
+                .evals()
+                .eval_run(&report)?
+                .ok_or(StorageError::ScopeDenied)?;
+            scope::session(read, &ctx, &row.session_id)?;
+            devworks_core::services::evals::economics::recorded(read, &ctx, &report)
+        })
+        .await
+    }
+
+    pub async fn trial_economics(
+        &self,
+        ctx: &InvocationContext,
+        input: devworks_core::operations::evals::SuiteRunEvidenceInput,
+    ) -> Result<serde_json::Value, StorageError> {
+        let ctx = ctx.clone();
+        store::read(&self.store, move |read| {
+            scope::authorize(read, &ctx)?;
+            scope::project(read, &ctx, &input.project_id)?;
+            devworks_core::services::evals::economics::trial::for_evidence(read, &ctx, &input)
+        })
+        .await
     }
 }

@@ -48,6 +48,20 @@ pub(crate) struct ManagedSandboxInput<'a> {
 }
 
 impl ManagedProfile {
+    pub(in crate::trials::native) async fn guarded_policy(
+        self: &Arc<Self>,
+    ) -> Result<bool, StorageError> {
+        let p = self.clone();
+        store::write(&self.owner.parent, WriteOptions::host_state(), move |tx| {
+            let enabled = saved_managed_manifest(tx.evals(), p.key())?.is_some_and(|m| m.guarded());
+            if enabled {
+                p.authorize_effect(tx)?;
+            }
+            Ok(enabled)
+        })
+        .await
+    }
+
     /// Check the same original authority and stage before using the exact routed request.
     pub fn authorize_outbound_task(
         &self,
@@ -190,8 +204,17 @@ impl ManagedProfile {
             self.plan_source_context().await?;
         }
         let precursor = self.agent_context().await?;
+        let guarded = self.agent().role_id.as_str() == AgentRole::PlanReviewer.as_str()
+            && self.guarded_policy().await?;
         let outbound = tokio::task::spawn_blocking(move || {
-            routed_head(&profile, precursor, source_enabled, window, scenario)
+            routed_head(
+                &profile,
+                precursor,
+                source_enabled,
+                window,
+                scenario,
+                guarded,
+            )
         })
         .await
         .map_err(|_| StorageError::ViewUnavailable)??;
@@ -263,6 +286,7 @@ fn routed_head(
     source_enabled: bool,
     window: usize,
     scenario: Option<(u8, String)>,
+    guarded: bool,
 ) -> Result<ManagedOutbound, StorageError> {
     use crate::{agent_turns, tool_turn};
     use devworks_core::ports::storage::{ReadOptions, read_snapshot};
@@ -354,6 +378,14 @@ fn routed_head(
     let bound_scenario = scenario.is_some();
     let existing = tool_turn::recover_context_head(store, artifacts, actor, session)?;
     let already_published = existing.is_some();
+    if guarded {
+        precursor
+            .instructions
+            .push(devworks_core::providers::context::TextBlock {
+                text: crate::guarded_tools::INSTRUCTIONS.into(),
+                cache: None,
+            });
+    }
     agent_turns::prepare_first_generation(
         &mut precursor,
         &binding.endpoint_profile,

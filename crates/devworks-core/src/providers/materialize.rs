@@ -21,7 +21,24 @@ pub trait SchemaDocuments: Send + Sync {
         Err(ProviderError::MaterialUnavailable)
     }
 }
+type DreamGraphViews = std::collections::HashSet<crate::kernel::dreaming_history::DreamGraphView>;
+
 pub trait Materials {
+    fn visible_dream_receipts(
+        &self,
+        _operation: &crate::protocol::OperationId,
+        receipts: &[(i64, String)],
+    ) -> Result<(Vec<bool>, DreamGraphViews), ProviderError> {
+        Ok((vec![false; receipts.len()], Default::default()))
+    }
+    /// Resolve each previously delivered page to its currently authorized physical
+    /// source. A missing source withholds the page from this request.
+    fn page_sources(
+        &self,
+        references: &[ArtifactRef],
+    ) -> Result<Vec<Option<ArtifactRef>>, ProviderError> {
+        Ok(vec![None; references.len()])
+    }
     fn artifact(&self, reference: &ArtifactRef, max_bytes: u64) -> Result<Vec<u8>, ProviderError>;
     /// Native continuation bytes require their original immutable host/version binding.
     fn native(
@@ -40,6 +57,16 @@ pub trait Materials {
 /// Exact, bounded artifact reads with the artifact's creation provenance. The artifact service
 /// implements it; the provider code depends only on this trait.
 pub trait ExactArtifacts: Send + Sync {
+    /// Physical sources rechecked at send. Derived pages are resolved by their owner.
+    fn page_sources(
+        &self,
+        _snapshot: &dyn crate::ports::storage::ReadSnapshot,
+        _ctx: &InvocationContext,
+        references: &[ArtifactRef],
+        _skill: Option<&crate::kernel::optimization::SkillWitness>,
+    ) -> Result<Vec<Option<ArtifactRef>>, crate::ports::storage::StorageError> {
+        Ok(vec![None; references.len()])
+    }
     fn read_exact_artifact(
         &self,
         store: &dyn ApplicationStore,
@@ -54,8 +81,84 @@ pub struct OwnedMaterials<'a> {
     pub artifacts: &'a dyn ExactArtifacts,
     pub context: &'a InvocationContext,
     pub schemas: &'a dyn SchemaDocuments,
+    /// Already bound to the source frame and revalidated by the native send gate.
+    pub scoped_skill: Option<&'a crate::kernel::optimization::SkillWitness>,
 }
 impl Materials for OwnedMaterials<'_> {
+    fn visible_dream_receipts(
+        &self,
+        operation: &crate::protocol::OperationId,
+        receipts: &[(i64, String)],
+    ) -> Result<(Vec<bool>, DreamGraphViews), ProviderError> {
+        use crate::kernel::dreaming_history::{prior_action, receipt_graph_views};
+        use crate::ports::storage::{KnowledgeScope, StorageError, read_snapshot};
+        let scope = self
+            .context
+            .project_id()
+            .cloned()
+            .map_or(KnowledgeScope::Workspace, KnowledgeScope::Project);
+        read_snapshot(self.store, &Default::default(), |read| {
+            let repo = read.dreaming()?;
+            let Some(run) = repo
+                .dream_live_run(&scope)?
+                .filter(|r| r.operation_id.as_ref() == Some(operation))
+            else {
+                return Ok((vec![false; receipts.len()], Default::default()));
+            };
+            let mut allowed = Vec::with_capacity(receipts.len());
+            let mut views = DreamGraphViews::new();
+            for (index, digest) in receipts {
+                let action = match prior_action(repo, &run, *index) {
+                    Ok(row) => row,
+                    Err(StorageError::ViewUnavailable | StorageError::ScopeDenied) => {
+                        allowed.push(false);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if crate::fingerprint::sha256_hex(action.action["result"].to_string().as_bytes())
+                    != *digest
+                {
+                    allowed.push(false);
+                    continue;
+                }
+                let sources = match receipt_graph_views(repo, &run, &action) {
+                    Ok(sources) => sources,
+                    Err(StorageError::ViewUnavailable | StorageError::ScopeDenied) => {
+                        allowed.push(false);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let mut visible = true;
+                for source in &sources {
+                    if !views.contains(source)
+                        && !(source.member(read.projects())?
+                            && source.published(read.indexing())?)
+                    {
+                        visible = false;
+                        break;
+                    }
+                }
+                allowed.push(visible);
+                if visible {
+                    views.extend(sources);
+                }
+            }
+            Ok((allowed, views))
+        })
+        .map_err(|_| ProviderError::MaterialUnavailable)
+    }
+    fn page_sources(
+        &self,
+        references: &[ArtifactRef],
+    ) -> Result<Vec<Option<ArtifactRef>>, ProviderError> {
+        crate::ports::storage::read_snapshot(self.store, &Default::default(), |read| {
+            self.artifacts
+                .page_sources(read, self.context, references, self.scoped_skill)
+        })
+        .map_err(|_| ProviderError::MaterialUnavailable)
+    }
     fn artifact(&self, reference: &ArtifactRef, max_bytes: u64) -> Result<Vec<u8>, ProviderError> {
         self.artifacts
             .read_exact_artifact(self.store, self.context, reference, max_bytes)
@@ -174,6 +277,29 @@ impl TrackedMaterials<'_> {
     }
 }
 impl Materials for TrackedMaterials<'_> {
+    fn visible_dream_receipts(
+        &self,
+        operation: &crate::protocol::OperationId,
+        receipts: &[(i64, String)],
+    ) -> Result<(Vec<bool>, DreamGraphViews), ProviderError> {
+        self.source.visible_dream_receipts(operation, receipts)
+    }
+    fn page_sources(
+        &self,
+        references: &[ArtifactRef],
+    ) -> Result<Vec<Option<ArtifactRef>>, ProviderError> {
+        let sources = self.source.page_sources(references)?;
+        if sources.len() != references.len() {
+            return Err(ProviderError::MaterialUnavailable);
+        }
+        let mut tracked = self.references.borrow_mut();
+        for source in sources.iter().flatten() {
+            if !tracked.contains(source) {
+                tracked.push(source.clone());
+            }
+        }
+        Ok(sources)
+    }
     fn artifact(&self, reference: &ArtifactRef, max: u64) -> Result<Vec<u8>, ProviderError> {
         reference.validate().map_err(ProviderError::InvalidInput)?;
         self.remember(reference, max, self.source.artifact(reference, max)?)

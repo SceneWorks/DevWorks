@@ -8,6 +8,31 @@ use devworks_core::{
 };
 use std::sync::Arc;
 
+pub(crate) enum InstructionMaterialError {
+    SkillsChanged,
+    GuidanceChanged,
+    Storage(StorageError),
+}
+
+impl From<StorageError> for InstructionMaterialError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl From<InstructionMaterialError> for StorageError {
+    fn from(error: InstructionMaterialError) -> Self {
+        let detail = match error {
+            InstructionMaterialError::SkillsChanged => "skills changed before provider dispatch",
+            InstructionMaterialError::GuidanceChanged => {
+                "repository guidance changed before provider dispatch"
+            }
+            InstructionMaterialError::Storage(error) => return error,
+        };
+        Self::unavailable(Unavailable::UnsupportedRuntime, detail)
+    }
+}
+
 pub(crate) struct InstructionGuard {
     store: Arc<dyn ApplicationStore>,
     source: Option<Arc<dyn SourceTree>>,
@@ -35,6 +60,7 @@ impl InstructionGuard {
     /// The skill stamp a context must carry now (`None`: no skills in effect).
     pub(crate) fn current_skills(
         &self,
+        scoped: Option<&InvocationContext>,
         project: Option<&devworks_core::protocol::ProjectId>,
     ) -> Result<Option<devworks_core::providers::instructions::SkillStamp>, StorageError> {
         let Some(service) = &self.skills else {
@@ -44,11 +70,14 @@ impl InstructionGuard {
         let set = devworks_core::ports::storage::read_snapshot(
             self.store.as_ref(),
             &devworks_core::ports::storage::ReadOptions::default(),
-            |read| {
-                devworks_core::services::instructions::effective_skills_in(
+            |read| match scoped {
+                Some(ctx) => {
+                    devworks_core::services::instructions::scoped::effective_for(read, ctx, project)
+                }
+                None => devworks_core::services::instructions::effective_skills_in(
                     read.instructions(),
                     project,
-                )
+                ),
             },
         )?;
         Ok(set.stamp())
@@ -60,6 +89,17 @@ impl InstructionGuard {
         context: &devworks_core::providers::context::ProviderContext,
         expected: Option<&[(Id, Vec<String>)]>,
     ) -> Result<Option<SkillEligibility>, StorageError> {
+        self.verify_scoped(ctx, context, expected, false)
+            .map_err(StorageError::from)
+    }
+
+    pub(crate) fn verify_scoped(
+        &self,
+        ctx: &InvocationContext,
+        context: &devworks_core::providers::context::ProviderContext,
+        expected: Option<&[(Id, Vec<String>)]>,
+        allow_scoped: bool,
+    ) -> Result<Option<SkillEligibility>, InstructionMaterialError> {
         context
             .validate()
             .map_err(|e| StorageError::InvalidRecord(format!("instruction context: {e:?}")))?;
@@ -78,7 +118,7 @@ impl InstructionGuard {
                     None,
                 )))
             } else {
-                Err(StorageError::ScopeDenied)
+                Err(StorageError::ScopeDenied.into())
             };
         }
         let (required, project_scope, skill_project) =
@@ -116,23 +156,25 @@ impl InstructionGuard {
             return Err(StorageError::unavailable(
                 Unavailable::UnsupportedRuntime,
                 "repository target selection is required before provider dispatch",
-            ));
+            )
+            .into());
         }
         if required.len() > 64 {
-            return Err(StorageError::InvalidRecord(
-                "too many instruction repositories".into(),
-            ));
+            return Err(
+                StorageError::InvalidRecord("too many instruction repositories".into()).into(),
+            );
         }
         if let Some(expected) = expected {
             if expected.len() != context.instruction_stamps.len() {
-                return Err(StorageError::ScopeDenied);
+                return Err(StorageError::ScopeDenied.into());
             }
             let mut repositories = std::collections::BTreeSet::new();
             for (repository, paths) in expected {
                 if !repositories.insert(repository.as_str()) {
                     return Err(StorageError::InvalidRecord(
                         "duplicate instruction repository".into(),
-                    ));
+                    )
+                    .into());
                 }
                 let targets: Vec<String> = if paths.is_empty() {
                     vec![".".into()]
@@ -149,7 +191,7 @@ impl InstructionGuard {
                     .iter()
                     .any(|stamp| &stamp.repository_id == repository && stamp.targets == targets)
                 {
-                    return Err(StorageError::ScopeDenied);
+                    return Err(StorageError::ScopeDenied.into());
                 }
             }
         }
@@ -162,18 +204,17 @@ impl InstructionGuard {
                 return Err(StorageError::unavailable(
                     Unavailable::UnsupportedRuntime,
                     "repository guidance is not bound to this context",
-                ));
+                )
+                .into());
             }
         }
         // Saved, approved or externally changed skills are adopted at a safe boundary: a context
         // bound to another skill set (or none while skills are in effect) is not dispatched.
         let eligibility = if self.skills.is_some() {
-            let selected = self.current_skills(skill_project.as_ref())?;
+            let selected =
+                self.current_skills(allow_scoped.then_some(ctx), skill_project.as_ref())?;
             if context.skill_stamp != selected {
-                return Err(StorageError::unavailable(
-                    Unavailable::UnsupportedRuntime,
-                    "skills changed before provider dispatch",
-                ));
+                return Err(InstructionMaterialError::SkillsChanged);
             }
             Some(SkillEligibility::from_selection(
                 skill_project,
@@ -185,10 +226,7 @@ impl InstructionGuard {
         for stamp in &context.instruction_stamps {
             let current = self.resolve(ctx, &stamp.repository_id, &stamp.targets)?;
             if current.stamp() != *stamp {
-                return Err(StorageError::unavailable(
-                    Unavailable::UnsupportedRuntime,
-                    "repository guidance changed before provider dispatch",
-                ));
+                return Err(InstructionMaterialError::GuidanceChanged);
             }
         }
         Ok(eligibility)

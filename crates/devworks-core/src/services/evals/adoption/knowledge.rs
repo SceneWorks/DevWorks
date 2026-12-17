@@ -1,6 +1,14 @@
 use super::*;
 use crate::protocol::{records::EvalSubjectKind, support::BoundedText};
 
+/// The authority for scoped delivery binds both the content and the exact owner revision.
+pub fn delivery_binding(id: &Id, revision: &SubjectRevision) -> Result<Digest, StorageError> {
+    crate::fingerprint::canonical_digest(&json!(["knowledge-delivery-v1", id, revision]))
+        .map_err(|_| StorageError::ScopeDenied)?
+        .try_into()
+        .map_err(|_| StorageError::ScopeDenied)
+}
+
 fn effective_rule(snapshot: &Value) -> bool {
     snapshot["lifecycle"] == "Active" && snapshot["lesson"]["ruleState"] == "Effective"
 }

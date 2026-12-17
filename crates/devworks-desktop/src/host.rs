@@ -1848,6 +1848,75 @@ impl Backend for DesktopBackend {
             .eval_regression(&self.host.ctx, id)
             .map_err(|e| e.to_string())
     }
+    fn eval_opportunities(
+        &self,
+        project: &ProjectId,
+    ) -> Result<Vec<devworks_core::services::evals::opportunities::Opportunity>, String> {
+        self.host
+            .runtime
+            .eval_opportunities(&self.host.ctx, project)
+            .map_err(|e| e.to_string())
+    }
+    fn optimize(
+        &self,
+        project: &ProjectId,
+        command: devworks_engine::evals::runs::optimization::Command,
+        received: ControlEpoch,
+    ) -> Result<serde_json::Value, String> {
+        use devworks_engine::evals::runs::optimization::Command;
+        if matches!(
+            &command,
+            Command::Start { .. }
+                | Command::Advance { .. }
+                | Command::Training { .. }
+                | Command::Sample(_)
+                | Command::Decide { .. }
+                | Command::CompareAdapter(_)
+                | Command::ComparePolicies { .. }
+                | Command::ResumePolicyComparison { .. }
+        ) && !self.host.runtime.control_quiet_since(received)
+        {
+            return Err("Release desktop control and review the optimization again.".into());
+        }
+        let ctx = self
+            .host
+            .ctx
+            .clone()
+            .with_lineage(Some(project.clone()), None, None);
+        self.host
+            .async_runtime
+            .block_on(self.host.runtime.optimize(&ctx, command))
+            .map_err(|e| e.to_string())
+    }
+    fn eval_task_economics(
+        &self,
+        project: Option<&ProjectId>,
+        report: Id,
+    ) -> Result<serde_json::Value, String> {
+        let ctx = self
+            .host
+            .ctx
+            .clone()
+            .with_lineage(project.cloned(), None, None);
+        self.host
+            .async_runtime
+            .block_on(self.host.runtime.evals().task_economics(&ctx, report))
+            .map_err(|e| e.to_string())
+    }
+    fn eval_run_economics(
+        &self,
+        input: devworks_core::operations::evals::SuiteRunEvidenceInput,
+    ) -> Result<serde_json::Value, String> {
+        let ctx = self
+            .host
+            .ctx
+            .clone()
+            .with_lineage(Some(input.project_id.clone()), None, None);
+        self.host
+            .async_runtime
+            .block_on(self.host.runtime.evals().trial_economics(&ctx, input))
+            .map_err(|e| e.to_string())
+    }
     fn confirm_eval_rollback(
         &self,
         id: &Id,

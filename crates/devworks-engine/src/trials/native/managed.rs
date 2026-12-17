@@ -710,7 +710,7 @@ impl ManagedAgent<'_> {
                     });
                 }
             }
-            let (text, tools) = match Box::pin(transcript::consume(self, &row)).await {
+            let (text, tools) = match Box::pin(transcript::consume(self, &row, &cancel)).await {
                 Ok(output) => output,
                 Err(error) => {
                     self.record_retry(error, "managed transcript delivery unavailable");
@@ -783,6 +783,24 @@ impl ManagedAgent<'_> {
     }
 
     fn record_retry(&self, error: StorageError, diagnostic: &'static str) -> &'static str {
+        #[cfg(feature = "test-support")]
+        if std::env::var_os("DEVWORKS_TRIAL_QUALIFICATION").is_some() {
+            // The qualification log records only the rejection class, never adapter text.
+            let class = match &error {
+                StorageError::ScopeDenied => "scope denied",
+                StorageError::Busy => "busy",
+                StorageError::CommitUnknown => "commit unknown",
+                StorageError::Cancelled => "cancelled",
+                StorageError::ViewUnavailable => "view unavailable",
+                StorageError::InvalidRecord(_) => "invalid record",
+                StorageError::StorageUnavailable { cause, .. } => {
+                    eprintln!("managed qualification: {diagnostic}: {cause:?}");
+                    "storage unavailable"
+                }
+                _ => "other storage rejection",
+            };
+            eprintln!("managed qualification: {diagnostic}: {class}");
+        }
         if matches!(error, StorageError::Busy | StorageError::CommitUnknown) {
             *self.retry.lock().expect("managed trial retry lock") = Some(error);
         }

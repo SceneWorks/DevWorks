@@ -98,3 +98,9 @@ pub const OPERATIONS: [&str; 13] = [
     "conventions.delete_resource",
     "conventions.search",
 ];
+
+/// Explain which approved project revision supplied this passage. The native
+/// tool dispatcher checks the same label before attributing its exact result bytes.
+pub(crate) fn scoped_passage_reason(revision: usize) -> String {
+    format!("Using approved project revision {revision} of this convention.")
+}

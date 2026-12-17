@@ -1424,6 +1424,32 @@ impl EvalRead for Unmodelled {
     fn eval_evidence(&self, _: &ProjectId, _: &Id, _: &str) -> Result<Option<Value>, StorageError> {
         unmodelled()
     }
+    fn sealed_report_locations(&self, _: &str) -> Result<Vec<(ProjectId, Id)>, StorageError> {
+        unmodelled()
+    }
+    fn training_dataset_ids(
+        &self,
+        _: &ProjectId,
+        _: Option<&Id>,
+        _: u16,
+    ) -> Result<Vec<Id>, StorageError> {
+        unmodelled()
+    }
+    fn unindexed_optimization_campaigns(
+        &self,
+        _: &ProjectId,
+        _: u16,
+    ) -> Result<Vec<Id>, StorageError> {
+        unmodelled()
+    }
+    fn unindexed_suite_runs(
+        &self,
+        _: &ProjectId,
+        _: Option<&Id>,
+        _: u16,
+    ) -> Result<Vec<Id>, StorageError> {
+        unmodelled()
+    }
     fn rubric_runs(
         &self,
         _: &ProjectId,
@@ -4345,6 +4371,15 @@ impl SessionRepository for Unmodelled {
 }
 impl UsageRead for Unmodelled {
     fn inference_attempt(&self, _: &Id) -> Result<Option<StoredInferenceAttempt>, StorageError> {
+        unmodelled()
+    }
+    fn task_attempts(
+        &self,
+        _: Option<&RootId>,
+        _: &Id,
+        _: Option<&Id>,
+        _: u16,
+    ) -> Result<Vec<StoredInferenceAttempt>, StorageError> {
         unmodelled()
     }
     fn inference_attempts(

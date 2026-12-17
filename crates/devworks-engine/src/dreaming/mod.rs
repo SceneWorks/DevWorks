@@ -1,6 +1,7 @@
 //! One delivery owns a Dreaming sweep. Provider results and action receipts can be recovered
 //! independently, and an uncertain original send never grants a second network request.
 mod graph;
+mod guards;
 mod model;
 mod reviews;
 mod similar;
@@ -165,7 +166,7 @@ impl NativeDreaming {
                         "Resume the journaled Dreaming tool calls".into(),
                     ));
                 }
-                match self.consume(lease, &context, &run, &round)? {
+                match self.consume(lease, &context, &run, &round, cancellation)? {
                     RoundStep::Finish(phase, reason) => {
                         return self.finish(lease, phase, reason, Some(&round));
                     }
@@ -238,7 +239,7 @@ impl NativeDreaming {
                 return self.finish(lease, DreamPhase::Cancelled, "CancellationRequested", None);
             }
 
-            let (logical_id, frame) = if let Some(original) = checkpoint.request {
+            let (logical_id, frame, guarded) = if let Some(original) = checkpoint.request {
                 if original.stage != DreamRequestStage::Prepared {
                     return self.finish(
                         lease,
@@ -247,7 +248,7 @@ impl NativeDreaming {
                         None,
                     );
                 }
-                (original.logical_id, original.frame)
+                (original.logical_id, original.frame, original.guarded)
             } else {
                 let material = match checkpoint.continuation {
                     Some(material) if run.continued_from.is_some() && checkpoint.turn == 0 => {
@@ -256,7 +257,9 @@ impl NativeDreaming {
                     Some(material) => Ok(material),
                     None => self.first_context(lease, &context, &run),
                 };
-                let frame = match material {
+                let (frame, guarded) = match material
+                    .and_then(|frame| self.guarded_frame(lease, &context, &run, frame))
+                {
                     Ok(frame) => frame,
                     Err(
                         StorageError::ViewUnavailable
@@ -282,18 +285,32 @@ impl NativeDreaming {
                 };
                 let lease = lease.clone();
                 let saved_frame = frame.clone();
+                let saved_guard = guarded.clone();
+                let guard_ctx = context.clone();
                 let request_id =
                     run_write(self.store.as_ref(), WriteOptions::host_state(), move |tx| {
                         let logical_id = tx.new_id(devworks_core::ports::IdKind::Operation);
-                        lease.prepare_request(tx, &logical_id, &saved_frame)?;
+                        if let Some(witness) = &saved_guard
+                            && !witness.current(tx, &guard_ctx)?
+                        {
+                            return Err(StorageError::ScopeDenied);
+                        }
+                        lease.prepare_with_material(tx, &logical_id, &saved_frame, saved_guard)?;
                         Ok(logical_id)
                     })?;
-                (request_id, frame)
+                (request_id, frame, guarded)
             };
 
             let elapsed = elapsed_at_start
                 .saturating_add(clock.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-            match self.round(&context, lease, &run, &logical_id, frame, elapsed)? {
+            match self.round(
+                &context,
+                lease,
+                &run,
+                &logical_id,
+                (frame, guarded),
+                elapsed,
+            )? {
                 RoundGate::Budget => {
                     return self.finish(lease, DreamPhase::BudgetExhausted, "RunBudget", None);
                 }
@@ -675,6 +692,7 @@ impl NativeDreaming {
         ctx: &InvocationContext,
         run: &DreamRunRow,
         round: &RoundObservation,
+        cancellation: &Cancellation,
     ) -> Result<RoundStep, StorageError> {
         if round.result.outcome == Some(AttemptEnd::Incomplete) {
             return Ok(RoundStep::Finish(DreamPhase::Partial, "ProviderIncomplete"));
@@ -718,7 +736,7 @@ impl NativeDreaming {
                 let bytes = self.exact(ctx, artifact, 2 * 1024 * 1024)?;
                 let bodies: Vec<ProviderBody> = serde_json::from_slice(&bytes)
                     .map_err(|_| invalid("invalid Dreaming result artifact"))?;
-                self.apply_tool_round(lease, ctx, run, bodies)
+                self.apply_tool_round(lease, ctx, run, bodies, cancellation)
             }
             _ => Ok(RoundStep::Finish(DreamPhase::Failed, "ProviderFailed")),
         }

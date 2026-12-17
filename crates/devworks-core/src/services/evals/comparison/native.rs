@@ -236,7 +236,7 @@ pub(super) fn load(
     Ok(receipt)
 }
 
-fn setup_matches(
+pub(super) fn setup_matches(
     receipt: &TrialReceipt,
     subject: &SubjectComparison,
     candidate: bool,

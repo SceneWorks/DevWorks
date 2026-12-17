@@ -1,3 +1,4 @@
+use super::economics;
 use crate::{decisions_screen::json_view, widgets};
 use devworks_core::protocol::{Id, Revision, provider::Digest, records::*};
 use eframe::egui;
@@ -106,6 +107,7 @@ pub(super) fn trend(ui: &mut egui::Ui, results: &[EvalSuiteResult]) {
 
 pub(super) enum EvidenceAction {
     OpenSession(Id),
+    ReadTaskEconomics(Id),
     AcceptException {
         suite: Id,
         expected: Revision,
@@ -120,6 +122,8 @@ pub(super) fn report(
     suite: &EvalSuiteRecord,
     current: &EvalSuiteRecord,
     related: Option<&EvalSuiteExceptionOverlay>,
+    economics: &economics::Details,
+    online: bool,
 ) -> Option<EvidenceAction> {
     let summary = Summary::from(result);
     let mut action = None;
@@ -153,6 +157,9 @@ pub(super) fn report(
                         ));
                         if ui.button("Open recorded session").clicked() {
                             action = Some(EvidenceAction::OpenSession(report.session_id.clone()));
+                        }
+                        if let Some(selected) = economics.ui(ui, &report.id, online) {
+                            action = Some(selected);
                         }
                         for run in &report.runs.0 {
                             for (i, row) in run.instances.0.iter().enumerate() {

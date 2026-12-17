@@ -2,7 +2,11 @@
 //! in bounded source pages before output paging; missing identity/meters are never invented.
 mod aggregate;
 mod calendar;
-use super::{accounting, meter::InputSemantics};
+use super::{
+    accounting,
+    meter::{InputSemantics, MeterError, Quantities},
+    pricing::PricingContext,
+};
 use crate::context::InvocationContext;
 use crate::operations::router::UsageInput;
 use crate::ports::storage::*;
@@ -485,6 +489,39 @@ fn cost(
         "monetaryComplete": complete
     })
 }
+pub(super) struct AttemptTokens {
+    pub(super) input: Option<i64>,
+    pub(super) uncached: Option<i64>,
+    pub(super) cache_conflict: bool,
+}
+
+pub(super) fn attempt_tokens(
+    q: &Quantities,
+    pricing: &PricingContext,
+) -> Result<AttemptTokens, MeterError> {
+    let mut normalized_quantities = q.clone();
+    if !pricing.cache_read_possible && normalized_quantities.cached_read_tokens.is_none() {
+        normalized_quantities.cached_read_tokens = Some(0);
+    }
+    if !pricing.cache_write_possible && normalized_quantities.cache_write_tokens.is_none() {
+        normalized_quantities.cache_write_tokens = Some(0);
+    }
+    let input = normalized_quantities.total_input(pricing.input_semantics)?;
+    let cache_conflict = (!pricing.cache_read_possible
+        && q.cached_read_tokens.is_some_and(|n| n > 0))
+        || (!pricing.cache_write_possible && q.cache_write_tokens.is_some_and(|n| n > 0));
+    let uncached = if cache_conflict {
+        None
+    } else {
+        normalized_quantities.uncached_input(pricing.input_semantics)?
+    };
+    Ok(AttemptTokens {
+        input,
+        uncached,
+        cache_conflict,
+    })
+}
+
 fn attempt(read: &dyn ReadSnapshot, a: StoredInferenceAttempt) -> SResult<Fact> {
     let admitted = accounting::snapshot(&a)?;
     let balance = read.usage().attempt_balance(&a.attempt_id)?;
@@ -497,33 +534,17 @@ fn attempt(read: &dyn ReadSnapshot, a: StoredInferenceAttempt) -> SResult<Fact> 
     let (cache_read_cost, cache_write_cost) =
         super::pricing::cache_estimates(&admitted.quote, q, &admitted.pricing)
             .map_err(|_| invalid("usage_cache_cost"))?;
-    let mut normalized_quantities = q.clone();
-    if !admitted.pricing.cache_read_possible && normalized_quantities.cached_read_tokens.is_none() {
-        normalized_quantities.cached_read_tokens = Some(0);
-    }
-    if !admitted.pricing.cache_write_possible && normalized_quantities.cache_write_tokens.is_none()
-    {
-        normalized_quantities.cache_write_tokens = Some(0);
-    }
-    let input = normalized_quantities
-        .total_input(admitted.pricing.input_semantics)
-        .map_err(|_| invalid("usage_meter"))?;
+    let AttemptTokens {
+        input,
+        uncached,
+        cache_conflict,
+    } = attempt_tokens(q, &admitted.pricing).map_err(|_| invalid("usage_meter"))?;
     if input
         .zip(q.output_tokens)
         .is_some_and(|(a, b)| a.checked_add(b).is_none())
     {
         return Err(invalid("usage_overflow"));
     }
-    let cache_conflict = (!admitted.pricing.cache_read_possible
-        && q.cached_read_tokens.is_some_and(|n| n > 0))
-        || (!admitted.pricing.cache_write_possible && q.cache_write_tokens.is_some_and(|n| n > 0));
-    let uncached = if cache_conflict {
-        None
-    } else {
-        normalized_quantities
-            .uncached_input(admitted.pricing.input_semantics)
-            .map_err(|_| invalid("usage_meter"))?
-    };
     let provider = provider(&a.endpoint_profile, &a.connection_id);
     let b = balance.as_ref();
     let classification = b.map(|b| b.classification);

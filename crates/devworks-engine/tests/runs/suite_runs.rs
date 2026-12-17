@@ -1,3 +1,6 @@
+#[path = "optimization_tests.rs"]
+mod optimization_tests;
+
 use super::*;
 use devworks_core::protocol::results::DomainDecision;
 use devworks_core::services::evals::runs;
@@ -60,14 +63,27 @@ fn seed_suite(f: &Fx, rubric_target: bool) {
         metric["source"] = json!({"kind":"calibrated_rubric","configuration":"d".repeat(64)});
         comparison["metrics"].as_array_mut().unwrap().push(metric);
     }
+    insert_approved_suite(f, doc, suite_source, resources);
+}
+
+fn insert_approved_suite(f: &Fx, doc: Value, suite_source: Value, resources: Vec<Value>) {
+    insert_named_suite(f, "paid-suite", doc, suite_source, resources);
+}
+
+fn insert_named_suite(f: &Fx, name: &str, doc: Value, suite_source: Value, resources: Vec<Value>) {
     let root = f.h.root.to_string_lossy().into_owned();
-    let source_path = f.h.root.join("paid-suite").to_string_lossy().into_owned();
+    let source_path = f.h.root.join(name).to_string_lossy().into_owned();
+    let (title, digest) = if name == "paid-suite" {
+        ("Paid fixture".to_owned(), "a".repeat(64))
+    } else {
+        (name.to_owned(), doc["sha256"].as_str().unwrap().to_owned())
+    };
+    let suite = id(name);
     f.tx(move |_, tx| {
-        let suite = id("paid-suite");
         let mut item = StoredInstructionItem {
             id: suite.clone(),
             kind: InstructionKind::Suite,
-            name: "Paid fixture".into(),
+            name: title,
             scope: ConfigScope::Workspace,
             origin: InstructionOrigin::Harness,
             root_path: Some(root),
@@ -89,7 +105,7 @@ fn seed_suite(f: &Fx, rubric_target: bool) {
                 instruction_id: suite,
                 revision: 1,
                 content: doc,
-                content_digest: "a".repeat(64),
+                content_digest: digest,
                 state: InstructionRevisionState::Approved,
                 author: ActorId(id("user-a")),
                 origin: json!({"kind":"HumanSaved","suite":suite_source}),
@@ -107,7 +123,7 @@ fn seed_suite(f: &Fx, rubric_target: bool) {
     });
 }
 
-fn native_suite_ports(f: &Fx, wire: Arc<JobWire>) -> Composition {
+fn native_suite_ports(f: &Fx, wire: Arc<dyn StreamingHttp>) -> Composition {
     let mut ports = job_ports(f, wire);
     // The scripted provider reports uncached input separately from output.
     ports
@@ -292,6 +308,15 @@ fn suite_run_pauses_at_the_cap_and_schedule_reports_the_same_cost_without_a_cap(
         assert!(!evidence["stepIds"].as_array().unwrap().is_empty());
         assert!(!evidence.to_string().contains("outside acceptance"), "{evidence}");
 
+
+        let costs = app.evals().trial_economics(&f.user, serde_json::from_value(json!({
+            "projectId":"project-a","runId":manual_run_id,"evidenceKind":"Trial","evidenceId":manual["trialIds"][0]
+        })).unwrap()).await.unwrap();
+        assert_eq!(costs["totals"]["calls"], 1, "{costs}");
+        assert_eq!(costs["totals"]["pricedMicroUsd"], 128, "{costs}");
+        assert!(costs["totals"]["elapsedMs"].is_u64(), "{costs}");
+        assert!(costs["economics"]["costPerSuccessMicroUsd"].is_null());
+        assert!(!costs.to_string().contains("outside acceptance"));
 
         let schema = argument_schema(
             runs::SCHEDULE,
@@ -545,6 +570,9 @@ fn proposal_trial_receipts_bind_the_case_check_separately_from_the_rubric_target
             &f, &app, "mixed-check-suite-proposal", "Return the answer using the approved fixture.",
         );
         let run = wait_proposal_run(&f, &proposal, "2").await;
+        let operation = read(&*f.store, |db| db.operations().operation(&OperationId(run.clone())))
+            .unwrap();
+        assert!(operation.payload.get("proposalSeed").is_some());
         let completed = wait_eval(&f, &app, &run).await;
         assert_eq!(completed["state"], "Complete", "{completed}");
         assert_eq!(completed["trialIds"].as_array().unwrap().len(), 2, "{completed}");
@@ -558,6 +586,18 @@ fn proposal_trial_receipts_bind_the_case_check_separately_from_the_rubric_target
             assert_eq!(receipt["checkId"], "finish", "{receipt}");
             assert_eq!(receipt["outcome"], "passed", "{receipt}");
         }
+
+        let judges = app.evals().trial_economics(&f.user, serde_json::from_value(json!({
+            "projectId":"project-a","runId":run,"evidenceKind":"Rubric","evidenceId":completed["rubricRunIds"][0]
+        })).unwrap()).await.unwrap();
+        assert_eq!(judges["totals"]["calls"], 3, "{judges}");
+        assert!(judges["economics"]["actorMicroUsd"].is_null());
+        assert!(judges["economics"]["optimizationMicroUsd"].is_null());
+        assert_eq!(judges["rubric"]["instances"][0]["votes"].as_array().unwrap().len(),3);
+        assert_eq!(judges["totals"]["priceBasis"], "LocalFree", "{judges}");
+        assert_eq!(judges["economics"]["judgingMicroUsd"], 0, "{judges}");
+        assert!(judges["attempts"].as_array().unwrap().iter().all(|a| a["expense"]=="judge" && a["isLocal"]==true));
+        assert!(judges["totals"]["inputTokens"].is_null());
 
         let inspect = json!({
             "protocol":PROTOCOL,"mode":"Query","queryId":"mixed-check-suite-review",

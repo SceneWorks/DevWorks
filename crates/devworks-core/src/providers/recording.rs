@@ -5,6 +5,9 @@ use crate::providers::context::ProviderContext;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+/// Original digests for projected result text, keyed by message, content block and result block.
+pub(crate) type ToolSourceDigests = std::collections::BTreeMap<(usize, usize, usize), String>;
+
 /// The settings source applied to the loaded role, admitted route, and running build.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -39,6 +42,9 @@ impl PartialOrd for SkillRevision {
 pub struct SkillEligibility {
     pub project_id: Option<ProjectId>,
     pub revisions: Vec<SkillRevision>,
+    /// Exact digests of the catalog matched by the native send guard.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub content_digests: std::collections::BTreeMap<String, String>,
 }
 
 impl SkillEligibility {
@@ -48,6 +54,16 @@ impl SkillEligibility {
     ) -> Self {
         Self {
             project_id,
+            content_digests: stamp
+                .into_iter()
+                .flat_map(|s| &s.skills)
+                .map(|e| {
+                    (
+                        e.instruction_id.as_str().to_owned(),
+                        e.content_digest.clone(),
+                    )
+                })
+                .collect(),
             revisions: stamp
                 .into_iter()
                 .flat_map(|stamp| &stamp.skills)
@@ -66,13 +82,23 @@ impl SkillEligibility {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RecordedProviderContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_delivery: Option<super::context_policy::ContextDelivery>,
     pub sources: Vec<RecordedSkillSource>,
     pub token_estimate: u64,
     pub role_instruction_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_instruction_digest: Option<String>,
+    /// Set by the native reviewer driver when its fixed first block is present.
+    #[serde(skip)]
+    pub reviewer_rubric: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lessons: Vec<super::instructions::LessonStampEntry>,
     #[serde(default)]
     pub repository_revisions: Vec<(Id, String)>,
     #[serde(default)]
     pub instruction_sources_complete: bool,
+    /// Call binding and result digest. Authorized projections retain the original result digest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_results: Vec<(String, String)>,
 }
@@ -93,6 +119,10 @@ pub enum SkillDisposition {
 
 impl RecordedProviderContext {
     pub fn from_material(context: &ProviderContext) -> Self {
+        Self::from_projection(context, &ToolSourceDigests::new())
+    }
+
+    pub(crate) fn from_projection(context: &ProviderContext, original: &ToolSourceDigests) -> Self {
         let guide_count: usize = context
             .instruction_stamps
             .iter()
@@ -114,7 +144,18 @@ impl RecordedProviderContext {
         let mut calls = std::collections::HashMap::new();
         let mut tool_results = Vec::new();
         let mut complete = true;
-        for block in context.messages.iter().flat_map(|m| &m.content) {
+        let blocks = context
+            .messages
+            .iter()
+            .enumerate()
+            .flat_map(|(m, message)| {
+                message
+                    .content
+                    .iter()
+                    .enumerate()
+                    .map(move |(b, block)| (m, b, block))
+            });
+        for (message, block_index, block) in blocks {
             match block {
                 ContentBlock::Native { .. } => complete = false,
                 ContentBlock::ToolCall {
@@ -139,15 +180,19 @@ impl RecordedProviderContext {
                         complete = false;
                     }
                     for (index, block) in content.iter().enumerate() {
+                        let digest = original.get(&(message, block_index, index));
                         match block {
                             ResultBlock::Text { text }
                                 if index == 0
+                                    || digest.is_some()
                                     || (operation_id.is_some()
                                         && text.starts_with("Tool operation update: ")) =>
                             {
                                 tool_results.push((
                                     binding.clone(),
-                                    crate::fingerprint::sha256_hex(text.as_bytes()),
+                                    digest.cloned().unwrap_or_else(|| {
+                                        crate::fingerprint::sha256_hex(text.as_bytes())
+                                    }),
                                 ))
                             }
                             _ => complete = false,
@@ -158,6 +203,7 @@ impl RecordedProviderContext {
             }
         }
         Self {
+            context_delivery: None,
             sources: context
                 .skill_stamp
                 .iter()
@@ -177,6 +223,15 @@ impl RecordedProviderContext {
                 .iter()
                 .map(|block| (block.text.len() as u64).div_ceil(4))
                 .sum(),
+            reviewer_rubric: false,
+            first_instruction_digest: prefix
+                .first()
+                .map(|s| crate::fingerprint::sha256_hex(s.as_bytes())),
+            lessons: context
+                .lesson_stamp
+                .iter()
+                .flat_map(|s| s.rules.iter().cloned())
+                .collect(),
             role_instruction_digest,
             instruction_sources_complete: complete,
             tool_results,

@@ -3,6 +3,7 @@
 pub(crate) mod instructions;
 pub mod knowledge;
 mod managed;
+pub mod optimization;
 pub mod routing;
 pub mod settings;
 use super::comparison::{ComparisonDesign, ComparisonEvidence, PairedContrast, SubjectRevision};
@@ -56,7 +57,7 @@ pub(crate) struct ManagedReview<'a> {
     pub artifacts: Option<&'a crate::services::artifacts::ArtifactService>,
 }
 impl Reader<'_> {
-    fn running_image(&self) -> Option<Digest> {
+    pub(super) fn running_image(&self) -> Option<Digest> {
         match self {
             Self::Snapshot(s) => s.running_image(),
             Self::Write(t) => t.running_image(),
@@ -195,6 +196,14 @@ pub(super) fn applicable(
     scope: &ConfigScope,
     subject: &EvalSubjectRef,
 ) -> Result<Vec<(StoredInstructionItem, StoredInstructionRevision)>, StorageError> {
+    active_suites(read, scope, Some(subject))
+}
+
+pub(super) fn active_suites(
+    read: &mut Reader<'_>,
+    scope: &ConfigScope,
+    subject: Option<&EvalSubjectRef>,
+) -> Result<Vec<(StoredInstructionItem, StoredInstructionRevision)>, StorageError> {
     let mut scopes = vec![ConfigScope::Workspace];
     if let Some(project) = scope.project_id() {
         scopes.push(ConfigScope::Project(project.clone()));
@@ -241,7 +250,9 @@ pub(super) fn applicable(
                 continue;
             }
             let parsed = crate::services::instructions::suite::parsed_of(&rev)?;
-            if parsed.measures.iter().any(|s| json!(s) == json!(subject)) {
+            if subject
+                .is_none_or(|subject| parsed.measures.iter().any(|s| json!(s) == json!(subject)))
+            {
                 found.push((item, rev));
             }
         }
@@ -884,6 +895,37 @@ pub(crate) fn accepts(review: &Value, reason: &str) -> bool {
         return false;
     };
     decision_reason(review, text, review["overrideRequired"] == true).as_deref() == Some(reason)
+}
+pub fn check_optimization_control(
+    tx: &mut dyn WriteTransaction,
+    ctx: &crate::context::InvocationContext,
+) -> Result<(), StorageError> {
+    crate::services::conventions::control::check(
+        tx,
+        ctx,
+        &crate::protocol::OperationId(ctx.invocation_id().clone()),
+        &[],
+        None,
+    )?;
+    Ok(())
+}
+/// Only the scoped decision owner publishes this observation. Keep the original
+/// EVAL-05 labels even if a user explicitly overrode them.
+pub fn record_optimization(
+    tx: &mut dyn WriteTransaction,
+    actor: &ActorId,
+    project: &crate::protocol::ProjectId,
+    change: &Change,
+    result: Value,
+) -> Result<(), StorageError> {
+    adopted(
+        tx,
+        actor,
+        &ConfigScope::Project(project.clone()),
+        change,
+        result,
+        "optimization",
+    )
 }
 pub(crate) fn adopted(
     tx: &mut dyn WriteTransaction,

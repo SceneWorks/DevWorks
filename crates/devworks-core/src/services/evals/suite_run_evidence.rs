@@ -2,13 +2,13 @@
 use super::{rubric, runs, stored_report, trial};
 use crate::context::InvocationContext;
 use crate::operations::evals::SuiteRunEvidenceInput;
-use crate::ports::storage::ReadSnapshot;
+use crate::ports::storage::{EvalRead, ReadSnapshot};
 use crate::protocol::records::{
     EvalOutcome, EvalRubricOutputCoverage, EvalSuiteEvidenceKind, EvalSuiteRunEvidence,
 };
 use crate::protocol::results::OperationResult;
 use crate::protocol::support::{BoundedList, Probability};
-use crate::protocol::{Counter, DomainErrorCode};
+use crate::protocol::{Counter, DomainErrorCode, Id, ProjectId};
 use crate::services::kernel::{Failure, Refusal, content, counter, not_found, visible_session};
 
 pub(super) fn query(
@@ -17,25 +17,13 @@ pub(super) fn query(
     input: &SuiteRunEvidenceInput,
 ) -> Result<(OperationResult, i64), Failure> {
     let project = &input.project_id;
-    let run = runs::read_visible_run(snapshot, ctx, project, &input.run_id)?;
+    let run = visible_run(snapshot, ctx, input)?;
     let missing = || not_found("eval_suite_run_evidence", &input.evidence_id);
     let read = snapshot.evals();
-    let terminal = runs::terminal(read, &run)?.ok_or_else(missing)?;
     let id = &input.evidence_id;
-    let indexes_instance = matches!(input.evidence_kind, EvalSuiteEvidenceKind::Rubric);
-    if input.instance_index.is_some() && !indexes_instance {
-        return Err(Refusal::new(
-            DomainErrorCode::InvalidArgument,
-            "eval_rubric_instance",
-            None,
-        )
-        .into());
-    }
     let evidence = match input.evidence_kind {
-        EvalSuiteEvidenceKind::Trial if terminal.trial_ids.contains(id) => {
-            let receipt = trial::load_receipt(read, project, id)?
-                .filter(|receipt| receipt.owner == run.runner)
-                .ok_or_else(missing)?;
+        EvalSuiteEvidenceKind::Trial => {
+            let receipt = trial_receipt(read, project, &run, id)?;
             let (score, outcome) = trial_outcome(&receipt);
             EvalSuiteRunEvidence::Trial {
                 id: receipt.id,
@@ -50,18 +38,8 @@ pub(super) fn query(
                 detection_limit: content(&receipt.detection_limit),
             }
         }
-        EvalSuiteEvidenceKind::Rubric if terminal.rubric_run_ids.contains(id) => {
-            let index = usize::try_from(input.instance_index.as_ref().map_or(0, Counter::get))
-                .map_err(|_| missing())?;
-            let manifest = rubric::manifest(read, project, id)?;
-            if manifest.run.id != *id
-                || manifest.run.project != *project
-                || manifest.run.suite_run != run.id
-                || manifest.owner != run.runner
-                || index >= manifest.run.sample.len()
-            {
-                return Err(missing().into());
-            }
+        EvalSuiteEvidenceKind::Rubric => {
+            let (manifest, index) = rubric_manifest(read, &run, input)?;
             let report = rubric::report_for(read, &manifest, index)?;
             let expected = manifest.run.rubric.judge.votes;
             let outputs = report
@@ -101,7 +79,7 @@ pub(super) fn query(
                 outputs: BoundedList(outputs),
             }
         }
-        EvalSuiteEvidenceKind::RecordedSession if terminal.recorded_report_ids.contains(id) => {
+        EvalSuiteEvidenceKind::RecordedSession => {
             let row = read
                 .eval_run(id)?
                 .filter(|row| row.project_id.as_ref() == Some(project))
@@ -125,7 +103,6 @@ pub(super) fn query(
             }
             EvalSuiteRunEvidence::RecordedSession { report }
         }
-        _ => return Err(missing().into()),
     };
     let scope = snapshot
         .sessions()
@@ -135,6 +112,68 @@ pub(super) fn query(
         OperationResult::EvalsSuiteRunEvidence { value: evidence },
         scope,
     ))
+}
+
+pub(super) fn visible_run(
+    snapshot: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+    input: &SuiteRunEvidenceInput,
+) -> Result<runs::Run, Failure> {
+    let run = runs::read_visible_run(snapshot, ctx, &input.project_id, &input.run_id)?;
+    let missing = || not_found("eval_suite_run_evidence", &input.evidence_id);
+    let terminal = runs::terminal(snapshot.evals(), &run)?.ok_or_else(missing)?;
+    if input.instance_index.is_some()
+        && !matches!(input.evidence_kind, EvalSuiteEvidenceKind::Rubric)
+    {
+        return Err(Refusal::new(
+            DomainErrorCode::InvalidArgument,
+            "eval_rubric_instance",
+            None,
+        )
+        .into());
+    }
+    let ids = match input.evidence_kind {
+        EvalSuiteEvidenceKind::Trial => terminal.trial_ids,
+        EvalSuiteEvidenceKind::Rubric => terminal.rubric_run_ids,
+        EvalSuiteEvidenceKind::RecordedSession => terminal.recorded_report_ids,
+    };
+    if !ids.contains(&input.evidence_id) {
+        return Err(missing().into());
+    }
+    Ok(run)
+}
+
+pub(super) fn trial_receipt(
+    read: &dyn EvalRead,
+    project: &ProjectId,
+    run: &runs::Run,
+    id: &Id,
+) -> Result<trial::TrialReceipt, Failure> {
+    trial::load_receipt(read, project, id)?
+        .filter(|receipt| receipt.owner == run.runner)
+        .ok_or_else(|| not_found("eval_suite_run_evidence", id).into())
+}
+
+pub(super) fn rubric_manifest(
+    read: &dyn EvalRead,
+    run: &runs::Run,
+    input: &SuiteRunEvidenceInput,
+) -> Result<(rubric::Manifest, usize), Failure> {
+    let id = &input.evidence_id;
+    let project = &input.project_id;
+    let missing = || not_found("eval_suite_run_evidence", id);
+    let index = usize::try_from(input.instance_index.as_ref().map_or(0, Counter::get))
+        .map_err(|_| missing())?;
+    let manifest = rubric::manifest(read, project, id)?;
+    if manifest.run.id != *id
+        || manifest.run.project != *project
+        || manifest.run.suite_run != run.id
+        || manifest.owner != run.runner
+        || index >= manifest.run.sample.len()
+    {
+        return Err(missing().into());
+    }
+    Ok((manifest, index))
 }
 
 pub(super) fn trial_outcome(receipt: &trial::TrialReceipt) -> (Option<Probability>, EvalOutcome) {

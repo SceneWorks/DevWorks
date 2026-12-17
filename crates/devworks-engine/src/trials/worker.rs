@@ -46,7 +46,7 @@ impl PublicScenario {
 }
 
 pub(super) struct Conversation {
-    scenario: Value,
+    pub(super) scenario: Value,
     history: Vec<Value>,
 }
 impl Conversation {
@@ -60,6 +60,12 @@ impl Conversation {
             ),
             history: Vec::new(),
         }
+    }
+    pub(super) fn enable_guarded_actions(&mut self) {
+        self.scenario["guardedActions"] = json!(format!(
+            "{} In this text-only sandbox return a JSON object with two fields: guarded (the full prefixed plan string) and actions (an array of ordinary operation/arguments objects in the same order). Use the exact operation names for tool. The sandbox exposes synchronous results only.",
+            crate::guarded_tools::INSTRUCTIONS
+        ));
     }
     pub(super) fn prompt(&self) -> Result<String, &'static str> {
         let prompt = json!({"scenario":self.scenario,"transcript":self.history}).to_string();

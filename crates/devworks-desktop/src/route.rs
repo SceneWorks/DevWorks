@@ -109,7 +109,7 @@ pub static SCREENS: [Screen; 22] = [
         summary: "Decisions waiting for you across every project.",
         group: NavGroup::Global,
         help_topic: "approvals",
-        subviews: &["Inbox", "History", "Knowledge review"],
+        subviews: &["Inbox", "History", "Knowledge review", "Optimizations"],
         inner_sidebar: Some("Decision"),
         summary_strip: &[],
         pending: None,

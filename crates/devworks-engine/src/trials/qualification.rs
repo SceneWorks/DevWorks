@@ -44,9 +44,16 @@ impl<F: Fn(QualificationTurn) -> Result<Value, &'static str> + Sync> Qualificati
     }
 }
 
-struct PolicyAdapter<'a>(&'a dyn QualificationPolicy);
+use devworks_core::services::evals::policy::Policy;
+struct PolicyAdapter<'a>(&'a dyn QualificationPolicy, Policy);
 
 impl TrialInference for PolicyAdapter<'_> {
+    fn guarded(&self) -> bool {
+        self.1.guarded
+    }
+    fn context_policy(&self) -> devworks_core::providers::context_policy::ContextPolicy {
+        self.1.context
+    }
     async fn generate(
         &self,
         turn: TrialTurn,
@@ -118,7 +125,7 @@ pub async fn execute_isolated_trial(
         config.repetition,
         config.max_turns,
         workspace,
-        &PolicyAdapter(policy),
+        &PolicyAdapter(policy, Policy::default()),
         &config.cancel,
         None,
     )
@@ -296,6 +303,37 @@ pub async fn qualify_frozen_task(
     arms: QualificationControlArms<'_>,
     cancel: Cancellation,
 ) -> TaskQualificationRun {
+    let workspace = Workspace {
+        git,
+        storage,
+        processes,
+        instruction_resources: Default::default(),
+        skills: None,
+    };
+    qualify_with_workspace(
+        campaign,
+        snapshot,
+        (workspace, Policy::default()),
+        max_turns,
+        arms,
+        cancel,
+        || std::future::ready(Ok::<_, std::convert::Infallible>(None)),
+    )
+    .await
+    .unwrap_or_else(|never| match never {})
+}
+pub(super) async fn qualify_with_workspace<F, E>(
+    campaign: &Id,
+    snapshot: &FrozenTrial,
+    (workspace, execution): (Workspace, Policy),
+    max_turns: u8,
+    arms: QualificationControlArms<'_>,
+    cancel: Cancellation,
+    open_worker: impl Fn() -> F,
+) -> Result<TaskQualificationRun, E>
+where
+    F: Future<Output = Result<Option<Box<dyn super::build::BuildWorker>>, E>>,
+{
     let default_probes = default_contamination_probes();
     let mut schedule: Vec<(ControlArmKind, &dyn QualificationPolicy)> = Vec::new();
     schedule.push((ControlArmKind::Reference, arms.reference));
@@ -317,17 +355,17 @@ pub async fn qualify_frozen_task(
 
     for (idx, (arm_kind, policy)) in schedule.into_iter().enumerate() {
         let reset_ordinal = u16::try_from(idx + 1).expect("bounded control arm count");
-        let mut config = IsolatedTrialConfig::new(
-            campaign.clone(),
+        let run = run_one_with_options(
+            campaign,
+            snapshot,
             reset_ordinal,
-            git.clone(),
-            storage.clone(),
-            processes.clone(),
-        );
-        config.max_turns = max_turns;
-        config.cancel = cancel.clone();
-
-        let run = execute_isolated_trial(snapshot, config, policy).await;
+            max_turns,
+            workspace.clone(),
+            &PolicyAdapter(policy, execution),
+            &cancel,
+            open_worker().await?,
+        )
+        .await;
         let verdict = verdict_from_run(arm_kind, reset_ordinal, snapshot, &run);
         verdicts.push(verdict);
         runs.push((arm_kind, run));
@@ -338,13 +376,13 @@ pub async fn qualify_frozen_task(
     let snapshot_identity =
         Digest::try_from(snapshot.identity().to_owned()).expect("FrozenTrial identity is SHA-256");
 
-    TaskQualificationRun {
+    Ok(TaskQualificationRun {
         case_identity,
         fixture_digest,
         snapshot_identity,
         verdicts,
         runs,
-    }
+    })
 }
 
 fn verdict_from_run(
@@ -450,4 +488,84 @@ fn compute_sanitized_trace_digest(run: &TrialRun) -> Digest {
     }))
     .expect("serializable sanitized trace");
     Digest::try_from(sha256_hex(&bytes)).expect("SHA-256")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trials::{
+        build::{self, BuildWorker},
+        worker::{HostMessage, WorkerMessage},
+    };
+    use std::{cell::Cell, pin::Pin};
+
+    // This build interprets the policy's reply differently from the local parser.
+    // A replay that omits the build channel produces a different action and score.
+    struct ChangedParser;
+    impl BuildWorker for ChangedParser {
+        fn exchange(
+            &mut self,
+            message: Option<HostMessage>,
+        ) -> Pin<Box<dyn Future<Output = Result<WorkerMessage, &'static str>> + Send + '_>>
+        {
+            Box::pin(async move {
+                match message {
+                    Some(HostMessage::Start { .. }) => Ok(WorkerMessage::Generate {
+                        turn: 1,
+                        prompt: "{}".into(),
+                    }),
+                    Some(HostMessage::ProviderReply { .. }) => Ok(WorkerMessage::Action {
+                        turn: 1,
+                        action: json!({"answer":"example.txt"}),
+                    }),
+                    _ => Err("unexpected build message"),
+                }
+            })
+        }
+        fn finish(
+            self: Box<Self>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), &'static str>> + Send>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+
+    #[tokio::test]
+    async fn every_qualification_control_uses_its_own_build_worker() {
+        let opens = Cell::new(0);
+        let policy = ScriptedPolicy(|_| Ok(json!({"answer":"wrong before build interpretation"})));
+        let workspace = Workspace {
+            git: crate::trials::tests::git(),
+            storage: Arc::new(devworks_adapters::git_transport::NativeGitTransportFiles),
+            processes: Arc::new(devworks_adapters::process::NativeProcessHost),
+            instruction_resources: Default::default(),
+            skills: None,
+        };
+        let q = qualify_with_workspace(
+            &Id::new("worker-replay").unwrap(),
+            &build::public_case().unwrap(),
+            (workspace, Policy::default()),
+            MAX_TURNS,
+            QualificationControlArms {
+                reference: &policy,
+                no_op: &policy,
+                known_wrong: &policy,
+                alternate_valid: None,
+                extra_contamination_probes: vec![],
+            },
+            Cancellation::new(),
+            || {
+                opens.set(opens.get() + 1);
+                std::future::ready(Ok::<_, ()>(Some(
+                    Box::new(ChangedParser) as Box<dyn BuildWorker>
+                )))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(opens.get(), 8);
+        for (_, run) in q.runs {
+            assert_eq!(run.passed, Some(true));
+            assert_eq!(run.steps[0].action, json!({"answer":"example.txt"}));
+        }
+    }
 }

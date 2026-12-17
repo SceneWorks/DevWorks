@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+pub mod funding;
 mod proposal;
 pub use proposal::{
     Binding as ProposalBinding, ProposalSourceKind, load_run_for_operation, materialize_proposal,
@@ -240,7 +241,7 @@ fn selection_in(
     })
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Quote {
     model: Id,
     connection: Id,
@@ -257,12 +258,24 @@ struct Quote {
 
 impl Quote {
     fn recheck(&self, tx: &mut dyn WriteTransaction) -> Result<(), StorageError> {
+        self.recheck_price(tx)?;
+        self.recheck_route(tx)
+    }
+
+    fn recheck_price(&self, tx: &mut dyn WriteTransaction) -> Result<(), StorageError> {
         if tx.usage().price_revision()? != self.price_generation
             || tx.usage().price_override_revision(&self.model)? != self.price_override_revision
-            || tx
-                .router()
-                .route_model(&self.model)?
-                .is_none_or(|m| m.revision != self.model_revision)
+        {
+            return Err(StorageError::ScopeDenied);
+        }
+        Ok(())
+    }
+
+    fn recheck_route(&self, tx: &mut dyn WriteTransaction) -> Result<(), StorageError> {
+        if tx
+            .router()
+            .route_model(&self.model)?
+            .is_none_or(|m| m.revision != self.model_revision)
             || tx.router().connection(&self.connection)?.is_none_or(|c| {
                 c.revision != self.connection_revision
                     || c.account_revision != self.account_revision
@@ -1158,6 +1171,7 @@ pub fn usage_summary(
 }
 
 pub struct Spending {
+    pub attempts: i64,
     pub spent: i64,
     pub reserved: i64,
     pub current_spent: i64,
@@ -1183,6 +1197,7 @@ pub fn covered_spending(
                 && totals.unknown_tail_attempts.get() == 0
         })
         .map(|current_reservation| Spending {
+            attempts: totals.attempts.get(),
             spent: totals.spent_micro_usd.get(),
             reserved: totals.reserved_micro_usd.get(),
             current_spent: balance.priced_micro_usd.unwrap_or_default(),

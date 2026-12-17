@@ -285,7 +285,7 @@ impl InferenceRequest {
         Ok(())
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolCallKey {
     pub attempt_id: AttemptId,
@@ -304,7 +304,7 @@ impl ToolCallKey {
         Ok(())
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompleteToolCall {
     pub call: ToolCallKey,

@@ -1860,7 +1860,9 @@ fn claude_cutover_preserves_historical_identity_on_upgrade_and_restore() {
     let old = Harness::new();
     let legacy = &MIGRATIONS[..MIGRATIONS.partition_point(|migration| migration.version <= 90)];
     assert_eq!(legacy.last().unwrap().version, 90);
-    let latest = MIGRATIONS.last().unwrap().version;
+    let current = MIGRATIONS.last().unwrap();
+    let latest = current.version;
+    let minimum_reader = current.minimum_reader;
     std::fs::create_dir_all(old.root.path()).unwrap();
     let source = old.root.join(DATABASE_FILE);
     let conn = old.raw();
@@ -1972,7 +1974,7 @@ fn claude_cutover_preserves_historical_identity_on_upgrade_and_restore() {
         assert_eq!(history(conn), history_before);
         assert!(matches!(
             migrations::check(conn, legacy),
-            Err(StorageError::IncompatibleSchema(reason)) if reason.contains(&format!("requires reader version {latest}"))
+            Err(StorageError::IncompatibleSchema(reason)) if reason.contains(&format!("requires reader version {minimum_reader}"))
         ));
     };
     verify(&Connection::open(restored).unwrap());
@@ -3338,7 +3340,7 @@ fn local_snapshot_schema_keeps_predecessor_writer_compatible() {
     drop(predecessor);
 
     let current = SqliteStore::open_with(harness.config(), MIGRATIONS).unwrap();
-    assert_eq!(current.compatibility().unwrap().store_schema_version, 95);
+    assert_eq!(current.compatibility().unwrap().store_schema_version, 96);
     read_snapshot(&current, &ReadOptions::default(), |tx| {
         assert_eq!(
             tx.actors().actor_kind(&actor)?,
@@ -3425,4 +3427,44 @@ fn protected_route_upgrade_preserves_a_preexisting_embedded_local_connection_nam
     drop(current);
     assert!(matches!(SqliteStore::open_with(harness.config(), at_94),
         Err(StorageError::IncompatibleSchema(reason)) if reason.contains("requires reader version 95")));
+}
+
+#[test]
+fn rsi_upgrade_reserves_legacy_adapter_preregistration() {
+    use devworks_core::protocol::ProjectId;
+    let h = Harness::new();
+    let at95 = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version <= 95)];
+    let old = SqliteStore::open_with(h.config(), at95).unwrap();
+    devworks_test_support::seed::projects(
+        &old,
+        &[devworks_test_support::seed::ProjectSeed::new("proj")],
+    )
+    .unwrap();
+    let split = "a".repeat(64);
+    let manifest = format!("sha256:{split}");
+    run_write(&old,WriteOptions::fixture(),move|tx|tx.evals().insert_eval_evidence(&EvalEvidence{
+        project_id:ProjectId(Id::new("proj").unwrap()),run_id:Id::new("run").unwrap(),
+        key:"sealed_comparison/preregistration".into(),body:json!({"preregistration":{"bindings":{"sealedSplitManifestDigest":manifest},"preregistrationDigest":"sha256:test"}}),calibration:None})).unwrap();
+    drop(old);
+    let current = SqliteStore::open_with(h.config(), MIGRATIONS).unwrap();
+    let marker = read_snapshot(&current, &ReadOptions::default(), |r| {
+        r.evals().eval_evidence(
+            &ProjectId(Id::new("proj").unwrap()),
+            &Id::new("sealed-comparison-spent-split-ledger").unwrap(),
+            &format!("sealed/reservation/{split}"),
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        marker,
+        Some(json!({"family":"adapter","run":"run","binding":"sha256:test"}))
+    );
+    drop(current);
+    assert!(matches!(
+        SqliteStore::open_with(h.config(), at95)
+            .unwrap()
+            .info()
+            .access,
+        AccessMode::ReadOnly { .. }
+    ));
 }

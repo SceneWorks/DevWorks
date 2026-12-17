@@ -1,10 +1,12 @@
 //! Compare immutable recorded evidence. The runtime supplies host-owned trial receipts and
 //! production cohort membership. No agent/tool input, inference, or proposal mutation enters
 //! this service.
+pub mod factorial;
 mod judged;
 mod native;
 mod paired;
 mod recorded;
+pub mod rsi;
 
 pub use judged::{JudgeObservation, RubricSelection, recorded_selections};
 pub use native::{

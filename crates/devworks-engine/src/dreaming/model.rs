@@ -3,23 +3,29 @@ use super::{NativeDreaming, invalid};
 use crate::providers::driver::{NativeInvocation, NativeProviders};
 use devworks_core::context::InvocationContext;
 use devworks_core::ports::storage::{
-    Cancellation, DreamCheckpoint, DreamRunRow, ReadOptions, StorageError, StoredAttemptBalance,
-    StoredInferenceAttempt, read_snapshot,
+    Cancellation, DreamCheckpoint, DreamRunRow, KnowledgeScope, ReadOptions, ReadSnapshot,
+    StorageError, StoredAttemptBalance, StoredInferenceAttempt, read_snapshot,
 };
 use devworks_core::ports::usage::{PriceQuery, PriceResolver};
 use devworks_core::protocol::provider::{
     ArtifactRef, Attribution, InferenceInput, InferenceOptions, InferencePurpose, InferenceRequest,
-    ModelSelection, ToolSchema,
+    ModelSelection, NativeBinding, ToolSchema,
 };
 use devworks_core::protocol::records::{EffortName, RouteIntent, TierName};
 use devworks_core::protocol::{Counter, Id, Protocol, Revision};
+use devworks_core::providers::{context::ProviderContext, context_policy::StableCachePrefix};
 use devworks_core::services::dreaming::{DreamTools, SweepLease};
+use devworks_core::services::evals::{
+    applicability,
+    policy::{self, GuardedMaterial, Policy},
+};
 use devworks_core::services::prices::CatalogPriceResolver;
 use devworks_core::services::router::accounting::{AttemptSelection, ReportCategory};
-use devworks_core::services::router::{AuxiliaryRequest, Purpose, RequestAdmission};
+use devworks_core::services::router::{
+    AuxiliaryRequest, AuxiliaryRoute, Purpose, RequestAdmission, RouteBlocked,
+};
 use devworks_core::services::usage::accounting::{self, AttemptRequest};
-use devworks_core::services::usage::meter::InputSemantics;
-use devworks_core::services::usage::pricing::{self, PricingContext};
+use devworks_core::services::usage::pricing;
 use devworks_core::services::usage::{auxiliary, host::DriveOutcome};
 use serde_json::json;
 
@@ -48,13 +54,85 @@ pub(super) fn prompt_overhead(tools: &[ToolSchema]) -> Result<u64, StorageError>
 }
 
 impl NativeDreaming {
+    /// Dreaming can inherit a named local override. Only the unpinned, configured Low pool is eligible.
+    fn dream_route(
+        &self,
+        read: &dyn ReadSnapshot,
+        ctx: &InvocationContext,
+        run: &DreamRunRow,
+    ) -> Result<(AuxiliaryRequest, Result<AuxiliaryRoute, RouteBlocked>), StorageError> {
+        let query = AuxiliaryRequest {
+            purpose: Purpose::Enrichment,
+            session_id: None,
+            intent: run.policy.model_id.clone().map_or(
+                RouteIntent::Tier {
+                    tier: TierName::Low,
+                },
+                |model_id| RouteIntent::Model { model_id },
+            ),
+            effort: run.policy.effort.clone().unwrap_or(EffortName::Default),
+            required_capabilities: vec!["tools".to_owned()],
+        };
+        let route = self
+            .router
+            .route_auxiliary_for(read, &query, ctx.session_id())?;
+        Ok((query, route))
+    }
+
+    pub(super) fn guarded_frame(
+        &self,
+        lease: &SweepLease,
+        ctx: &InvocationContext,
+        run: &DreamRunRow,
+        frame: ArtifactRef,
+    ) -> Result<(ArtifactRef, Option<GuardedMaterial>), StorageError> {
+        let Some(project) = run.scope.project() else {
+            return Ok((frame, None));
+        };
+        let guard = read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
+            if run.policy.model_id.is_some()
+                || run.policy.effort.is_some()
+                || !applicability::has_decisions(read.evals(), project, &Policy::source())?
+            {
+                return Ok(None);
+            }
+            let Ok(route) = self.dream_route(read, ctx, run)?.1 else {
+                return Ok(None);
+            };
+            if route.pin_id.is_some() {
+                return Ok(None);
+            }
+            let Some(d) = policy::dream_scope(run, ctx, &route.model_id, &route.connection_id)
+            else {
+                return Ok(None);
+            };
+            GuardedMaterial::resolve(read, d)
+        })?;
+        let Some(guard) = guard else {
+            return Ok((frame, None));
+        };
+        let bytes = self.exact(ctx, &frame, 2 * 1024 * 1024)?;
+        let mut material: devworks_core::providers::context::ProviderContext =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("invalid Dreaming frame"))?;
+        crate::guard_material::insert_instructions(&mut material)?;
+        let material =
+            serde_json::to_vec(&material).map_err(|_| invalid("invalid Dreaming frame"))?;
+        let frame = self.publish(
+            lease,
+            ctx,
+            "Dreaming guarded request",
+            "application/vnd.devworks.provider-context+json",
+            &material,
+        )?;
+        Ok((frame, Some(guard)))
+    }
     pub(super) fn round(
         &self,
         ctx: &InvocationContext,
         lease: &SweepLease,
         run: &DreamRunRow,
         request_id: &Id,
-        frame: ArtifactRef,
+        (frame, guarded): (ArtifactRef, Option<GuardedMaterial>),
         elapsed_ms: u64,
     ) -> Result<RoundGate, StorageError> {
         let checkpoint = run.checkpoint.as_ref().cloned().unwrap_or_default();
@@ -80,31 +158,42 @@ impl NativeDreaming {
         let output = input_remaining.saturating_sub(reserve_input).min(8192);
         let remaining_ms = u32::try_from(remaining_ms).unwrap_or(run.policy.max_elapsed_ms);
         let store_info = self.store.info();
+        let provider = self
+            .providers
+            .upgrade()
+            .ok_or(StorageError::ViewUnavailable)?;
+        let cache_material = if run.scope.project().is_some()
+            && run.policy.model_id.is_none()
+            && run.policy.effort.is_none()
+            && provider.capability_registrations().iter().any(|caps| {
+                StableCachePrefix::for_profile(&caps.binding.endpoint_profile).is_some()
+            }) {
+            let bytes = self.exact(ctx, &frame, 8 * 1024 * 1024)?;
+            Some(
+                serde_json::from_slice::<ProviderContext>(&bytes)
+                    .map_err(|_| invalid("invalid Dreaming frame"))?,
+            )
+        } else {
+            None
+        };
         read_snapshot(self.store.as_ref(), &ReadOptions::default(), |read| {
-            let effort = run.policy.effort.clone().unwrap_or(EffortName::Default);
-            let intent = run.policy.model_id.clone().map_or(
-                RouteIntent::Tier {
-                    tier: TierName::Low,
-                },
-                |model_id| RouteIntent::Model { model_id },
-            );
-            let required_capabilities = vec!["tools".to_owned()];
-            // An existing conversational pin belongs to its conversation. The sweep uses the
-            // explicitly configured model or the current qualified Low model for this purpose.
-            let route = self.router.route_auxiliary_for(
-                read,
-                &AuxiliaryRequest {
-                    purpose: Purpose::Enrichment,
-                    session_id: None,
-                    intent: intent.clone(),
-                    effort: effort.clone(),
-                    required_capabilities: required_capabilities.clone(),
-                },
-                ctx.session_id(),
-            )?;
+            let (query, route) = self.dream_route(read, ctx, run)?;
+            let AuxiliaryRequest {
+                intent,
+                effort,
+                required_capabilities,
+                ..
+            } = query;
             let Ok(route) = route else {
                 return Ok(RoundGate::Blocked);
             };
+            if guarded.as_ref().is_some_and(|g| {
+                g.connection != route.connection_id
+                    || g.applied.context.model != route.model_id
+                    || route.pin_id.is_some()
+            }) {
+                return Ok(RoundGate::Blocked);
+            }
             if route.endpoint_profile == "CodexSubscriptionResponses" {
                 return Ok(RoundGate::Blocked);
             }
@@ -116,6 +205,39 @@ impl NativeDreaming {
             let concrete = route.endpoint_profile != "OpenRouterChat"
                 || !devworks_core::ports::router::is_open_router_auto(&route.upstream_model_id);
             let (intent, pin) = route.selection(read.router(), ctx.session_id(), intent)?;
+            let prefix = if let (Some(material), Some(project), RouteIntent::Tier { .. }, None) =
+                (&cache_material, ctx.project_id(), &intent, &pin)
+                && applicability::has_decisions(read.evals(), project, &Policy::source())?
+                && let Some(current) = read
+                    .dreaming()?
+                    .dream_live_run(&KnowledgeScope::Project(project.clone()))?
+                    .filter(|current| current.operation_id.as_ref() == Some(&lease.operation().id))
+                && let Some(decision) =
+                    policy::dream_scope(&current, ctx, &route.model_id, &route.connection_id)
+                && policy::resolve(read, decision)?
+                    .is_some_and(|active| active.policy.context.stable_cache_prefixes)
+            {
+                let connection = read
+                    .router()
+                    .connection(&route.connection_id)?
+                    .ok_or(StorageError::ScopeDenied)?;
+                let binding = NativeBinding {
+                    connection_id: route.connection_id.clone(),
+                    account_revision: Revision::new(connection.account_revision)
+                        .map_err(invalid)?,
+                    endpoint_profile: serde_json::from_value(json!(route.endpoint_profile))
+                        .map_err(|_| invalid("invalid Dreaming endpoint profile"))?,
+                    model_id: route.model_id.clone(),
+                    context_epoch: Counter::new(owner.expected_context_epoch.unwrap_or(0))
+                        .map_err(invalid)?,
+                };
+                provider
+                    .registered_capabilities(&binding)
+                    .and_then(|caps| StableCachePrefix::select(material, caps))
+            } else {
+                None
+            };
+            let pricing = crate::providers::cache_pricing::pricing(prefix);
             let price = PriceQuery {
                 catalog_model_id: route.model_id.clone(),
                 provider_model_id: concrete.then_some(route.upstream_model_id),
@@ -123,17 +245,11 @@ impl NativeDreaming {
                 endpoint_profile: route.endpoint_profile,
                 service_tier: None,
                 input_tokens: None,
-                cache_write_ttl_ms: None,
+                cache_write_ttl_ms: pricing.cache_write_ttl_ms,
                 processing_region: None,
                 required_modalities: vec!["Text".into()],
             };
             let quote = CatalogPriceResolver.quote(read, &price)?;
-            let pricing = PricingContext {
-                input_semantics: InputSemantics::Unknown,
-                cache_read_possible: false,
-                cache_write_possible: false,
-                cache_write_ttl_ms: None,
-            };
             let (input, output) = (reserve_input as i64, output as i64);
             if let Some(cap) = run.policy.max_micro_usd {
                 let estimate = pricing::reservation(&quote, input, output, &pricing, &[])
@@ -225,8 +341,14 @@ impl NativeDreaming {
                 dispatch: owner.dispatch,
                 cache_diagnostics: vec![],
             };
+            let mut fences = lease.send_fences(request_id);
+            if let Some(witness) = guarded {
+                fences.push(devworks_core::ports::AuthorityFence::GuardedMaterial {
+                    witness: Box::new(witness),
+                });
+            }
             Ok(RoundGate::Ready(Box::new(NativeInvocation {
-                source_fences: lease.send_fences(request_id),
+                source_fences: fences,
                 instruction_targets: Some(vec![]),
                 context: ctx.clone(),
                 logical,

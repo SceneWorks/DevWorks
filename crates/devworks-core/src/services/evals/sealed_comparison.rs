@@ -3432,6 +3432,14 @@ pub fn persist_sealed_preregistration(
             "sealed split manifest digest has already been spent".into(),
         ));
     }
+    reserve_manifest(
+        tx,
+        owner_project,
+        run_id,
+        &preregistration.bindings.sealed_split_manifest_digest,
+        "adapter",
+        &preregistration.preregistration_digest,
+    )?;
     let record = StoredSealedPreregistrationRecord {
         run_id: run_id.clone(),
         source_projects: normalize_projects(source_projects),
@@ -3445,6 +3453,47 @@ pub fn persist_sealed_preregistration(
         &record,
         redactor,
     )
+}
+
+/// Reserve a split across adapter and harness confirmations before any sealed observation.
+pub(super) fn reserve_manifest(
+    tx: &mut dyn WriteTransaction,
+    owner: &ProjectId,
+    run: &Id,
+    split: &str,
+    family: &str,
+    binding: &str,
+) -> Result<(), StorageError> {
+    let hex = extract_digest_hex(split)
+        .ok_or_else(|| StorageError::InvalidRecord("invalid sealed split digest".into()))?;
+    let ledger = spent_split_ledger_run_id();
+    let key = format!("sealed/reservation/{hex}");
+    let claim = serde_json::json!({"family":family,"run":run,"binding":binding});
+    let mut projects = list_all_store_project_ids(tx.projects())?;
+    if !projects.contains(owner) {
+        projects.push(owner.clone());
+    }
+    let mut held = false;
+    for p in projects {
+        if let Some(existing) = tx.evals().eval_evidence(&p, &ledger, &key)? {
+            if &p != owner || existing != claim {
+                return Err(StorageError::InvalidRecord(
+                    "sealed split already reserved".into(),
+                ));
+            }
+            held = true;
+        }
+    }
+    if !held {
+        tx.evals().insert_eval_evidence(&EvalEvidence {
+            project_id: owner.clone(),
+            run_id: ledger,
+            key,
+            body: claim,
+            calibration: None,
+        })?;
+    }
+    Ok(())
 }
 
 /// Atomically persist the preregistration (if not yet stored), the sealed comparison report, and
@@ -3487,6 +3536,14 @@ pub fn persist_sealed_comparison_outcome(
         ));
     }
 
+    reserve_manifest(
+        tx,
+        owner_project,
+        run_id,
+        &preregistration.bindings.sealed_split_manifest_digest,
+        "adapter",
+        &preregistration.preregistration_digest,
+    )?;
     let normalized_projects = normalize_projects(source_projects);
 
     // Ensure preregistration is persisted (and if already present, matches identically).
@@ -3596,6 +3653,28 @@ pub fn load_sealed_comparison_report(
         .verify_digest()
         .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
     Ok(Some(record))
+}
+
+/// Resolve provenance retained by a legacy route admission, checking the
+/// report's content digest before releasing its sealed-case exclusions.
+pub fn load_unique_sealed_report(
+    read: &dyn EvalRead,
+    digest: &str,
+) -> Result<SealedComparisonReport, StorageError> {
+    let locations = read.sealed_report_locations(digest)?;
+    let [(project, run)] = locations.as_slice() else {
+        return Err(StorageError::InvalidRecord(
+            "The original adapter comparison report is missing or ambiguous".into(),
+        ));
+    };
+    let stored =
+        load_sealed_comparison_report(read, project, run)?.ok_or(StorageError::ScopeDenied)?;
+    if stored.report.report_digest != digest
+        || stored.report.decision != QualificationDecision::Qualified
+    {
+        return Err(StorageError::ScopeDenied);
+    }
+    Ok(stored.report)
 }
 
 pub fn load_spent_sealed_split(

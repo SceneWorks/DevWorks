@@ -542,10 +542,13 @@ impl NativeTrials {
                         invocation.request.purpose =
                             devworks_core::protocol::provider::InferencePurpose::Semantic;
                     }
-                    let invocation = self
-                        .providers
-                        .produce_with_custody(invocation, Some(cancel), Some(effect.clone()))
-                        .await?;
+                    // Leave stack room for nested tool schema generation in a managed turn.
+                    let invocation = Box::pin(self.providers.produce_with_custody(
+                        invocation,
+                        Some(cancel),
+                        Some(effect.clone()),
+                    ))
+                    .await?;
                     if matches!(
                         invocation.accounting,
                         devworks_core::services::usage::host::DriveOutcome::Refused(_)

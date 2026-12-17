@@ -173,7 +173,14 @@ macro_rules! eval_reads {
     ($type:ty) => {
         impl EvalRead for $type {
             fn current_eval_adoption(&self, source: &Id, scope: &ConfigScope) -> Result<Option<EventRecord>, StorageError> {
-                let row=db(self.conn.query_row(&format!("SELECT {EVENT_COLUMNS} FROM events WHERE aggregate_kind='eval_adoption' AND aggregate_id=?1 AND kind='EvalSubjectAdopted' AND json_extract(payload_json,'$.scope')=?2 ORDER BY seq DESC LIMIT 1"),params![source.as_str(),scope.key()],event_row).optional())?;
+                // The installed subject's journal and a scoped treatment can both be active.
+                let row = db(self.conn.query_row(&format!(
+                    "SELECT {EVENT_COLUMNS} FROM events
+                     WHERE aggregate_kind='eval_adoption' AND aggregate_id=?1 AND kind='EvalSubjectAdopted'
+                       AND json_extract(payload_json,'$.scope')=?2
+                       AND json_extract(payload_json,'$.provenance') IS NOT 'optimization'
+                     ORDER BY seq DESC LIMIT 1"
+                ),params![source.as_str(),scope.key()],event_row).optional())?;
                 row.map(event_of).transpose()
             }
             fn eval_adoptions(&self, after: i64, through: i64, limit: u16) -> Result<Vec<EventRecord>, StorageError> {
@@ -181,7 +188,14 @@ macro_rules! eval_reads {
                 let mut stmt = db(self.conn.prepare_cached(&format!(
                     "SELECT {EVENT_COLUMNS} FROM events WHERE aggregate_kind='eval_adoption'
                      AND kind='EvalSubjectAdopted' AND seq>?1 AND seq<=?2
-                     AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.aggregate_kind='eval_adoption' AND newer.aggregate_id=events.aggregate_id AND newer.kind='EvalSubjectAdopted' AND newer.seq>events.seq AND newer.seq<=?2 AND json_extract(newer.payload_json,'$.scope')=json_extract(events.payload_json,'$.scope'))
+                     AND NOT EXISTS(
+                       SELECT 1 FROM events newer
+                       WHERE newer.aggregate_kind='eval_adoption' AND newer.aggregate_id=events.aggregate_id
+                         AND newer.kind='EvalSubjectAdopted' AND newer.seq>events.seq AND newer.seq<=?2
+                         AND json_extract(newer.payload_json,'$.evidence.optimization.source') IS json_extract(events.payload_json,'$.evidence.optimization.source')
+                         AND (json_extract(newer.payload_json,'$.provenance') IS 'optimization')=(json_extract(events.payload_json,'$.provenance') IS 'optimization')
+                         AND json_extract(newer.payload_json,'$.scope')=json_extract(events.payload_json,'$.scope')
+                     )
                      ORDER BY seq LIMIT ?3"
                 )))?;
                 let rows = db(stmt.query_map(params![after,through,limit], event_row))?;
@@ -222,6 +236,47 @@ macro_rules! eval_reads {
                 ).optional())?;
                 body.map(|s| serde_json::from_str(&s).map_err(|_| corrupt("rubric evidence")))
                     .transpose()
+            }
+
+            fn sealed_report_locations(&self, digest: &str) -> Result<Vec<(ProjectId, Id)>, StorageError> {
+                let mut query = db(self.conn.prepare_cached(
+                    "SELECT project_id,run_id FROM eval_evidence WHERE evidence_key=?1
+                     AND json_extract(body,'$.report.reportDigest')=?2 ORDER BY project_id,run_id LIMIT 2"
+                ))?;
+                let rows = db(query.query_map(params![devworks_core::services::evals::sealed_comparison::SEALED_COMPARISON_REPORT_EVIDENCE_KEY, digest], |r| {
+                    Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?))
+                }))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(|(project,run)| Ok((ProjectId(id_of(project)?),id_of(run)?))).collect()
+            }
+            fn training_dataset_ids(&self, project: &ProjectId, after: Option<&Id>, limit: u16) -> Result<Vec<Id>, StorageError> {
+                page_limit(limit)?;
+                let mut query = db(self.conn.prepare_cached("SELECT run_id FROM eval_evidence WHERE project_id=?1 AND run_id>?2 AND evidence_key=?3 ORDER BY run_id LIMIT ?4"))?;
+                let rows = db(query.query_map(params![project.0.as_str(),after.map_or("",Id::as_str),devworks_core::services::evals::training_dataset::TRAINING_DATASET_MANIFEST_EVIDENCE_KEY,limit], |r|r.get::<_,String>(0)))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(id_of).collect()
+            }
+
+            fn unindexed_optimization_campaigns(&self, project: &ProjectId, limit: u16) -> Result<Vec<Id>, StorageError> {
+                page_limit(limit)?;
+                let mut query = db(self.conn.prepare_cached(
+                    "SELECT p.run_id FROM eval_evidence p WHERE p.project_id=?1 AND p.evidence_key='optimization/plan-v1'
+                     AND NOT EXISTS (SELECT 1 FROM eval_evidence s WHERE s.project_id=p.project_id AND s.run_id=p.run_id AND s.evidence_key='optimization/splits-v1' AND s.body='true')
+                     ORDER BY p.run_id LIMIT ?2"
+                ))?;
+                let rows = db(query.query_map(params![project.0.as_str(),limit], |r|r.get::<_,String>(0)))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(id_of).collect()
+            }
+
+            fn unindexed_suite_runs(&self, project: &ProjectId, after: Option<&Id>, limit: u16) -> Result<Vec<Id>, StorageError> {
+                page_limit(limit)?;
+                let mut query = db(self.conn.prepare_cached(
+                    "SELECT r.run_id FROM eval_evidence r WHERE r.project_id=?1 AND r.run_id>?2
+                     AND r.evidence_key='suite/run'
+                     AND json_extract(r.body,'$.plan.estimate.expectedTrials') IS NOT '0'
+                     AND NOT EXISTS (SELECT 1 FROM eval_evidence e WHERE e.project_id=r.project_id AND e.run_id=r.run_id AND e.evidence_key=?3 AND e.body='true')
+                     ORDER BY r.run_id LIMIT ?4"
+                ))?;
+                let rows = db(query.query_map(params![project.0.as_str(), after.map_or("",Id::as_str), devworks_core::services::evals::comparison::rsi::SUITE_EXPOSURE, limit], |r|r.get::<_,String>(0)))?;
+                db(rows.collect::<rusqlite::Result<Vec<_>>>())?.into_iter().map(id_of).collect()
             }
 
             fn rubric_runs(&self, project: &ProjectId, metric: &Id, after: Option<&Id>, limit: u16) -> Result<Vec<Id>, StorageError> {

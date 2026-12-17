@@ -24,6 +24,7 @@ pub enum DecisionsSlot {
     ApprovalDecision(String),
     EvaluateDreaming(String),
     ReviewQueue,
+    OptimizationReview(u64),
     NotificationsList,
     CompletionList,
     NotificationRead(String),

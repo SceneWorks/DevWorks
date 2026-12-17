@@ -280,3 +280,39 @@ and the matching `attemptId` with the fields below.
 
 Run the no-weight evidence regressions with
 `python3 -m unittest discover -s tools/validation -p test_installed_local_proof.py`.
+
+## Run the DW-669 local campaign
+
+Use a native Apple Silicon Mac with an available Metal device. Run this workflow
+separately from normal CI. Start at a clean DevWorks commit. The preflight checks
+registration and starts a disposable campaign with a fixture route and a transport
+that refuses every request. It requires no weights and makes no inference calls.
+
+```sh
+eval "$(dev-host env --format sh)"
+tools/validation/local-harness-optimization --preflight
+```
+
+For learned validation, reserve the device and set `DEVWORKS_DW669_SNAPSHOT` to the
+absolute directory of the prepared MLX Qwen 4 35B-A3B snapshot under
+`model-snapshots/<identity>`. The runner verifies the files against the official
+catalog, then registers the model in a new SQLite profile. It disables the fixture
+connection and refuses hosted transport. The default build is BF16. If BF16 is
+infeasible, record the reason, set `DEVWORKS_DW669_BUILD=q8`, and use the matching
+Q8 snapshot for the entire run. Never mix precisions across arms.
+
+```sh
+export DEVWORKS_DW669_EVIDENCE="$DEV_HOST_ROOT/campaigns/devworks/dw-f27/evidence/$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$(dirname "$DEVWORKS_DW669_EVIDENCE")"
+tools/validation/local-harness-optimization --run
+```
+
+The runner requests two proposal generations and freezes a separate comparison
+of five conditions across seven sealed sandbox tasks. The model chooses actions.
+The sandbox simulates external effects. Keep the build digest, route audit, model
+pin, requests, estimates, optimization history, attempt ledger, comparison,
+profile and artifacts together. Verify two generations and all 35 distinct trial
+receipts. Inspect coverage, actual tool traces, paired effects and uncertainty
+before drawing conclusions. A run that stops early can provide diagnostic evidence
+but cannot prove two generations. Preserve losing and incomplete runs. Keep sealed
+results out of proposal feedback and leave the installed skill unchanged.

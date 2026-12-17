@@ -12,6 +12,8 @@ publish.workspace = true
 # Test hooks a production composition must not reach: `TestOverrides` (scripted operations over
 # the engine's own handlers) and `CoreServices::for_fixture`. Only dev-dependencies enable it.
 test-support = []
+# Opt-in hardware validation of the native embedded provider in integration tests.
+local-inference = ["devworks-adapters/local-inference"]
 
 # The package protocol helper the engine's integration tests install inside signed bundles. It is
 # a test fixture, so it builds only with `test-support` (which the dev-dependency on this crate

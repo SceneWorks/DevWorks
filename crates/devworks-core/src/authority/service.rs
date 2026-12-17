@@ -5,6 +5,7 @@ use super::policy::{
     self, AccessProfile, DenialReason, EffectivePolicy, Provenance, Verdict, resolve_policy,
 };
 use crate::context::{InvocationContext, PrincipalKind};
+use crate::kernel::scoped_skill_artifact::VERSION_PREFIX;
 use crate::operations::{
     OperationInput, addons, approvals, artifacts, browser, features, git, history, issues,
     knowledge, next_work, runs, sessions, tasks,
@@ -303,12 +304,36 @@ fn blocker_edit_scoped(
     Ok(true)
 }
 
+enum SkillArtifactSource<'a> {
+    Deferred,
+    Resolved(Option<&'a Id>),
+}
+
+/// Recheck assignment authority for the physical version selected by the scoped skill read.
+pub(crate) fn check_scoped_skill_read(
+    s: &dyn ReadSnapshot,
+    ctx: &InvocationContext,
+    assignment_scope: AssignmentScope,
+    input: &OperationInput,
+    physical_version: Option<&Id>,
+) -> Result<(), DenialReason> {
+    agent_assignment_scope(
+        s,
+        ctx,
+        assignment_scope,
+        input,
+        SkillArtifactSource::Resolved(physical_version),
+    )
+}
+
 /// A project binding does not grant a running agent authority over sibling roots. Check the
 /// selected typed input here so direct gateway callers have the same boundary as advertised tools.
 fn agent_assignment_scope(
     s: &dyn ReadSnapshot,
     ctx: &InvocationContext,
-    request: &AuthorityRequest<'_>,
+    assignment_scope: AssignmentScope,
+    input: &OperationInput,
+    skill_source: SkillArtifactSource<'_>,
 ) -> Result<(), DenialReason> {
     if ctx.principal_kind() != PrincipalKind::Agent {
         return Ok(());
@@ -343,7 +368,7 @@ fn agent_assignment_scope(
     let Some(root) = ctx.root_id() else {
         return Ok(());
     };
-    match request.descriptor.assignment_scope {
+    match assignment_scope {
         // Project-scoped operations; administration commands were refused to root-bound agents
         // by policy, so only their queries reach here.
         AssignmentScope::Project | AssignmentScope::Administration => return Ok(()),
@@ -442,7 +467,7 @@ fn agent_assignment_scope(
         }
         Ok(false)
     };
-    let allowed = match request.input {
+    let allowed = match input {
         OperationInput::Sessions(sessions::Input::AppendMessage(input)) => {
             ctx.session_id() == Some(&input.session_id)
                 && input.content.iter().try_fold(true, |allowed, part| {
@@ -580,6 +605,20 @@ fn agent_assignment_scope(
             artifacts::Input::Read(req)
             | artifacts::Input::Preview(req)
             | artifacts::Input::Export(req) => match &req.query {
+                ArtifactQuery::Read {
+                    artifact_id,
+                    version_id,
+                } if version_id.as_str().starts_with(VERSION_PREFIX) => {
+                    match skill_source {
+                        // Only the artifact read handler can resolve this synthetic version.
+                        // It calls this same check with the exact physical source before reading.
+                        SkillArtifactSource::Deferred => true,
+                        SkillArtifactSource::Resolved(Some(version)) => {
+                            readable_artifact(artifact_id, version)?
+                        }
+                        SkillArtifactSource::Resolved(None) => false,
+                    }
+                }
                 ArtifactQuery::Read {
                     artifact_id,
                     version_id,
@@ -856,7 +895,14 @@ pub(crate) fn decide_in(
         &request_protected_branches(s, request.input, protected_branches).map_err(unavailable)?;
     let mut verdict = policy::evaluate(ctx, binding.as_ref(), &policy, request, protected_branches);
     if matches!(verdict, Verdict::Allow | Verdict::NeedsGrant { .. }) {
-        agent_assignment_scope(s, ctx, request).map_err(deny)?;
+        agent_assignment_scope(
+            s,
+            ctx,
+            request.descriptor.assignment_scope,
+            request.input,
+            SkillArtifactSource::Deferred,
+        )
+        .map_err(deny)?;
     }
     if let Some(reviewed) = ctx.reviewed_operation()
         && (reviewed.operation() != request.descriptor.name
@@ -1155,6 +1201,10 @@ pub fn fences_hold_with(
             }
             AuthorityFence::DocumentIndex { .. }
             | AuthorityFence::DreamingSweep { .. }
+            | AuthorityFence::ScopedLesson { .. }
+            | AuthorityFence::ScopedSkill { .. }
+            | AuthorityFence::ScopedRole { .. }
+            | AuthorityFence::GuardedMaterial { .. }
             | AuthorityFence::QualifiedEmbedding { .. }
             | AuthorityFence::DocumentVision { .. } => owners.holds_in(tx, ctx, fence)?,
             AuthorityFence::Policy { project_id, digest } => {
@@ -1242,6 +1292,10 @@ fn authority_holds_on_read(
             }
             AuthorityFence::DocumentIndex { .. }
             | AuthorityFence::DreamingSweep { .. }
+            | AuthorityFence::ScopedLesson { .. }
+            | AuthorityFence::ScopedSkill { .. }
+            | AuthorityFence::ScopedRole { .. }
+            | AuthorityFence::GuardedMaterial { .. }
             | AuthorityFence::QualifiedEmbedding { .. }
             | AuthorityFence::DocumentVision { .. } => owners.holds(s, fence)?,
             AuthorityFence::Policy { project_id, digest } => {

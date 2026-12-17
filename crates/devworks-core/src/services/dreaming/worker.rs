@@ -319,6 +319,16 @@ impl SweepLease {
         logical: &Id,
         frame: &ArtifactRef,
     ) -> Result<DreamRunRow, StorageError> {
+        self.prepare_with_material(tx, logical, frame, None)
+    }
+
+    pub fn prepare_with_material(
+        &self,
+        tx: &mut dyn WriteTransaction,
+        logical: &Id,
+        frame: &ArtifactRef,
+        guarded: Option<crate::services::evals::policy::GuardedMaterial>,
+    ) -> Result<DreamRunRow, StorageError> {
         self.context(tx)?;
         let row = self.read(tx, true)?;
         let mut checkpoint = row.checkpoint.clone().unwrap_or_default();
@@ -332,6 +342,7 @@ impl SweepLease {
         // Preserve the last known exact frame even when admission refuses before a send.
         checkpoint.continuation = Some(frame.clone());
         checkpoint.request = Some(DreamRequest {
+            guarded,
             logical_id: logical.clone(),
             attempt_id: None,
             frame: frame.clone(),

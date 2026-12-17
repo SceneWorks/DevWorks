@@ -26,6 +26,22 @@ impl ServiceFences for Owners {
                 generation,
                 request,
             } => super::dreaming::inference_fence_in(tx, run, *generation, request)?,
+            AuthorityFence::ScopedLesson { witness } => {
+                let Some(ctx) = ctx else { return Ok(false) };
+                super::knowledge::lesson_still_current(tx, ctx, witness)?
+            }
+            AuthorityFence::ScopedSkill { witness } => {
+                let Some(ctx) = ctx else { return Ok(false) };
+                super::instructions::scoped::skill_still_current(tx, ctx, witness)?
+            }
+            AuthorityFence::ScopedRole { witness } => {
+                let Some(ctx) = ctx else { return Ok(false) };
+                super::evals::applicability::role_still_current(tx, ctx, witness)?
+            }
+            AuthorityFence::GuardedMaterial { witness } => {
+                let Some(ctx) = ctx else { return Ok(false) };
+                witness.current(tx, ctx)?
+            }
             AuthorityFence::QualifiedEmbedding { source_digest } => {
                 let Some(ctx) = ctx else { return Ok(false) };
                 let current = super::router::embedding_spaces::resolve_selected_in(tx, ctx)?;
