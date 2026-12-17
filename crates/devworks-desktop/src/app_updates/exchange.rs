@@ -3,8 +3,9 @@ use super::{
     Installation, Journal, create_private_dir, digest_executable, native_error, source,
     sync_directory,
 };
-use devworks_core::ports::storage::Cancellation;
-use devworks_core::ports::update::InstallOwner;
+use devworks_core::ports::storage::{Cancellation, FileDigest};
+use devworks_core::ports::update::{InstallOwner, ReleaseFile};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -38,8 +39,24 @@ pub(super) fn activate(
     if install.owner == InstallOwner::WindowsPerUser {
         let key = &journal.approval.stage.manifest_digest;
         let next = install.root.join("versions").join(key);
-        move_new(prepared, &next).map_err(native_error)?;
-        install.replace_private(&install.root, "current", key.as_bytes())
+        // A rollback, or an interruption before the pointer moved, leaves an earlier attempt's
+        // copy of this release inactive under its name. Reuse it only as the exact signed
+        // inventory; otherwise keep its files and the active installation unchanged.
+        let reuse = super::present(&next)?;
+        if reuse && !matches_inventory(&next, &manifest.files)? {
+            return Err(
+                "An inactive copy of this release has unowned or changed files. Its files were kept."
+                    .into(),
+            );
+        }
+        if !reuse {
+            move_new(prepared, &next).map_err(native_error)?;
+        }
+        install.replace_private(&install.root, "current", key.as_bytes())?;
+        if reuse {
+            remove_unused(install, journal);
+        }
+        Ok(())
     } else {
         swap(&install.root, prepared).map_err(native_error)?;
         sync_parents(&install.root, prepared)
@@ -109,6 +126,46 @@ pub(super) fn retire_previous(install: &Installation, journal: &Journal) {
             let _ = sync_directory(parent);
         }
     }
+}
+
+/// True only when `root` holds exactly the signed files: the same names and bytes, with no
+/// other entries, links or reparse points.
+fn matches_inventory(root: &Path, files: &[ReleaseFile]) -> Result<bool, String> {
+    let mut expected: BTreeMap<&str, &FileDigest> = files
+        .iter()
+        .map(|file| (file.path.as_str(), &file.content))
+        .collect();
+    let folders: BTreeSet<&str> = files
+        .iter()
+        .flat_map(|file| file.path.match_indices('/').map(|(at, _)| &file.path[..at]))
+        .collect();
+    let mut pending = vec![(root.to_owned(), String::new())];
+    while let Some((folder, prefix)) = pending.pop() {
+        if !super::private_to_owner(&folder, false)? {
+            return Ok(false);
+        }
+        for entry in std::fs::read_dir(&folder).map_err(native_error)? {
+            let entry = entry.map_err(native_error)?;
+            let Ok(name) = entry.file_name().into_string() else {
+                return Ok(false);
+            };
+            let relative = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if folders.contains(relative.as_str()) {
+                pending.push((entry.path(), relative));
+            } else if let Some(content) = expected.remove(relative.as_str()) {
+                if super::digest_file(&entry.path())? != *content {
+                    return Ok(false);
+                }
+            } else {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(expected.is_empty())
 }
 
 fn verify_predecessor(owner: InstallOwner, path: &Path, digest: &str) -> Result<(), String> {
@@ -354,5 +411,224 @@ mod tests {
         assert!(matches!(install.gate(false), Err(TryLockError::WouldBlock)));
         drop(update);
         drop(acquire(false));
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use devworks_core::fingerprint::sha256_hex;
+    use std::fs;
+
+    const ENTRY: &str = InstallOwner::WindowsPerUser.entrypoint();
+    const RELEASE: [(&str, &[u8]); 2] = [(ENTRY, b"new"), ("help/index.html", b"help")];
+
+    fn write(root: &Path, relative: &str, bytes: &[u8]) {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn inventory() -> Vec<ReleaseFile> {
+        RELEASE
+            .iter()
+            .map(|(path, bytes)| ReleaseFile {
+                path: (*path).into(),
+                content: FileDigest {
+                    sha256: sha256_hex(bytes),
+                    bytes: bytes.len() as u64,
+                },
+                executable: *path == ENTRY,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn inactive_release_is_reusable_only_as_the_exact_signed_inventory() {
+        let scratch = devworks_test_support::TempRoot::new("app-update-inventory").created();
+        let files = inventory();
+        let fresh = |name: &str| {
+            let root = scratch.join(name);
+            for (path, bytes) in RELEASE {
+                write(&root, path, bytes);
+            }
+            root
+        };
+        assert!(matches_inventory(&fresh("exact"), &files).unwrap());
+        let extra = fresh("extra");
+        write(&extra, "unowned.txt", b"user");
+        let changed = fresh("changed");
+        write(&changed, "help/index.html", b"edit");
+        let missing = fresh("missing");
+        fs::remove_file(missing.join("help/index.html")).unwrap();
+        let folder = fresh("folder");
+        fs::create_dir(folder.join("logs")).unwrap();
+        for root in [extra, changed, missing, folder] {
+            assert!(!matches_inventory(&root, &files).unwrap(), "{root:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    mod windows {
+        use super::*;
+        use crate::app_updates::{Journal, Stage};
+        use devworks_core::ports::update::{InstallApproval, ReleaseManifest, StagedRelease};
+        use devworks_core::protocol::{ActorId, Id, OperationId, StoreId};
+        use devworks_test_support::TempRoot;
+
+        struct Fixture {
+            scratch: TempRoot,
+            install: Installation,
+            old_key: String,
+            old_digest: String,
+            key: String,
+        }
+
+        impl Fixture {
+            fn new(name: &str) -> Self {
+                let scratch = TempRoot::new(name).created();
+                let root = scratch.join("DevWorks");
+                create_private_dir(&root).unwrap();
+                let install = Installation::at(InstallOwner::WindowsPerUser, &root).unwrap();
+                let old_key = "a".repeat(64);
+                write(&install.root.join("versions").join(&old_key), ENTRY, b"old");
+                install
+                    .replace_private(&install.root, "current", old_key.as_bytes())
+                    .unwrap();
+                let old_digest = digest_executable(&install.canonical_entry().unwrap()).unwrap();
+                Self {
+                    scratch,
+                    install,
+                    old_key,
+                    old_digest,
+                    key: "b".repeat(64),
+                }
+            }
+
+            fn version(&self, key: &str) -> PathBuf {
+                self.install.root.join("versions").join(key)
+            }
+
+            fn current(&self) -> String {
+                fs::read_to_string(self.install.root.join("current")).unwrap()
+            }
+
+            /// A new approval of the identical signed manifest with its own prepared copy.
+            fn attempt(&self, transaction: char) -> (Journal, PathBuf) {
+                let id = |value: &str| Id::new(value).unwrap();
+                let files = inventory();
+                let journal = Journal {
+                    format: 1,
+                    transaction: transaction.to_string().repeat(32),
+                    approval: InstallApproval {
+                        operation: OperationId(id(&format!("operation-{transaction}"))),
+                        proposal: id("proposal"),
+                        update: id("update"),
+                        revision: 1,
+                        store: StoreId(id("store")),
+                        epoch: 1,
+                        actor: ActorId(id("actor")),
+                        approved_boot: id("boot"),
+                        request_sha256: self.key.clone(),
+                        expires_at_ms: i64::MAX,
+                        old_build: "a".repeat(40),
+                        old_binary_digest: self.old_digest.clone(),
+                        old_version: "1.0.0".into(),
+                        old_schema_capability: 1,
+                        profile_schema: 1,
+                        profile_migrations: Vec::new(),
+                        stage: StagedRelease {
+                            manifest: ReleaseManifest {
+                                format: 1,
+                                product: "SceneWorks/DevWorks".into(),
+                                release_id: 2,
+                                tag: "v2.0.0".into(),
+                                build: "b".repeat(40),
+                                target: "x86_64-pc-windows-msvc".into(),
+                                owner: InstallOwner::WindowsPerUser,
+                                archive: files[0].content.clone(),
+                                archive_asset: "bundle".into(),
+                                help_digest: self.key.clone(),
+                                migrations: Vec::new(),
+                                files,
+                                destructive_migration: false,
+                                human_author: None,
+                            },
+                            manifest_digest: self.key.clone(),
+                        },
+                    },
+                    profile: self.scratch.join("profile"),
+                    parent: 0,
+                    parent_birth: String::new(),
+                    helper_cookie_digest: String::new(),
+                    candidate_cookie_digest: None,
+                    installer_pid: None,
+                    installer_birth: None,
+                    old_pointer: self.old_key.clone(),
+                    old_digest: self.old_digest.clone(),
+                    stage: Stage::ReplaceIntent,
+                    detail: String::new(),
+                };
+                let prepared = self.install.prepared_root(&journal.transaction);
+                create_private_dir(&prepared).unwrap();
+                for (path, bytes) in RELEASE {
+                    write(&prepared, path, bytes);
+                }
+                (journal, prepared)
+            }
+        }
+
+        #[test]
+        fn identical_release_installs_again_after_rollback() {
+            let fixture = Fixture::new("app-update-retry-rollback");
+            let (first, prepared) = fixture.attempt('1');
+            activate(&fixture.install, &first, &prepared).unwrap();
+            assert_eq!(fixture.current(), fixture.key);
+            assert!(!prepared.exists());
+            // Rollback restores the pointer after verifying the predecessor. Hosted runners
+            // have no SceneWorks-signed image, so Authenticode is qualified separately.
+            fixture
+                .install
+                .replace_private(&fixture.install.root, "current", fixture.old_key.as_bytes())
+                .unwrap();
+            let (second, prepared) = fixture.attempt('2');
+            activate(&fixture.install, &second, &prepared).unwrap();
+            assert_eq!(fixture.current(), fixture.key);
+            assert!(!prepared.exists());
+            assert!(matches_inventory(&fixture.version(&fixture.key), &inventory()).unwrap());
+            assert_eq!(
+                fs::read(fixture.version(&fixture.old_key).join(ENTRY)).unwrap(),
+                b"old"
+            );
+        }
+
+        #[test]
+        fn interrupted_activation_retries_and_keeps_changed_inactive_files() {
+            let fixture = Fixture::new("app-update-retry-interrupted");
+            let (first, prepared) = fixture.attempt('1');
+            // The process stops after the version move and before the pointer write.
+            move_new(&prepared, &fixture.version(&fixture.key)).unwrap();
+            remove_unused(&fixture.install, &first);
+            assert_eq!(fixture.current(), fixture.old_key);
+
+            let unowned = fixture.version(&fixture.key).join("unowned.txt");
+            fs::write(&unowned, b"user").unwrap();
+            let (second, prepared) = fixture.attempt('2');
+            let error = activate(&fixture.install, &second, &prepared).unwrap_err();
+            assert!(error.contains("unowned or changed"), "{error}");
+            assert_eq!(fixture.current(), fixture.old_key);
+            assert_eq!(fs::read(&unowned).unwrap(), b"user");
+            assert_eq!(
+                fs::read(fixture.version(&fixture.old_key).join(ENTRY)).unwrap(),
+                b"old"
+            );
+            remove_unused(&fixture.install, &second);
+
+            fs::remove_file(&unowned).unwrap();
+            let (third, prepared) = fixture.attempt('3');
+            activate(&fixture.install, &third, &prepared).unwrap();
+            assert_eq!(fixture.current(), fixture.key);
+            assert!(!prepared.exists());
+        }
     }
 }
