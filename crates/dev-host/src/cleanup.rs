@@ -456,14 +456,46 @@ fn plain_candidate(path: PathBuf, area: Area) -> Candidate {
     }
 }
 
-/// Removes a file or folder (a symlink is removed, never followed).
+/// Removes a file or folder (a symlink is removed, never followed). A folder that holds
+/// folders its owner cannot write (some tests leave them read-only) is made writable first.
 fn remove_path(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path).or_else(|e| {
+            if e.kind() != std::io::ErrorKind::PermissionDenied {
+                return Err(e);
+            }
+            make_folders_writable(path)?;
+            std::fs::remove_dir_all(path)
+        }),
         Ok(_) => std::fs::remove_file(path),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Gives the owner read, write and search permission on `dir` and every folder below it,
+/// without following symlinks.
+#[cfg(unix)]
+fn make_folders_writable(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    for entry in std::fs::read_dir(dir)? {
+        make_folders_writable(&entry?.path())?;
+    }
+    Ok(())
+}
+
+/// Elsewhere a folder's permissions do not stop deleting what it holds.
+#[cfg(not(unix))]
+fn make_folders_writable(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Whether a path in `open` (already passed through [`comparable`]) is `path` or inside it.
@@ -1212,6 +1244,41 @@ mod tests {
         assert!(text.contains("cargo lock is held"), "{text}");
         assert!(text.contains("live process"), "{text}");
         drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_entries_holding_read_only_folders_are_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("cleanup-readonly");
+        let (host, own) = host(&scratch);
+        write_aged(&own.join("t/rdonly01/bundle/model/f"), 10, days_ago(8));
+        let outside = scratch.path().join("outside");
+        write_aged(&outside.join("f"), 10, days_ago(8));
+        std::os::unix::fs::symlink(&outside, own.join("t/rdonly01/bundle/link")).unwrap();
+        for dir in ["t/rdonly01/bundle/model", "t/rdonly01/bundle"] {
+            std::fs::set_permissions(own.join(dir), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+        }
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // The link's own time is now, so judge ages from 8 days ahead.
+        let report = run(
+            &host,
+            &budgets(|_| {}),
+            false,
+            SystemTime::now() + 8 * DAY,
+            &NoProcesses,
+            &CargoLockProbe,
+        )
+        .unwrap();
+        let text = report.render();
+        assert!(!own.join("t/rdonly01").exists(), "{text}");
+        assert!(report.errors.is_empty(), "{text}");
+        // The linked folder outside the entry is neither followed nor changed.
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o555);
+        assert!(outside.join("f").exists());
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
