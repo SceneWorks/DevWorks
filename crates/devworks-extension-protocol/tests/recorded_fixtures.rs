@@ -92,7 +92,7 @@ fn dto<T: DeserializeOwned>(
 fn check(case: &Fixture) -> Option<Result<(), String>> {
     let raw = case.raw.as_str();
     Some(match case.entry.as_str() {
-        "package-manifest" => dto::<PackageManifest>(raw, |v| v.validate()),
+        "package-manifest" | "package-manifest.r4" => dto::<PackageManifest>(raw, |v| v.validate()),
         "package-host-request" => dto::<HostRequest>(raw, |v| v.validate()),
         "package-request" => dto::<PackageRequest>(raw, |v| v.validate()),
         "package-notification" => dto::<PackageNotification>(raw, |v| v.validate()),
