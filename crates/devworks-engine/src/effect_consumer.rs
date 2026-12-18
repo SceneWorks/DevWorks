@@ -7,8 +7,8 @@
 //! `Unknown`, which the dispatcher maps to `OutcomeUnknown` and holds for reconciliation, so an
 //! operation is never left `Dispatching`.
 use crate::dispatch::{
-    Consumer, Delivery, DeliveryHandler, EffectExecutor, EffectFuture, EffectResult, Outcome,
-    ReadyFuture, RetryPolicy,
+    Consumer, Delivery, DeliveryHandler, EffectCapacity, EffectExecutor, EffectFuture,
+    EffectResult, Outcome, ReadyFuture, RetryPolicy, ScopedEffectFuture,
 };
 use devworks_core::ports::storage::{
     Cancellation, OperationRecord, StorageError, WriteTransaction,
@@ -30,14 +30,6 @@ pub const STANDARD_RETRY: RetryPolicy = RetryPolicy {
     max_delay_ms: 30_000,
     max_attempts: 4,
 };
-
-/// Whether the dispatcher runs `operation` again after its current attempt reports
-/// `NotApplied` under `policy`: each dispatched attempt is one claim of its delivery.
-pub(crate) fn retries_left(operation: &OperationRecord, policy: RetryPolicy) -> bool {
-    operation
-        .latest_attempt()
-        .is_some_and(|attempt| attempt.attempt_no < policy.max_attempts)
-}
 
 fn result(outcome: EffectOutcome) -> EffectResult {
     match outcome {
@@ -66,7 +58,7 @@ impl<E: JournaledEffect> Effects<E> {
         &self,
         operation: OperationRecord,
         panicked: &'static str,
-        call: fn(&E, &OperationRecord, &Cancellation) -> EffectOutcome,
+        call: impl FnOnce(&E, &OperationRecord, &Cancellation) -> EffectOutcome + Send + 'static,
         token: Cancellation,
     ) -> EffectFuture {
         let effect = self.effect.clone();
@@ -110,6 +102,27 @@ impl<E: JournaledEffect> EffectExecutor for Effects<E> {
         } else {
             self.execute(operation)
         }
+    }
+    fn execute_claim<'a>(
+        &self,
+        operation: OperationRecord,
+        cancellation: Cancellation,
+        _capacity: EffectCapacity<'a>,
+        last_claim: bool,
+    ) -> ScopedEffectFuture<'a> {
+        let token = if self.effect.observes_delivery_cancellation() {
+            cancellation
+        } else {
+            Cancellation::new()
+        };
+        self.run(
+            operation,
+            self.panics.execute,
+            move |effect: &E, operation: &OperationRecord, token: &Cancellation| {
+                effect.execute_claim(operation, token, last_claim)
+            },
+            token,
+        )
     }
     fn observe(&self, operation: OperationRecord) -> EffectFuture {
         self.run(

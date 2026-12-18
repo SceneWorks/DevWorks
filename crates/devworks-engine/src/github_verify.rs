@@ -2,7 +2,7 @@
 //! a working-copy mount, host credentials, shared Git metadata or external network access, and
 //! executes only a check definition committed in `<oid>:.devworks/github-checks.json`.
 use crate::dispatch::{Consumer, Delivery, DeliveryHandler, Outcome};
-use crate::effect_consumer::{PanicReasons, STANDARD_RETRY, effect_consumer, retries_left};
+use crate::effect_consumer::{PanicReasons, STANDARD_RETRY, effect_consumer};
 use devworks_core::context::{HostIngress, InvocationContext, PrincipalKind};
 use devworks_core::fingerprint::sha256_hex;
 use devworks_core::ports::process::ProcessSpec;
@@ -259,13 +259,21 @@ impl JournaledEffect for Verifier {
         operation: &OperationRecord,
         cancelled: &Cancellation,
     ) -> EffectOutcome {
+        self.execute_claim(operation, cancelled, false)
+    }
+    fn execute_claim(
+        &self,
+        operation: &OperationRecord,
+        cancelled: &Cancellation,
+        last_claim: bool,
+    ) -> EffectOutcome {
         if operation.state != OperationState::Dispatching {
             return EffectOutcome::Failed("Invalid GitHub verification attempt".into());
         }
         let witness = match self.execute_once(operation, cancelled) {
             Ok(witness) => witness,
             // No container started, so the dispatcher may run the attempt again.
-            Err(Halt::GitKilled(fault)) if retries_left(operation, STANDARD_RETRY) => {
+            Err(Halt::GitKilled(fault)) if !last_claim => {
                 return EffectOutcome::NotApplied(format!(
                     "GitHub verification could not read its commit: {fault}"
                 ));

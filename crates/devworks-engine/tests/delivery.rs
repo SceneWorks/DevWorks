@@ -947,6 +947,61 @@ fn cancel_during_dispatch_then_not_applied_cancels_instead_of_retrying() {
     );
 }
 
+/// An effect learns its delivery's last claim from the queue's claim count, which a claim that
+/// expired before dispatching anything advances without an operation attempt. `NotApplied` from
+/// that claim fails the delivery, so the effect must know it is the last.
+#[test]
+fn an_effect_learns_its_last_claim_from_the_delivery_not_the_operation() {
+    let h = Harness::new();
+    let s = h.open();
+    let fx = Effects::new(EffectResult::NotApplied("503".into()));
+    let mut c = consumer("work", Recorder::ok());
+    c.effect = Some(fx.executor());
+    let max_attempts = c.retry.max_attempts;
+    let (op, queued) = write(&*s, |tx| {
+        let op = intent(tx)?;
+        let e = enqueue_tx(tx, "work", None, Some(op.clone()), json!({}))?;
+        Ok((op, e))
+    })
+    .unwrap();
+    // A claim that lapses before it dispatches the effect.
+    let ghost = ClaimRequest {
+        consumer: "work".into(),
+        owner: id("stalled"),
+        lease_ms: 1_000,
+        limit: 1,
+    };
+    write(&*s, move |tx| tx.queue().claim_ready(&ghost)).unwrap();
+    h.advance(2_000);
+    let d = dispatcher(&h, s.clone(), vec![c]);
+    let rt = runtime();
+    for _ in 0..max_attempts {
+        rt.block_on(d.run_until_idle()).unwrap();
+        h.advance(60_000);
+    }
+    let lapsed = 1;
+    let dispatched = usize::try_from(max_attempts).unwrap() - lapsed;
+    let mut expected = vec![false; dispatched];
+    *expected.last_mut().unwrap() = true;
+    assert_eq!(*fx.last_claims.lock().unwrap(), expected);
+    let settled = entry(&*s, &queued.id);
+    assert_eq!(
+        settled.state,
+        QueueState::Failed,
+        "{:?}",
+        settled.last_error
+    );
+    assert_eq!(settled.attempt_count, max_attempts);
+    let attempts = read(&*s, |r| r.operations().operation(&op))
+        .unwrap()
+        .attempts;
+    assert_eq!(
+        attempts.len(),
+        dispatched,
+        "the lapsed claim dispatched nothing"
+    );
+}
+
 /// The cancellation request survives a hold: an unknown outcome is held, observed later as
 /// `NotApplied`, and the operator's retry or reconcile then cancels the delivery and its
 /// operation instead of redelivering it. The request may arrive during dispatch or while held.

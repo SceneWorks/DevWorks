@@ -1,8 +1,8 @@
 //! The app's paced GitHub classifier uses native routing, provider accounting and the outbox.
 use crate::dispatch::{
-    Consumer, Delivery, DeliveryHandler, EffectExecutor, EffectFuture, EffectResult, Outcome,
+    Consumer, Delivery, DeliveryHandler, EffectCapacity, EffectExecutor, EffectFuture,
+    EffectResult, Outcome, ScopedEffectFuture,
 };
-use crate::effect_consumer::retries_left;
 use crate::providers::{driver::NativeInvocation, sink::ProviderResult};
 use crate::turn_engine::TurnEngine;
 use devworks_core::context::{HostIngress, InvocationContext, PrincipalKind};
@@ -137,6 +137,7 @@ impl TriageWorker {
         self: &Arc<Self>,
         operation: OperationRecord,
         observe: bool,
+        last_claim: bool,
         abandoned: Cancellation,
     ) -> EffectResult {
         let Some(engine) = self.engine() else {
@@ -174,8 +175,7 @@ impl TriageWorker {
             let Ok((input, killed)) = enriched else {
                 return EffectResult::Unknown("GitHub triage checks are unavailable".into());
             };
-            let retry = retries_left(&operation, crate::effect_consumer::STANDARD_RETRY);
-            if let Some(result) = unread_checks(killed, observe, retry) {
+            if let Some(result) = unread_checks(killed, observe, !last_claim) {
                 return result;
             }
             input
@@ -324,11 +324,25 @@ impl EffectExecutor for TriageEffect {
         abandoned: Cancellation,
     ) -> EffectFuture {
         let worker = self.0.clone();
-        Box::pin(async move { worker.run(operation, false, abandoned).await })
+        Box::pin(async move { worker.run(operation, false, false, abandoned).await })
+    }
+    fn execute_claim<'a>(
+        &self,
+        operation: OperationRecord,
+        abandoned: Cancellation,
+        _capacity: EffectCapacity<'a>,
+        last_claim: bool,
+    ) -> ScopedEffectFuture<'a> {
+        let worker = self.0.clone();
+        Box::pin(async move { worker.run(operation, false, last_claim, abandoned).await })
     }
     fn observe(&self, operation: OperationRecord) -> EffectFuture {
         let worker = self.0.clone();
-        Box::pin(async move { worker.run(operation, true, Cancellation::new()).await })
+        Box::pin(async move {
+            worker
+                .run(operation, true, false, Cancellation::new())
+                .await
+        })
     }
 }
 
