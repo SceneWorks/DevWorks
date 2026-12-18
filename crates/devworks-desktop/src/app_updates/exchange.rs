@@ -100,9 +100,12 @@ pub(super) fn remove_unused(install: &Installation, journal: &Journal) {
     }
 }
 
-pub(super) fn retire_previous(install: &Installation, journal: &Journal) {
+/// Retires what the finished `journal` left before the update that installs `next` (a
+/// manifest digest) starts.
+pub(super) fn retire_previous(install: &Installation, journal: &Journal, next: &str) {
     if journal.stage != super::Stage::Healthy {
         remove_unused(install, journal);
+        retire_inactive(install, journal, next);
         return;
     }
     let retired = match install.owner {
@@ -125,6 +128,36 @@ pub(super) fn retire_previous(install: &Installation, journal: &Journal) {
         if let Some(parent) = retired.parent() {
             let _ = sync_directory(parent);
         }
+    }
+}
+
+/// A rolled-back or interrupted Windows attempt can leave its release inactive under
+/// `versions/<manifest digest>`. Reclaim it only as the exact signed inventory, and keep it when
+/// it is current, when the next update installs the same release (activation reuses it), or when
+/// it holds unowned or changed files. The folder first moves aside under a name no installation
+/// reads: Windows refuses the move while any file inside is open, so a deletion that stops partway
+/// never leaves a damaged copy where a later retry of the release would reuse it.
+fn retire_inactive(install: &Installation, journal: &Journal, next: &str) {
+    let manifest = &journal.approval.stage.manifest;
+    let key = &journal.approval.stage.manifest_digest;
+    if install.owner != InstallOwner::WindowsPerUser || key == next {
+        return;
+    }
+    let versions = install.root.join("versions");
+    let inactive = versions.join(key);
+    let entry = inactive.join(install.owner.entrypoint());
+    let retired = versions.join(format!(".retired-{key}-{}", journal.transaction));
+    if install
+        .canonical_entry()
+        .is_ok_and(|current| current != entry)
+        && digest_executable(&entry)
+            .is_ok_and(|digest| digest == manifest.entrypoint().content.sha256)
+        && matches_inventory(&inactive, &manifest.files).unwrap_or(false)
+        && std::fs::rename(&inactive, &retired).is_ok()
+    {
+        let _ = sync_directory(&versions);
+        let _ = std::fs::remove_dir_all(&retired);
+        let _ = sync_directory(&versions);
     }
 }
 
@@ -515,6 +548,11 @@ mod retry_tests {
 
             /// A new approval of the identical signed manifest with its own prepared copy.
             fn attempt(&self, transaction: char) -> (Journal, PathBuf) {
+                self.release(transaction, &self.key)
+            }
+
+            /// A new approval of the signed manifest named `key`, with its own prepared copy.
+            fn release(&self, transaction: char, key: &str) -> (Journal, PathBuf) {
                 let id = |value: &str| Id::new(value).unwrap();
                 let files = inventory();
                 let journal = Journal {
@@ -529,7 +567,7 @@ mod retry_tests {
                         epoch: 1,
                         actor: ActorId(id("actor")),
                         approved_boot: id("boot"),
-                        request_sha256: self.key.clone(),
+                        request_sha256: key.to_owned(),
                         expires_at_ms: i64::MAX,
                         old_build: "a".repeat(40),
                         old_binary_digest: self.old_digest.clone(),
@@ -548,13 +586,13 @@ mod retry_tests {
                                 owner: InstallOwner::WindowsPerUser,
                                 archive: files[0].content.clone(),
                                 archive_asset: "bundle".into(),
-                                help_digest: self.key.clone(),
+                                help_digest: key.to_owned(),
                                 migrations: Vec::new(),
                                 files,
                                 destructive_migration: false,
                                 human_author: None,
                             },
-                            manifest_digest: self.key.clone(),
+                            manifest_digest: key.to_owned(),
                         },
                     },
                     profile: self.scratch.join("profile"),
@@ -629,6 +667,82 @@ mod retry_tests {
             activate(&fixture.install, &third, &prepared).unwrap();
             assert_eq!(fixture.current(), fixture.key);
             assert!(!prepared.exists());
+        }
+
+        /// Release A is activated and rolled back. The next update starts and installs release B.
+        fn roll_back_then_start(fixture: &Fixture, next: &str, change_inactive: bool) -> Journal {
+            let (mut first, prepared) = fixture.attempt('1');
+            activate(&fixture.install, &first, &prepared).unwrap();
+            fixture
+                .install
+                .replace_private(&fixture.install.root, "current", fixture.old_key.as_bytes())
+                .unwrap();
+            first.stage = Stage::RolledBack;
+            if change_inactive {
+                fs::write(fixture.version(&fixture.key).join("unowned.txt"), b"user").unwrap();
+            }
+            retire_previous(&fixture.install, &first, next);
+            first
+        }
+
+        #[test]
+        fn a_different_release_reclaims_the_exact_rolled_back_release() {
+            let fixture = Fixture::new("app-update-retire-rolled-back");
+            let other = "c".repeat(64);
+            roll_back_then_start(&fixture, &other, false);
+            assert!(!fixture.version(&fixture.key).exists());
+            assert_eq!(fixture.current(), fixture.old_key);
+
+            let (next, prepared) = fixture.release('2', &other);
+            activate(&fixture.install, &next, &prepared).unwrap();
+            assert_eq!(fixture.current(), other);
+            assert!(!fixture.version(&fixture.key).exists());
+            assert!(matches_inventory(&fixture.version(&other), &inventory()).unwrap());
+        }
+
+        #[test]
+        fn a_changed_rolled_back_release_is_kept() {
+            let fixture = Fixture::new("app-update-keep-changed-rolled-back");
+            let other = "c".repeat(64);
+            roll_back_then_start(&fixture, &other, true);
+            let unowned = fixture.version(&fixture.key).join("unowned.txt");
+            assert_eq!(fs::read(&unowned).unwrap(), b"user");
+            assert_eq!(
+                fs::read(fixture.version(&fixture.key).join(ENTRY)).unwrap(),
+                b"new"
+            );
+            assert_eq!(fixture.current(), fixture.old_key);
+            assert_eq!(
+                fs::read(fixture.version(&fixture.old_key).join(ENTRY)).unwrap(),
+                b"old"
+            );
+            let (next, prepared) = fixture.release('2', &other);
+            activate(&fixture.install, &next, &prepared).unwrap();
+            assert_eq!(fixture.current(), other);
+            assert_eq!(fs::read(&unowned).unwrap(), b"user");
+        }
+
+        #[test]
+        fn a_retried_rolled_back_release_is_kept_and_reused() {
+            let fixture = Fixture::new("app-update-keep-retried-rolled-back");
+            let key = fixture.key.clone();
+            roll_back_then_start(&fixture, &key, false);
+            assert!(matches_inventory(&fixture.version(&key), &inventory()).unwrap());
+            let (retry, prepared) = fixture.attempt('2');
+            activate(&fixture.install, &retry, &prepared).unwrap();
+            assert_eq!(fixture.current(), key);
+            assert!(!prepared.exists());
+        }
+
+        #[test]
+        fn a_failed_release_that_is_still_current_is_kept() {
+            let fixture = Fixture::new("app-update-keep-current-failed");
+            let (mut first, prepared) = fixture.attempt('1');
+            activate(&fixture.install, &first, &prepared).unwrap();
+            first.stage = Stage::Recovered;
+            retire_previous(&fixture.install, &first, &"c".repeat(64));
+            assert_eq!(fixture.current(), fixture.key);
+            assert!(matches_inventory(&fixture.version(&fixture.key), &inventory()).unwrap());
         }
     }
 }
