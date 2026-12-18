@@ -161,6 +161,10 @@ impl std::fmt::Debug for DatabaseComposition {
     }
 }
 
+/// Waits for a native data action on the engine runtime. Never call it from a task running
+/// on the engine runtime's own thread: that thread drives the action's I/O, so waiting there
+/// would never finish. Callers run on UI, package-broker, tool-dispatch or blocking-pool
+/// threads.
 pub(crate) struct DatabaseReadRunner(pub(crate) tokio::runtime::Handle);
 
 impl devworks_core::services::database::DatabaseReadRunner for DatabaseReadRunner {
@@ -171,14 +175,22 @@ impl devworks_core::services::database::DatabaseReadRunner for DatabaseReadRunne
         devworks_core::ports::database::data::DataOutcome,
         devworks_core::ports::database::data::DataFailure,
     > {
-        use devworks_core::ports::database::data::{DataFailure, FailureKind};
         use tokio::runtime::{Handle, RuntimeFlavor};
         match Handle::try_current() {
             Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(|| self.0.block_on(action))
             }
             Err(_) => self.0.block_on(action),
-            _ => Err(DataFailure::Refused(FailureKind::UnsupportedProfile)),
+            // Tokio refuses to start a runtime from a thread inside a current-thread runtime,
+            // which includes the desktop engine's blocking pool (agent tools) and the MCP
+            // inbound server's runtime. A scoped thread outside any runtime waits instead;
+            // the engine runtime's own thread drives the adapter's I/O and timers.
+            Ok(_) => std::thread::scope(|scope| {
+                scope
+                    .spawn(|| self.0.block_on(action))
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }),
         }
     }
     fn wait_for_effect(
@@ -209,4 +221,58 @@ pub(crate) fn database_consumer(
         },
         Some(3),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DatabaseReadRunner;
+    use devworks_core::ports::database::data::{DataFailure, DataFuture, FailureKind};
+    use devworks_core::services::database::DatabaseReadRunner as _;
+    use std::time::Duration;
+
+    /// A read that needs the engine runtime's timer, like a native adapter needs its I/O.
+    fn timed_read() -> DataFuture {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Err(DataFailure::Refused(FailureKind::InvalidTarget))
+        })
+    }
+
+    fn ran(
+        outcome: &Result<devworks_core::ports::database::data::DataOutcome, DataFailure>,
+    ) -> bool {
+        matches!(
+            outcome,
+            Err(DataFailure::Refused(FailureKind::InvalidTarget))
+        )
+    }
+
+    #[test]
+    fn a_read_from_the_desktop_engine_blocking_pool_runs_on_the_engine_runtime() {
+        let engine = crate::runtime::desktop_runtime().expect("engine runtime");
+        let runner = DatabaseReadRunner(engine.handle().clone());
+        let outcome = engine.block_on(async move {
+            tokio::task::spawn_blocking(move || runner.wait(timed_read()))
+                .await
+                .expect("blocking read")
+        });
+        assert!(ran(&outcome), "the read was not run");
+    }
+
+    #[test]
+    fn a_read_from_another_current_thread_runtime_runs_on_the_engine_runtime() {
+        let engine = crate::runtime::desktop_runtime().expect("engine runtime");
+        let runner = DatabaseReadRunner(engine.handle().clone());
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(|| engine.block_on(stopped));
+            let caller = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("caller runtime");
+            let outcome = caller.block_on(async { runner.wait(timed_read()) });
+            stop.send(()).expect("engine runtime still running");
+            assert!(ran(&outcome), "the read was not run");
+        });
+    }
 }

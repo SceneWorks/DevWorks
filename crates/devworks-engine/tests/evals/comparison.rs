@@ -160,6 +160,58 @@ fn recorded_session_with_skill(
     complete: bool,
     entry_kind: &str,
 ) -> StoredSession {
+    recorded_session_in(
+        store,
+        name,
+        passed,
+        subject_revision,
+        route_revision,
+        terminal,
+        skill,
+        complete,
+        entry_kind,
+        None,
+    )
+}
+
+/// A recorded open worker session of the execution root `root`.
+fn recorded_root_session(
+    store: &dyn ApplicationStore,
+    name: &str,
+    passed: bool,
+    subject_revision: i64,
+    root: &str,
+) -> StoredSession {
+    recorded_session_in(
+        store,
+        name,
+        passed,
+        subject_revision,
+        1,
+        false,
+        "skill",
+        true,
+        "UserMessage",
+        Some(root),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Fixtures declare each distinct source and instruction input explicitly"
+)]
+fn recorded_session_in(
+    store: &dyn ApplicationStore,
+    name: &str,
+    passed: bool,
+    subject_revision: i64,
+    route_revision: i64,
+    terminal: bool,
+    skill: &str,
+    complete: bool,
+    entry_kind: &str,
+    root: Option<&str>,
+) -> StoredSession {
     let skill = id(skill);
     let entry_kind = entry_kind.to_owned();
     let session = StoredSession {
@@ -167,7 +219,7 @@ fn recorded_session_with_skill(
         conversation_id: id(&format!("conversation-{name}")),
         agent_id: ActorId(id("host")),
         project_id: Some(ProjectId(id("project"))),
-        root_id: None,
+        root_id: root.map(|r| RootId(id(r))),
         title: name.into(),
         context_epoch: 0,
         revision: 1,
@@ -218,7 +270,8 @@ fn recorded_session_with_skill(
                 source_id: id("new-route-tool"), kind: "eval.tool".into(), source_revision: 1,
                 artifact: None, token_estimate: 1, disposition: SourceDisposition::Included,
             });
-            // An applied guarded policy is recorded only on the turns it governed.
+            // Any applied execution policy, guarded or context-only, is recorded only on the
+            // turns it governed.
             sources.push(ContextSourceInput {
                 source_id: devworks_core::services::evals::policy::Policy::source(),
                 kind: "eval.policy".into(), source_revision: 1,

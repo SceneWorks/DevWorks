@@ -1782,3 +1782,36 @@ fn failed_dispatcher_passes_are_counted_until_one_succeeds() {
         },
     ));
 }
+
+/// Once `idle` returns, no delivery task still holds the dispatcher, its consumers or the
+/// services they own, even when a finished slot keeps the dispatcher after reporting its
+/// delivery done (DW-450: shutdown returned while a task still held the MCP service).
+#[test]
+fn idle_returns_only_after_every_delivery_task_has_released_the_dispatcher() {
+    let h = Harness::new();
+    let s = h.open();
+    let recorder = Recorder::ok();
+    let held = Arc::downgrade(&recorder);
+    let d = dispatcher(&h, s.clone(), vec![consumer("plain", recorder)]);
+    d.pause_slot_release(Duration::from_millis(300));
+    enqueue(&*s, "plain", None, json!({}));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        d.tick().await.unwrap();
+        d.idle().await;
+    });
+    assert_eq!(
+        held.upgrade().unwrap().calls.load(Ordering::SeqCst),
+        1,
+        "the delivery ran"
+    );
+    drop(d);
+    assert!(
+        held.upgrade().is_none(),
+        "a delivery task still holds the dispatcher's consumers after idle"
+    );
+}

@@ -763,6 +763,79 @@ impl WorkspaceArchiveFiles for NativeWorkspaceArchives {
         parent.flush()
     }
 
+    fn unreclaimed_stages(&self) -> Result<Vec<Id>, StorageError> {
+        let stages = self.stages()?;
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(stages.location()).map_err(archive_io)? {
+            let entry = entry.map_err(archive_io)?;
+            let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| Id::new(name).ok())
+            else {
+                continue;
+            };
+            // A stage discarded while this scan runs no longer needs reclaiming.
+            let members = match entry.file_type().and_then(|kind| {
+                kind.is_dir()
+                    .then(|| std::fs::read_dir(entry.path()))
+                    .transpose()
+            }) {
+                Ok(Some(members)) => members,
+                Ok(None) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(archive_io(error)),
+            };
+            for member in members {
+                match member {
+                    Ok(member) if member.file_name() == MANIFEST_MEMBER => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) => return Err(archive_io(error)),
+                    Ok(_) => {
+                        found.push(id);
+                        break;
+                    }
+                }
+            }
+        }
+        found.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        Ok(found)
+    }
+
+    fn reclaim_stage(&self, id: &Id) -> Result<(), StorageError> {
+        let parent = self.stages()?;
+        match std::fs::symlink_metadata(parent.location().join(id.as_str())) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(archive_io(error)),
+            Ok(_) => {}
+        }
+        let stage = parent.child(id.as_str())?;
+        // Enumerate by path only while that path still resolves to the stage opened without
+        // following links, as discard_stage checks before it removes anything.
+        ArchiveDirectory::open(stage.location(), Some(stage.identity()))?;
+        for entry in std::fs::read_dir(stage.location()).map_err(archive_io)? {
+            let entry = entry.map_err(archive_io)?;
+            if entry.file_name() == MANIFEST_MEMBER {
+                continue;
+            }
+            // A concurrent sweep may already have removed this member.
+            let removed = entry.file_type().and_then(|kind| {
+                if kind.is_dir() {
+                    std::fs::remove_dir_all(entry.path())
+                } else {
+                    std::fs::remove_file(entry.path())
+                }
+            });
+            match removed {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(archive_io(error));
+                }
+                _ => {}
+            }
+        }
+        stage.flush()
+    }
+
     fn staged_database(&self, id: &Id) -> Result<PathBuf, StorageError> {
         Ok(self.stage(id)?.location().join(DATABASE_MEMBER))
     }

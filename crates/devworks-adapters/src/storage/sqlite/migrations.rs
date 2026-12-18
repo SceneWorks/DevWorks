@@ -1,9 +1,9 @@
 //! Versioned schema migrations with a checksum ledger, checked before any write access (STORE-06).
 //!
-//! The ledger (`schema_migrations`) is authoritative; `user_version` is only an aid. Each
-//! migration owns one `BEGIN IMMEDIATE` transaction that changes the schema and updates
-//! `store_meta` versions and the ledger together, followed by foreign-key and quick integrity
-//! checks. An applied migration whose checksum differs from this build's text is an
+//! The ledger (`schema_migrations`) is authoritative; `user_version` is only an aid. All pending
+//! migrations share one `BEGIN IMMEDIATE` transaction that changes the schema and updates
+//! `store_meta` versions and the ledger together, followed by one foreign-key and quick
+//! integrity check: each check reads the whole database. An applied migration whose checksum differs from this build's text is an
 //! incompatibility, never permission to rerun edited SQL. Only transactional, non-destructive
 //! migrations are applied automatically; no backup is ever taken automatically (STORE-07).
 use super::conn::db;
@@ -25,10 +25,12 @@ pub struct Migration {
     /// no longer matches, because every store that applied the old text would refuse to open.
     pub expected_sha256: &'static str,
     /// The migration rebuilds a table other tables reference (SQLite's documented table-rebuild
-    /// procedure: create, copy, drop, rename). Foreign-key enforcement is switched off for its
-    /// one transaction, because dropping a referenced table would otherwise fail, and the full
-    /// foreign-key check must still pass before it commits. Enforcement is restored afterwards
-    /// whatever the outcome.
+    /// procedure: create, copy, drop, rename). Foreign-key enforcement is switched off for the
+    /// transaction it runs in, which holds every other pending migration too, because dropping a
+    /// referenced table would otherwise fail; the full foreign-key check must still pass before
+    /// it commits. Enforcement is restored afterwards whatever the outcome. So no migration may
+    /// rely on foreign-key actions (cascade, set null, set default):
+    /// `migrations_never_rely_on_foreign_key_actions` checks the shipped SQL.
     pub rebuilds_tables: bool,
 }
 impl Migration {
@@ -1129,7 +1131,15 @@ fn user_tables(conn: &Connection) -> Result<i64, StorageError> {
     ))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many full post-migration validations this thread ran.
+    pub(super) static VERIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn verify_after(conn: &Connection) -> Result<(), StorageError> {
+    #[cfg(test)]
+    VERIFICATIONS.with(|count| count.set(count.get() + 1));
     let fk: i64 = db(
         conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
             r.get(0)
@@ -1144,20 +1154,30 @@ pub(super) fn verify_after(conn: &Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Applies one migration in its own transaction; on any error nothing of it remains.
+/// Applies migrations in one transaction; on any error none of them remains.
 fn apply(
     conn: &Connection,
-    m: &Migration,
+    migrations: &[Migration],
     bootstrap_store_id: Option<&str>,
     now_ms: i64,
     app_build: &str,
 ) -> Result<(), StorageError> {
-    if m.rebuilds_tables {
+    // A table rebuild drops its old table, which must not run foreign-key actions. No shipped
+    // migration relies on those actions, and verify_after checks every foreign key explicitly.
+    let rebuilds_tables = migrations.iter().any(|m| m.rebuilds_tables);
+    if rebuilds_tables {
         // A no-op inside a transaction, so it is switched before BEGIN.
         db(conn.pragma_update(None, "foreign_keys", false))?;
     }
-    let outcome = apply_in_transaction(conn, m, bootstrap_store_id, now_ms, app_build, None);
-    if m.rebuilds_tables {
+    let outcome = apply_in_transaction(
+        conn,
+        migrations,
+        bootstrap_store_id,
+        now_ms,
+        app_build,
+        None,
+    );
+    if rebuilds_tables {
         let restored = db(conn.pragma_update(None, "foreign_keys", true));
         outcome?;
         return restored;
@@ -1167,18 +1187,23 @@ fn apply(
 
 fn apply_in_transaction(
     conn: &Connection,
-    m: &Migration,
+    migrations: &[Migration],
     bootstrap_store_id: Option<&str>,
     now_ms: i64,
     app_build: &str,
     already_applied: Option<&Migration>,
 ) -> Result<(), StorageError> {
+    // Bootstrap inserts store_meta and reconciliation renumbers one ledger row: one migration each.
+    debug_assert!(
+        migrations.len() == 1 || (bootstrap_store_id.is_none() && already_applied.is_none()),
+        "bootstrap and reconciliation apply exactly one migration"
+    );
     db(conn.execute_batch("BEGIN IMMEDIATE"))?;
     let result = (|| {
         if let Some(previous) = already_applied {
             let moved = db(conn.execute(
                 "UPDATE schema_migrations SET version=?1 WHERE version=?2 AND checksum=?3",
-                params![previous.version, m.version, previous.checksum()],
+                params![previous.version, migrations[0].version, previous.checksum()],
             ))?;
             if moved != 1 {
                 return Err(StorageError::IncompatibleSchema(
@@ -1186,33 +1211,34 @@ fn apply_in_transaction(
                 ));
             }
         }
-        db(conn.execute_batch(m.sql))?;
-        let latest = already_applied.unwrap_or(m);
-        match bootstrap_store_id {
-            Some(store_id) => db(conn.execute(
-                "INSERT INTO store_meta(singleton,store_id,schema_version,minimum_reader,\
-                    minimum_writer,restore_epoch) VALUES(1,?1,?2,?3,?4,0)",
-                params![
-                    store_id,
-                    latest.version,
-                    latest.minimum_reader,
-                    latest.minimum_writer
-                ],
-            ))?,
-            None => db(conn.execute(
-                "UPDATE store_meta SET schema_version=?1,minimum_reader=?2,\
-                    minimum_writer=?3 WHERE singleton=1",
-                params![latest.version, latest.minimum_reader, latest.minimum_writer],
-            ))?,
-        };
-        db(conn.execute(
-            "INSERT INTO schema_migrations(version,checksum,applied_at,app_build) \
-                VALUES(?1,?2,?3,?4)",
-            params![m.version, m.checksum(), now_ms, app_build],
-        ))?;
-        db(conn.pragma_update(None, "user_version", latest.version))?;
-        // Validate inside the transaction: a migration that breaks foreign keys or integrity is
-        // never committed.
+        for m in migrations {
+            db(conn.execute_batch(m.sql))?;
+            let latest = already_applied.unwrap_or(m);
+            match bootstrap_store_id {
+                Some(store_id) => db(conn.execute(
+                    "INSERT INTO store_meta(singleton,store_id,schema_version,minimum_reader,\
+                        minimum_writer,restore_epoch) VALUES(1,?1,?2,?3,?4,0)",
+                    params![
+                        store_id,
+                        latest.version,
+                        latest.minimum_reader,
+                        latest.minimum_writer
+                    ],
+                ))?,
+                None => db(conn.execute(
+                    "UPDATE store_meta SET schema_version=?1,minimum_reader=?2,\
+                        minimum_writer=?3 WHERE singleton=1",
+                    params![latest.version, latest.minimum_reader, latest.minimum_writer],
+                ))?,
+            };
+            db(conn.execute(
+                "INSERT INTO schema_migrations(version,checksum,applied_at,app_build) \
+                    VALUES(?1,?2,?3,?4)",
+                params![m.version, m.checksum(), now_ms, app_build],
+            ))?;
+            db(conn.pragma_update(None, "user_version", latest.version))?;
+        }
+        // Validate once before committing the entire transaction.
         verify_after(conn)
     })();
     match result {
@@ -1922,7 +1948,13 @@ pub(crate) fn prepare(
             let first = migrations
                 .first()
                 .ok_or_else(|| StorageError::IncompatibleSchema("no migrations".into()))?;
-            apply(conn, first, Some(&new_store_id()), now_ms, app_build)?;
+            apply(
+                conn,
+                std::slice::from_ref(first),
+                Some(&new_store_id()),
+                now_ms,
+                app_build,
+            )?;
             check(conn, migrations)?.ok_or_else(|| {
                 StorageError::IncompatibleSchema("bootstrap lost store_meta".into())
             })?
@@ -1949,15 +1981,26 @@ pub(crate) fn prepare(
             .iter()
             .find_map(|applied| split_migration(migrations, &meta, applied))
         {
-            apply_in_transaction(conn, systemone, None, now_ms, app_build, Some(keep_working))?;
+            apply_in_transaction(
+                conn,
+                std::slice::from_ref(systemone),
+                None,
+                now_ms,
+                app_build,
+                Some(keep_working),
+            )?;
             version = keep_working.version;
         }
     }
     if version == 67 && watcher_branch(conn, migrations, &meta, &ledger(conn)?)? {
         version = reconcile_watcher_branch(conn, migrations, now_ms, app_build)?;
     }
-    for m in migrations.iter().filter(|m| m.version > version) {
-        apply(conn, m, None, now_ms, app_build)?;
+    // One transaction and one full validation for every pending migration: on a large workspace
+    // each foreign-key check and quick_check reads the whole database. The write-ahead log keeps
+    // every page the batch changes until it commits.
+    let pending = &migrations[migrations.partition_point(|m| m.version <= version)..];
+    if !pending.is_empty() {
+        apply(conn, pending, None, now_ms, app_build)?;
     }
     let meta = read_meta(conn)?
         .ok_or_else(|| StorageError::IncompatibleSchema("store_meta disappeared".into()))?;
