@@ -118,15 +118,16 @@ impl KnowledgeCtl<'_, '_> {
     fn verify_document_access(&mut self) {
         let project = self.document_project();
         let docs = &self.knowledge.documents;
-        let pending_content = [
+        let generation = docs.visibility_generation;
+        let pending = [
+            DocumentSlot::VerifyAccess(generation),
             DocumentSlot::Search(docs.search_generation),
             DocumentSlot::Citation(docs.citation_generation),
             DocumentSlot::Source(docs.source_generation),
         ];
-        if docs.validating_access
-            || pending_content
-                .into_iter()
-                .any(|slot| self.pending(&KnowledgeSlot::Documents(slot)))
+        if pending
+            .into_iter()
+            .any(|slot| self.pending(&KnowledgeSlot::Documents(slot)))
         {
             return;
         }
@@ -147,11 +148,11 @@ impl KnowledgeCtl<'_, '_> {
             versions.push(version.clone());
         }
         if versions.is_empty() {
+            self.knowledge.documents.validating_access = false;
             return;
         }
         let mut seen = std::collections::HashSet::new();
         versions.retain(|source| seen.insert(source.version_id.clone()));
-        let generation = docs.visibility_generation;
         let submitted = self.client.as_deref_mut().is_some_and(|client| {
             client.task(
                 KnowledgeSlot::Documents(DocumentSlot::VerifyAccess(generation)).into(),
@@ -167,6 +168,14 @@ impl KnowledgeCtl<'_, '_> {
             )
         });
         self.knowledge.documents.validating_access = submitted;
+    }
+
+    /// An action or reply that voided the access check in flight leaves the content that check
+    /// was hiding unconfirmed: check it again once nothing it covers is still loading (DW-678).
+    fn recheck_document_access(&mut self) {
+        if self.knowledge.documents.validating_access {
+            self.verify_document_access();
+        }
     }
 
     pub(super) fn read_document(&mut self, more: bool) {
@@ -197,6 +206,11 @@ impl KnowledgeCtl<'_, '_> {
     }
 
     pub(super) fn document_actions(&mut self, actions: Vec<Action>) {
+        self.run_document_actions(actions);
+        self.recheck_document_access();
+    }
+
+    fn run_document_actions(&mut self, actions: Vec<Action>) {
         for action in actions {
             match action {
                 Action::Scope(project) => {
@@ -479,6 +493,11 @@ impl KnowledgeCtl<'_, '_> {
     }
 
     pub(super) fn apply_documents(&mut self, slot: DocumentSlot, reply: Reply) {
+        self.apply_document_reply(slot, reply);
+        self.recheck_document_access();
+    }
+
+    fn apply_document_reply(&mut self, slot: DocumentSlot, reply: Reply) {
         match (slot, reply) {
             (DocumentSlot::List(generation), Reply::Query(reply)) => {
                 let page = match ops::query_result(reply) {

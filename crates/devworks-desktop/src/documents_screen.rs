@@ -127,9 +127,10 @@ impl DocumentsScreen {
         self.citation_generation += 1;
     }
 
+    /// Voids the access check in flight: its reply no longer matches what is shown. Content it
+    /// was hiding stays hidden until the shell checks it again (DW-678).
     pub fn visibility_changed(&mut self) {
         self.visibility_generation += 1;
-        self.validating_access = false;
     }
 
     pub fn busy(&self) -> bool {

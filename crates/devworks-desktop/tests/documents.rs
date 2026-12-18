@@ -557,6 +557,81 @@ fn a_background_access_check_leaves_the_open_destination_picker_open() {
 }
 
 #[test]
+fn selecting_a_row_during_an_access_check_keeps_cached_results_hidden_until_checked() {
+    let root = Root::new("documents-select-recheck");
+    let engine = start(&root);
+    let backend = engine.backend();
+    let script = Script::default();
+    let meadow = root.file("meadow.txt", b"Retained meadow evidence.");
+    let forest = root.file("forest.txt", b"Retained forest evidence.");
+    script.files.lock().unwrap().push(vec![meadow]);
+    script.files.lock().unwrap().push(vec![forest]);
+    // Holds every document read while closed: the detail read and the access check's read.
+    let gate = Gate::holding_replies("documents.read");
+    let mut h = harness(
+        shell_with(Ok(gate.over(backend.clone())), &root, script, None),
+        1440.0,
+        900.0,
+    );
+    settle(&mut h);
+    open_tab(&mut h);
+    click(&mut h, Role::Button, "Import document…");
+    let meadow = h.state().knowledge.documents.selected.clone().unwrap();
+    click(&mut h, Role::Button, "Import document…");
+    step_until(&mut h, "the second document is imported and selected", |shell| {
+        shell
+            .knowledge
+            .documents
+            .selected
+            .as_ref()
+            .is_some_and(|v| v.artifact_id != meadow.artifact_id)
+    });
+    wait_for_access(&mut h);
+    act(&mut h, Role::Button, "Index document");
+    wait_for_index(&mut h, &root);
+    // Every document write clears the results, so search after the last one.
+    type_search(&mut h, "forest");
+    wait_for_access(&mut h);
+    wait_for_text(&mut h, "Open citation · Line 1");
+
+    gate.close();
+    h.state_mut().refresh_visible();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().knowledge.documents.validating_access);
+    assert!(!has_text(&h, "Open citation · Line 1"));
+    let before = h.state().knowledge.documents.visibility_generation;
+    h.get_by_label("meadow.txt").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    let docs = &h.state().knowledge.documents;
+    assert_eq!(
+        docs.selected.as_ref().map(|v| &v.version_id),
+        Some(&meadow.version_id),
+        "the row click selected the other document"
+    );
+    assert_ne!(docs.visibility_generation, before, "the selection voided the check");
+    assert!(
+        docs.validating_access,
+        "the cached results are checked again after the selection voided the check"
+    );
+    assert!(
+        !has_text(&h, "Open citation · Line 1"),
+        "cached results stay hidden until a check confirms them"
+    );
+
+    gate.open();
+    wait_for_access(&mut h);
+    wait_for_text(&mut h, "Open citation · Line 1");
+    assert_eq!(
+        h.state().knowledge.documents.results.as_ref().unwrap().passages.len(),
+        1
+    );
+}
+
+#[test]
 fn refresh_discards_cached_content_moved_out_of_general() {
     let root = Root::new("documents-cached-scope");
     let engine = start(&root);
