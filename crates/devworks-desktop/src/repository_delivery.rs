@@ -8,7 +8,7 @@ use crate::projects_screen::Action;
 use crate::settings_screen::{rows, text};
 use crate::units::Entry;
 use crate::widgets::{self, Tone, ViewState, chip};
-use devworks_core::settings::catalog::{Category, ValueKind};
+use devworks_core::settings::catalog::{self, Category, ScopeKind, ValueKind};
 use devworks_core::settings::view::{Item, SettingsView, Status};
 use eframe::egui::{self, Ui};
 use serde_json::json;
@@ -25,6 +25,17 @@ pub struct RepositoryDelivery {
     pub error: Option<String>,
     /// What is typed in the number fields.
     numbers: HashMap<&'static str, Entry>,
+}
+
+/// The delivery settings this pane reads: every one the catalog lets a repository set, and the
+/// enforced ones it only inherits (shown read-only).
+pub fn keys() -> Vec<&'static str> {
+    catalog::catalog()
+        .iter()
+        .filter(|d| d.category == Category::Delivery)
+        .filter(|d| d.allows(ScopeKind::Repository) || d.locked())
+        .map(|d| d.key)
+        .collect()
 }
 
 /// Delivery state by (project ID, repository ID).
@@ -118,6 +129,13 @@ pub(crate) fn section(
                     next = typed;
                 }
             }
+            ValueKind::Choice(_) => {
+                if let Some(picked) = rows::choice_editor(ui, ("repository-choice", &key, k), item)
+                {
+                    next = picked;
+                }
+            }
+            // The catalog gives delivery settings no other kind.
             _ => {}
         });
         if next != shown {

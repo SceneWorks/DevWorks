@@ -380,6 +380,149 @@ fn a_repository_delivery_setting_is_set_for_that_repository_only_and_shows_its_s
 }
 
 #[test]
+fn every_repository_scoped_delivery_setting_is_shown_set_and_cleared_on_the_repository() {
+    use devworks_core::settings::catalog::{Category, ScopeKind, catalog};
+    let root = Root::new("projects-repository-delivery-all");
+    let engine = start(&root);
+    register(&engine, "repo-a", "engine");
+    let backend = engine.backend();
+    let made = ops::project_changed(backend.command(
+        "projects.create",
+        &ops::project_create(&*backend, "Engine", "", &["repo-a".into()]),
+    ))
+    .unwrap();
+    let project = made.id.0.as_str().to_owned();
+    // The catalog decides which delivery settings a repository may set; the pane reads those
+    // and the enforced one it only inherits.
+    let scoped: Vec<&str> = catalog()
+        .iter()
+        .filter(|d| d.category == Category::Delivery && d.allows(ScopeKind::Repository))
+        .map(|d| d.key)
+        .collect();
+    let mut shown = devworks_desktop::repository_delivery::keys();
+    shown.retain(|k| *k != "delivery.mandatoryReview");
+    assert_eq!(shown, scoped);
+    assert_eq!(scoped.len(), 7, "{scoped:?}");
+    let read = |keys: &[&str]| {
+        ops::settings_entries(backend.query(
+            "settings.read_effective",
+            &ops::repository_settings_read(&*backend, &project, "repo-a", keys),
+        ))
+        .unwrap()
+        .1
+        .into_iter()
+        .map(|e| {
+            (
+                e.value.value.0.clone(),
+                e.source_repository_id.map(|r| r.as_str().to_owned()),
+            )
+        })
+        .collect::<Vec<_>>()
+    };
+    let mut h = harness(shell(&engine, &root, Script::default()), 1440.0, 900.0);
+    settle(&mut h);
+    click_nav(&mut h, "Repositories");
+    h.state_mut().select_project(Some(project.clone()));
+    settle(&mut h);
+    click_row(&mut h, "engine  ·");
+    settle(&mut h);
+    // Each one has its editor, its effective value and source, and a way back to the project.
+    for (role, label) in [
+        (Role::CheckBox, "Auto-merge"),
+        (Role::ComboBox, "Publish releases"),
+        (Role::ComboBox, "Deploy"),
+        (Role::CheckBox, "Review final pull requests"),
+        (Role::TextInput, "Review rounds"),
+        (Role::TextInput, "Wait for the review bot"),
+        (Role::TextInput, "GitHub review bot ID"),
+    ] {
+        assert!(
+            h.query_by_role_and_label(role, label).is_some(),
+            "{label}: its editor"
+        );
+        assert!(
+            h.query_by_role_and_label(Role::Button, &format!("Use the project value for {label}"))
+                .is_some(),
+            "{label}: clearing it"
+        );
+    }
+    let sources = h.query_all_by_label_contains("· Source: ").count();
+    assert!(sources >= 8, "every value with its source: {sources}");
+    assert!(has_text(&h, "Effective: Ask me · Source: Default"));
+    // Setting the four the pane could not set before.
+    click(&mut h, Role::ComboBox, "Publish releases");
+    click(&mut h, Role::Button, "Automatic");
+    click(&mut h, Role::ComboBox, "Deploy");
+    click(&mut h, Role::Button, "Off");
+    click(&mut h, Role::CheckBox, "Review final pull requests");
+    let bot = "GitHub review bot ID";
+    h.get_by_role_and_label(Role::TextInput, bot).scroll_to_me();
+    settle(&mut h);
+    h.get_by_role_and_label(Role::TextInput, bot).focus();
+    h.step();
+    h.key_press(egui::Key::End);
+    h.step();
+    h.event(egui::Event::Text("42".into()));
+    settle(&mut h);
+    assert_eq!(
+        h.get_by_role_and_label(Role::TextInput, bot)
+            .value()
+            .as_deref(),
+        Some("042")
+    );
+    click(&mut h, Role::Button, "Save repository delivery settings");
+    settle(&mut h);
+    let keys = [
+        "delivery.releasePublishing",
+        "delivery.deployment",
+        "delivery.finalPullRequestReview",
+        "reviews.githubBotId",
+    ];
+    let repo = Some("repo-a".to_owned());
+    assert_eq!(
+        read(&keys),
+        vec![
+            (serde_json::json!("Automatic"), repo.clone()),
+            (serde_json::json!("Disabled"), repo.clone()),
+            (serde_json::json!(false), repo.clone()),
+            (serde_json::json!(42), repo.clone()),
+        ]
+    );
+    for line in [
+        "Effective: Automatic · Source: Repository",
+        "Effective: Off · Source: Repository",
+        "Effective: 42 · Source: Repository",
+    ] {
+        assert!(has_text(&h, line), "{line}");
+    }
+    // Clearing each one makes the repository inherit again.
+    for label in [
+        "Publish releases",
+        "Deploy",
+        "Review final pull requests",
+        bot,
+    ] {
+        click(
+            &mut h,
+            Role::Button,
+            &format!("Use the project value for {label}"),
+        );
+    }
+    click(&mut h, Role::Button, "Save repository delivery settings");
+    settle(&mut h);
+    assert_eq!(
+        read(&keys),
+        vec![
+            (serde_json::json!("AskMe"), None),
+            (serde_json::json!("AskMe"), None),
+            (serde_json::json!(true), None),
+            (serde_json::json!(0), None),
+        ]
+    );
+    assert!(!has_text(&h, "· Source: Repository"));
+}
+
+#[test]
 fn an_unknown_archive_at_close_is_confirmed_at_the_next_launch_and_archives_once() {
     let root = Root::new("projects-unknown");
     let engine = start(&root);
