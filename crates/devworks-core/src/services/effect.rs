@@ -43,6 +43,17 @@ pub trait JournaledEffect: Send + Sync + 'static {
     ) -> EffectOutcome {
         self.execute(operation)
     }
+    /// [`execute_cancellable`](Self::execute_cancellable) for one claim of the operation's
+    /// delivery. `last_claim` says the consumer's retry policy allows no further claim, so
+    /// `NotApplied` fails the delivery instead of running the operation again.
+    fn execute_claim(
+        &self,
+        operation: &OperationRecord,
+        abandoned: &Cancellation,
+        _last_claim: bool,
+    ) -> EffectOutcome {
+        self.execute_cancellable(operation, abandoned)
+    }
     /// [`observe`](Self::observe) with the same abandonment token.
     fn observe_cancellable(
         &self,
