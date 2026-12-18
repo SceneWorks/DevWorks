@@ -89,6 +89,9 @@ struct ReadPrepared {
     selected: Option<lease::Selected>,
     started: Instant,
     deadline: i64,
+    /// When the store interrupts the answer's snapshot: [`ANSWER_GRACE_MS`] after `deadline`,
+    /// never after the host's own deadline.
+    read_deadline: i64,
     cancellation: Option<Cancellation>,
     source: Option<source::Source>,
     source_budget: Option<Budget>,
@@ -173,6 +176,12 @@ fn source_selection(query: &GraphQuery) -> Option<CodeSourceSelection> {
         _ => None,
     }
 }
+/// How long after a query's deadline the store still lets its answer finish. The budget ends the
+/// work at the deadline and publishes what it found (completion `Deadline`); an interrupt at the
+/// same instant would instead abort the snapshot, which callers see as `Cancelled`. The store's
+/// interrupt stays the bound for a single statement that never reaches a budget check. A
+/// snapshot that only opens after the deadline is still refused, up to this long later.
+const ANSWER_GRACE_MS: i64 = 2_000;
 fn metadata_query(query: &GraphQuery) -> bool {
     matches!(
         query,
@@ -181,7 +190,7 @@ fn metadata_query(query: &GraphQuery) -> bool {
 }
 impl QueryHandler for GraphService {
     fn read_deadline_ms(&self, q: &AdmittedQuery) -> Option<i64> {
-        q.prepared::<ReadPrepared>().map(|p| p.deadline)
+        q.prepared::<ReadPrepared>().map(|p| p.read_deadline)
     }
     fn prepare(
         &self,
@@ -192,12 +201,14 @@ impl QueryHandler for GraphService {
         let result = (|| {
             let started = self.clock.monotonic_now();
             let request = request(ctx, query)?;
-            let deadline = self
+            let limit = self
                 .clock
                 .now_ms()
                 .get()
-                .saturating_add(request.limits.deadline_ms as i64)
-                .min(env.deadline_ms.unwrap_or(i64::MAX));
+                .saturating_add(request.limits.deadline_ms as i64);
+            let host = env.deadline_ms.unwrap_or(i64::MAX);
+            let deadline = limit.min(host);
+            let read_deadline = limit.saturating_add(ANSWER_GRACE_MS).min(host);
             if env.stopped(self.clock.now_ms().get()) {
                 return Err(StorageError::Cancelled.into());
             }
@@ -373,6 +384,7 @@ impl QueryHandler for GraphService {
                 selected,
                 started,
                 deadline,
+                read_deadline,
                 cancellation: env.cancellation.cloned(),
                 source,
                 source_budget,

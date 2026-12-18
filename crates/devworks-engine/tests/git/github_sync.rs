@@ -2122,6 +2122,7 @@ impl HelperRunner for ScriptedDockerHelpers {
             .unwrap();
             return Err(HelperFault::Failed {
                 code: Some(exit_code),
+                signal: None,
                 stderr,
             });
         }
