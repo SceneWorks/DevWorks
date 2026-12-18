@@ -550,6 +550,8 @@ pub struct EffectState {
     pub gate: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     pub result: Mutex<EffectResult>,
     pub observation: Mutex<EffectResult>,
+    /// The `last_claim` flag of each execution, in order.
+    pub last_claims: Mutex<Vec<bool>>,
 }
 impl std::ops::Deref for Effects {
     type Target = EffectState;
@@ -568,6 +570,7 @@ impl Effects {
             gate: Mutex::new(None),
             result: Mutex::new(result),
             observation: Mutex::new(EffectResult::Unknown("not observable".into())),
+            last_claims: Mutex::new(Vec::new()),
         }))
     }
     /// Effects then wait until the returned sender sends `true`.
@@ -605,6 +608,16 @@ impl EffectExecutor for Effects {
             me.running.fetch_sub(1, Ordering::SeqCst);
             me.result.lock().unwrap().clone()
         })
+    }
+    fn execute_claim<'a>(
+        &self,
+        operation: OperationRecord,
+        _: Cancellation,
+        _: devworks_engine::dispatch::EffectCapacity<'a>,
+        last_claim: bool,
+    ) -> devworks_engine::dispatch::ScopedEffectFuture<'a> {
+        self.last_claims.lock().unwrap().push(last_claim);
+        self.execute(operation)
     }
     fn observe(&self, _: OperationRecord) -> EffectFuture {
         let me = self.clone();

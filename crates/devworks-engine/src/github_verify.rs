@@ -12,7 +12,7 @@ use devworks_core::ports::storage::{
 };
 use devworks_core::protocol::{Counter, Id, OperationState, Revision};
 use devworks_core::services::effect::{EffectOutcome, JournaledEffect};
-use devworks_core::services::git::client::Git;
+use devworks_core::services::git::client::{Git, GitFault};
 use devworks_core::services::git::helper::{HelperFault, HelperLimits, HelperRunner};
 use devworks_core::services::github::{GitHubService, verification};
 use devworks_core::services::runs::ControlService;
@@ -76,7 +76,7 @@ impl Verifier {
         &self,
         operation: &OperationRecord,
         cancelled: &Cancellation,
-    ) -> Result<Option<verification::Witness>, HelperFault> {
+    ) -> Result<Option<verification::Witness>, Halt> {
         let job = verification::job(operation).map_err(storage)?;
         let Some(location) = self
             .service
@@ -104,7 +104,7 @@ impl Verifier {
         );
         let host = match self.helpers.run(&ctx, inspect, probe, &stopped) {
             Ok(data) => String::from_utf8(data).ok(),
-            Err(HelperFault::Cancelled) => return Err(HelperFault::Cancelled),
+            Err(HelperFault::Cancelled) => return Err(HelperFault::Cancelled.into()),
             Err(_) => return Ok(None),
         };
         let Some(host) = host
@@ -122,13 +122,16 @@ impl Verifier {
             stop: &stopped,
         };
         // Re-verify against the immutable commit's committed check manifest before launching any container.
-        let Ok(Some(manifest_bytes)) = git.show_blob(
+        let manifest_bytes = match git.show_blob(
             &location,
             &job.checkout,
             verification::CHECKS_MANIFEST_PATH,
             65_536,
-        ) else {
-            return Ok(None);
+        ) {
+            Ok(Some(bytes)) => bytes,
+            // A signal ended Git before any container started: not "no manifest".
+            Err(fault) if fault.terminated() => return Err(Halt::GitKilled(fault)),
+            _ => return Ok(None),
         };
         let checks = verification::parse_manifest(&manifest_bytes);
         if !checks.iter().any(|check| {
@@ -138,8 +141,10 @@ impl Verifier {
         }) {
             return Ok(None);
         }
-        let Ok(archive) = git.archive_commit(&location, &job.checkout, LIMIT) else {
-            return Ok(None);
+        let archive = match git.archive_commit(&location, &job.checkout, LIMIT) {
+            Ok(archive) => archive,
+            Err(fault) if fault.terminated() => return Err(Halt::GitKilled(fault)),
+            Err(_) => return Ok(None),
         };
         if stopped()
             || self
@@ -203,7 +208,7 @@ impl Verifier {
                 // Remove only this application's named proof container, which is created with
                 // the exact operation label. A random host container can never match both.
                 self.reap(&ctx, host, &name, &operation.id.0);
-                Err(HelperFault::Cancelled)
+                Err(HelperFault::Cancelled.into())
             }
             _ => Ok(None),
         }
@@ -254,12 +259,29 @@ impl JournaledEffect for Verifier {
         operation: &OperationRecord,
         cancelled: &Cancellation,
     ) -> EffectOutcome {
+        self.execute_claim(operation, cancelled, false)
+    }
+    fn execute_claim(
+        &self,
+        operation: &OperationRecord,
+        cancelled: &Cancellation,
+        last_claim: bool,
+    ) -> EffectOutcome {
         if operation.state != OperationState::Dispatching {
             return EffectOutcome::Failed("Invalid GitHub verification attempt".into());
         }
         let witness = match self.execute_once(operation, cancelled) {
             Ok(witness) => witness,
-            Err(_) => {
+            // No container started, so the dispatcher may run the attempt again.
+            Err(Halt::GitKilled(fault)) if !last_claim => {
+                return EffectOutcome::NotApplied(format!(
+                    "GitHub verification could not read its commit: {fault}"
+                ));
+            }
+            // The last attempt settles for a human decision rather than leave the case
+            // waiting for proof.
+            Err(Halt::GitKilled(_)) => None,
+            Err(Halt::Fault) => {
                 return EffectOutcome::Unknown(
                     "GitHub verification waits for its recorded result".into(),
                 );
@@ -487,6 +509,20 @@ fn context(
             operation.root_id.clone(),
             None,
         ))
+}
+
+/// Why a verification attempt ended without a witness or a settled "unverifiable".
+enum Halt {
+    /// A signal ended a Git read of the commit, before any container started.
+    GitKilled(GitFault),
+    /// Cancellation, an unverified stop or a storage failure: the outcome waits for observation.
+    Fault,
+}
+
+impl From<HelperFault> for Halt {
+    fn from(_: HelperFault) -> Self {
+        Self::Fault
+    }
 }
 
 fn storage(error: StorageError) -> HelperFault {

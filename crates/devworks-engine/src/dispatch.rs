@@ -196,6 +196,17 @@ pub trait EffectExecutor: Send + Sync {
     ) -> ScopedEffectFuture<'a> {
         self.execute_cancellable(operation, cancel)
     }
+    /// Starts the effect for one claim of its delivery. `last_claim` says the consumer's retry
+    /// policy allows no further claim, so `NotApplied` fails the delivery instead of retrying.
+    fn execute_claim<'a>(
+        &self,
+        operation: OperationRecord,
+        cancel: Cancellation,
+        capacity: EffectCapacity<'a>,
+        _last_claim: bool,
+    ) -> ScopedEffectFuture<'a> {
+        self.execute_with_capacity(operation, cancel, capacity)
+    }
     /// Observes the target for an operation whose outcome is unknown using its saved identity;
     /// it must not perform the effect.
     fn observe(&self, operation: OperationRecord) -> EffectFuture;
@@ -1396,7 +1407,8 @@ impl Dispatcher {
         slot: &mut Slot,
     ) -> Result<Step, StorageError> {
         enum Begin {
-            Dispatch(Box<OperationRecord>),
+            /// The operation to run, and whether this is the delivery's last claim.
+            Dispatch(Box<OperationRecord>, bool),
             Done(Step),
         }
         let handler = consumer.handler.clone();
@@ -1432,7 +1444,9 @@ impl Dispatcher {
             match op.state {
                 IntentRecorded | RetryPending => {
                     let rec = begin_claimed_effect(tx, &op, &e, &owner)?;
-                    Ok(Begin::Dispatch(Box::new(rec)))
+                    // The count `store::fail_retry` exhausts with `NotApplied`.
+                    let last_claim = e.attempt_count >= policy.max_attempts;
+                    Ok(Begin::Dispatch(Box::new(rec), last_claim))
                 }
                 // Already established (for example by reconciliation): never dispatch again.
                 ObservedComplete => Ok(Begin::Done(apply(tx, &*handler, &e, policy)?)),
@@ -1457,17 +1471,18 @@ impl Dispatcher {
             }
         })
         .await?;
-        let operation = match begin {
+        let (operation, last_claim) = match begin {
             Begin::Done(step) => return Ok(step),
-            Begin::Dispatch(op) => *op,
+            Begin::Dispatch(op, last_claim) => (*op, last_claim),
         };
 
         // The effect runs outside any transaction; the lease is renewed while it runs.
         let cancellation = Cancellation::new();
-        let mut effect = executor.execute_with_capacity(
+        let mut effect = executor.execute_claim(
             operation.clone(),
             cancellation.clone(),
             EffectCapacity(slot),
+            last_claim,
         );
         let lease = self.inner.cfg.lease_ms;
         let every = Duration::from_millis(u64::try_from((lease / 3).max(1)).unwrap_or(1));
