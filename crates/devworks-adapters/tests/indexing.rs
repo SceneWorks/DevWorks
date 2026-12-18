@@ -684,6 +684,74 @@ fn discovery_registers_checkouts_with_exact_identity_without_following_links() {
     assert!(report.missing.contains(&secret), "{report:?}");
 }
 
+/// A Git that a signal ends is not a Git answer: discovery reads the checkout once more, and the
+/// signal stays on record (DW-465). A POSIX shell fake kills itself with SIGKILL when it reads
+/// the branch, the read that used to swallow any failure as "no branch".
+#[cfg(unix)]
+#[test]
+fn discovery_reads_a_checkout_again_when_a_signal_ends_git_and_records_the_signal() {
+    let _s = serial();
+    let bin = Temp::new("bin");
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
+    assert!(!real.is_empty(), "a Git on PATH");
+    let (once, always) = (bin.join("kill-once"), bin.join("kill-always"));
+    let fake = bin.join("killed-git");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *--symbolic-full-name*)\n    \
+             if [ -e '{once}' ]; then rm -f '{once}'; kill -9 $$; fi\n    \
+             if [ -e '{always}' ]; then kill -9 $$; fi ;;\nesac\nexec '{real}' \"$@\"\n",
+            once = once.display(),
+            always = always.display(),
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let fx = Fx::new(|s| s.git_program = fake.display().to_string());
+    let src = Temp::new("src");
+    let a = src.join("app");
+    repo(&a, &[("src/lib.rs", "pub fn a() {}\n")]);
+    fx.base_directory(&src.0);
+
+    // Killed on every read: nothing is registered, and both faults name the signal.
+    std::fs::write(&always, "").unwrap();
+    let report = fx.scan();
+    assert!(report.found.is_empty(), "{report:?}");
+    let signalled: Vec<_> = report
+        .problems
+        .iter()
+        .filter(|p| p.contains("terminated by signal 9"))
+        .collect();
+    assert_eq!(signalled.len(), 2, "{report:?}");
+    assert!(signalled[0].ends_with("read again"), "{report:?}");
+
+    // Killed once: the second read registers the checkout with its branch.
+    std::fs::remove_file(&always).unwrap();
+    std::fs::write(&once, "").unwrap();
+    let report = fx.scan();
+    assert_eq!(report.registered.len(), 1, "{report:?}");
+    assert!(!once.exists(), "the branch read was killed once");
+    assert_eq!(report.problems.len(), 1, "{report:?}");
+    assert!(
+        report.problems[0].contains("terminated by signal 9")
+            && report.problems[0].ends_with("read again"),
+        "{report:?}"
+    );
+    let r = fx.repository_at(&a);
+    let source = fx
+        .read(move |s| s.indexing().repository_source(&r))
+        .unwrap();
+    assert_eq!(source.head_ref.as_deref(), Some("refs/heads/main"));
+}
+
 trait NextCursor {
     fn next_cursor_text(&self) -> String;
 }
