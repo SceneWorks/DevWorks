@@ -1854,6 +1854,211 @@ fn application_entries() -> impl Iterator<Item = &'static Migration> {
 }
 
 #[test]
+fn pending_migrations_upgrade_in_one_transaction_with_one_validation() {
+    let h = Harness::new();
+    let old = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version <= 87)];
+    drop(SqliteStore::open_with(h.config(), old).unwrap());
+    let pending = &MIGRATIONS[old.len()..];
+    // The batch must include a table rebuild, which needs foreign-key enforcement switched off.
+    assert!(pending.iter().any(|m| m.rebuilds_tables));
+    let conn = h.raw();
+    let mut bad = MIGRATIONS.to_vec();
+    bad.last_mut().unwrap().sql = "INSERT INTO missing_pending_migration_fixture VALUES (1);";
+    assert!(migrations::prepare(&conn, &bad, || "unused".into(), h.now(), "fixture").is_err());
+    let meta = migrations::read_meta(&conn).unwrap().unwrap();
+    assert_eq!(meta.schema_version, 87);
+    assert_eq!(migrations::ledger(&conn).unwrap().len(), old.len());
+    assert_eq!(user_version(&conn), 87);
+    assert!(
+        !conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'hosted_agent_turns')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+    );
+    assert!(
+        conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, bool>(0))
+            .unwrap()
+    );
+
+    let before = migrations::VERIFICATIONS.with(std::cell::Cell::get);
+    let (meta, _) =
+        migrations::prepare(&conn, MIGRATIONS, || "unused".into(), h.now(), "fixture").unwrap();
+    assert_eq!(
+        migrations::VERIFICATIONS.with(std::cell::Cell::get) - before,
+        1
+    );
+    let latest = MIGRATIONS.last().unwrap();
+    assert_eq!(
+        (
+            meta.schema_version,
+            meta.minimum_reader,
+            meta.minimum_writer
+        ),
+        (latest.version, latest.minimum_reader, latest.minimum_writer)
+    );
+    assert_eq!(user_version(&conn), latest.version);
+    assert!(
+        conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, bool>(0))
+            .unwrap()
+    );
+    let ledger = migrations::ledger(&conn).unwrap();
+    assert_eq!(ledger.len(), MIGRATIONS.len());
+    for (row, migration) in ledger.iter().zip(MIGRATIONS) {
+        assert_eq!(
+            (row.version, &row.checksum),
+            (migration.version, &migration.checksum())
+        );
+    }
+}
+
+fn user_version(conn: &Connection) -> i64 {
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn a_batch_with_a_table_rebuild_runs_without_foreign_key_actions_and_rejects_orphans() {
+    const PARENT: &str = "CREATE TABLE batch_parent(id INTEGER PRIMARY KEY);
+        CREATE TABLE batch_child(parent INTEGER NOT NULL REFERENCES batch_parent(id));
+        INSERT INTO batch_parent VALUES (1);
+        INSERT INTO batch_child VALUES (1);";
+    const ORPHAN: &str = "INSERT INTO batch_child VALUES (2);";
+    const REBUILD: &str = "CREATE TABLE batch_parent_new(id INTEGER PRIMARY KEY);
+        INSERT INTO batch_parent_new SELECT id FROM batch_parent;
+        DROP TABLE batch_parent;
+        ALTER TABLE batch_parent_new RENAME TO batch_parent;";
+    // With enforcement on, dropping the referenced parent fails.
+    let premise = Connection::open_in_memory().unwrap();
+    premise.pragma_update(None, "foreign_keys", true).unwrap();
+    premise.execute_batch(PARENT).unwrap();
+    assert!(premise.execute_batch(REBUILD).is_err());
+
+    let h = Harness::new();
+    drop(SqliteStore::open_with(h.config(), MIGRATIONS).unwrap());
+    let conn = h.raw();
+    let latest = MIGRATIONS.last().unwrap();
+    let extra = |offset: i64, sql: &'static str, rebuilds_tables: bool| Migration {
+        version: latest.version + offset,
+        minimum_reader: latest.minimum_reader,
+        minimum_writer: latest.minimum_writer,
+        sql,
+        expected_sha256: "",
+        rebuilds_tables,
+    };
+    let enforced = |conn: &Connection| {
+        conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, bool>(0))
+            .unwrap()
+    };
+
+    // Enforcement is off for the whole batch, so only the final check can catch the orphan.
+    let mut orphaned = MIGRATIONS.to_vec();
+    orphaned.extend([
+        extra(1, PARENT, false),
+        extra(2, ORPHAN, false),
+        extra(3, REBUILD, true),
+    ]);
+    let Err(error) = migrations::prepare(&conn, &orphaned, || "unused".into(), h.now(), "fixture")
+    else {
+        panic!("an orphaned row must fail the post-migration check");
+    };
+    assert!(
+        error.to_string().contains("foreign-key violations"),
+        "{error}"
+    );
+    let meta = migrations::read_meta(&conn).unwrap().unwrap();
+    assert_eq!(meta.schema_version, latest.version);
+    assert_eq!(migrations::ledger(&conn).unwrap().len(), MIGRATIONS.len());
+    assert_eq!(user_version(&conn), latest.version);
+    assert!(enforced(&conn));
+
+    let mut rebuilt = MIGRATIONS.to_vec();
+    rebuilt.extend([extra(1, PARENT, false), extra(2, REBUILD, true)]);
+    let before = migrations::VERIFICATIONS.with(std::cell::Cell::get);
+    let (meta, _) =
+        migrations::prepare(&conn, &rebuilt, || "unused".into(), h.now(), "fixture").unwrap();
+    assert_eq!(
+        migrations::VERIFICATIONS.with(std::cell::Cell::get) - before,
+        1
+    );
+    assert_eq!(meta.schema_version, latest.version + 2);
+    assert_eq!(user_version(&conn), latest.version + 2);
+    assert!(enforced(&conn));
+    let children: i64 = conn
+        .query_row("SELECT count(*) FROM batch_child", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(children, 1);
+}
+
+#[test]
+fn migrations_never_rely_on_foreign_key_actions() {
+    // Foreign-key enforcement is off for a whole upgrade batch whenever a pending migration
+    // rebuilds tables, so an action on a parent table would run for some stores and not others.
+    let normalized: Vec<(i64, bool, String)> = MIGRATIONS
+        .iter()
+        .map(|m| {
+            let sql = m.sql.to_ascii_lowercase();
+            (
+                m.version,
+                m.rebuilds_tables,
+                sql.split_whitespace().collect::<Vec<_>>().join(" "),
+            )
+        })
+        .collect();
+    let action = regex::Regex::new(
+        r"references ([a-z_0-9]+)(?: ?\([^)]*\))?(?: on (?:delete|update) [a-z ]+?)*? on (?:delete|update) (?:cascade|set null|set default)",
+    )
+    .unwrap();
+    assert!(action.is_match("references p(id) on delete cascade"));
+    assert!(action.is_match("references p on update no action on delete set null"));
+    let mut parents = Vec::new();
+    for (version, _, sql) in &normalized {
+        for found in action.captures_iter(sql) {
+            parents.push((found[1].to_owned(), *version));
+        }
+    }
+    let mut names: Vec<&str> = parents.iter().map(|(parent, _)| parent.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(
+        names,
+        [
+            "convention_chunks",
+            "convention_sections",
+            "graph_read_pins",
+            "help_topics",
+            "index_views",
+            "schema_sources",
+            "schema_views",
+            "source_units",
+        ],
+        "a new foreign-key action: confirm no migration changes its parent table"
+    );
+    for (parent, declared) in &parents {
+        let changes = regex::Regex::new(&format!(
+            r"\b(?:delete from|update(?: or [a-z]+)?|replace into|insert or replace into|or replace into) {parent}\b"
+        ))
+        .unwrap();
+        let drop = regex::Regex::new(&format!(r"\bdrop table (?:if exists )?{parent}\b")).unwrap();
+        for (version, rebuilds_tables, sql) in &normalized {
+            if version < declared {
+                continue;
+            }
+            assert!(
+                !changes.is_match(sql),
+                "migration {version} changes {parent}, whose foreign-key actions may not run"
+            );
+            assert!(
+                *rebuilds_tables || !drop.is_match(sql),
+                "migration {version} drops {parent} outside a table rebuild"
+            );
+        }
+    }
+}
+
+#[test]
 fn claude_cutover_preserves_historical_identity_on_upgrade_and_restore() {
     use crate::fs::workspace_archive::digest_private_file;
 
