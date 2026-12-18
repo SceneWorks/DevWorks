@@ -8,7 +8,7 @@ use devworks_core::protocol::records::McpServerBinding;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{
-    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, WWW_AUTHENTICATE,
+    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, EXPECT, WWW_AUTHENTICATE,
 };
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -33,6 +33,8 @@ const RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 const LEGACY: &str = "2025-11-25";
 const MODERN: &str = "2026-07-28";
 const CLIENT_LIFETIME: Duration = Duration::from_secs(30 * 60);
+/// How long a refused request's body may take to arrive, after its headers.
+const REFUSED_BODY_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Exchanges {
@@ -199,7 +201,13 @@ async fn handle(
     request: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     let (mut parts, body) = request.into_parts();
+    // A client waiting for 100 Continue sends no body unless asked: never ask for a refused one.
+    let awaits_continue = parts
+        .headers
+        .get(EXPECT)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
     if parts.method != Method::POST {
+        discard(body, awaits_continue).await;
         let mut response = empty(StatusCode::METHOD_NOT_ALLOWED);
         response
             .headers_mut()
@@ -216,16 +224,18 @@ async fn handle(
     })
     .await;
     let Ok(Ok((parts, proof))) = authenticated else {
+        discard(body, awaits_continue).await;
         let mut response = empty(StatusCode::UNAUTHORIZED);
         response
             .headers_mut()
             .insert(WWW_AUTHENTICATE, "Bearer".parse().unwrap());
         return response;
     };
-    if parts.headers.contains_key("mcp-session-id") || parts.headers.contains_key("last-event-id") {
-        return empty(StatusCode::BAD_REQUEST);
-    }
-    if parts.headers.get_all("mcp-protocol-version").iter().count() > 1 {
+    if parts.headers.contains_key("mcp-session-id")
+        || parts.headers.contains_key("last-event-id")
+        || parts.headers.get_all("mcp-protocol-version").iter().count() > 1
+    {
+        discard(body, awaits_continue).await;
         return empty(StatusCode::BAD_REQUEST);
     }
     let Ok(body) = Limited::new(body, MAX_REQUEST_BYTES as usize)
@@ -340,6 +350,20 @@ async fn handle(
         .insert(CACHE_CONTROL, "no-store".parse().unwrap());
     parts.headers.insert(CONNECTION, "close".parse().unwrap());
     Response::from_parts(parts, Full::new(body))
+}
+
+/// Reads and drops a refused request's body, at most MAX_REQUEST_BYTES within REFUSED_BODY_WAIT.
+/// Closing with request bytes unread makes the OS reset the connection, which can destroy the
+/// refusal before the client reads it.
+async fn discard(body: Incoming, awaits_continue: bool) {
+    if awaits_continue {
+        return;
+    }
+    let mut body = Limited::new(body, MAX_REQUEST_BYTES as usize);
+    let _ = tokio::time::timeout(REFUSED_BODY_WAIT, async {
+        while let Some(Ok(_)) = body.frame().await {}
+    })
+    .await;
 }
 
 fn empty(status: StatusCode) -> Response<Full<Bytes>> {
