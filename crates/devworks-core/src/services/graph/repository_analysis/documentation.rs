@@ -403,14 +403,17 @@ impl DocumentationEvidence {
             .collect::<Vec<_>>();
         let mut files = BTreeMap::new();
         let mut missing_projects = Vec::new();
+        let mut root_projects = Vec::new();
         if all || topics.contains("projects") {
             for project in &projects {
                 let Some(directory) = project_directory(&facts.tracked, &project.subject) else {
                     missing_projects.push(project.subject.name.clone());
                     continue;
                 };
-                // The repository document already includes the root project's full report.
+                // A root project shares the repository document's path, so that document
+                // carries the project's full report.
                 if directory.is_empty() && (all || topics.contains("repository")) {
+                    root_projects.push(*project);
                     continue;
                 }
                 let path = if directory.is_empty() {
@@ -475,22 +478,28 @@ impl DocumentationEvidence {
             let source = self.source(
                 materialized.synthesis.computed_at,
                 !materialized.synthesis.gaps.is_empty()
+                    || (!root_projects.is_empty() && !materialized.projects.gaps.is_empty())
                     || links.is_none_or(|report| !report.gaps.is_empty())
                     || !missing_projects.is_empty()
                     || facts.languages_partial,
             );
-            files.insert(
-                "CODEGRAPH.md".into(),
-                documentation::repository(
-                    repository_name,
-                    &source,
-                    synthesis,
-                    &projects,
-                    &facts.languages,
-                    &dependencies.into_iter().collect::<Vec<_>>(),
-                    &dependents.into_iter().collect::<Vec<_>>(),
-                ),
+            let mut document = documentation::repository(
+                repository_name,
+                &source,
+                synthesis,
+                &projects,
+                &facts.languages,
+                &dependencies.into_iter().collect::<Vec<_>>(),
+                &dependents.into_iter().collect::<Vec<_>>(),
             );
+            let project_source = self.source(
+                materialized.projects.computed_at,
+                !materialized.projects.gaps.is_empty(),
+            );
+            for project in &root_projects {
+                document.push_str(&documentation::root_project(&project_source, project));
+            }
+            files.insert("CODEGRAPH.md".into(), document);
         }
         if files.is_empty() {
             return Err(selection::unavailable());
@@ -569,4 +578,173 @@ fn settled_report(run: &StoredAnalysisRun, phase: AnalysisPhase) -> Option<Artif
         .find(|row| row.phase == phase && row.state == OperationState::ObservedComplete)?
         .report
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn artifact(id: &str) -> ArtifactRef {
+        serde_json::from_value(json!({
+            "artifactId":id, "versionId":format!("{id}-v1"), "sha256":"a".repeat(64),
+            "byteLength":"1", "mediaType":"application/json"
+        }))
+        .unwrap()
+    }
+
+    fn evidence() -> DocumentationEvidence {
+        DocumentationEvidence {
+            repository: Id::new("repo").unwrap(),
+            run: Id::new("analysis-1").unwrap(),
+            revision: rev(7),
+            view: serde_json::from_value(json!({
+                "repositoryId":"repo", "viewId":"view-1", "viewDigest":"b".repeat(64),
+                "snapshot":{"repositoryId":"repo",
+                    "base":{"format":"Sha1","hex":"c".repeat(40)},
+                    "head":{"format":"Sha1","hex":"d".repeat(40)}}
+            }))
+            .unwrap(),
+            reports: Reports {
+                synthesis: artifact("synthesis"),
+                projects: artifact("projects"),
+                links: None,
+            },
+        }
+    }
+
+    fn project(checkpoint: &str, name: &str, directory: &str, route: &str) -> Value {
+        json!({
+            "checkpoint":checkpoint,
+            "subject":{"id":checkpoint, "repository":"repo", "view":"view-1", "name":name,
+                "repositoryName":"Repo", "projectDirectory":directory,
+                "evidence":[{"repository_id":"repo",
+                    "unit_key":format!("{directory}/src/lib.rs"), "node_id":"n1"}]},
+            "result":{"summary":format!("{name} summary"), "confidence":"high",
+                "endpoints":[{"route":route, "httpMethod":"GET", "description":"Lists records",
+                    "requestModel":null, "responseModel":"Record"}],
+                "services":[{"name":format!("{name}Service"), "description":"Serves records",
+                    "interfaceName":null, "lifetime":"Scoped"}],
+                "externalDependencies":[format!("{name}-socket")],
+                "databaseTables":[format!("{name}_records")]},
+            "request":"request-2", "attempt":"attempt-2", "model":"project-model"
+        })
+    }
+
+    fn reports(project_gaps: &[&str]) -> MaterializedReports {
+        MaterializedReports {
+            synthesis: serde_json::from_value(json!({
+                "computedAt":0,
+                "completed":[{"repository":"repo", "view":"view-1",
+                    "projectCheckpoints":["root","nested"],
+                    "result":{"repoSummary":"Repository overview","confidence":"medium"},
+                    "request":"request-1", "attempt":"attempt-1", "model":"synthesis-model"}],
+                "gaps":[]
+            }))
+            .unwrap(),
+            projects: serde_json::from_value(json!({
+                "computedAt":86_400_000,
+                "completed":[
+                    project("root", "Root", "", "/root"),
+                    project("nested", "Nested", "nested", "/nested"),
+                ],
+                "gaps":project_gaps
+            }))
+            .unwrap(),
+            links: Some(serde_json::from_value(json!({"links":[],"gaps":[],"visited":0})).unwrap()),
+        }
+    }
+
+    fn render(topics: &[&str], project_gaps: &[&str]) -> DocumentationDraft {
+        let facts = DocumentationSourceFacts {
+            tracked: vec!["Cargo.toml".into(), "nested/src/lib.rs".into()],
+            languages: vec![],
+            languages_partial: false,
+        };
+        let topics: Vec<crate::protocol::support::Label> =
+            serde_json::from_value(json!(topics)).unwrap();
+        evidence()
+            .render(reports(project_gaps), "Repo", &facts, &topics, None)
+            .unwrap()
+    }
+
+    const ROOT_DETAILS: [&str; 4] = [
+        "| GET | /root | Lists records |  | Record |",
+        "RootService",
+        "- Root-socket",
+        "- Root\\_records",
+    ];
+
+    #[test]
+    fn combined_documentation_keeps_the_root_project_report() {
+        let draft = render(&["all"], &[]);
+        assert!(draft.complete);
+        assert_eq!(
+            draft.files.keys().collect::<Vec<_>>(),
+            ["CODEGRAPH.md", "nested/CODEGRAPH.md"]
+        );
+        let repository = &draft.files["CODEGRAPH.md"];
+        for expected in [
+            "# Repo\n",
+            "- Model: synthesis-model",
+            "- Analysis run: analysis-1",
+            &format!("- Source commit: {}", "d".repeat(40)),
+            "- Coverage: Complete",
+            "## Root Project Details\n\n- Confidence: High\n- Model: project-model\n\
+             - Analysis time: 1970-01-02T00:00:00Z\n- Coverage: Complete\n",
+            "### Endpoints",
+            "### Services\n\n#### RootService\n\nLifetime: Scoped.",
+            "### External Dependencies\n\n- Root-socket",
+            "### Database Tables\n\n- Root\\_records",
+        ]
+        .into_iter()
+        .chain(ROOT_DETAILS)
+        {
+            assert!(repository.contains(expected), "{expected}\n{repository}");
+        }
+        assert!(!repository.contains("/nested"), "{repository}");
+        let nested = &draft.files["nested/CODEGRAPH.md"];
+        assert!(nested.starts_with("# Nested\n"), "{nested}");
+        assert!(nested.contains("## Endpoints\n\n| Method"), "{nested}");
+        assert!(nested.contains("| GET | /nested |"), "{nested}");
+        assert!(!nested.contains("/root"), "{nested}");
+    }
+
+    #[test]
+    fn root_project_gaps_mark_the_combined_document_partial() {
+        let draft = render(&["repository", "projects"], &["Other: failed"]);
+        let repository = &draft.files["CODEGRAPH.md"];
+        assert!(
+            repository.contains("- Coverage: Partial\n\n## Summary"),
+            "{repository}"
+        );
+        assert!(
+            repository.contains(
+                "- Model: project-model\n- Analysis time: 1970-01-02T00:00:00Z\n- Coverage: Partial"
+            ),
+            "{repository}"
+        );
+        assert!(!draft.complete);
+    }
+
+    #[test]
+    fn projects_only_and_repository_only_documents_are_unchanged() {
+        let projects = render(&["projects"], &[]);
+        let root = &projects.files["CODEGRAPH.md"];
+        assert!(root.starts_with("# Root\n"), "{root}");
+        assert!(root.contains("- Model: project-model"), "{root}");
+        assert!(root.contains("## Endpoints\n\n| Method"), "{root}");
+        assert!(!root.contains("Project Details"), "{root}");
+        for expected in ROOT_DETAILS {
+            assert!(root.contains(expected), "{expected}\n{root}");
+        }
+        assert!(projects.files.contains_key("nested/CODEGRAPH.md"));
+
+        let repository = render(&["repository"], &[]);
+        assert_eq!(repository.files.len(), 1);
+        let document = &repository.files["CODEGRAPH.md"];
+        assert!(document.contains("### Root\n\nRoot summary"), "{document}");
+        assert!(!document.contains("Project Details"), "{document}");
+        assert!(!document.contains("/root"), "{document}");
+    }
 }

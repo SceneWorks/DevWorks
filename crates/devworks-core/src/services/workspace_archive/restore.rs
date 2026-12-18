@@ -698,7 +698,11 @@ impl WorkspaceArchiveService {
                 _ => return Err(StorageError::ScopeDenied),
             }
             Ok(())
-        })
+        })?;
+        // A backup cancelled before dispatch settles without running its effect. A failed
+        // cleanup keeps the files for the next settlement or boot to retry.
+        let _ = self.reclaim_settled_backups();
+        Ok(())
     }
 
     pub(super) fn restore(
