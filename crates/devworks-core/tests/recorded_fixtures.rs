@@ -363,7 +363,7 @@ fn run(file: &str, expected_cases: usize) -> usize {
     let mut failures = Vec::new();
     let mut native = 0;
     for case in &cases {
-        if EXTENSION_ENTRIES.contains(&case.entry.as_str()) {
+        if EXTENSION_ENTRIES.contains(&entry_revision(&case.entry).0) {
             continue;
         }
         native += 1;
@@ -401,8 +401,8 @@ fn data_delivery_fixtures_match_recorded_outcomes() {
 
 #[test]
 fn provider_and_package_fixtures_match_recorded_outcomes() {
-    // 66 package/codec cases are asserted by devworks-extension-protocol's tests.
-    assert_eq!(run("provider-package-fixtures.json", 134), 68);
+    // 67 package/codec cases are asserted by devworks-extension-protocol's tests.
+    assert_eq!(run("provider-package-fixtures.json", 135), 68);
 }
 
 /// Every (operation, mode, schema revision) binding is admitted for at least one recorded message.
@@ -422,7 +422,7 @@ fn every_catalog_input_has_a_positive_recorded_fixture_admitted_natively() {
         let cases: Vec<Fixture> = serde_json::from_str(&text).unwrap();
         for case in cases
             .iter()
-            .filter(|c| c.typed_valid && !EXTENSION_ENTRIES.contains(&c.entry.as_str()))
+            .filter(|c| c.typed_valid && !EXTENSION_ENTRIES.contains(&entry_revision(&c.entry).0))
         {
             let Ok(value) = framing::parse(case.raw.as_bytes()) else {
                 continue;
