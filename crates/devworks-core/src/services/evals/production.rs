@@ -174,9 +174,9 @@ pub fn prepared_sources(
             );
         }
     }
-    // The applied guarded policy changes the delivered instructions and tool dispatch.
-    let guarded = policy.filter(|p| p.policy.guarded);
-    if let Some(applied) = guarded {
+    // Any applied policy changes the delivered context; a guarded one also changes the
+    // instructions and tool dispatch.
+    if let Some(applied) = policy.filter(|p| !p.policy.unchanged()) {
         let Ok(generation @ 1..) = i64::try_from(applied.revision) else {
             return Ok(None);
         };
@@ -192,7 +192,7 @@ pub fn prepared_sources(
             &digest,
         );
     }
-    let guarded = guarded.is_some();
+    let guarded = policy.is_some_and(|p| p.policy.guarded);
     // Delivered lesson rules follow the role prefix, stamped by claim and revision.
     for lesson in &delivery.lessons {
         // An approved scoped replacement delivers other text under the same claim revision.
