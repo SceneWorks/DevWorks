@@ -365,26 +365,48 @@ fn assess(
             },
         );
     }
+    // The edges at the starts are read once: they are the first wave's, and they give the direct
+    // cross-repository links below. A file's starts can be every node it defines, each read
+    // through the endpoint indexes.
+    let start_ids: Vec<_> = reached
+        .values()
+        .map(|node| dataset::identity(&node.raw))
+        .collect();
+    let indexed_starts;
+    let start_edges: Vec<&scan::Edge> = match &adjacency {
+        Some(adjacency) => scanned_incident(reader, adjacency, &start_ids, &Direction::Both),
+        None => {
+            let Some(edges) = indexed(reader, &start_ids)? else {
+                return Ok(None);
+            };
+            indexed_starts = edges;
+            indexed_starts.iter().collect()
+        }
+    };
     // Breadth-first expansion carries the same dependency origin through each local segment;
     // crossing a repository boundary starts a new segment at the depended-upon repository.
     for wave in 1..=depth {
         let mut candidates = BTreeMap::<Key, (GraphNode, String, Id)>::new();
         // The previous layer owns this wave. Either edge direction may matter for a
         // cross-repository PUBLISHES relationship.
-        let frontier: Vec<_> = reached
-            .values()
-            .filter(|node| node.depth == wave - 1)
-            .map(|node| dataset::identity(&node.raw))
-            .collect();
         let indexed_wave;
-        let wave_edges = match &adjacency {
-            Some(adjacency) => scanned_incident(reader, adjacency, &frontier, &Direction::Both),
-            None => {
-                let Some(edges) = indexed(reader, &frontier)? else {
-                    return Ok(None);
-                };
-                indexed_wave = edges;
-                indexed_wave.iter().collect()
+        let wave_edges = if wave == 1 {
+            start_edges.clone()
+        } else {
+            let frontier: Vec<_> = reached
+                .values()
+                .filter(|node| node.depth == wave - 1)
+                .map(|node| dataset::identity(&node.raw))
+                .collect();
+            match &adjacency {
+                Some(adjacency) => scanned_incident(reader, adjacency, &frontier, &Direction::Both),
+                None => {
+                    let Some(edges) = indexed(reader, &frontier)? else {
+                        return Ok(None);
+                    };
+                    indexed_wave = edges;
+                    indexed_wave.iter().collect()
+                }
             }
         };
         for edge in wave_edges {
@@ -460,24 +482,8 @@ fn assess(
     let mut links = Links::new();
     let mut direct = BTreeSet::<String>::new();
     let mut direct_complete = !reader.index_limited();
-    // A direct cross-repository link has a start at one end.
-    let starts: Vec<_> = reached
-        .values()
-        .filter(|node| node.depth == 0)
-        .map(|node| dataset::identity(&node.raw))
-        .collect();
-    let indexed_starts;
-    let start_edges = match &adjacency {
-        Some(adjacency) => scanned_incident(reader, adjacency, &starts, &Direction::Both),
-        None => {
-            let Some(edges) = indexed(reader, &starts)? else {
-                return Ok(None);
-            };
-            indexed_starts = edges;
-            indexed_starts.iter().collect()
-        }
-    };
-    // The edge read above may itself have been cut short.
+    // A direct cross-repository link has a start at one end. The start edges were read before
+    // the waves; that read, or a later one, may have been cut short.
     direct_complete &= reader.budget.exhausted.is_none() && !reader.index_limited();
     for edge in start_edges {
         if edge.source.repository_id == edge.target.repository_id {
