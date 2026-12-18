@@ -578,14 +578,18 @@ fn selecting_a_row_during_an_access_check_keeps_cached_results_hidden_until_chec
     click(&mut h, Role::Button, "Import document…");
     let meadow = h.state().knowledge.documents.selected.clone().unwrap();
     click(&mut h, Role::Button, "Import document…");
-    step_until(&mut h, "the second document is imported and selected", |shell| {
-        shell
-            .knowledge
-            .documents
-            .selected
-            .as_ref()
-            .is_some_and(|v| v.artifact_id != meadow.artifact_id)
-    });
+    step_until(
+        &mut h,
+        "the second document is imported and selected",
+        |shell| {
+            shell
+                .knowledge
+                .documents
+                .selected
+                .as_ref()
+                .is_some_and(|v| v.artifact_id != meadow.artifact_id)
+        },
+    );
     wait_for_access(&mut h);
     act(&mut h, Role::Button, "Index document");
     wait_for_index(&mut h, &root);
@@ -612,7 +616,10 @@ fn selecting_a_row_during_an_access_check_keeps_cached_results_hidden_until_chec
         Some(&meadow.version_id),
         "the row click selected the other document"
     );
-    assert_ne!(docs.visibility_generation, before, "the selection voided the check");
+    assert_ne!(
+        docs.visibility_generation, before,
+        "the selection voided the check"
+    );
     assert!(
         docs.validating_access,
         "the cached results are checked again after the selection voided the check"
@@ -626,7 +633,14 @@ fn selecting_a_row_during_an_access_check_keeps_cached_results_hidden_until_chec
     wait_for_access(&mut h);
     wait_for_text(&mut h, "Open citation · Line 1");
     assert_eq!(
-        h.state().knowledge.documents.results.as_ref().unwrap().passages.len(),
+        h.state()
+            .knowledge
+            .documents
+            .results
+            .as_ref()
+            .unwrap()
+            .passages
+            .len(),
         1
     );
 }
