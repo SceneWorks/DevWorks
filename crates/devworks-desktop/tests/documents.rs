@@ -40,25 +40,96 @@ fn type_search(h: &mut Harness<'_, Shell>, text: &str) {
     click(h, Role::Button, "Search documents");
 }
 
-fn wait_for_index(h: &mut Harness<'_, Shell>) {
-    step_until(h, "the exact version has a published index", |shell| {
-        shell
-            .knowledge
-            .documents
-            .detail
-            .as_ref()
-            .and_then(|d| d.index_activity.as_ref())
-            .is_some_and(|activity| {
-                activity
-                    .chunk_count
-                    .as_ref()
-                    .is_some_and(|count| count.get() > 0)
-            })
-    });
+/// Waits until the selected exact version shows a published index. On failure it names the
+/// stage that stalled (DW-566): the runtime's index record and queue delivery for the version,
+/// and what the shell last read and still has in flight.
+fn wait_for_index(h: &mut Harness<'_, Shell>, root: &Root) {
+    let deadline = std::time::Instant::now() + SETTLE_BOUND;
+    loop {
+        let docs = &h.state().knowledge.documents;
+        let activity = docs.detail.as_ref().and_then(|d| d.index_activity.as_ref());
+        if activity.is_some_and(|a| a.chunk_count.as_ref().is_some_and(|c| c.get() > 0)) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the exact version has a published index never happened within {SETTLE_BOUND:?}\n\
+             shell: detail={} stage={:?} chunks={:?} validating_access={} message={:?} \
+             in_flight={:?}\nruntime: {}",
+            docs.detail.is_some(),
+            activity.map(|a| a.stage.as_str().to_owned()),
+            activity.and_then(|a| a.chunk_count.as_ref().map(|c| c.get())),
+            docs.validating_access,
+            docs.message.as_ref().map(|(_, m)| m),
+            h.state().client().map(|c| c
+                .activities()
+                .into_iter()
+                .map(|a| format!("{} ({:?})", a.label, a.elapsed))
+                .collect::<Vec<_>>()),
+            index_stage(root, docs.selected.as_ref()),
+        );
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 
-/// Waits out a background access re-check: while it runs the detail pane shows only
-/// "Checking access to retained sources…" (DW-463), so its text and controls are absent.
+/// The runtime's own record of the version's index and of the queue deliveries that build it.
+fn index_stage(
+    root: &Root,
+    version: Option<&devworks_core::protocol::provider::ArtifactRef>,
+) -> String {
+    let path = root
+        .0
+        .join(devworks_adapters::storage::sqlite::DATABASE_FILE);
+    let db = match rusqlite::Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) {
+        Ok(db) => db,
+        Err(e) => return format!("unreadable: {e}"),
+    };
+    let rows = |sql: &str, params: &[&str]| -> String {
+        db.prepare(sql)
+            .and_then(|mut q| {
+                let names: Vec<String> = q.column_names().map(str::to_owned).collect();
+                q.query_map(rusqlite::params_from_iter(params), |row| {
+                    Ok((0..names.len())
+                        .map(|i| {
+                            let v: rusqlite::types::Value = row.get(i)?;
+                            Ok(format!("{}={v:?}", names[i]))
+                        })
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                        .join(" "))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_or_else(|e| format!("query failed: {e}"), |r| r.join("; "))
+    };
+    let id = version.map_or("", |v| v.version_id.as_str());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    format!(
+        "now_ms={now} index=[{}] deliveries=[{}] queue=[{}]",
+        rows(
+            "SELECT stage, diagnostic, published_revision FROM document_index_versions \
+             WHERE version_id=?1",
+            &[id]
+        ),
+        rows(
+            "SELECT state, attempt_count, ready_at, lease_until, generation FROM queue_entries \
+             WHERE consumer='document_index' AND json_extract(payload_json,'$.source.versionId')=?1",
+            &[id]
+        ),
+        rows(
+            "SELECT consumer, state, count(*) AS n FROM queue_entries GROUP BY consumer, state",
+            &[]
+        ),
+    )
+}
+
+/// Waits out a background access re-check: while it runs the detail pane's retained content
+/// is invisible and its controls are disabled (DW-463).
 fn wait_for_access(h: &mut Harness<'_, Shell>) {
     step_until(
         h,
@@ -69,6 +140,37 @@ fn wait_for_access(h: &mut Harness<'_, Shell>) {
         },
     );
     h.step();
+}
+
+/// What every Documents action changes once it ran: a command's reply, a citation, a
+/// selection or an original renews visibility, and a search starts a new generation.
+fn generations(shell: &Shell) -> (u64, u64) {
+    let docs = &shell.knowledge.documents;
+    (docs.visibility_generation, docs.search_generation)
+}
+
+/// Clicks a Documents control until its action ran. A background access re-check (a timed
+/// or hint-driven refresh) disables the detail controls and hides the results in the frame it
+/// starts, and a click handled in that frame does nothing. Under CI load this lost the
+/// "Index document" click: no index was ever queued, and `wait_for_index` timed out (DW-566).
+fn act(h: &mut Harness<'_, Shell>, role: Role, label: &str) {
+    let before = generations(h.state());
+    act_until(h, role, label, |shell| generations(shell) != before);
+}
+
+/// [`act`] for an action whose effect is `ran`.
+fn act_until(h: &mut Harness<'_, Shell>, role: Role, label: &str, ran: impl Fn(&Shell) -> bool) {
+    let deadline = std::time::Instant::now() + SETTLE_BOUND;
+    loop {
+        click(h, role, label);
+        if ran(h.state()) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{label} never ran within {SETTLE_BOUND:?}"
+        );
+    }
 }
 
 fn view_original(h: &mut Harness<'_, Shell>, expected: &str) {
@@ -151,8 +253,8 @@ fn document_dialog_index_search_replace_and_remove_preserve_exact_evidence() {
     assert!(has_text(&h, "No documents in this scope."));
     click(&mut h, Role::Button, "Import document…");
     assert!(has_text(&h, "Document imported."));
-    assert!(has_text(&h, "Original file · observations.md"));
-    assert!(has_text(&h, "Vision route · Unavailable"));
+    wait_for_text(&mut h, "Original file · observations.md");
+    wait_for_text(&mut h, "Vision route · Unavailable");
     let original = h
         .state()
         .knowledge
@@ -162,8 +264,8 @@ fn document_dialog_index_search_replace_and_remove_preserve_exact_evidence() {
         .expect("exact imported version");
     assert_eq!(h.state().knowledge.documents.list.items.len(), 1);
     view_original(&mut h, "The original botanical register.");
-    click(&mut h, Role::Button, "Index document");
-    wait_for_index(&mut h);
+    act(&mut h, Role::Button, "Index document");
+    wait_for_index(&mut h, &root);
     let activity = h
         .state()
         .knowledge
@@ -214,8 +316,8 @@ fn document_dialog_index_search_replace_and_remove_preserve_exact_evidence() {
     } else {
         format!("Open citation · Lines {first_line}–{last_line}")
     };
-    click(&mut h, Role::Button, &label);
-    assert!(has_text(&h, "Exact citation"));
+    act(&mut h, Role::Button, &label);
+    wait_for_text(&mut h, "Exact citation");
     assert_eq!(
         h.state()
             .knowledge
@@ -228,7 +330,7 @@ fn document_dialog_index_search_replace_and_remove_preserve_exact_evidence() {
         passage.text
     );
 
-    click(&mut h, Role::Button, "Replace source…");
+    act(&mut h, Role::Button, "Replace source…");
     let docs = &h.state().knowledge.documents;
     let replacement = docs.selected.as_ref().unwrap();
     assert_eq!(replacement.artifact_id, original.artifact_id);
@@ -237,9 +339,9 @@ fn document_dialog_index_search_replace_and_remove_preserve_exact_evidence() {
     assert_eq!(detail.retained_version_count.get(), 2);
     assert_eq!(resolve(&*backend, passage.citation.clone()), passage.text);
 
-    click(&mut h, Role::Button, "Retry indexing");
-    wait_for_index(&mut h);
-    click(&mut h, Role::Button, "Disable retrieval");
+    act(&mut h, Role::Button, "Retry indexing");
+    wait_for_index(&mut h, &root);
+    act(&mut h, Role::Button, "Disable retrieval");
     assert!(
         !h.state()
             .knowledge
@@ -249,7 +351,7 @@ fn document_dialog_index_search_replace_and_remove_preserve_exact_evidence() {
             .unwrap()
             .retrieval_enabled
     );
-    click(&mut h, Role::Button, "Remove index");
+    act(&mut h, Role::Button, "Remove index");
     assert!(has_text(&h, "Index removed."));
     assert_eq!(resolve(&*backend, passage.citation), passage.text);
     let exact = h.state().knowledge.documents.selected.clone().unwrap();
@@ -291,12 +393,10 @@ fn dropped_source_is_shared_and_moved_by_the_real_scope_controls() {
         .selected
         .clone()
         .expect("dropped original");
-    click(&mut h, Role::Button, "Index document");
-    wait_for_index(&mut h);
+    act(&mut h, Role::Button, "Index document");
+    wait_for_index(&mut h, &root);
     wait_for_access(&mut h);
     assert!(has_text(&h, "Owner · Archive A"));
-    // Pick while the popup is open: a settle here can run a refresh that re-checks access,
-    // which hides the picker for a frame and closes its popup.
     wait_for_access(&mut h);
     h.get_by_role_and_label(Role::ComboBox, "Destination project")
         .click();
@@ -307,9 +407,9 @@ fn dropped_source_is_shared_and_moved_by_the_real_scope_controls() {
         .expect("Archive B in the destination picker")
         .click();
     settle(&mut h);
-    click(&mut h, Role::Button, "Share document");
+    act(&mut h, Role::Button, "Share document");
     assert!(has_text(&h, "Document shared."));
-    assert!(has_text(&h, "Shared with Archive B"));
+    wait_for_text(&mut h, "Shared with Archive B");
 
     h.state_mut()
         .select_project(Some(b.id.0.as_str().to_owned()));
@@ -342,7 +442,7 @@ fn dropped_source_is_shared_and_moved_by_the_real_scope_controls() {
             None,
         )
     };
-    click(&mut h, Role::Button, "Move document");
+    act(&mut h, Role::Button, "Move document");
     assert!(
         ops::command_result(backend.command_in_project(
             &a.id,
@@ -385,6 +485,77 @@ fn dropped_source_is_shared_and_moved_by_the_real_scope_controls() {
     );
 }
 
+/// DW-463: a timed refresh re-checks access to the selected version. The check hides the
+/// retained content, but the Destination project picker shows none, so an open picker stays
+/// open through the check and still takes a choice.
+#[test]
+fn a_background_access_check_leaves_the_open_destination_picker_open() {
+    let root = Root::new("documents-picker-recheck");
+    let engine = start(&root);
+    let backend = engine.backend();
+    let target = ops::project_changed(backend.command(
+        "projects.create",
+        &ops::project_create(&*backend, "Picker target", "", &[]),
+    ))
+    .unwrap();
+    let file = root.file("picker.txt", b"Retained picker evidence.");
+    let script = Script::default();
+    script.files.lock().unwrap().push(vec![file]);
+    // Holds the reply of every document read (the detail read and the access check's read)
+    // while closed, so frames are drawn with the access check in flight.
+    let gate = Gate::holding_replies("documents.read");
+    let mut h = harness(
+        shell_with(Ok(gate.over(backend.clone())), &root, script, None),
+        1440.0,
+        900.0,
+    );
+    settle(&mut h);
+    open_tab(&mut h);
+    click(&mut h, Role::Button, "Import document…");
+    assert!(has_text(&h, "Document imported."));
+    wait_for_access(&mut h);
+    wait_for_text(&mut h, "Owner · General");
+    h.get_by_role_and_label(Role::ComboBox, "Destination project")
+        .click();
+    h.step();
+    h.step();
+    let option = |h: &Harness<'_, Shell>| {
+        h.query_all_by_label("Picker target")
+            .any(|n| n.accesskit_node().role() != Role::ComboBox)
+    };
+    assert!(option(&h), "the destination picker is open");
+
+    gate.close();
+    h.state_mut().refresh_visible();
+    assert!(h.state().knowledge.documents.validating_access);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.state().knowledge.documents.validating_access);
+    assert!(has_text(&h, "Checking access to retained sources…"));
+    assert!(
+        !has_text(&h, "Owner · General"),
+        "unverified content stays hidden"
+    );
+    assert!(option(&h), "the access check closed the open picker");
+    h.query_all_by_label("Picker target")
+        .find(|n| n.accesskit_node().role() != Role::ComboBox)
+        .unwrap()
+        .click();
+    h.step();
+    assert_eq!(
+        h.state().knowledge.documents.target_project.as_deref(),
+        Some(target.id.0.as_str())
+    );
+
+    gate.open();
+    wait_for_access(&mut h);
+    wait_for_text(&mut h, "Owner · General");
+    act(&mut h, Role::Button, "Share document");
+    assert!(has_text(&h, "Document shared."));
+    wait_for_text(&mut h, "Shared with Picker target");
+}
+
 #[test]
 fn refresh_discards_cached_content_moved_out_of_general() {
     let root = Root::new("documents-cached-scope");
@@ -402,13 +573,13 @@ fn refresh_discards_cached_content_moved_out_of_general() {
     settle(&mut h);
     open_tab(&mut h);
     click(&mut h, Role::Button, "Import document…");
-    click(&mut h, Role::Button, "Index document");
-    wait_for_index(&mut h);
+    act(&mut h, Role::Button, "Index document");
+    wait_for_index(&mut h, &root);
     let docs = &h.state().knowledge.documents;
     let detail = docs.detail.clone().unwrap();
     let exact = docs.selected.clone().unwrap();
     type_search(&mut h, "forest");
-    click(&mut h, Role::Button, "Open citation · Line 1");
+    act(&mut h, Role::Button, "Open citation · Line 1");
     view_original(&mut h, "Workspace-retained forest evidence.");
     assert!(h.state().knowledge.documents.citation.is_some());
     assert!(h.state().knowledge.documents.original.is_some());
@@ -468,7 +639,10 @@ fn refresh_keeps_retained_versions_loaded_beyond_the_first_page() {
         )
     };
     assert_eq!(page(h.state()), (20, true));
-    click(&mut h, Role::Button, "More versions");
+    // The read of the next page has run once no further page is offered.
+    act_until(&mut h, Role::Button, "More versions", |shell| {
+        !page(shell).1
+    });
     assert_eq!(page(h.state()), (21, false));
     h.state_mut().refresh_visible();
     settle(&mut h);

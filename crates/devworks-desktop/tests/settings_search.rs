@@ -176,8 +176,9 @@ fn a_search_says_what_it_is_still_reading_and_what_it_could_not_read() {
     step_until(&mut h, "the models are there", |s| {
         s.settings.connections.catalog.loaded
     });
-    h.run_steps(3);
-    assert!(has_text(&h, "Still reading: workspace MCP servers."));
+    // The other sources are not held, but under load they may still be loading, and the
+    // line then lists them too: wait (bounded) until only the held MCP read remains.
+    wait_for_text(&mut h, "Still reading: workspace MCP servers.");
     assert!(
         has_button(&h, "Show Lantern large in Models settings"),
         "what is read is shown meanwhile"
