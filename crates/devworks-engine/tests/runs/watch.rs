@@ -1168,6 +1168,33 @@ fn abrupt_host_exit_recovers_a_watched_process_as_interrupted() {
     runtime().block_on(async {
         let (composed, _) = watch_composition(&fx, &work);
         let app = boot(composed).await.unwrap();
+        // A host killed before the launch receipt leaves the launch OutcomeUnknown. Boot
+        // recovery reaps the process, and the effect consumer then observes the reaped
+        // process and settles the launch, after boot returns. The watcher's outcome
+        // follows from the settled launch, so wait for it before settling.
+        let launch = read(&*fx.store, |snapshot| snapshot.watchers().watcher(&watcher))
+            .unwrap()
+            .process_operation_id
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let settled = loop {
+            let op = read(&*fx.store, |s| s.operations().operation(&launch)).unwrap();
+            if !matches!(
+                op.state,
+                OperationState::IntentRecorded
+                    | OperationState::Preflighted
+                    | OperationState::Dispatching
+                    | OperationState::OutcomeUnknown
+            ) {
+                break op.state;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the launch was never settled after recovery"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(settled, OperationState::ObservedComplete);
         app.watchers().unwrap().settle().unwrap();
         let record = read(&*fx.store, |snapshot| snapshot.watchers().watcher(&watcher)).unwrap();
         let outcome = record.outcome.as_ref().unwrap();

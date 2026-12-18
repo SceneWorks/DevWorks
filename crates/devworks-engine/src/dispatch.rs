@@ -399,6 +399,11 @@ struct Inner {
     last_failure: Mutex<Option<String>>,
     /// Claimed deliveries waiting for their operation to become ready, without a permit.
     parked: AtomicUsize,
+    /// Delivery tasks that have not yet released the dispatcher (see [`DeliveryTask`]).
+    tasks: Arc<AtomicUsize>,
+    /// Test hook: how long a slot keeps the dispatcher after reporting its delivery finished.
+    #[cfg(any(test, feature = "test-support"))]
+    slot_release_pause: Mutex<Duration>,
 }
 
 /// What one running delivery holds; released on drop (normal return or a panic unwinding its
@@ -432,6 +437,30 @@ impl Drop for Slot {
         self.inner.status.send_modify(|v| *v = v.wrapping_add(1));
         // Capacity freed: more ready work may be claimable now.
         self.inner.wake.notify_one();
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let pause = *self.inner.slot_release_pause.locked();
+            if !pause.is_zero() {
+                std::thread::sleep(pause);
+            }
+        }
+    }
+}
+
+/// One spawned delivery. Its fields drop in order, on return or while a panic unwinds: the
+/// dispatcher handle, then the slot (which reports the delivery finished), and last the task
+/// count. [`Dispatcher::idle`] waits for that count, so once it returns no delivery task still
+/// holds the dispatcher, its consumers or the services they own.
+struct DeliveryTask {
+    dispatcher: Dispatcher,
+    slot: Slot,
+    _ended: TaskEnded,
+}
+
+struct TaskEnded(Arc<AtomicUsize>);
+impl Drop for TaskEnded {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -568,8 +597,18 @@ impl Dispatcher {
                 failed_passes: AtomicU64::new(0),
                 last_failure: Mutex::new(None),
                 parked: AtomicUsize::new(0),
+                tasks: Arc::new(AtomicUsize::new(0)),
+                #[cfg(any(test, feature = "test-support"))]
+                slot_release_pause: Mutex::new(Duration::ZERO),
             }),
         })
+    }
+
+    /// Test hook: each finished delivery's slot keeps the dispatcher for `pause` after it has
+    /// reported the delivery finished, widening the window a shutdown must not return in.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_slot_release(&self, pause: Duration) {
+        *self.inner.slot_release_pause.locked() = pause;
     }
 
     /// Handle producers call after committing new deliveries (best effort).
@@ -787,11 +826,18 @@ impl Dispatcher {
                 idx,
                 permit: Some(permit),
             };
-            let me = self.clone();
+            inner.tasks.fetch_add(1, Ordering::SeqCst);
+            let task = DeliveryTask {
+                dispatcher: self.clone(),
+                slot,
+                _ended: TaskEnded(inner.tasks.clone()),
+            };
             tokio::spawn(async move {
-                let mut slot = slot;
-                if me.park(idx, &entry, &mut slot).await {
-                    me.deliver(idx, entry, &mut slot).await;
+                // Bind the whole task: a closure or async block that named only the fields it
+                // uses would capture those alone and drop `_ended` here, before the delivery.
+                let mut task = task;
+                if task.dispatcher.park(idx, &entry, &mut task.slot).await {
+                    task.dispatcher.deliver(idx, entry, &mut task.slot).await;
                 }
             });
         }
@@ -880,7 +926,8 @@ impl Dispatcher {
         Ok(resumed)
     }
 
-    /// Waits until no delivery is in flight (parked deliveries included).
+    /// Waits until no delivery is in flight (parked deliveries included) and every delivery
+    /// task has released the dispatcher.
     pub async fn idle(&self) {
         let n = u32::try_from(self.inner.cfg.max_in_flight).unwrap_or(u32::MAX);
         loop {
@@ -888,7 +935,9 @@ impl Dispatcher {
             if let Ok(all) = self.inner.permits.acquire_many(n).await {
                 drop(all);
             }
-            if self.inner.parked.load(Ordering::SeqCst) == 0 {
+            if self.inner.parked.load(Ordering::SeqCst) == 0
+                && self.inner.tasks.load(Ordering::Acquire) == 0
+            {
                 return;
             }
             let _ = tokio::time::timeout(Duration::from_millis(20), changed.changed()).await;
