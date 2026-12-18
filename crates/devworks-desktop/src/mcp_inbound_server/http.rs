@@ -33,6 +33,8 @@ const RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 const LEGACY: &str = "2025-11-25";
 const MODERN: &str = "2026-07-28";
 const CLIENT_LIFETIME: Duration = Duration::from_secs(30 * 60);
+/// As long as the header read timeout: a refused client holds its connection no longer.
+const REFUSED_BODY_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Exchanges {
@@ -216,16 +218,18 @@ async fn handle(
     })
     .await;
     let Ok(Ok((parts, proof))) = authenticated else {
+        discard(body).await;
         let mut response = empty(StatusCode::UNAUTHORIZED);
         response
             .headers_mut()
             .insert(WWW_AUTHENTICATE, "Bearer".parse().unwrap());
         return response;
     };
-    if parts.headers.contains_key("mcp-session-id") || parts.headers.contains_key("last-event-id") {
-        return empty(StatusCode::BAD_REQUEST);
-    }
-    if parts.headers.get_all("mcp-protocol-version").iter().count() > 1 {
+    if parts.headers.contains_key("mcp-session-id")
+        || parts.headers.contains_key("last-event-id")
+        || parts.headers.get_all("mcp-protocol-version").iter().count() > 1
+    {
+        discard(body).await;
         return empty(StatusCode::BAD_REQUEST);
     }
     let Ok(body) = Limited::new(body, MAX_REQUEST_BYTES as usize)
@@ -340,6 +344,17 @@ async fn handle(
         .insert(CACHE_CONTROL, "no-store".parse().unwrap());
     parts.headers.insert(CONNECTION, "close".parse().unwrap());
     Response::from_parts(parts, Full::new(body))
+}
+
+/// Reads and drops a refused request's body, at most MAX_REQUEST_BYTES within REFUSED_BODY_WAIT.
+/// Closing with request bytes unread makes the OS reset the connection, which can destroy the
+/// refusal before the client reads it.
+async fn discard(body: Incoming) {
+    let mut body = Limited::new(body, MAX_REQUEST_BYTES as usize);
+    let _ = tokio::time::timeout(REFUSED_BODY_WAIT, async {
+        while let Some(Ok(_)) = body.frame().await {}
+    })
+    .await;
 }
 
 fn empty(status: StatusCode) -> Response<Full<Bytes>> {

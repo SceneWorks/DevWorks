@@ -111,6 +111,22 @@ fn http(
     (code, body)
 }
 
+/// Sends the headers, waits, then sends the body, as a slow or loaded client can.
+fn late_body_status(port: u16, body: Value) -> u16 {
+    let mut tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    tcp.set_write_timeout(Some(WAIT)).unwrap();
+    tcp.set_read_timeout(Some(WAIT)).unwrap();
+    let body = body.to_string();
+    write!(tcp, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    // The gateway may already have answered; the body must still be read, not reset.
+    let _ = tcp.write_all(body.as_bytes());
+    let mut response = String::new();
+    tcp.read_to_string(&mut response)
+        .unwrap_or_else(|error| panic!("refused request was reset: {error}; read {response:?}"));
+    response.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
 #[test]
 fn native_bindings_use_the_gateway_in_both_mcp_wire_profiles() {
     let _case = common::native_runtime_case();
@@ -209,6 +225,7 @@ fn native_bindings_use_the_gateway_in_both_mcp_wire_profiles() {
     }
     assert_eq!(http(port, "GET", None, &[], None).0, 405);
     assert_eq!(http(port, "POST", None, &[], Some(initial())).0, 401);
+    assert_eq!(late_body_status(port, initial()), 401);
     let legacy_headers = [("Mcp-Protocol-Version", LEGACY)];
     assert_eq!(
         http(
