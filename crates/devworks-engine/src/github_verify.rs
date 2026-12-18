@@ -177,6 +177,7 @@ impl Verifier {
             Err(HelperFault::Failed {
                 code: Some(code),
                 stderr,
+                ..
             }) if (1..=124).contains(&code)
                 && reproduced(
                     &stderr,
