@@ -2,6 +2,7 @@
 use crate::dispatch::{
     Consumer, Delivery, DeliveryHandler, EffectExecutor, EffectFuture, EffectResult, Outcome,
 };
+use crate::effect_consumer::retries_left;
 use crate::providers::{driver::NativeInvocation, sink::ProviderResult};
 use crate::turn_engine::TurnEngine;
 use devworks_core::context::{HostIngress, InvocationContext, PrincipalKind};
@@ -111,15 +112,15 @@ impl TriageWorker {
         Ok(())
     }
 
-    /// Reads each destination's committed checks. A Git read that a signal ended is an error.
+    /// Reads each destination's committed checks; answers a Git read that a signal ended.
     fn populate_checks(
         &self,
         ctx: &InvocationContext,
         input: &mut triage_case::TriageInput,
         abandoned: &Cancellation,
-    ) -> Result<(), GitFault> {
+    ) -> Option<GitFault> {
         let Some((helpers, program)) = &self.git_helpers else {
-            return Ok(());
+            return None;
         };
         let stop = || self.stop.is_cancelled() || abandoned.is_cancelled();
         let git = Git {
@@ -166,26 +167,18 @@ impl TriageWorker {
             let cancellation = abandoned.clone();
             let enriched = tokio::task::spawn_blocking(move || {
                 let mut input = input;
-                worker
-                    .populate_checks(&context, &mut input, &cancellation)
-                    .map(|()| input)
+                let killed = worker.populate_checks(&context, &mut input, &cancellation);
+                (input, killed)
             })
             .await;
-            match enriched {
-                Ok(Ok(input)) => input,
-                // Nothing was asked of the model yet: retry rather than classify without checks.
-                Ok(Err(fault)) => {
-                    let reason = format!("GitHub triage could not read repository checks: {fault}");
-                    return if observe {
-                        EffectResult::Unknown(reason)
-                    } else {
-                        EffectResult::NotApplied(reason)
-                    };
-                }
-                Err(_) => {
-                    return EffectResult::Unknown("GitHub triage checks are unavailable".into());
-                }
+            let Ok((input, killed)) = enriched else {
+                return EffectResult::Unknown("GitHub triage checks are unavailable".into());
+            };
+            let retry = retries_left(&operation, crate::effect_consumer::STANDARD_RETRY);
+            if let Some(result) = unread_checks(killed, observe, retry) {
+                return result;
             }
+            input
         } else {
             input
         };
@@ -233,13 +226,14 @@ impl TriageWorker {
     }
 }
 
-/// Reads the committed checks manifest of each destination with an indexed commit. A Git read
-/// that a signal ended stops with that fault, so no destination records an empty checks list
-/// for a manifest that was never read; any other unreadable manifest leaves no checks.
+/// Reads the committed checks manifest of each destination with an indexed commit. Answers the
+/// first Git read that a signal ended; that destination keeps no checks, as does one whose
+/// manifest is absent or unreadable.
 fn read_checks(
     git: &Git<'_>,
     destinations: &mut [triage_case::TriageDestination],
-) -> Result<(), GitFault> {
+) -> Option<GitFault> {
+    let mut killed = None;
     for destination in destinations {
         if (git.stop)() {
             break;
@@ -254,11 +248,31 @@ fn read_checks(
             65_536,
         ) {
             Ok(Some(bytes)) => destination.checks = verification::parse_manifest(&bytes),
-            Err(fault) if fault.terminated() => return Err(fault),
+            Err(fault) if fault.terminated() => {
+                killed.get_or_insert(fault);
+            }
             Ok(None) | Err(_) => {}
         }
     }
-    Ok(())
+    killed
+}
+
+/// The result of a triage attempt in which a signal ended a Git read of a checks manifest, or
+/// `None` to classify with the checks that were read. Before the model is asked, an attempt with
+/// retries left runs again and the last one classifies without the unread checks, rather than
+/// leave the issue in triage. Observation waits for its next pass.
+fn unread_checks(killed: Option<GitFault>, observe: bool, retry: bool) -> Option<EffectResult> {
+    let reason = format!(
+        "GitHub triage could not read repository checks: {}",
+        killed?
+    );
+    if observe {
+        Some(EffectResult::Unknown(reason))
+    } else if retry {
+        Some(EffectResult::NotApplied(reason))
+    } else {
+        None
+    }
 }
 
 impl DeliveryHandler for TriageWorker {
@@ -694,18 +708,41 @@ mod tests {
             stop: &|| false,
         };
         let mut read = vec![destination("/manifest"), destination("/absent")];
-        read_checks(&git, &mut read).unwrap();
+        assert!(read_checks(&git, &mut read).is_none());
         assert_eq!(read[0].checks.len(), 1);
         assert_eq!(read[0].checks[0].id.as_str(), "unit-suite");
         assert!(read[1].checks.is_empty());
 
         let mut killed = vec![destination("/killed"), destination("/manifest")];
-        let fault = read_checks(&git, &mut killed).unwrap_err();
+        let fault = read_checks(&git, &mut killed).expect("the killed read is reported");
         assert!(fault.terminated(), "{fault}");
         assert!(
             fault.to_string().contains("terminated by signal 9"),
             "{fault}"
         );
-        assert!(killed.iter().all(|d| d.checks.is_empty()));
+        assert!(killed[0].checks.is_empty());
+        assert_eq!(
+            killed[1].checks.len(),
+            1,
+            "the other destinations are still read"
+        );
+
+        // Before the model is asked: run again while retries remain, then classify without.
+        let unread = || Some(fault.clone());
+        assert!(matches!(
+            unread_checks(unread(), false, true),
+            Some(EffectResult::NotApplied(reason)) if reason.contains("terminated by signal 9")
+        ));
+        assert!(unread_checks(unread(), false, false).is_none());
+        // Observation waits for its next pass.
+        assert!(matches!(
+            unread_checks(unread(), true, true),
+            Some(EffectResult::Unknown(_))
+        ));
+        assert!(matches!(
+            unread_checks(unread(), true, false),
+            Some(EffectResult::Unknown(_))
+        ));
+        assert!(unread_checks(None, false, true).is_none());
     }
 }

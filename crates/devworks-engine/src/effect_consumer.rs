@@ -31,6 +31,14 @@ pub const STANDARD_RETRY: RetryPolicy = RetryPolicy {
     max_attempts: 4,
 };
 
+/// Whether the dispatcher runs `operation` again after its current attempt reports
+/// `NotApplied` under `policy`: each dispatched attempt is one claim of its delivery.
+pub(crate) fn retries_left(operation: &OperationRecord, policy: RetryPolicy) -> bool {
+    operation
+        .latest_attempt()
+        .is_some_and(|attempt| attempt.attempt_no < policy.max_attempts)
+}
+
 fn result(outcome: EffectOutcome) -> EffectResult {
     match outcome {
         EffectOutcome::Completed(value) => EffectResult::Completed(value),

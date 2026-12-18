@@ -2282,6 +2282,10 @@ fn shared_repo_triage_verifies_trusted_checks_and_handles_setup_or_runner_failur
     bug_53["number"] = json!(53);
     bug_53["node_id"] = json!("issue-node-53");
     bug_53["html_url"] = json!("https://github.com/Acme/kit/issues/53");
+    let mut bug_54 = bug_53.clone();
+    bug_54["number"] = json!(54);
+    bug_54["node_id"] = json!("issue-node-54");
+    bug_54["html_url"] = json!("https://github.com/Acme/kit/issues/54");
     let mut commented_53 = bug_53.clone();
     commented_53["comments"] = json!(1);
     commented_53["updated_at"] = json!("2023-11-14T22:40:00Z");
@@ -2314,7 +2318,7 @@ fn shared_repo_triage_verifies_trusted_checks_and_handles_setup_or_runner_failur
         Request {
             path: "/repos/Acme/kit/issues",
             query: "state=all",
-            result: exchange(200, json!([bug_53]), &[]),
+            result: exchange(200, json!([bug_53, bug_54]), &[]),
         },
         Request {
             path: "/repos/Acme/kit/issues",
@@ -2432,7 +2436,7 @@ fn shared_repo_triage_verifies_trusted_checks_and_handles_setup_or_runner_failur
     // On Unix the verifier's Git kills itself once while reading the checks manifest. That
     // attempt must be retried, not settled as a commit without checks.
     #[cfg(unix)]
-    let (git_program, kill_once) = {
+    let (git_program, kill_once, kill_always) = {
         let real = std::process::Command::new("sh")
             .args(["-c", "command -v git"])
             .output()
@@ -2440,21 +2444,24 @@ fn shared_repo_triage_verifies_trusted_checks_and_handles_setup_or_runner_failur
         let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
         assert!(!real.is_empty(), "a Git on PATH");
         let kill_once = h.root.join("kill-manifest-read-once");
+        let kill_always = h.root.join("kill-every-manifest-read");
         let fake = h.root.join("killed-git");
         std::fs::write(
             &fake,
             format!(
                 "#!/bin/sh\ncase \"$*\" in\n  *github-checks.json*)\n    \
-                 if [ -e '{once}' ]; then rm -f '{once}'; kill -9 $$; fi ;;\nesac\n\
+                 if [ -e '{once}' ]; then rm -f '{once}'; kill -9 $$; fi\n    \
+                 if [ -e '{always}' ]; then kill -9 $$; fi ;;\nesac\n\
                  exec '{real}' \"$@\"\n",
                 once = kill_once.display(),
+                always = kill_always.display(),
             ),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(&kill_once, "").unwrap();
-        (fake.display().to_string(), kill_once)
+        (fake.display().to_string(), kill_once, kill_always)
     };
     #[cfg(not(unix))]
     let git_program = "git".to_owned();
@@ -2672,7 +2679,7 @@ fn shared_repo_triage_verifies_trusted_checks_and_handles_setup_or_runner_failur
     h.advance(600_000);
     assert!(matches!(
         github.poll_issue_page(&repo).unwrap(),
-        IssuePageResult::Captured { reports: 1, .. }
+        IssuePageResult::Captured { reports: 2, .. }
     ));
     let admitted = github.admit_triage(control.clone()).unwrap().unwrap();
     assert_eq!(admitted.issue.key.number, 53);
@@ -2682,6 +2689,8 @@ fn shared_repo_triage_verifies_trusted_checks_and_handles_setup_or_runner_failur
         destination.checks = parsed_checks.clone();
     }
     let project = ProjectId(id("proj-alpha"));
+    #[cfg(unix)]
+    let ws_54 = work_service.clone();
     write(store.as_ref(), {
         let project = project.clone();
         move |tx| {
@@ -2723,6 +2732,74 @@ fn shared_repo_triage_verifies_trusted_checks_and_handles_setup_or_runner_failur
     let evidence = settled.evidence.unwrap();
     assert_eq!(evidence["sourceChanged"], true);
     assert!(evidence["reproduction"].is_null());
+
+    // On Unix every manifest read of #54's verification is killed: each attempt but the last
+    // waits for its retry, and the last settles for a human decision instead of leaving the
+    // case waiting for proof.
+    #[cfg(unix)]
+    {
+        h.advance(600_000);
+        let admitted = github.admit_triage(control.clone()).unwrap().unwrap();
+        assert_eq!(admitted.issue.key.number, 54);
+        let key = admitted.issue.key.clone();
+        let mut input = github.triage_input(&admitted.operation).unwrap().unwrap();
+        for destination in &mut input.destinations {
+            destination.checks = parsed_checks.clone();
+        }
+        write(store.as_ref(), {
+            let project = project.clone();
+            move |tx| {
+                let completed = mark_operation_complete(tx, &admitted.operation.id)?;
+                settle_classification(
+                    tx,
+                    &ws_54,
+                    &completed,
+                    &input,
+                    &TriageClassification::Bugs {
+                        destinations: vec![project.clone()],
+                        verifications: vec![BugVerificationProposal {
+                            project_id: project,
+                            check_id: id("unit-suite"),
+                            report_quote: "panicked at empty host segment".into(),
+                            test_identifier: "parse_url_panic".into(),
+                            expected_failure: "panicked at empty host segment".into(),
+                        }],
+                    },
+                )
+            }
+        })
+        .unwrap();
+        let case = || {
+            read(store.as_ref(), |s| {
+                s.github().github_triage_case(&key, &project)
+            })
+            .unwrap()
+        };
+        assert_eq!(case().state, "NeedsProof");
+        let evidence = case().evidence.unwrap();
+        let operation = evidence["verificationOperationId"].as_str().unwrap();
+        let operation = OperationId(Id::new(operation).unwrap());
+        // A local daemon, so the attempt reaches its Git reads.
+        *helpers.docker_mode.lock().unwrap() = DockerOutcome::SetupFailureBeforeMarker;
+        std::fs::write(&kill_always, "").unwrap();
+        let max_attempts = devworks_engine::effect_consumer::STANDARD_RETRY.max_attempts;
+        for _ in 1..max_attempts {
+            runtime().block_on(verify_outbox.run_until_idle()).unwrap();
+            assert_eq!(
+                case().state,
+                "NeedsProof",
+                "a killed read waits for its retry"
+            );
+            h.advance(30_000);
+        }
+        runtime().block_on(verify_outbox.run_until_idle()).unwrap();
+        assert_eq!(case().state, "AwaitingDecision");
+        let attempts = read(store.as_ref(), |s| s.operations().operation(&operation))
+            .unwrap()
+            .attempts
+            .len();
+        assert_eq!(i64::try_from(attempts).unwrap(), max_attempts);
+    }
     assert!(script.0.lock().unwrap().is_empty());
 }
 
