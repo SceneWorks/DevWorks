@@ -23,7 +23,7 @@ use crate::ports::indexing::{EntryKind, GitMarker};
 use crate::ports::storage::*;
 use crate::protocol::records::Severity;
 use crate::protocol::{Id, ProjectId};
-use crate::services::git::client::Git;
+use crate::services::git::client::{Git, GitFault};
 use crate::services::indexing::config::EffectiveConfig;
 use crate::services::projects::carries_credentials;
 use crate::settings::catalog::descriptor;
@@ -133,25 +133,34 @@ pub struct Observed {
     pub worktrees: Vec<(String, Option<String>, Option<String>)>,
 }
 
-/// Reads a checkout's identity through Git.
-pub fn observe_checkout(git: &Git<'_>, dir: &Path) -> Result<Observed, String> {
-    let head = git.head(dir).map_err(|e| e.to_string())?;
-    let head_ref = git.branch(dir).map_err(|e| e.to_string())?;
-    let object_format = git
-        .object_format(dir)
-        .map_err(|e| e.to_string())?
-        .to_owned();
+/// Reads a checkout's identity through Git. A read that a signal ended (not this host's
+/// cancellation, deadline or output bound) is read once more; `problems` keeps the first fault,
+/// with its signal, either way.
+pub fn observe_checkout(
+    git: &Git<'_>,
+    dir: &Path,
+    problems: &mut Vec<String>,
+) -> Result<Observed, String> {
+    match observe(git, dir) {
+        Err(e) if e.terminated() => {
+            problems.push(format!("{}: {e}; read again", dir.display()));
+            observe(git, dir)
+        }
+        other => other,
+    }
+    .map_err(|e| e.to_string())
+}
+
+fn observe(git: &Git<'_>, dir: &Path) -> Result<Observed, GitFault> {
+    let head = git.head(dir)?;
+    let head_ref = git.branch(dir)?;
+    let object_format = git.object_format(dir)?.to_owned();
     let remote = git
-        .origin(dir)
-        .map_err(|e| e.to_string())?
+        .origin(dir)?
         .filter(|r| !carries_credentials(r) && r.len() <= 4096);
-    let default_ref = git
-        .default_branch(dir)
-        .map_err(|e| e.to_string())?
-        .filter(|r| r.len() <= 1024);
+    let default_ref = git.default_branch(dir)?.filter(|r| r.len() <= 1024);
     let worktrees = git
-        .worktrees(dir)
-        .map_err(|e| e.to_string())?
+        .worktrees(dir)?
         .into_iter()
         .filter(|w| !w.bare)
         .map(|w| (w.path, w.head, w.branch))
@@ -277,7 +286,7 @@ pub fn scan(
                         report.excluded.push(location);
                         continue;
                     }
-                    match reconcile(env, &git, &key, &root, &d, &name) {
+                    match reconcile(env, &git, &key, &root, &d, &name, &mut report.problems) {
                         Ok((id, new, changed)) => {
                             report.found.push(id.clone());
                             if new {
@@ -355,7 +364,15 @@ pub fn scan(
                     .clone()
                     .map(PathBuf::from)
                     .unwrap_or_else(|| dir.clone());
-                match reconcile(env, &git, &src.section, &root, &dir, &r.name) {
+                match reconcile(
+                    env,
+                    &git,
+                    &src.section,
+                    &root,
+                    &dir,
+                    &r.name,
+                    &mut report.problems,
+                ) {
                     Ok((id, _, changed)) if changed => report.changed.push(id),
                     Ok(_) => {}
                     Err(e) => report.problems.push(format!("{}: {e}", src.location)),
@@ -463,8 +480,9 @@ fn reconcile(
     root: &Path,
     dir: &Path,
     name: &str,
+    problems: &mut Vec<String>,
 ) -> Result<(Id, bool, bool), String> {
-    let mut observed = observe_checkout(git, dir)?;
+    let mut observed = observe_checkout(git, dir, problems)?;
     // Git reports worktree paths in its own spelling (`C:/x`, the path given at `worktree add`,
     // possibly an 8.3 short name): each is recorded in the same identity form as registrations,
     // canonical when it exists.

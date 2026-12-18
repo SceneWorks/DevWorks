@@ -688,6 +688,45 @@ fn native_source_verification_obeys_cancel_deadline_and_work_bounds_without_pois
     };
     let value = serde_json::to_value(result).unwrap();
     assert_eq!(value["value"]["completion"], "Deadline", "{value}");
+
+    // The store interrupts a read snapshot at its deadline in real time, and reports that as
+    // `Cancelled`. An answer still reading when its deadline passes ends with the budget's partial
+    // page instead: the store waits a grace period beyond the deadline (DW-585). Here the answer
+    // takes longer than its whole deadline in real time while its budget's clock also passes it.
+    struct PastDeadline(AtAnswer);
+    impl devworks_core::ports::QueryHandler for PastDeadline {
+        fn read_deadline_ms(&self, query: &devworks_core::gateway::AdmittedQuery) -> Option<i64> {
+            devworks_core::ports::QueryHandler::read_deadline_ms(&self.0.service, query)
+        }
+        fn prepare(
+            &self,
+            ctx: &InvocationContext,
+            query: &devworks_core::gateway::AdmittedQuery,
+            env: &devworks_core::ports::Preparation<'_>,
+        ) -> Result<Option<devworks_core::ports::Prepared>, devworks_core::protocol::DomainFault>
+        {
+            self.0.prepare(ctx, query, env)
+        }
+        fn query(
+            &self,
+            ctx: &InvocationContext,
+            query: &devworks_core::gateway::AdmittedQuery,
+            snapshot: &dyn ReadSnapshot,
+        ) -> Result<devworks_core::ports::QueryAnswer, devworks_core::protocol::DomainFault>
+        {
+            std::thread::sleep(Duration::from_millis(1100));
+            self.0.query(ctx, query, snapshot)
+        }
+    }
+    let past = PastDeadline(at_answer);
+    let answer = gateway
+        .query(&ctx, "code.overview", frame.to_string().as_bytes(), &past)
+        .unwrap();
+    let DomainQueryReply::Result { result, .. } = answer else {
+        panic!("a graph answer past its deadline is refused instead of partial: {answer:?}");
+    };
+    let value = serde_json::to_value(result).unwrap();
+    assert_eq!(value["value"]["completion"], "Deadline", "{value}");
     executor.block_on(app.shutdown());
     let _ = std::fs::remove_dir_all(src);
 }
@@ -2004,6 +2043,145 @@ fn node_detail_and_neighbour_walks_read_only_the_edges_of_the_nodes_they_reach()
     for ((operation, small), (_, large)) in small.iter().zip(&large) {
         assert_no_growth(operation, *small, *large);
     }
+}
+
+/// File impact starts at every node its file defines, and the edges at those starts are both its
+/// first wave and its direct cross-repository links: it reads them once (DW-585). Reading them a
+/// second time doubled the endpoint probes of a large file, which took File impact past the
+/// desktop's 10 s deadline on a loaded CI runner.
+#[test]
+fn file_impact_reads_the_edges_at_its_starts_once() {
+    let _case = native_runtime_case();
+    use devworks_core::protocol::data::Direction;
+    use devworks_core::services::graph::indexed_incident;
+    use devworks_core::services::indexing::views;
+    let h = Harness::new();
+    let executor = runtime();
+    let store = h.open();
+    let src = sources();
+    let repo = src.join("file-impact");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let mut body = String::from("pub fn target() {}\npub fn caller(){target();}\n");
+    for i in 0..60 {
+        body.push_str(&format!("pub fn item_{i}() {{}}\n"));
+    }
+    std::fs::write(repo.join("src/lib.rs"), body).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "file impact"]);
+    let setup = composition(&h, store.clone(), "git");
+    let artifact_ports = setup.artifacts.clone();
+    let app = executor.block_on(boot(setup)).unwrap();
+    let ctx = principal(&*store, "user", PrincipalKind::Human);
+    base_directory(&store, &ctx, &src);
+    let repositories = discovered(&app, &ctx);
+    let run = index(&app, &ctx, &repositories[0], "file-impact-index");
+    executor.block_on(within("file impact index publishes", async {
+        loop {
+            let state = run_state(&store, &run);
+            if state.state == RUN_SUCCEEDED {
+                break;
+            }
+            assert!(!run_terminal(&state.state), "{state:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }));
+    executor.block_on(app.shutdown());
+    drop(app);
+    drop(store);
+    executor.shutdown_background();
+    h.wait_released();
+    let counted = h.open_counted();
+    let store = counted.store.clone();
+    let cases = devworks_core::services::UseCases::new().with_graph(Arc::new(
+        devworks_core::services::graph::GraphService::new(
+            store.clone(),
+            h.clock(),
+            h.ids.clone(),
+            h.artifact_service(&store, &artifact_ports),
+        ),
+    ));
+    let gateway = devworks_core::gateway::Gateway {
+        authority: &Authority,
+        store: &*store,
+        ids: &*h.ids,
+    };
+    let frame = json!({"protocol":"1.0-draft.1","schemaRevision":3,"queryId":"file-impact","scope":{"kind":"Workspace"},"query":{"kind":"FileImpact","selection":{"repositoryId":repositories[0],"path":"src/lib.rs","depth":1}},"limits":{"maxResults":100,"maxVisited":100000,"deadlineMs":30000},"current":true});
+    let ask = || match cases
+        .query(
+            &gateway,
+            &ctx,
+            "code.file_impact",
+            frame.to_string().as_bytes(),
+        )
+        .expect("addressable")
+    {
+        DomainQueryReply::Result { result, .. } => {
+            let value = serde_json::to_value(result).unwrap();
+            serde_json::from_value::<GraphPage>(value["value"].clone()).unwrap()
+        }
+        other => panic!("{other:?}"),
+    };
+    // The first request prepares the statements; the second is measured.
+    let first = ask();
+    let (answer, impact) = counted.count(ask);
+    assert_eq!(
+        serde_json::to_value(&answer.result).unwrap(),
+        serde_json::to_value(&first.result).unwrap()
+    );
+    let GraphResult::Impact { value } = &answer.result else {
+        panic!("{answer:?}")
+    };
+    // Every function of the file is a start; `caller` depends only on `target`, another start.
+    assert_eq!(value.changed.0.len(), 62, "{value:?}");
+    assert!(value.affected.0.is_empty(), "{value:?}");
+    // The edges at every start, each read once through the endpoint indexes as File impact's
+    // first wave reads them, in one snapshot.
+    let repository = id(&repositories[0]);
+    let read_starts = || {
+        read(&*store, |s| {
+            let failed = |f| StorageError::InvalidRecord(format!("{f:?}"));
+            let published = s.indexing().published(&repository)?.expect("published");
+            let layers = vec![views::layers(s.indexing(), &published.view_id).map_err(failed)?];
+            let scope = GraphScope {
+                views: layers
+                    .iter()
+                    .map(|v| GraphViewBinding {
+                        repository_id: v.view.repository_id.clone(),
+                        view_id: v.view.view_id.clone(),
+                        view_digest: v.view.view_digest.clone(),
+                    })
+                    .collect(),
+            };
+            let mut starts = 0;
+            for node in views::unit_nodes(s.indexing(), &layers[0], "src/lib.rs")? {
+                if node.kind == "File" {
+                    continue;
+                }
+                let node = GraphNodeIdentity {
+                    repository_id: repository.clone(),
+                    unit_key: "src/lib.rs".into(),
+                    node_id: node.node_id,
+                };
+                indexed_incident(s, &scope, &layers, &node, &Direction::Both)
+                    .map_err(failed)?
+                    .expect("indexed edges");
+                starts += 1;
+            }
+            Ok(starts)
+        })
+    };
+    read_starts();
+    let (starts, edges) = counted.count(read_starts);
+    assert_eq!(starts, 62);
+    eprintln!("file impact {impact:?}; one read of the start edges {edges:?}");
+    // Everything else File impact reads (the starts, the pin, the page) is small beside the
+    // endpoint probes; a second read of the start edges doubles them.
+    assert!(
+        impact.read_steps < edges.read_steps * 3 / 2,
+        "file impact {impact:?} read the start edges more than once ({edges:?} each)"
+    );
+    let _ = std::fs::remove_dir_all(src);
 }
 
 #[test]

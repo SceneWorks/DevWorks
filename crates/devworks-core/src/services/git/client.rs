@@ -170,6 +170,11 @@ impl GitFault {
     pub fn cancelled(&self) -> bool {
         matches!(self, Self::Helper(HelperFault::Cancelled))
     }
+    /// A signal ended Git while its run was not asked to stop and was within its deadline and
+    /// output bound. Its answer is unknown, not a Git "no".
+    pub fn terminated(&self) -> bool {
+        matches!(self, Self::Helper(HelperFault::Failed { code: None, .. }))
+    }
 }
 
 /// Represent a filesystem path for Git without changing stored paths or identity witnesses.
@@ -1339,7 +1344,7 @@ impl Git<'_> {
         // with an error): no branch is recorded.
         match self.line(dir, &["rev-parse", "--symbolic-full-name", "HEAD"]) {
             Ok(r) => Ok(r.filter(|r| r.starts_with("refs/"))),
-            Err(GitFault::Helper(HelperFault::Failed { .. })) => Ok(None),
+            Err(GitFault::Helper(HelperFault::Failed { code: Some(_), .. })) => Ok(None),
             Err(e) => Err(e),
         }
     }
