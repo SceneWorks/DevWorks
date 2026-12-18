@@ -589,17 +589,30 @@ mod tests {
 
     #[test]
     fn a_killed_history_read_is_not_reported_as_a_missing_object() {
-        // Git answers the history read with an exit code or a kill.
-        struct History(HelperFault);
+        // Git answers each history command until `fails` names it, which ends with `fault`.
+        struct History {
+            fails: &'static str,
+            fault: HelperFault,
+        }
         impl HelperRunner for History {
             fn run(
                 &self,
                 _: &InvocationContext,
-                _: ProcessSpec,
+                spec: ProcessSpec,
                 _: HelperLimits,
                 _: &(dyn Fn() -> bool + Sync),
             ) -> Result<Vec<u8>, HelperFault> {
-                Err(self.0.clone())
+                let command = spec
+                    .args
+                    .iter()
+                    .find(|arg| ["rev-parse", "rev-list", "log"].contains(&arg.as_str()))
+                    .expect("a history command");
+                match command.as_str() {
+                    command if command == self.fails => Err(self.fault.clone()),
+                    "rev-parse" => Ok(b"false".to_vec()),
+                    "rev-list" => Ok(b"1".to_vec()),
+                    _ => panic!("{:?} ran after the failing command", spec.args),
+                }
             }
         }
         let ctx = InvocationContext::new(
@@ -611,9 +624,9 @@ mod tests {
             Counter::new(0).unwrap(),
             Revision::new(1).unwrap(),
         );
-        let gap = |fault: HelperFault| {
-            let runner = History(fault);
-            let fault = crate::services::git::client::Git {
+        let gap = |fails, fault| {
+            let runner = History { fails, fault };
+            let error = crate::services::git::client::Git {
                 runner: &runner,
                 ctx: &ctx,
                 program: "git",
@@ -622,14 +635,21 @@ mod tests {
             }
             .history(Path::new("/owned"), &"c".repeat(40), 0, 10)
             .unwrap_err();
-            history_gap(&fault)
+            history_gap(&error)
         };
         let failed = |code, signal| HelperFault::Failed {
             code,
             signal,
             stderr: String::new(),
         };
-        assert_eq!(gap(failed(Some(128), None)), "GitHistoryObjectUnavailable");
-        assert_eq!(gap(failed(None, Some(9))), "GitHistoryTerminated");
+        assert_eq!(
+            gap("log", failed(Some(128), None)),
+            "GitHistoryObjectUnavailable"
+        );
+        assert_eq!(gap("log", failed(None, Some(9))), "GitHistoryTerminated");
+        assert_eq!(
+            gap("rev-parse", failed(None, Some(9))),
+            "GitHistoryTerminated"
+        );
     }
 }
