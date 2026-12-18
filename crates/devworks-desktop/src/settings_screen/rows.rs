@@ -205,6 +205,36 @@ pub(crate) fn number_editor(
     units::editor(ui, id, number, entry, text::label(d)).then(|| draft(entry))
 }
 
+/// The choice editor of a setting, named by its label. Returns the option picked this frame.
+pub(crate) fn choice_editor(
+    ui: &mut Ui,
+    id_salt: impl egui::AsIdSalt,
+    item: &Item,
+) -> Option<Value> {
+    let d = item.descriptor;
+    let ValueKind::Choice(options) = d.kind else {
+        return None;
+    };
+    let current = item.shown().as_str().unwrap_or_default();
+    let mut picked = None;
+    let r = egui::ComboBox::from_id_salt(id_salt)
+        .width(150.0)
+        .selected_text(text::choice(current))
+        .show_ui(ui, |ui| {
+            for o in options {
+                if ui
+                    .selectable_label(current == *o, text::choice(o))
+                    .clicked()
+                {
+                    picked = Some(json!(o));
+                }
+            }
+        })
+        .response;
+    named(r, egui::Role::ComboBox, text::label(d));
+    picked
+}
+
 impl Editing<'_> {
     /// The text field of the setting, wherever on the page it stands.
     fn id(&self) -> egui::Id {
@@ -231,23 +261,8 @@ impl Editing<'_> {
             ValueKind::Integer { .. } => {
                 self.edit = number_editor(ui, self.id(), item, self.numbers)
             }
-            ValueKind::Choice(options) => {
-                let current = shown.as_str().unwrap_or_default();
-                let r = egui::ComboBox::from_id_salt(d.key)
-                    .width(150.0)
-                    .selected_text(text::choice(current))
-                    .show_ui(ui, |ui| {
-                        for o in options {
-                            if ui
-                                .selectable_label(current == *o, text::choice(o))
-                                .clicked()
-                            {
-                                self.edit = Some(json!(o));
-                            }
-                        }
-                    })
-                    .response;
-                named(r, egui::Role::ComboBox, self.label);
+            ValueKind::Choice(_) => {
+                self.edit = choice_editor(ui, d.key, item);
             }
             ValueKind::Directory => together(ui, 340.0, |ui| {
                 let mut path = shown.as_str().unwrap_or_default().to_owned();

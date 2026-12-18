@@ -258,6 +258,9 @@ pub struct Shell {
     version: String,
     route: Route,
     intelligence_open: bool,
+    /// Measured height of the navigation's bottom group and footer; the entries above it
+    /// scroll in what is left.
+    nav_bottom: f32,
     routes: BTreeMap<Route, RouteMemory>,
     pub chat: Chat,
     pub settings: SettingsScreen,
@@ -528,6 +531,7 @@ impl Shell {
             version: init.version,
             route: memory.route,
             intelligence_open: memory.intelligence_open,
+            nav_bottom: 0.0,
             routes: memory.routes.clone(),
             chat,
             settings,
@@ -1281,6 +1285,7 @@ impl Shell {
                         }
                     }
                 });
+        keep_in_view(&r.response);
         r.response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Selected project")
         });
@@ -2051,12 +2056,14 @@ impl Shell {
                         egui::Button::selectable(active, (r.nav_label(), egui::Atom::grow()))
                             .min_size(egui::vec2(ui.available_width(), 28.0)),
                     );
+                    keep_in_view(&resp);
                     if resp.clicked() {
                         *go = Some(r);
                     }
                 };
-                let bottom_height = 4.0 * 32.0 + 64.0;
-                let top_height = (ui.available_height() - bottom_height).max(120.0);
+                // The bottom group keeps the height it measured on the last pass; the scrolled
+                // entries get exactly what is left, so neither is drawn over the other.
+                let top_height = (ui.available_height() - self.nav_bottom).max(0.0);
                 ui.allocate_ui(egui::vec2(ui.available_width(), top_height), |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("nav-scroll")
@@ -2102,6 +2109,7 @@ impl Shell {
                                 },
                                 theme::DIM,
                             );
+                            keep_in_view(&r);
                             let open = self.intelligence_open;
                             r.widget_info(|| {
                                 egui::WidgetInfo::selected(
@@ -2125,7 +2133,7 @@ impl Shell {
                             }
                         });
                 });
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                let bottom = ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     // The left-aligned footer: installed version and the update message.
                     let r = ui.add(
                         egui::Button::new(
@@ -2154,6 +2162,14 @@ impl Shell {
                         item(ui, r, self.route, &mut go);
                     }
                 });
+                let measured = bottom.response.rect.height() + ui.spacing().item_spacing.y;
+                if (measured - self.nav_bottom).abs() > 0.5 {
+                    self.nav_bottom = measured;
+                    ui.ctx()
+                        .request_discard("the navigation's bottom group changed its height");
+                    // egui may refuse a further pass this frame; the next one must still come.
+                    ui.ctx().request_repaint();
+                }
             });
         if let Some(r) = go {
             self.navigate(r);
@@ -2229,5 +2245,12 @@ impl Shell {
                     });
                 });
         }
+    }
+}
+
+/// Scrolls a navigation entry into view when the keyboard moves focus to it (egui does not).
+fn keep_in_view(r: &egui::Response) {
+    if r.gained_focus() {
+        r.scroll_to_me(None);
     }
 }
