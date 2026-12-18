@@ -268,6 +268,81 @@ pub(super) fn capture(
 ) -> Result<Value, StorageError> {
     let id = &report.id;
     let created = report.created_at_ms.get();
+    let task = members(read, source, Some(created))?;
+    let passed = match report.outcome {
+        EvalOutcome::Passed => Some(true),
+        EvalOutcome::Failed | EvalOutcome::BudgetExhausted => Some(false),
+        _ => None,
+    };
+    let elapsed = task
+        .end
+        .filter(|t| *t >= task.start && *t <= created && task.gaps.is_empty())
+        .map(|t| t - task.start);
+    let mut summary = summarize(
+        read,
+        task.attempts,
+        Some(task.tools),
+        elapsed,
+        passed,
+        task.gaps,
+    )?;
+    let mixed = report
+        .runs
+        .0
+        .iter()
+        .flat_map(|r| &r.instances.0)
+        .any(|r| matches!(r.revision, EvalRevisionContext::Mixed { .. }));
+    let root = source.root_id.as_ref();
+    summary["taskId"] = json!(root.map_or(&source.id, |r| &r.0));
+    summary["sessions"] = json!(task.sessions);
+    summary["reportId"] = json!(id);
+    summary["sourceWatermark"] = json!(report.source_watermark);
+    summary["outcome"] = json!(report.outcome);
+    summary["coverage"] = json!(report.coverage);
+    summary["revision"] = json!({"session":report.session_revision,"suite":report.suite.revision,"measurement":report.measurement_digest,"mixed":mixed});
+    Ok(summary)
+}
+
+/// A worker can be graded while a sibling still runs, so its retained snapshot stops at that
+/// boundary. Read the whole task as it is now, once every activation of its root has stopped,
+/// for monitoring only. The grade and its retained snapshot are never changed. None while the
+/// task can still add work.
+pub(super) fn settled(
+    read: &dyn ReadSnapshot,
+    source: &crate::ports::storage::StoredSession,
+) -> Result<Option<Value>, StorageError> {
+    let task = members(read, source, None)?;
+    if !task.gaps.is_empty() || (source.root_id.is_none() && source.closed_at_ms.is_none()) {
+        return Ok(None);
+    }
+    let elapsed = task
+        .end
+        .filter(|t| *t >= task.start)
+        .map(|t| t - task.start);
+    let mut summary = summarize(read, task.attempts, Some(task.tools), elapsed, None, vec![])?;
+    let root = source.root_id.as_ref();
+    summary["taskId"] = json!(root.map_or(&source.id, |r| &r.0));
+    summary["sessions"] = json!(task.sessions);
+    Ok(Some(summary))
+}
+
+struct Members {
+    sessions: Vec<Id>,
+    attempts: Vec<(StoredInferenceAttempt, Expense)>,
+    tools: u64,
+    start: i64,
+    end: Option<i64>,
+    gaps: Vec<String>,
+}
+
+/// Every session and physical attempt of the task, as of `until` when given. A running
+/// activation of the root at that point is a gap.
+fn members(
+    read: &dyn ReadSnapshot,
+    source: &crate::ports::storage::StoredSession,
+    until: Option<i64>,
+) -> Result<Members, StorageError> {
+    let before = |t: i64| until.is_none_or(|u| t <= u);
     let mut sessions = HashSet::from([source.id.clone()]);
     let mut gaps = Vec::new();
     let mut start = source.created_at_ms;
@@ -282,7 +357,7 @@ pub(super) fn capture(
             cursor = page.last().map(|a| a.id.clone());
             sessions.extend(
                 page.iter()
-                    .filter(|a| a.created_at_ms <= created)
+                    .filter(|a| before(a.created_at_ms))
                     .map(|a| a.session_id.clone()),
             );
             if page.len() < usize::from(PAGE) {
@@ -297,9 +372,9 @@ pub(super) fn capture(
                 PAGE,
             )?;
             cursor = page.last().map(|a| a.id.clone());
-            for a in page.iter().filter(|a| a.created_at_ms <= created) {
+            for a in page.iter().filter(|a| before(a.created_at_ms)) {
                 start = start.min(a.created_at_ms);
-                if let Some(stop) = a.stopped_at_ms.filter(|t| *t <= created) {
+                if let Some(stop) = a.stopped_at_ms.filter(|t| before(*t)) {
                     end = Some(end.map_or(stop, |e| e.max(stop)));
                 } else {
                     gaps.push("Task was still running at the grading boundary".into())
@@ -323,10 +398,14 @@ pub(super) fn capture(
             return Err(StorageError::ScopeDenied);
         }
         start = start.min(session.created_at_ms);
-        if let Some(t) = session.closed_at_ms.filter(|t| *t <= created) {
+        if let Some(t) = session.closed_at_ms.filter(|t| before(*t)) {
             end = Some(end.map_or(t, |e| e.max(t)))
         }
-        tools += tool_count(read, session_id, created.saturating_add(1))?;
+        tools += tool_count(
+            read,
+            session_id,
+            until.map_or(i64::MAX, |u| u.saturating_add(1)),
+        )?;
         let mut cursor = None;
         loop {
             let page = read.usage().task_attempts(
@@ -338,7 +417,7 @@ pub(super) fn capture(
             cursor = page.last().map(|a| a.attempt_id.clone());
             let more = page.len() == usize::from(PAGE);
             for a in page {
-                if a.created_at_ms > created {
+                if !before(a.created_at_ms) {
                     continue;
                 }
                 if a.project_id != source.project_id
@@ -355,29 +434,14 @@ pub(super) fn capture(
             }
         }
     }
-    let passed = match report.outcome {
-        EvalOutcome::Passed => Some(true),
-        EvalOutcome::Failed | EvalOutcome::BudgetExhausted => Some(false),
-        _ => None,
-    };
-    let elapsed = end
-        .filter(|t| *t >= start && *t <= created && gaps.is_empty())
-        .map(|t| t - start);
-    let mut summary = summarize(read, attempts, Some(tools), elapsed, passed, gaps)?;
-    let mixed = report
-        .runs
-        .0
-        .iter()
-        .flat_map(|r| &r.instances.0)
-        .any(|r| matches!(r.revision, EvalRevisionContext::Mixed { .. }));
-    summary["taskId"] = json!(root.map_or(&source.id, |r| &r.0));
-    summary["sessions"] = json!(session_ids);
-    summary["reportId"] = json!(id);
-    summary["sourceWatermark"] = json!(report.source_watermark);
-    summary["outcome"] = json!(report.outcome);
-    summary["coverage"] = json!(report.coverage);
-    summary["revision"] = json!({"session":report.session_revision,"suite":report.suite.revision,"measurement":report.measurement_digest,"mixed":mixed});
-    Ok(summary)
+    Ok(Members {
+        sessions: session_ids,
+        attempts,
+        tools,
+        start,
+        end,
+        gaps,
+    })
 }
 
 #[cfg(test)]
