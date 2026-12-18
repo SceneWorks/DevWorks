@@ -303,17 +303,24 @@ pub(in crate::services::graph::repository_analysis) fn history_reads(
             Err(GitFault::Helper(HelperFault::Cancelled)) if stopped() => {
                 return Err(StorageError::Cancelled.into());
             }
-            Err(GitFault::Helper(HelperFault::TimedOut | HelperFault::Cancelled)) => {
-                Err("GitHistoryDeadline")
-            }
-            Err(GitFault::Helper(HelperFault::OutputTooLarge)) => Err("GitHistoryByteLimit"),
-            Err(GitFault::Helper(HelperFault::Refused(_))) => Err("GitHistoryDenied"),
-            Err(GitFault::Helper(HelperFault::Failed { .. })) => Err("GitHistoryObjectUnavailable"),
-            Err(_) => Err("GitHistoryUnavailable"),
+            Err(fault) => Err(history_gap(&fault)),
         };
         observed.insert(repository, result);
     }
     Ok(observed)
+}
+
+/// Name the gap a failed history read leaves in the report.
+fn history_gap(fault: &GitFault) -> &'static str {
+    match fault {
+        // A signal ended Git: its answer is unknown, not a missing object.
+        fault if fault.terminated() => "GitHistoryTerminated",
+        GitFault::Helper(HelperFault::TimedOut | HelperFault::Cancelled) => "GitHistoryDeadline",
+        GitFault::Helper(HelperFault::OutputTooLarge) => "GitHistoryByteLimit",
+        GitFault::Helper(HelperFault::Refused(_)) => "GitHistoryDenied",
+        GitFault::Helper(HelperFault::Failed { .. }) => "GitHistoryObjectUnavailable",
+        _ => "GitHistoryUnavailable",
+    }
 }
 
 pub(in crate::services::graph::repository_analysis) fn build(
@@ -569,5 +576,60 @@ fn files(
         if !page.has_more {
             return Ok(metrics);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{InvocationContext, PrincipalKind};
+    use crate::ports::process::ProcessSpec;
+    use crate::protocol::{ActorId, Counter, Revision, StoreId};
+    use crate::services::git::helper::{HelperLimits, HelperRunner};
+
+    #[test]
+    fn a_killed_history_read_is_not_reported_as_a_missing_object() {
+        // Git answers the history read with an exit code or a kill.
+        struct History(HelperFault);
+        impl HelperRunner for History {
+            fn run(
+                &self,
+                _: &InvocationContext,
+                _: ProcessSpec,
+                _: HelperLimits,
+                _: &(dyn Fn() -> bool + Sync),
+            ) -> Result<Vec<u8>, HelperFault> {
+                Err(self.0.clone())
+            }
+        }
+        let ctx = InvocationContext::new(
+            ActorId(Id::new("host").unwrap()),
+            PrincipalKind::Host,
+            Id::new("invocation").unwrap(),
+            Id::new("git").unwrap(),
+            StoreId(Id::new("store").unwrap()),
+            Counter::new(0).unwrap(),
+            Revision::new(1).unwrap(),
+        );
+        let gap = |fault: HelperFault| {
+            let runner = History(fault);
+            let fault = crate::services::git::client::Git {
+                runner: &runner,
+                ctx: &ctx,
+                program: "git",
+                deadline: Duration::from_secs(5),
+                stop: &|| false,
+            }
+            .history(Path::new("/owned"), &"c".repeat(40), 0, 10)
+            .unwrap_err();
+            history_gap(&fault)
+        };
+        let failed = |code, signal| HelperFault::Failed {
+            code,
+            signal,
+            stderr: String::new(),
+        };
+        assert_eq!(gap(failed(Some(128), None)), "GitHistoryObjectUnavailable");
+        assert_eq!(gap(failed(None, Some(9))), "GitHistoryTerminated");
     }
 }
