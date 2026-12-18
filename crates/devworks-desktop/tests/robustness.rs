@@ -10,7 +10,7 @@ use devworks_core::protocol::provider::TranscriptBody;
 use devworks_desktop::backend::{Backend, Slot};
 use devworks_desktop::chat::{self, ATTACH_LABEL, AttachState, COMPOSER_LABEL, SEND_LABEL};
 use devworks_desktop::ops;
-use devworks_desktop::route::Route;
+use devworks_desktop::route::{NAV_ORDER, NavGroup, Route};
 use devworks_desktop::shell::Lifecycle;
 use devworks_desktop::theme;
 use eframe::egui::{self, accesskit::Role};
@@ -1661,4 +1661,198 @@ fn a_text_scale_beyond_the_largest_supported_is_clamped() {
     h.ctx.set_zoom_factor(4.0);
     settle(&mut h);
     assert_eq!(h.ctx.zoom_factor(), theme::MAX_TEXT_SCALE);
+}
+
+/// The main navigation's entries, top to bottom: every route button, the project picker, the
+/// Intelligence toggle and the Updates footer, each with its accessibility role.
+fn navigation_entries() -> Vec<(Role, &'static str, Option<Route>)> {
+    let group = |g: NavGroup| {
+        NAV_ORDER
+            .iter()
+            .copied()
+            .filter(move |r| r.screen().group == g)
+            .map(|r| (Role::Button, r.nav_label(), Some(r)))
+    };
+    let mut entries: Vec<_> = group(NavGroup::Global).collect();
+    entries.push((Role::ComboBox, "Selected project", None));
+    entries.extend(group(NavGroup::Project));
+    entries.push((Role::Button, "Intelligence", None));
+    entries.extend(group(NavGroup::Intelligence));
+    entries.extend(group(NavGroup::Bottom));
+    entries.push((Role::Button, "Updates", None));
+    entries
+}
+
+fn nav_entry<'t>(
+    h: &'t egui_kittest::Harness<'_, devworks_desktop::shell::Shell>,
+    role: Role,
+    label: &'t str,
+) -> egui_kittest::Node<'t> {
+    h.query_all_by_role_and_label(role, label)
+        .find(|n| n.rect().right() <= theme::NAV + 1.0)
+        .unwrap_or_else(|| panic!("navigation entry {label}"))
+}
+
+#[test]
+fn every_navigation_entry_is_clear_of_the_others_and_reachable_on_the_minimum_window() {
+    let root = Root::new("nav-bounds");
+    let engine = start(&root);
+    let entries = navigation_entries();
+    let bottom: Vec<&str> = NAV_ORDER
+        .iter()
+        .filter(|r| r.screen().group == NavGroup::Bottom)
+        .map(|r| r.nav_label())
+        .chain(["Updates"])
+        .collect();
+    for scale in [1.0, theme::MAX_TEXT_SCALE] {
+        let (w, hgt) = minimum(scale);
+        let mut h = harness(shell(&engine, &root, Script::default()), w, hgt);
+        h.step();
+        h.ctx.set_zoom_factor(scale);
+        h.state_mut().navigate(Route::Portfolio);
+        settle(&mut h);
+        assert!(
+            h.state().intelligence_open(),
+            "@{scale}: Intelligence opens by default"
+        );
+        // The bottom group stays put: on screen and clear of each other.
+        let fixed: Vec<egui::Rect> = bottom
+            .iter()
+            .map(|label| nav_entry(&h, Role::Button, label).rect())
+            .collect();
+        for (i, a) in fixed.iter().enumerate() {
+            assert!(in_content(*a), "@{scale}: {} at {a:?}", bottom[i]);
+            for (j, b) in fixed.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !a.shrink(0.5).intersects(*b),
+                    "@{scale}: {} at {a:?} overlaps {} at {b:?}",
+                    bottom[i],
+                    bottom[j]
+                );
+            }
+        }
+        // Everything above it is reachable by the mouse wheel without passing under it.
+        let title = h
+            .query_all_by_label("DevWorks")
+            .map(|n| n.rect())
+            .find(|r| r.right() <= theme::NAV)
+            .expect("navigation title");
+        let above = egui::Rect::from_min_max(
+            egui::pos2(0.0, title.bottom()),
+            egui::pos2(
+                theme::NAV,
+                fixed.iter().map(|r| r.top()).fold(f32::MAX, f32::min),
+            ),
+        )
+        .expand(0.5);
+        let visible = |h: &egui_kittest::Harness<'_, devworks_desktop::shell::Shell>,
+                       role: Role,
+                       label: &str| {
+            let r = nav_entry(h, role, label).rect();
+            if bottom.contains(&label) {
+                in_content(r)
+            } else {
+                above.contains_rect(r)
+            }
+        };
+        for &(role, label, route) in &entries {
+            for _ in 0..60 {
+                if visible(&h, role, label) {
+                    break;
+                }
+                let r = nav_entry(&h, role, label).rect();
+                let dy = if r.top() < above.top() { 40.0 } else { -40.0 };
+                h.event(egui::Event::PointerMoved(egui::pos2(
+                    theme::NAV / 2.0,
+                    above.top() + 20.0,
+                )));
+                h.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, dy),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::default(),
+                });
+                h.run_steps(3);
+            }
+            let r = nav_entry(&h, role, label).rect();
+            assert!(
+                visible(&h, role, label),
+                "@{scale}: {label} at {r:?} cannot be scrolled clear of the bottom group at \
+                 {:?}",
+                above.bottom()
+            );
+            // A pointer click at its centre lands on it, not on a neighbour drawn over it.
+            nav_entry(&h, role, label).click();
+            settle(&mut h);
+            match route {
+                Some(route) => assert_eq!(h.state().route(), route, "@{scale}: clicking {label}"),
+                None if role == Role::ComboBox => {
+                    assert!(
+                        egui::Popup::is_any_open(&h.ctx),
+                        "@{scale}: the picker opens"
+                    );
+                    h.key_press(egui::Key::Escape);
+                    settle(&mut h);
+                }
+                None if label == "Updates" => {
+                    let installed =
+                        |h: &egui_kittest::Harness<'_, devworks_desktop::shell::Shell>| {
+                            h.query_all_by_label_contains("Installed DevWorks")
+                                .next()
+                                .is_some()
+                        };
+                    assert!(installed(&h), "@{scale}: Updates opens");
+                    nav_entry(&h, role, label).click();
+                    settle(&mut h);
+                    assert!(!installed(&h), "@{scale}: Updates closes");
+                }
+                None => {
+                    assert!(
+                        !h.state().intelligence_open(),
+                        "@{scale}: Intelligence closes"
+                    );
+                    nav_entry(&h, role, label).click();
+                    settle(&mut h);
+                    assert!(
+                        h.state().intelligence_open(),
+                        "@{scale}: Intelligence reopens"
+                    );
+                }
+            }
+        }
+        // Tab reaches every entry, and each is on screen while it has focus.
+        h.state_mut().navigate(Route::Portfolio);
+        settle(&mut h);
+        let mut reached = std::collections::BTreeSet::new();
+        for _ in 0..400 {
+            h.key_press(egui::Key::Tab);
+            h.run_steps(2);
+            let Some(&(role, label, _)) = entries
+                .iter()
+                .find(|(role, label, _)| nav_entry(&h, *role, label).is_focused())
+            else {
+                continue;
+            };
+            let r = nav_entry(&h, role, label).rect();
+            assert!(
+                visible(&h, role, label),
+                "@{scale}: {label} has focus at {r:?}, out of view"
+            );
+            reached.insert(label);
+            if reached.len() == entries.len() {
+                break;
+            }
+        }
+        let missing: Vec<_> = entries
+            .iter()
+            .map(|(_, label, _)| *label)
+            .filter(|label| !reached.contains(label))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "@{scale}: Tab never reaches {missing:?}"
+        );
+        h.state_mut().on_exit();
+    }
 }
