@@ -221,8 +221,10 @@ jobs:
     needs: test_scope
     if: ${{ !cancelled() && needs.test_scope.outputs.engine != 'false' }}
     runs-on: ubuntu-latest
-    # Leave time for the real Chrome check after the full engine suite.
-    timeout-minutes: 60
+    # Main runs on 2026-12-15..18 took 40-59 minutes (build about 9, tests/runs.rs about 17), and runs
+    # 50201673238 and 50270752497 were cancelled at 60 while passing. 90 keeps a typical run under
+    # 70% (DW-684); split out tests/runs.rs if typical runs pass 63 minutes.
+    timeout-minutes: 90
     steps:
       # The engine partition builds as much as the desktop one, which outgrew the runner's disk.
       - name: Free runner disk space
