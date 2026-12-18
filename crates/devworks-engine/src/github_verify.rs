@@ -12,7 +12,7 @@ use devworks_core::ports::storage::{
 };
 use devworks_core::protocol::{Counter, Id, OperationState, Revision};
 use devworks_core::services::effect::{EffectOutcome, JournaledEffect};
-use devworks_core::services::git::client::Git;
+use devworks_core::services::git::client::{Git, GitFault};
 use devworks_core::services::git::helper::{HelperFault, HelperLimits, HelperRunner};
 use devworks_core::services::github::{GitHubService, verification};
 use devworks_core::services::runs::ControlService;
@@ -122,13 +122,18 @@ impl Verifier {
             stop: &stopped,
         };
         // Re-verify against the immutable commit's committed check manifest before launching any container.
-        let Ok(Some(manifest_bytes)) = git.show_blob(
+        let manifest_bytes = match git.show_blob(
             &location,
             &job.checkout,
             verification::CHECKS_MANIFEST_PATH,
             65_536,
-        ) else {
-            return Ok(None);
+        ) {
+            Ok(Some(bytes)) => bytes,
+            // A signal ended Git before any container started: retry, not "no manifest".
+            Err(GitFault::Helper(fault @ HelperFault::Failed { code: None, .. })) => {
+                return Err(fault);
+            }
+            _ => return Ok(None),
         };
         let checks = verification::parse_manifest(&manifest_bytes);
         if !checks.iter().any(|check| {
@@ -138,8 +143,12 @@ impl Verifier {
         }) {
             return Ok(None);
         }
-        let Ok(archive) = git.archive_commit(&location, &job.checkout, LIMIT) else {
-            return Ok(None);
+        let archive = match git.archive_commit(&location, &job.checkout, LIMIT) {
+            Ok(archive) => archive,
+            Err(GitFault::Helper(fault @ HelperFault::Failed { code: None, .. })) => {
+                return Err(fault);
+            }
+            Err(_) => return Ok(None),
         };
         if stopped()
             || self
@@ -259,6 +268,13 @@ impl JournaledEffect for Verifier {
         }
         let witness = match self.execute_once(operation, cancelled) {
             Ok(witness) => witness,
+            // Only a Git read of the commit that a signal ended returns this, before any
+            // container started, so the dispatcher may run the attempt again.
+            Err(fault @ HelperFault::Failed { code: None, .. }) => {
+                return EffectOutcome::NotApplied(format!(
+                    "GitHub verification could not read its commit: git {fault}"
+                ));
+            }
             Err(_) => {
                 return EffectOutcome::Unknown(
                     "GitHub verification waits for its recorded result".into(),

@@ -2429,16 +2429,61 @@ fn shared_repo_triage_verifies_trusted_checks_and_handles_setup_or_runner_failur
     assert_eq!(alpha_case_before.state, "NeedsProof");
     assert_eq!(beta_case.state, "AwaitingDecision");
 
+    // On Unix the verifier's Git kills itself once while reading the checks manifest. That
+    // attempt must be retried, not settled as a commit without checks.
+    #[cfg(unix)]
+    let (git_program, kill_once) = {
+        let real = std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
+        assert!(!real.is_empty(), "a Git on PATH");
+        let kill_once = h.root.join("kill-manifest-read-once");
+        let fake = h.root.join("killed-git");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n  *github-checks.json*)\n    \
+                 if [ -e '{once}' ]; then rm -f '{once}'; kill -9 $$; fi ;;\nesac\n\
+                 exec '{real}' \"$@\"\n",
+                once = kill_once.display(),
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&kill_once, "").unwrap();
+        (fake.display().to_string(), kill_once)
+    };
+    #[cfg(not(unix))]
+    let git_program = "git".to_owned();
+
     // Run verifier outbox, including simulated restart recovery via observe_unknown!
     let verify_consumer = devworks_engine::github_verify::Verifier::consumer(
         github.clone(),
         store.clone(),
         helpers.clone(),
         control.clone(),
-        "git".into(),
+        git_program,
     );
     let verify_outbox = dispatcher(&h, store.clone(), vec![verify_consumer]);
     runtime().block_on(verify_outbox.run_until_idle()).unwrap();
+    #[cfg(unix)]
+    {
+        assert!(!kill_once.exists(), "the manifest read was killed once");
+        let retrying = read(store.as_ref(), |s| {
+            s.github()
+                .github_triage_case(&key_50, &ProjectId(id("proj-alpha")))
+        })
+        .unwrap();
+        assert_eq!(
+            retrying.state, "NeedsProof",
+            "a killed manifest read waits for its retry"
+        );
+        h.advance(1_000);
+        runtime().block_on(verify_outbox.run_until_idle()).unwrap();
+    }
 
     let alpha_case_after = read(store.as_ref(), |s| {
         s.github()

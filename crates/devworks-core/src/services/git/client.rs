@@ -386,7 +386,9 @@ impl Git<'_> {
         self.run(dir, &["archive", "--format=tar", oid], max_bytes)
     }
 
-    /// Reads one committed file blob at `oid:path` without touching the working tree.
+    /// Reads one committed file blob at `oid:path` without touching the working tree. `None`
+    /// means Git answered that the path is not in the commit; a Git that a signal ended is an
+    /// error (`GitFault::terminated`), not an absent file.
     pub fn show_blob(
         &self,
         dir: &Path,
@@ -408,7 +410,7 @@ impl Git<'_> {
         let spec = format!("{oid}:{path}");
         match self.run(dir, &["show", &spec], max_bytes) {
             Ok(bytes) => Ok(Some(bytes)),
-            Err(GitFault::Helper(HelperFault::Failed { .. })) => Ok(None),
+            Err(GitFault::Helper(HelperFault::Failed { code: Some(_), .. })) => Ok(None),
             Err(other) => Err(other),
         }
     }
@@ -2489,6 +2491,70 @@ mod tests {
         assert_eq!(w[0].branch.as_deref(), Some("refs/heads/main"));
         assert_eq!(w[1].branch, None);
         assert_eq!(w[1].head.as_deref(), Some(oid.as_str()));
+    }
+
+    #[test]
+    fn show_blob_reads_an_exit_code_as_absent_and_a_signal_as_a_fault() {
+        use crate::context::PrincipalKind;
+        use crate::protocol::{ActorId, Counter, Id, Revision, StoreId};
+        // `git show` answers: exit 128 when the path is not in the commit, or a kill.
+        struct Show(HelperFault);
+        impl HelperRunner for Show {
+            fn run(
+                &self,
+                _: &InvocationContext,
+                spec: ProcessSpec,
+                _: HelperLimits,
+                _: &(dyn Fn() -> bool + Sync),
+            ) -> Result<Vec<u8>, HelperFault> {
+                if spec.args.iter().any(|a| a == "rev-parse") {
+                    return Ok("c".repeat(40).into_bytes());
+                }
+                assert!(spec.args.iter().any(|a| a == "show"), "{:?}", spec.args);
+                Err(self.0.clone())
+            }
+        }
+        let ctx = InvocationContext::new(
+            ActorId(Id::new("host").unwrap()),
+            PrincipalKind::Host,
+            Id::new("invocation").unwrap(),
+            Id::new("git").unwrap(),
+            StoreId(Id::new("store").unwrap()),
+            Counter::new(0).unwrap(),
+            Revision::new(1).unwrap(),
+        );
+        let oid = "c".repeat(40);
+        let read = |fault: HelperFault| {
+            let runner = Show(fault);
+            Git {
+                runner: &runner,
+                ctx: &ctx,
+                program: "git",
+                deadline: Duration::from_secs(5),
+                stop: &|| false,
+            }
+            .show_blob(
+                Path::new("/owned"),
+                &oid,
+                ".devworks/github-checks.json",
+                1024,
+            )
+        };
+        let absent = read(HelperFault::Failed {
+            code: Some(128),
+            signal: None,
+            stderr: "fatal: path does not exist".into(),
+        });
+        assert!(matches!(absent, Ok(None)), "{absent:?}");
+        let killed = read(HelperFault::Failed {
+            code: None,
+            signal: Some(9),
+            stderr: String::new(),
+        });
+        assert!(
+            killed.as_ref().is_err_and(GitFault::terminated),
+            "{killed:?}"
+        );
     }
 }
 

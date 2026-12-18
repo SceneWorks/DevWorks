@@ -21,7 +21,7 @@ use devworks_core::providers::context::{
     ContentBlock, GenerationParameters, Message, MessageRole, ProviderContext, TextBlock,
 };
 use devworks_core::services::artifacts::evidence::Evidence;
-use devworks_core::services::git::client::Git;
+use devworks_core::services::git::client::{Git, GitFault};
 use devworks_core::services::git::helper::HelperRunner;
 use devworks_core::services::github::{GitHubService, triage, triage_case, verification};
 use devworks_core::services::prices::CatalogPriceResolver;
@@ -111,14 +111,15 @@ impl TriageWorker {
         Ok(())
     }
 
+    /// Reads each destination's committed checks. A Git read that a signal ended is an error.
     fn populate_checks(
         &self,
         ctx: &InvocationContext,
         input: &mut triage_case::TriageInput,
         abandoned: &Cancellation,
-    ) {
+    ) -> Result<(), GitFault> {
         let Some((helpers, program)) = &self.git_helpers else {
-            return;
+            return Ok(());
         };
         let stop = || self.stop.is_cancelled() || abandoned.is_cancelled();
         let git = Git {
@@ -128,22 +129,7 @@ impl TriageWorker {
             deadline: Duration::from_secs(10),
             stop: &stop,
         };
-        for destination in &mut input.destinations {
-            if stop() {
-                break;
-            }
-            let Some(oid) = destination.indexed_commit.as_deref() else {
-                continue;
-            };
-            if let Ok(Some(bytes)) = git.show_blob(
-                Path::new(&destination.repository_location),
-                oid,
-                verification::CHECKS_MANIFEST_PATH,
-                65_536,
-            ) {
-                destination.checks = verification::parse_manifest(&bytes);
-            }
-        }
+        read_checks(&git, &mut input.destinations)
     }
 
     async fn run(
@@ -180,12 +166,22 @@ impl TriageWorker {
             let cancellation = abandoned.clone();
             let enriched = tokio::task::spawn_blocking(move || {
                 let mut input = input;
-                worker.populate_checks(&context, &mut input, &cancellation);
-                input
+                worker
+                    .populate_checks(&context, &mut input, &cancellation)
+                    .map(|()| input)
             })
             .await;
             match enriched {
-                Ok(input) => input,
+                Ok(Ok(input)) => input,
+                // Nothing was asked of the model yet: retry rather than classify without checks.
+                Ok(Err(fault)) => {
+                    let reason = format!("GitHub triage could not read repository checks: {fault}");
+                    return if observe {
+                        EffectResult::Unknown(reason)
+                    } else {
+                        EffectResult::NotApplied(reason)
+                    };
+                }
                 Err(_) => {
                     return EffectResult::Unknown("GitHub triage checks are unavailable".into());
                 }
@@ -235,6 +231,34 @@ impl TriageWorker {
             }
         }
     }
+}
+
+/// Reads the committed checks manifest of each destination with an indexed commit. A Git read
+/// that a signal ended stops with that fault, so no destination records an empty checks list
+/// for a manifest that was never read; any other unreadable manifest leaves no checks.
+fn read_checks(
+    git: &Git<'_>,
+    destinations: &mut [triage_case::TriageDestination],
+) -> Result<(), GitFault> {
+    for destination in destinations {
+        if (git.stop)() {
+            break;
+        }
+        let Some(oid) = destination.indexed_commit.as_deref() else {
+            continue;
+        };
+        match git.show_blob(
+            Path::new(&destination.repository_location),
+            oid,
+            verification::CHECKS_MANIFEST_PATH,
+            65_536,
+        ) {
+            Ok(Some(bytes)) => destination.checks = verification::parse_manifest(&bytes),
+            Err(fault) if fault.terminated() => return Err(fault),
+            Ok(None) | Err(_) => {}
+        }
+    }
+    Ok(())
 }
 
 impl DeliveryHandler for TriageWorker {
@@ -568,4 +592,120 @@ pub(crate) async fn run(
             },
         )
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devworks_core::ports::process::ProcessSpec;
+    use devworks_core::ports::storage::{
+        AccessMode, ApplicationStore, ReadSnapshot, StoreInfo, WriteJob,
+    };
+    use devworks_core::protocol::{ActorId, ProjectId, StoreId};
+    use devworks_core::services::git::helper::{HelperFault, HelperLimits};
+
+    /// `git show` per checkout: a manifest, exit 128 (no manifest in the commit), or a kill.
+    struct Show;
+    impl HelperRunner for Show {
+        fn run(
+            &self,
+            _: &InvocationContext,
+            spec: ProcessSpec,
+            _: HelperLimits,
+            _: &(dyn Fn() -> bool + Sync),
+        ) -> Result<Vec<u8>, HelperFault> {
+            if spec.args.iter().any(|a| a == "rev-parse") {
+                return Ok("c".repeat(40).into_bytes());
+            }
+            assert!(spec.args.iter().any(|a| a == "show"), "{:?}", spec.args);
+            match spec.cwd.as_deref().and_then(Path::to_str) {
+                Some("/manifest") => Ok(serde_json::to_vec(&json!({"checks": [{
+                    "id": "unit-suite",
+                    "description": "Run unit tests",
+                    "image": format!("ghcr.io/acme/rust-ci@sha256:{}", "a".repeat(64)),
+                    "argv": ["cargo", "test"],
+                }]}))
+                .unwrap()),
+                Some("/absent") => Err(HelperFault::Failed {
+                    code: Some(128),
+                    signal: None,
+                    stderr: "fatal: path does not exist".into(),
+                }),
+                _ => Err(HelperFault::Failed {
+                    code: None,
+                    signal: Some(9),
+                    stderr: String::new(),
+                }),
+            }
+        }
+    }
+
+    /// Names a store for the host context; the checks read never touches it.
+    struct NoStore;
+    impl ApplicationStore for NoStore {
+        fn info(&self) -> StoreInfo {
+            StoreInfo {
+                store_id: StoreId(Id::new("store").unwrap()),
+                restore_epoch: 0,
+                boot_id: None,
+                host_actor: ActorId(Id::new("host").unwrap()),
+                access: AccessMode::ReadWrite,
+            }
+        }
+        fn submit_write(&self, _: WriteOptions, _: Box<dyn WriteJob>) -> Result<(), StorageError> {
+            unreachable!("the checks read writes nothing")
+        }
+        fn read(
+            &self,
+            _: &ReadOptions,
+            _: &mut dyn FnMut(&dyn ReadSnapshot) -> Result<(), StorageError>,
+        ) -> Result<(), StorageError> {
+            unreachable!("the checks read reads no store")
+        }
+    }
+
+    fn destination(location: &str) -> triage_case::TriageDestination {
+        triage_case::TriageDestination {
+            project_id: ProjectId(Id::new("project").unwrap()),
+            repository_id: Id::new("repository").unwrap(),
+            repository_location: location.into(),
+            indexed_commit: Some("c".repeat(40)),
+            project_name: "Project".into(),
+            project_description: String::new(),
+            checks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn triage_reads_checks_and_refuses_to_record_none_when_git_is_killed() {
+        let ctx = HostIngress::new(&NoStore).context(
+            ActorId(Id::new("host").unwrap()),
+            PrincipalKind::Host,
+            Id::new("invocation").unwrap(),
+            Id::new("git").unwrap(),
+            Counter::new(0).unwrap(),
+            Revision::new(1).unwrap(),
+        );
+        let git = Git {
+            runner: &Show,
+            ctx: &ctx,
+            program: "git",
+            deadline: Duration::from_secs(5),
+            stop: &|| false,
+        };
+        let mut read = vec![destination("/manifest"), destination("/absent")];
+        read_checks(&git, &mut read).unwrap();
+        assert_eq!(read[0].checks.len(), 1);
+        assert_eq!(read[0].checks[0].id.as_str(), "unit-suite");
+        assert!(read[1].checks.is_empty());
+
+        let mut killed = vec![destination("/killed"), destination("/manifest")];
+        let fault = read_checks(&git, &mut killed).unwrap_err();
+        assert!(fault.terminated(), "{fault}");
+        assert!(
+            fault.to_string().contains("terminated by signal 9"),
+            "{fault}"
+        );
+        assert!(killed.iter().all(|d| d.checks.is_empty()));
+    }
 }
