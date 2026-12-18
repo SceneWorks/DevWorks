@@ -493,7 +493,16 @@ impl KnowledgeCtl<'_, '_> {
     }
 
     pub(super) fn apply_documents(&mut self, slot: DocumentSlot, reply: Reply) {
+        let docs = &self.knowledge.documents;
+        let covered = matches!(slot, DocumentSlot::Search(g) if g == docs.search_generation)
+            || matches!(slot, DocumentSlot::Citation(g) if g == docs.citation_generation)
+            || matches!(slot, DocumentSlot::Source(g) if g == docs.source_generation);
         self.apply_document_reply(slot, reply);
+        // A check started earlier in this reply batch, before this content arrived, does not
+        // cover it: void that check so the recheck below covers what is now shown.
+        if covered && self.knowledge.documents.validating_access {
+            self.knowledge.documents.visibility_changed();
+        }
         self.recheck_document_access();
     }
 

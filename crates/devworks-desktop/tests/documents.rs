@@ -645,6 +645,119 @@ fn selecting_a_row_during_an_access_check_keeps_cached_results_hidden_until_chec
     );
 }
 
+/// A stale access-check reply and a search reply applied in one batch: the check that the
+/// stale reply starts again must not discard the search results that arrive after it.
+#[test]
+fn a_search_reply_batched_after_a_stale_access_check_keeps_its_results() {
+    let root = Root::new("documents-batched-recheck");
+    let engine = start(&root);
+    let backend = engine.backend();
+    let script = Script::default();
+    let meadow = root.file("meadow.txt", b"Retained meadow evidence.");
+    let forest = root.file("forest.txt", b"Retained forest evidence.");
+    script.files.lock().unwrap().push(vec![meadow]);
+    script.files.lock().unwrap().push(vec![forest]);
+    let reads = Gate::holding_replies("documents.read");
+    let searches = Gate::holding_replies("documents.search");
+    let mut h = harness(
+        shell_with(
+            Ok(searches.over(reads.over(backend.clone()))),
+            &root,
+            script,
+            None,
+        ),
+        1440.0,
+        900.0,
+    );
+    settle(&mut h);
+    open_tab(&mut h);
+    click(&mut h, Role::Button, "Import document…");
+    let meadow = h.state().knowledge.documents.selected.clone().unwrap();
+    click(&mut h, Role::Button, "Import document…");
+    step_until(
+        &mut h,
+        "the second document is imported and selected",
+        |shell| {
+            shell
+                .knowledge
+                .documents
+                .selected
+                .as_ref()
+                .is_some_and(|v| v.artifact_id != meadow.artifact_id)
+        },
+    );
+    wait_for_access(&mut h);
+    act(&mut h, Role::Button, "Index document");
+    wait_for_index(&mut h, &root);
+    act_until(&mut h, Role::Button, "meadow.txt", |shell| {
+        shell
+            .knowledge
+            .documents
+            .selected
+            .as_ref()
+            .map(|v| &v.version_id)
+            == Some(&meadow.version_id)
+    });
+    wait_for_access(&mut h);
+
+    // An access check of the selected document is held at the read gate.
+    reads.close();
+    searches.close();
+    h.state_mut().refresh_visible();
+    h.step();
+    assert!(h.state().knowledge.documents.validating_access);
+    // A search voids that check; its reply is held at the search gate.
+    h.get_by_role_and_label(Role::TextInput, "Search documents")
+        .focus();
+    h.step();
+    h.get_by_role_and_label(Role::TextInput, "Search documents")
+        .type_text("forest");
+    h.step();
+    let search = h.state().knowledge.documents.search_generation;
+    h.get_by_role_and_label(Role::Button, "Search documents")
+        .click();
+    h.step();
+    h.step();
+    assert_ne!(
+        h.state().knowledge.documents.search_generation,
+        search,
+        "the search was sent"
+    );
+    // Release the stale check's reply, then the search reply, without drawing a frame, so
+    // the next frame applies both in that order.
+    let released = |gate: &Gate| {
+        assert!(gate.has_waiter(), "the reply is held");
+        gate.open();
+        let deadline = std::time::Instant::now() + SETTLE_BOUND;
+        while gate.has_waiter() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the held reply was released"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // The released worker sends its reply right after leaving the gate.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    released(&reads);
+    released(&searches);
+    h.step();
+    step_until(&mut h, "the search results are checked", |shell| {
+        let docs = &shell.knowledge.documents;
+        !docs.validating_access && docs.results.is_some()
+    });
+    let passages = &h
+        .state()
+        .knowledge
+        .documents
+        .results
+        .as_ref()
+        .unwrap()
+        .passages;
+    assert_eq!(passages.len(), 1, "the checked search result is kept");
+    wait_for_text(&mut h, "Open citation · Line 1");
+}
+
 #[test]
 fn refresh_discards_cached_content_moved_out_of_general() {
     let root = Root::new("documents-cached-scope");
