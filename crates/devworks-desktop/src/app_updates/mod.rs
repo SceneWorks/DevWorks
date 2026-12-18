@@ -520,7 +520,7 @@ pub fn launch_helper(profile: &Path, approval: InstallApproval) -> Result<(), St
         if previous.stage.outcome().is_none() || previous.stage == Stage::RecoveryRequired {
             return Err("Resolve the previous installation before starting a new update.".into());
         }
-        exchange::retire_previous(&install, &previous);
+        exchange::retire_previous(&install, &previous, &journal.approval.stage.manifest_digest);
     }
     startup::spawn_helper(&install, journal, &entry, &cookie)
 }
