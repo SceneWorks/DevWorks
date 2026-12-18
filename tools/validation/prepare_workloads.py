@@ -607,6 +607,7 @@ CONTRIBUTION_SOURCES = {
     "EventHandler": [f"{ENGINE_TESTS}/packages/event_intents.rs", f"{ENGINE_TESTS}/packages.rs"],
     "ContextHook": [f"{ENGINE_TESTS}/packages/contributions.rs", f"{ENGINE_TESTS}/packages/compact_inspection.rs"],
     "Content": [f"{ENGINE_TESTS}/packages/contributions.rs", f"{ENGINE_TESTS}/packages/help_guides.rs"],
+    "EvalSuite": [f"{ENGINE_TESTS}/packages/eval_suites.rs", f"{ENGINE_TESTS}/eval_suites.rs"],
     "Provider": [f"{ENGINE_TESTS}/providers/packages.rs", f"{ENGINE_TESTS}/providers/package_inference.rs"],
     "NativeUi": [f"{ENGINE_TESTS}/packages.rs", "crates/devworks-desktop/tests/packages.rs"],
 }
@@ -639,7 +640,8 @@ def package_inputs(case, full, native):
         if not any(row["id"] == f"contribution-{kind}" and row["typedValid"]
                    and row["schemaValid"] for row in manifest_fixtures):
             raise ValueError(f"recorded contribution fixture is missing for {kind}")
-    kinds = sorted(CONTRIBUTION_SOURCES)
+    # EventHandler leads so the round-robin assignment gives it three of the twenty slots.
+    kinds = ["EventHandler", *sorted(kind for kind in CONTRIBUTION_SOURCES if kind != "EventHandler")]
     expected = dict(contributionKinds=len(kinds), mcpTransports=2, instances=20,
                     sourceEvents=10_000, subscribingHandlers=3, plannedDeliveries=30_000)
     prepared = expected if full else {**expected, "sourceEvents": 100, "plannedDeliveries": 300}

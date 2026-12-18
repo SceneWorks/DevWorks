@@ -68,6 +68,8 @@ contribs=[
 manifest={'packageId':'fixture','version':'1.2.3','publisherId':'publisher-a','protocolMin':{'major':1,'minor':0},'protocolMax':{'major':1,'minor':0},'minimumHostVersion':'1.0.0','dependencies':[],'runtimes':[],'schemaAssets':[],'requestedLimits':{'maxConcurrent':4,'queueCapacity':32,'maxMemoryBytes':'268435456','streamCreditBytes':262144},'targets':[{'targetTriple':'aarch64-apple-darwin','entrypoint':'bin/helper'}],'files':[{'path':'bin/helper','sha256':A,'byteLength':'100'},{'path':'help.md','sha256':A,'byteLength':'20'}],'helpFile':'help.md','stateSchema':schema,'configurationSchema':schema,'requestedPermissions':[{'kind':'WorktreeRead'},{'kind':'Inference'},{'kind':'StateWrite'},{'kind':'UiContribution'}],'contributions':contribs}
 add('all-eight-contribution-categories','package-manifest',manifest)
 for i,c in enumerate(contribs):v=cp(manifest);v['contributions']=[c];add('contribution-'+c['kind'],'package-manifest',v)
+# EvalSuite arrives at manifest schema revision 4, so its case names that revision's document.
+v=cp(manifest);v['contributions']=[{'kind':'EvalSuite','meta':meta('evals'),'directory':'evals'}];add('contribution-EvalSuite','package-manifest.r4',v)
 mut('reject-contribution-namespace-hijack','package-manifest',manifest,lambda v:v['contributions'][0]['meta'].update({'id':'core/semantic'}),schema=True)
 mut('reject-aliased-package-files','package-manifest',manifest,lambda v:v['files'].append({'path':'BIN/helper','sha256':A,'byteLength':'1'}),schema=True)
 mut('reject-package-traversal','package-manifest',manifest,lambda v:v['files'][0].update({'path':'../helper'}),schema=True)
