@@ -297,6 +297,9 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       # checkout runs git clean -ffdx, so build output kept between runs lives outside the
       # workspace. The runner service keeps the PATH from its configuration, which may predate rustup.
+      # Runners on one Mac share its dev-host volume. When it has less than MACOS_CACHE_MIN_FREE_KIB
+      # free, prepare removes caches of that Mac's idle runners, then this runner's own, and fails
+      # only if the volume is still short (tools/ci/mac-build-cache.py describes the rules).
       - name: Prepare the persistent build cache on a self-hosted Mac
         id: prepare_mac_cache
         if: runner.environment == 'self-hosted'
