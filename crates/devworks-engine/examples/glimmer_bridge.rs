@@ -89,6 +89,17 @@ fn main() -> Result<()> {
         serde_json::to_writer(io::stdout().lock(), &verdict)?;
         return Ok(());
     }
+    #[cfg(all(
+        feature = "glimmer-proof",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
+    if let [mode, root] = args.as_slice()
+        && mode == "memory"
+    {
+        serde_json::to_writer(io::stdout().lock(), &capture::memory(root)?)?;
+        return Ok(());
+    }
     if let Some(out) = args.get(if args.first().is_some_and(|mode| mode == "reference") {
         1
     } else {
@@ -136,6 +147,7 @@ fn main() -> Result<()> {
     )?;
     if let Some(witnesses) = group.witnesses.take() {
         use std::io::Write;
+        evidence::copy_load_evidence(&mut report, &witnesses);
         let bytes = serde_json::to_vec(&witnesses)?;
         fs::File::create_new(out.join("witnesses.json"))?.write_all(&bytes)?;
         report["witness_digest"] =

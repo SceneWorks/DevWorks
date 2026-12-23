@@ -5,6 +5,63 @@ use devworks_core::services::evals::rollout_capture::{
     DataPermissionBinding, RolloutDestination, sha256_digest_ref,
 };
 
+pub(super) const PREFIX_BYTES: u64 = 1 << 30;
+pub(super) const NEW_TOKENS: u32 = 2048;
+const CONTEXT: usize = 8192;
+const TRAINING_CONTEXT: usize = 4096;
+
+pub(super) fn load_spec(root: &str, backend: &str, capture: bool) -> core_llm::LoadSpec {
+    let mut spec = core_llm::LoadSpec::dense(root);
+    // Resumed training needs the resident adapter path. Capture always
+    // measures the pinned unadapted BF16 model and has no adapter argument.
+    if capture {
+        spec.prefix_cache_bytes = Some(PREFIX_BYTES);
+        if backend == "mlx-llama" {
+            spec = spec
+                .with_layer_residency(core_llm::LayerResidency::Sequential)
+                .with_offload_policy(core_llm::OffloadPolicy::Sequential);
+        }
+    }
+    spec
+}
+
+pub(super) fn policy_report(spec: &core_llm::LoadSpec) -> Value {
+    json!({
+        "layer_residency":if spec.layer_residency.is_sequential() {"sequential"} else {"resident"},
+        "offload_policy":if spec.offload_policy.is_sequential() {"sequential"} else {"resident"},
+        "prefix_cache_bytes":spec.prefix_cache_bytes.unwrap_or(PREFIX_BYTES),
+        "max_context_tokens":CONTEXT, "max_new_tokens":NEW_TOKENS, "training_max_seq_len":TRAINING_CONTEXT,
+    })
+}
+
+pub(super) fn check_context(prompt: usize, scored: bool) -> Result<()> {
+    let limit = if scored { TRAINING_CONTEXT } else { CONTEXT };
+    if prompt > limit - NEW_TOKENS as usize {
+        return Err("Glimmer capture exceeds planned request geometry".into());
+    }
+    Ok(())
+}
+
+pub(super) fn check_stream(staged: bool, observation: &Value) -> Result<()> {
+    if !staged && observation.is_null() {
+        return Ok(());
+    }
+    let passes = observation["passes"]
+        .as_u64()
+        .ok_or("missing layer stream counters")?;
+    let layers = passes.checked_mul(52).ok_or("invalid stream pass count")?;
+    if !staged
+        || passes == 0
+        || observation["layers_per_pass"] != 52
+        || observation["layers_materialized"] != layers
+        || observation["view_drains"] != layers
+        || observation["vision_encoder_loaded"] != false
+    {
+        return Err("missing or inconsistent staged Glimmer readback".into());
+    }
+    Ok(())
+}
+
 pub(super) struct Contract {
     pub config: PilotRunConfig,
     pub task: native::DevWorksGrpoTaskSpec,
@@ -50,7 +107,7 @@ pub(super) fn contract(job_id: &str) -> Result<Contract> {
     config.initial_policy_version = policy.policy_version.clone();
     config.train_dataset_manifest_digest = manifest.clone();
     config.producer_revision = sha256_digest_ref(include_bytes!("capture.rs"));
-    config.max_seq_len = 4096;
+    config.max_seq_len = TRAINING_CONTEXT;
     config.validate(&Redactor::new())?;
     Ok(Contract {
         config,
@@ -133,6 +190,7 @@ pub(super) fn verify(out: &Path, id: &str) -> Result<Value> {
         )?;
         let attempt = format!("{id}-draw-{i}");
         let trace = check_trace(sampler, &policy, &attempt, None)?;
+        check_context(trace.prompt_token_ids.len(), true)?;
         let turn = trace.to_rollout_turn_from_context(Some(&policy))?;
         let witness = native::grade_devworks_episode_in_throwaway_workspace(
             &task,
@@ -166,6 +224,7 @@ pub(super) fn verify(out: &Path, id: &str) -> Result<Value> {
         let row = &witnesses["continuations"][i];
         let attempt = format!("{id}-{}", kind.replace('_', "-"));
         let trace = check_trace(row, &policy, &attempt, (i == 1).then_some(id))?;
+        check_context(trace.prompt_token_ids.len(), false)?;
         if row["kind"] != kind
             || trace.sampling_support
                 != native::SamplingSupport::from_sampling(&core_llm::Sampling::greedy(), None)
@@ -202,6 +261,20 @@ pub(super) fn verify(out: &Path, id: &str) -> Result<Value> {
     {
         return Err("missing device observations".into());
     }
+    let spec = load_spec("", backend, true);
+    if witnesses["load_policy"] != policy_report(&spec)
+        || !witnesses["settled_prefix_cache_bytes"]
+            .as_u64()
+            .is_some_and(|n| n <= PREFIX_BYTES)
+        || witnesses.get("stream_observation").is_none()
+    {
+        return Err("load mode or settled prefix exceeds the capture plan".into());
+    }
+    check_stream(
+        spec.layer_residency.is_sequential(),
+        &witnesses["stream_observation"],
+    )?;
+    copy_load_evidence(&mut expected, &witnesses);
     expected["schema_version"] = json!("devworks.glimmer_bridge.v1");
     expected["mode"] = json!("capture");
     expected["backend"] = json!(backend);
@@ -221,6 +294,16 @@ pub(super) fn verify(out: &Path, id: &str) -> Result<Value> {
     }))
 }
 
+pub(super) fn copy_load_evidence(receipt: &mut Value, witnesses: &Value) {
+    for field in [
+        "load_policy",
+        "settled_prefix_cache_bytes",
+        "stream_observation",
+    ] {
+        receipt[field] = witnesses[field].clone();
+    }
+}
+
 fn check_trace(
     row: &Value,
     policy: &native::PolicyIdentity,
@@ -231,7 +314,8 @@ fn check_trace(
     let context = trace_context(policy, attempt, lookup);
     let n = trace.sampled_token_ids.len();
 
-    if trace.trace_context != Some(context)
+    if n > NEW_TOKENS as usize
+        || trace.trace_context != Some(context)
         || trace.policy_identity.as_ref() != Some(policy)
         || trace.finish_reason != core_llm::FinishReason::Stop
         || !trace
@@ -343,12 +427,14 @@ fn persisted_evidence_is_bound_to_the_capture_job_and_scope() -> Result<()> {
         continuations.push(json!({"kind":kind,"trace":trace}));
     }
     let device = json!({"backend":"mlx","device":"metal","source":"mlx-selected-stream","observations":6,"compute_capability":null});
+    let observations = json!({"passes":6,"layers_per_pass":52,"layers_materialized":312,"view_drains":312,"vision_encoder_loaded":false});
     let witnesses = serde_json::to_vec(
-        &json!({"device":device,"scope":scope,"task":task,"rewards":rewards,"samplers":samplers,"continuations":continuations}),
+        &json!({"load_policy":policy_report(&load_spec("", "mlx-llama", true)), "settled_prefix_cache_bytes":PREFIX_BYTES,"stream_observation":observations,"device":device,"scope":scope,"task":task,"rewards":rewards,"samplers":samplers,"continuations":continuations}),
     )?;
     let bundle = seal_rollout_bundle(bundle, &Redactor::new())?;
     let job = config.to_native_training_job_spec()?;
     let mut report = approval(&config, &bundle, policy, &permissions)?.validate(&job, &bundle)?;
+    copy_load_evidence(&mut report, &serde_json::from_slice(&witnesses)?);
     report["schema_version"] = json!("devworks.glimmer_bridge.v1");
     report["backend"] = json!("mlx-llama");
     report["device"] = device;
@@ -370,6 +456,9 @@ fn persisted_evidence_is_bound_to_the_capture_job_and_scope() -> Result<()> {
         ("receipt", "/job_digest"),
         ("receipt", "/bundle_digest"),
         ("receipt", "/device/source"),
+        ("receipt", "/load_policy/layer_residency"),
+        ("witnesses", "/stream_observation/view_drains"),
+        ("witnesses", "/settled_prefix_cache_bytes"),
         ("rollout", "/episodes/0/attempt_id"),
         ("witnesses", "/scope/effort"),
         ("witnesses", "/samplers/0/answer"),
@@ -382,6 +471,42 @@ fn persisted_evidence_is_bound_to_the_capture_job_and_scope() -> Result<()> {
         fs::write(&file, serde_json::to_vec(&tampered)?)?;
         assert!(verify(out, id).is_err(), "{path}");
         fs::write(file, original)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bounded_staging_is_only_for_mlx_capture() -> Result<()> {
+    for (backend, capture, staged) in [
+        ("mlx-llama", true, true),
+        ("mlx-llama", false, false),
+        ("candle-llama", true, false),
+        ("candle-llama", false, false),
+    ] {
+        let spec = load_spec("snapshot", backend, capture);
+        assert_eq!(spec.layer_residency.is_sequential(), staged);
+        assert_eq!(spec.offload_policy.is_sequential(), staged);
+        assert_eq!(spec.prefix_cache_bytes, capture.then_some(PREFIX_BYTES));
+    }
+    for (prompt, scored) in [(2048, true), (6144, false)] {
+        check_context(prompt, scored)?;
+        assert!(check_context(prompt + 1, scored).is_err());
+    }
+    check_stream(false, &Value::Null)?;
+    assert!(check_stream(true, &Value::Null).is_err());
+    let stream = json!({"passes":2,"layers_per_pass":52,"layers_materialized":104,"view_drains":104,"vision_encoder_loaded":false});
+    check_stream(true, &stream)?;
+    assert!(check_stream(false, &stream).is_err());
+    for key in [
+        "passes",
+        "layers_per_pass",
+        "layers_materialized",
+        "view_drains",
+        "vision_encoder_loaded",
+    ] {
+        let mut invalid = stream.clone();
+        invalid[key] = json!(0);
+        assert!(check_stream(true, &invalid).is_err());
     }
     Ok(())
 }

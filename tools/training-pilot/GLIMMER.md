@@ -38,6 +38,22 @@ glimmer_bridge verify OUT RUN_ID
 glimmer_bridge draw BF16_ROOT OUT JOB_ID GROUP_ID base
 ```
 
+On MLX the controller first runs `glimmer_bridge memory BF16_ROOT`.
+The provider reads only configuration and safetensors headers. The resulting
+`required_bytes` covers the selected load. The controller separately budgets
+the live request, vision tower, caches, temporary allocations and host
+reserve before capture. A load estimate alone cannot establish a safe fit.
+
+Only MLX capture requests sequential decoder layers and staged vision.
+The driver retains the provider's layer counters before erasing its type.
+It requires a staged tower at load and exactly 52 materializations and
+matching view releases per completed decoder pass. Missing readback or
+resident fallback fails capture. CUDA capture and training draws on both
+backends keep their resident load path. The driver limits the prefix cache
+to 1 GiB and records its settled size. Including the 2,048-token generation
+budget, scored requests fit 4,096 tokens and continuations fit 8,192.
+The receipt and witnesses bind these settings and observations.
+
 The disposable parser task and its independent throwaway workspace grader
 are fixed in the pinned runtime. The driver accepts no external task data.
 Each capture or draw samples two fresh attempts. Capture adds a lookup and its

@@ -12,6 +12,56 @@ use devworks_core::services::evals::rollout_capture::{
     seal_rollout_bundle,
 };
 
+#[cfg(target_os = "macos")]
+pub(super) fn memory(root: &str) -> Result<Value> {
+    let spec = evidence::load_spec(root, "mlx-llama", true);
+    // The provider reads config and safetensors headers. The controller
+    // separately budgets the live request, build processes and host reserve.
+    let estimate = runtime::llm::LlamaProvider::load_memory_estimate(&spec)?;
+    Ok(json!({
+        "schema_version":"devworks.glimmer_bridge_memory.v1","runtime_commit":RUNTIME_COMMIT,
+        "backend":"mlx-llama","required_bytes":estimate.required_bytes,
+        "working_room_bytes":estimate.working_room_bytes,"load_policy":evidence::policy_report(&spec),
+    }))
+}
+
+struct Loaded {
+    model: Box<dyn TextLlm>,
+    stream: Option<(std::sync::Arc<core_llm::StreamObservation>, bool)>,
+}
+
+fn load(backend: &str, spec: &LoadSpec) -> Result<Loaded> {
+    #[cfg(target_os = "macos")]
+    if spec.layer_residency.is_sequential() {
+        // The registry boxes this same provider at load_registered. Retain
+        // its live layer counters before erasing the concrete type. Only
+        // capture reaches this path. Adapter admission stays in the registry.
+        if backend != "mlx-llama" || !spec.offload_policy.is_sequential() || spec.adapter.is_some()
+        {
+            return Err("invalid staged MLX capture request".into());
+        }
+        let provider = runtime::llm::LlamaProvider::load(spec)?;
+        let stream = provider
+            .stream_observation()
+            .cloned()
+            .ok_or("MLX did not stage decoder layers")?;
+        let vision_loaded = provider
+            .vision_encoder_loaded()
+            .ok_or("missing Glimmer vision readback")?;
+        if vision_loaded {
+            return Err("MLX did not stage Glimmer vision".into());
+        }
+        return Ok(Loaded {
+            model: Box::new(provider),
+            stream: Some((stream, vision_loaded)),
+        });
+    }
+    Ok(Loaded {
+        model: runtime::catalog()?.text().load_textllm(backend, spec)?,
+        stream: None,
+    })
+}
+
 struct Sampler {
     model: Box<dyn TextLlm>,
     tokenizer: Tokenizer,
@@ -62,8 +112,9 @@ fn selected_device() -> Result<Value> {
 }
 
 impl Sampler {
-    fn generate(&self, req: &TextLlmRequest) -> Result<TextLlmOutput> {
+    fn generate(&self, req: &TextLlmRequest, scored: bool) -> Result<TextLlmOutput> {
         let prompt = glimmer::Chat::for_request(req)?.encode(req, &self.tokenizer)?;
+        evidence::check_context(prompt.ids.len(), scored)?;
         self.model.validate(req)?;
         let mut selected = None;
         let strict = self
@@ -127,7 +178,7 @@ impl Sampler {
     }
 
     fn request(&self, messages: Vec<Message>, attempt: String, seed: u64) -> TextLlmRequest {
-        let mut req = TextLlmRequest::new(messages, 2048);
+        let mut req = TextLlmRequest::new(messages, evidence::NEW_TOKENS);
         req.sampling = glimmer::capabilities()
             .model_sampling_defaults
             .expect("pinned Glimmer sampling")
@@ -154,7 +205,7 @@ impl Sampler {
             "Look up a code.",
             json!({"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}),
         ));
-        let first = self.generate(&req)?;
+        let first = self.generate(&req, false)?;
         let [call] = first.tool_calls.as_slice() else {
             return Err("expected one lookup".into());
         };
@@ -172,7 +223,7 @@ impl Sampler {
             &format!("{id}-tool-result"),
             Some(id),
         ));
-        let after = self.generate(&req)?;
+        let after = self.generate(&req, false)?;
         if !after.text.contains(result) || !after.tool_calls.is_empty() {
             return Err("lookup continuation failed".into());
         }
@@ -189,7 +240,7 @@ impl Sampler {
             msg.content.insert(0, media);
             let mut req = self.request(vec![msg], format!("{id}-{kind}"), 1);
             req.sampling = Sampling::greedy();
-            let out = self.generate(&req)?;
+            let out = self.generate(&req, false)?;
             let trace = out.policy_trace.ok_or("missing media trace")?;
             if out.text.trim().is_empty()
                 || trace
@@ -236,7 +287,7 @@ pub(super) fn draw(root: &str, job_id: &str, training: Option<(&str, &[String])>
         permissions,
     } = evidence::contract(job_id)?;
     let manifest = config.train_dataset_manifest_digest.clone();
-    let mut spec = LoadSpec::dense(root);
+    let mut spec = evidence::load_spec(root, backend, training.is_none());
     if let Some((group, arguments)) = training {
         match arguments {
             [pv] if pv == "base" => {}
@@ -285,7 +336,12 @@ pub(super) fn draw(root: &str, job_id: &str, training: Option<(&str, &[String])>
     }
     // The provider itself seals every official BF16 shard before observing
     // the requested chat's policy. Compare it with our independently pinned base.
-    let model = runtime::catalog()?.text().load_textllm(backend, &spec)?;
+    let Loaded { model, stream } = load(backend, &spec)?;
+    let settled = model
+        .load_report()
+        .and_then(|r| r.prefix_cache_bytes)
+        .filter(|n| *n <= evidence::PREFIX_BYTES)
+        .ok_or("missing or oversized prefix cache")?;
     if model.descriptor().id != backend
         || !model.descriptor().capabilities.always_on_reasoning
         || model
@@ -317,7 +373,7 @@ pub(super) fn draw(root: &str, job_id: &str, training: Option<(&str, &[String])>
             attempt,
             seed,
         );
-        let output = sampler.generate(&req)?;
+        let output = sampler.generate(&req, true)?;
         assert_canonical_redaction_clean(&output.text, &Redactor::new())?;
         let report = output.decode.ok_or("missing native decode report")?;
         let trace = output.policy_trace.ok_or("missing native trace")?;
@@ -352,6 +408,14 @@ pub(super) fn draw(root: &str, job_id: &str, training: Option<(&str, &[String])>
         sampler.continuations(id)?
     };
     sampler.model.synchronize_before_release()?;
+    let observation = stream.map_or(Value::Null, |(stream, vision_loaded)| {
+        json!({
+            "passes":stream.passes(), "layers_per_pass":stream.layers_in_last_pass(),
+            "layers_materialized":stream.layers_materialized(), "view_drains":stream.view_drains(),
+            "vision_encoder_loaded":vision_loaded,
+        })
+    });
+    evidence::check_stream(spec.layer_residency.is_sequential(), &observation)?;
     let bundle = seal_rollout_bundle(
         RolloutInterchangeBundle {
             schema_version: native::ROLLOUT_INTERCHANGE_SCHEMA_VERSION.into(),
@@ -375,8 +439,10 @@ pub(super) fn draw(root: &str, job_id: &str, training: Option<(&str, &[String])>
         approval,
         backend,
         device: device.clone(),
-        witnesses: Some(
-            json!({"device":device,"scope":scope,"task":task,"rewards":rewards,"samplers":samplers,"continuations":continuations}),
-        ),
+        witnesses: Some(json!({
+            "load_policy":evidence::policy_report(&spec), "settled_prefix_cache_bytes":settled,
+            "stream_observation":observation, "device":device,"scope":scope,"task":task,
+            "rewards":rewards,"samplers":samplers,"continuations":continuations,
+        })),
     })
 }
