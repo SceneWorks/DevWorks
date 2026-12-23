@@ -50,7 +50,7 @@
   ],
   "toolchain": {
     "backend_id": "sceneworks-inference-native",
-    "backend_revision": "a650fd4f64a1be4d421797500b029ccce97fa9a3",
+    "backend_revision": "298ebc82b95053c0ebb3da5f5f94d50d76dd1a4d",
     "interchange_schema_version": "devworks.rollout_interchange.v1",
     "job_schema_version": "sceneworks.llm_lora_job.v1",
     "resume_schema_version": "sceneworks.llm_lora_resume.v1",

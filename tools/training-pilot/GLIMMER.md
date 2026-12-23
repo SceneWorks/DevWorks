@@ -85,10 +85,10 @@ stdout. The producer checks that result before writing the receipt.
 
 ## Closed-loop trainer
 
-Inference candidate `a650fd4f64a1be4d421797500b029ccce97fa9a3` includes
-the MLX BF16 base and standalone BF16 adapter evidence for this pre-release
+Inference candidate `298ebc82b95053c0ebb3da5f5f94d50d76dd1a4d` includes
+the CUDA BF16 base and standalone BF16 adapter evidence for this pre-release
 check. Use the normal runtime with default features off. Keep the provider's
-typed refusal for unqualified combinations, including CUDA adapters at this
+typed refusal for unqualified combinations, including MLX adapters at this
 pin. Each backend still needs a fresh draw from a committed step-one adapter
 before its resumed training can qualify.
 
