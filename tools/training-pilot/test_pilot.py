@@ -160,6 +160,35 @@ def write_valid_peft_and_resume(
 
 
 class TrainingPilotCliTests(unittest.TestCase):
+    def test_glimmer_reference_job_and_exact_projection_map(self) -> None:
+        cfg = json.loads((TOOL_DIR / "configs" / "glimmer-reference.json").read_text())
+        group = json.loads((TOOL_DIR / "glimmer-reference-rollout.json").read_text())
+        pilot.validate_config(cfg)
+        self.assertEqual(
+            pilot.compute_job_identity_digest(cfg),
+            "sha256:a958c8085805622283bd2f2a220e2122188aa2259f14051db79ccbdcf47652c9",
+        )
+        probe, batch = pilot.probe_and_build_batch(cfg, [group])
+        self.assertEqual(probe["counts"]["usable"], 1)
+        self.assertEqual(batch["total_trainable_tokens"], 30)
+        self.assertEqual(batch["groups"][0]["advantages"], [1.0, -1.0])
+        for section, key, bad in (
+            ("base", "proof_base", True),
+            ("base", "revision", "stale"),
+            ("template", "renderer_revision", "stale@2026-09-02"),
+            ("toolchain", "peft_format_version", "peft-0.21"),
+            ("lora", "target_modules", ["q_proj"]),
+            ("lora", "target_modules", ["model.language_model.layers.52.mlp.gate_proj"]),
+        ):
+            changed = copy.deepcopy(cfg)
+            changed[section][key] = bad
+            with self.subTest(field=key, value=bad), self.assertRaises(pilot.PilotError):
+                pilot.validate_config(changed)
+        group["episodes"][0]["turns"][0]["prompt_token_ids"][0] = 200092
+        group["fixture_digest"] = pilot.compute_bundle_fixture_digest(group)
+        self.assertEqual(pilot.probe_and_build_batch(cfg, [group])[0]["counts"]["invalid"], 1)
+
+
     def test_validate_pinned_qwen4_and_qwen38_configs_and_job_identity_digest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             native_out = Path(tmp) / "qwen4_job.json"

@@ -297,6 +297,9 @@ impl local::Loaded for Loaded {
                     event(match channel {
                         llm::Channel::Content => local::Delta::Text(text),
                         llm::Channel::Thinking => local::Delta::Reasoning(text),
+                        // The registered Qwen models have no commentary channel.
+                        // Keep commentary in the ordered native assistant history.
+                        llm::Channel::Commentary => return,
                     })
                 }
                 llm::StreamEvent::Done { usage, .. } => event(local::Delta::Usage(local::Usage {

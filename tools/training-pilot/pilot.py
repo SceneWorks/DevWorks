@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -66,6 +67,30 @@ QWEN38_OFFICIAL = (
     "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0",
     "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
 )
+
+GLIMMER_OFFICIAL = (
+    "meta-models/Muse-Glimmer-1.5-30B",
+    "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+    "31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e",
+)
+GLIMMER_TARGET_MODULES = {
+    "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+    "self_attn.gate_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+}
+
+
+def validate_glimmer_identity(base: tuple[str, str, str], template: dict[str, Any]) -> None:
+    if base != GLIMMER_OFFICIAL or (
+        template.get("tokenizer_sha256") != "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
+        or template.get("chat_template_sha256") != "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"
+        or template.get("renderer_id") != "core_llm::glimmer::Chat.v1"
+        or not re.fullmatch(
+            "sha256:77599afc48a3b531f8d45080fee86b1d7c180b99e56b0b71165c1e6db494dd8a@[0-9]{4}-[0-9]{2}-[0-9]{2}",
+            template.get("renderer_revision", ""),
+        )
+    ):
+        raise PilotError("invalid_base_spec", "unrecognized Glimmer base or renderer")
+
 
 QWEN4_TARGET_MODULES = {
     "self_attn.q_proj",
@@ -998,7 +1023,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
     if not isinstance(base, dict):
         raise PilotError("invalid_base_spec", "missing `base` object")
     family = base.get("family")
-    if family not in ("qwen4_moe", "qwen38_dense"):
+    if family not in ("qwen4_moe", "qwen38_dense", "glimmer"):
         raise PilotError("invalid_base_spec", f"unsupported base family `{family}`")
     if not isinstance(base.get("build_dtype"), str) or base["build_dtype"].strip() != "bf16":
         raise PilotError("invalid_base_spec", f"build_dtype must be `bf16`, got `{base.get('build_dtype')}`")
@@ -1011,7 +1036,12 @@ def validate_config(cfg: dict[str, Any]) -> None:
     proof_base = base.get("proof_base", False)
     if not isinstance(proof_base, bool):
         raise PilotError("invalid_base_spec", "base.proof_base must be boolean")
-    if not proof_base:
+    validate_template_identity(cfg.get("template"), "template")
+    if family == "glimmer":
+        if proof_base or base["build_dtype"] != "bf16":
+            raise PilotError("invalid_base_spec", "Glimmer requires the official BF16 base")
+        validate_glimmer_identity((base["repo_id"], base["revision"], base["config_sha256"]), cfg["template"])
+    elif not proof_base:
         expected_repo, expected_rev, expected_cfg = (
             QWEN4_OFFICIAL if family == "qwen4_moe" else QWEN38_OFFICIAL
         )
@@ -1021,8 +1051,6 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise PilotError("invalid_base_spec", f"base.revision must match pinned `{expected_rev}`")
         if base["config_sha256"].strip() != expected_cfg:
             raise PilotError("invalid_base_spec", f"base.config_sha256 must match pinned `{expected_cfg}`")
-
-    validate_template_identity(cfg.get("template"), "template")
 
     lora = cfg.get("lora")
     if not isinstance(lora, dict):
@@ -1047,7 +1075,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
     target_modules = lora.get("target_modules")
     if not isinstance(target_modules, list) or not target_modules:
         raise PilotError("invalid_lora_spec", "lora.target_modules must be a non-empty list")
-    admitted = QWEN4_TARGET_MODULES if family == "qwen4_moe" else QWEN38_TARGET_MODULES
+    admitted = {"qwen4_moe": QWEN4_TARGET_MODULES, "qwen38_dense": QWEN38_TARGET_MODULES, "glimmer": GLIMMER_TARGET_MODULES}[family]
     seen: set[str] = set()
     for raw in target_modules:
         if not isinstance(raw, str):
@@ -1059,6 +1087,9 @@ def validate_config(cfg: dict[str, Any]) -> None:
         reason = forbidden_target_reason(name)
         if reason is not None:
             raise PilotError("unsupported_or_frozen_target", f"`{name}`: {reason}")
+        if family == "glimmer" and (target := parse_optional_layer_target(name)):
+            if not name.startswith("model.language_model.layers.") or not re.fullmatch("[0-9]|[1-4][0-9]|5[01]", target[0]):
+                raise PilotError("unsupported_or_frozen_target", f"invalid Glimmer layer in `{name}`")
         if strip_layer_prefix(name) not in admitted:
             raise PilotError("unsupported_or_frozen_target", f"`{name}` not admitted for `{family}`")
 
@@ -1095,6 +1126,8 @@ def validate_config(cfg: dict[str, Any]) -> None:
     for k in ("backend_id", "backend_revision", "peft_format_version"):
         if not isinstance(toolchain.get(k), str) or not toolchain[k].strip():
             raise PilotError("missing_required_field", f"missing required field `toolchain.{k}`")
+    if family == "glimmer" and toolchain["peft_format_version"] != "peft-0.22":
+        raise PilotError("invalid_lora_spec", "Glimmer requires PEFT 0.22")
     if toolchain.get("interchange_schema_version") != ROLLOUT_SCHEMA:
         raise PilotError(
             "unsupported_schema_version",
@@ -1344,6 +1377,8 @@ def compute_job_identity_digest(cfg: dict[str, Any]) -> str:
         "max_seq_len": job["max_seq_len"],
         "memory_budget_bytes": job["memory_budget_bytes"],
     }
+    if job["base"]["family"] == "glimmer":
+        canonical_job["base"]["repo_id"] = job["base"]["repo_id"].lower()
     raw_bytes = json.dumps(canonical_job, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     h = hashlib.sha256()
     h.update(b"sceneworks.llm_lora_job.v1.identity\n")
@@ -1825,6 +1860,11 @@ def _classify_group(
             trainable, turn_err = _validate_turn_for_pilot(t, expected_pv, max_seq_len)
             if turn_err is not None or trainable is None:
                 return reject("invalid", "invalid_trajectory_or_sampling", f"episode `{ep['episode_id']}` turn {ti}: {turn_err}")
+            if cfg["base"]["family"] == "glimmer" and any(
+                token in (200091, 200092) or token >= 202048
+                for field in ("prompt_token_ids", "sampled_token_ids") for token in t[field]
+            ):
+                return reject("invalid", "invalid_trajectory_or_sampling", "unbound media or invalid Glimmer token")
             group_trainable_tokens += trainable
             sampling_evidence.append(
                 {
@@ -2288,7 +2328,7 @@ def _validate_rollout_policy_identity(policy: Any, episode_id: str) -> None:
                 "missing_required_field",
                 f"dev_bundle episode `{episode_id}` missing required policy field `{field}`",
             )
-    if policy.get("base_family") not in ("qwen4_moe", "qwen38_dense"):
+    if policy.get("base_family") not in ("qwen4_moe", "qwen38_dense", "glimmer"):
         raise PilotError(
             "invalid_field",
             f"dev_bundle episode `{episode_id}` has invalid policy.base_family `{policy.get('base_family')}`",
@@ -2305,6 +2345,11 @@ def _validate_rollout_policy_identity(policy: Any, episode_id: str) -> None:
             f"dev_bundle episode `{episode_id}` policy.adapter_digest must be sha256:<64-hex>",
         )
     validate_template_identity(policy.get("template"), f"dev_bundle.episodes[{episode_id}].policy.template")
+    if policy["base_family"] == "glimmer":
+        validate_glimmer_identity(
+            (policy["base_model_repo"], policy["base_model_revision"], policy["base_config_sha256"]),
+            policy["template"],
+        )
 
 
 def _validate_rollout_turn_strict(turn: Any, episode_id: str, expected_pv: str) -> None:
@@ -2967,6 +3012,8 @@ def cmd_dry_run_batch(args: argparse.Namespace) -> int:
 def cmd_run(args: argparse.Namespace) -> int:
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
     validate_config(cfg)
+    if cfg["base"]["family"] == "glimmer" and args.backend == "native-cmd":
+        raise PilotError("invalid_field", "Glimmer native runs require fresh authorized glimmer_bridge draw groups")
     train_bundles = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.train_bundle]
     for b in train_bundles:
         if not isinstance(b, dict):

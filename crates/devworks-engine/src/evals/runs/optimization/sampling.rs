@@ -44,6 +44,16 @@ impl SampleRequest {
         }
         let tokenizer = read("tokenizer.json", 128 << 20)?;
         let verifier = match policy.base_family {
+            BaseModelFamily::Glimmer => {
+                if !devworks_core::services::evals::training_pilot::is_glimmer_base(
+                    &policy.base_model_repo,
+                    &policy.base_model_revision,
+                    &policy.base_config_sha256,
+                ) {
+                    return Err(invalid());
+                }
+                CoreLlmPromptVerifier::for_glimmer_json(&tokenizer, &policy.template)
+            }
             BaseModelFamily::Qwen4Moe => {
                 let metadata: Value = serde_json::from_str(&config).map_err(|_| invalid())?;
                 let size = metadata

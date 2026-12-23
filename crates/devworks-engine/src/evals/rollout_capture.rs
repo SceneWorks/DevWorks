@@ -26,8 +26,7 @@ use devworks_core::{
 };
 use std::{collections::BTreeSet, fmt, path::Path};
 
-/// Exact pinned `SceneWorks/inference` release tag providing tensor-free `core-llm` prompt
-/// rendering and tokenization parity.
+/// Existing Qwen renderer contract. Glimmer binds the transformed template and date instead.
 pub const CORE_LLM_RENDERER_REVISION: &str = "runtime-2026.12.1";
 pub const QWEN4_RENDERER_ID: &str = "core-llm::qwen4::Qwen4ChatTemplate";
 pub const QWEN38_RENDERER_ID: &str = "core-llm::template::JinjaChatTemplate";
@@ -128,10 +127,10 @@ impl std::error::Error for EngineRolloutCaptureError {}
 enum PinnedRendererKind {
     Qwen4 { template: Qwen4ChatTemplate },
     Qwen38 { template: JinjaChatTemplate },
+    Glimmer { template: core_llm::glimmer::Chat },
 }
 
-/// Tensor-free `core-llm` prompt renderer and exact token-ID parity verifier for supported
-/// `Qwen/Qwen4-35B-A3B` (`qwen4_moe`) and `Qwen/Qwen3.8-27B` (`qwen38_dense`) bases.
+/// Tensor-free prompt parity against the pinned Qwen and Glimmer renderers.
 pub struct CoreLlmPromptVerifier {
     family: BaseModelFamily,
     tokenizer: Tokenizer,
@@ -232,6 +231,30 @@ impl CoreLlmPromptVerifier {
         })
     }
 
+    /// Reuse the serving template, with its replay date bound before encoding.
+    pub fn for_glimmer_json(
+        tokenizer_json: &str,
+        identity: &TemplateIdentity,
+    ) -> Result<Self, EngineRolloutCaptureError> {
+        let date = identity.glimmer_date()?;
+        let pinned = core_llm::TemplateIdentity::official_glimmer(date)
+            .map_err(|err| EngineRolloutCaptureError::RendererInit(err.to_string()))?;
+        if sha256_hex(tokenizer_json.as_bytes()) != pinned.tokenizer_sha256
+            || serde_json::to_value(&pinned).ok() != serde_json::to_value(identity).ok()
+        {
+            return Err(EngineRolloutCaptureError::TemplateIdentityMismatch);
+        }
+        let template = core_llm::glimmer::Chat::with_date(date)
+            .map_err(|err| EngineRolloutCaptureError::RendererInit(err.to_string()))?;
+        Ok(Self {
+            family: BaseModelFamily::Glimmer,
+            tokenizer: Tokenizer::from_json(tokenizer_json)
+                .map_err(|err| EngineRolloutCaptureError::RendererInit(err.to_string()))?,
+            kind: PinnedRendererKind::Glimmer { template },
+            template_identity: identity.clone(),
+        })
+    }
+
     pub fn family(&self) -> BaseModelFamily {
         self.family
     }
@@ -252,6 +275,22 @@ impl CoreLlmPromptVerifier {
         opts: &RenderOptions<'_>,
     ) -> Result<Vec<u32>, EngineRolloutCaptureError> {
         let segments = match &self.kind {
+            PinnedRendererKind::Glimmer { template } => {
+                if !opts.add_generation_prompt
+                    || opts.date_string.is_some()
+                    || opts.enable_thinking == Some(false)
+                    || opts.preserve_thinking.is_some()
+                {
+                    return Err(EngineRolloutCaptureError::TemplateIdentityMismatch);
+                }
+                let mut request = core_llm::TextLlmRequest::new(messages.to_vec(), 1);
+                request.reasoning_effort = opts.reasoning_effort;
+                request.tools = opts.tools.to_vec();
+                return template
+                    .encode(&request, &self.tokenizer)
+                    .map(|p| p.ids)
+                    .map_err(|err| EngineRolloutCaptureError::RendererFailure(err.to_string()));
+            }
             PinnedRendererKind::Qwen4 { template } => template.render_segments(messages, opts),
             PinnedRendererKind::Qwen38 { template } => template.render_segments(messages, opts),
         }
@@ -384,6 +423,14 @@ impl RolloutEpisodeRecorder {
 
         if &self.policy.template != verifier.template_identity() {
             return Err(EngineRolloutCaptureError::TemplateIdentityMismatch);
+        }
+        if self.policy.base_family == BaseModelFamily::Glimmer {
+            let digest =
+                devworks_core::fingerprint::canonical_digest(&serde_json::json!(self.policy))
+                    .map_err(|_| EngineRolloutCaptureError::TemplateIdentityMismatch)?;
+            if obs.policy_identity_sha256.as_deref() != Some(format!("sha256:{digest}").as_str()) {
+                return Err(EngineRolloutCaptureError::TemplateIdentityMismatch);
+            }
         }
         if obs.policy_version != self.policy.policy_version {
             return Err(EngineRolloutCaptureError::Rollout(

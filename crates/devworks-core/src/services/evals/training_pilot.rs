@@ -89,6 +89,29 @@ pub const QWEN38_OFFICIAL_BASE_REVISION: &str = "1d4bf0f2ff6012fd82039f2fa52739d
 pub const QWEN38_OFFICIAL_BASE_CONFIG_SHA256: &str =
     "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab";
 
+pub const GLIMMER_OFFICIAL_BASE_REPO: &str = "meta-models/Muse-Glimmer-1.5-30B";
+pub const GLIMMER_OFFICIAL_BASE_REVISION: &str = "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa";
+pub const GLIMMER_OFFICIAL_BASE_CONFIG_SHA256: &str =
+    "31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e";
+pub const GLIMMER_PILOT_TARGET_MODULES: [&str; 8] = [
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "self_attn.gate_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
+];
+pub fn is_glimmer_base(repo: &str, revision: &str, config: &str) -> bool {
+    (repo, revision, config)
+        == (
+            GLIMMER_OFFICIAL_BASE_REPO,
+            GLIMMER_OFFICIAL_BASE_REVISION,
+            GLIMMER_OFFICIAL_BASE_CONFIG_SHA256,
+        )
+}
+
 /// Default base rollout attempts per training case required by DW-476.
 pub const DEFAULT_BASE_ATTEMPTS_PER_CASE: usize = 4;
 
@@ -431,8 +454,18 @@ impl TrainingBaseSpec {
         let repo = require_non_empty("base.repo_id", &self.repo_id)?;
         let rev = require_non_empty("base.revision", &self.revision)?;
         let cfg_sha = require_sha256_hex("base.config_sha256", &self.config_sha256)?;
+        if self.family == BaseModelFamily::Glimmer
+            && (self.proof_base
+                || self.build_dtype != "bf16"
+                || !is_glimmer_base(&self.repo_id, &self.revision, &self.config_sha256))
+        {
+            return Err(TrainingPilotError::InvalidBaseSpec(
+                "expected the official Glimmer BF16 training base".into(),
+            ));
+        }
         if !self.proof_base {
             let (expected_repo, expected_rev, expected_cfg) = match self.family {
+                BaseModelFamily::Glimmer => return Ok(()),
                 BaseModelFamily::Qwen4Moe => (
                     QWEN4_OFFICIAL_BASE_REPO,
                     QWEN4_OFFICIAL_BASE_REVISION,
@@ -512,6 +545,7 @@ impl LoraTrainingSpec {
         let targets: &[&str] = match family {
             BaseModelFamily::Qwen4Moe => &QWEN4_PILOT_TARGET_MODULES,
             BaseModelFamily::Qwen38Dense => &QWEN38_PILOT_TARGET_MODULES,
+            BaseModelFamily::Glimmer => &GLIMMER_PILOT_TARGET_MODULES,
         };
         Self {
             rank,
@@ -584,6 +618,7 @@ impl LoraTrainingSpec {
         let admitted: &[&str] = match family {
             BaseModelFamily::Qwen4Moe => &QWEN4_PILOT_TARGET_MODULES,
             BaseModelFamily::Qwen38Dense => &QWEN38_PILOT_TARGET_MODULES,
+            BaseModelFamily::Glimmer => &GLIMMER_PILOT_TARGET_MODULES,
         };
         let mut seen = BTreeSet::new();
         for raw in &self.target_modules {
@@ -605,7 +640,13 @@ impl LoraTrainingSpec {
                 });
             }
             let suffix = strip_optional_layer_prefix(name).unwrap_or(name);
-            if !admitted.contains(&suffix) {
+            if !admitted.contains(&suffix)
+                || (family == BaseModelFamily::Glimmer
+                    && parse_optional_layer_target(name).is_some_and(|(digits, _)| {
+                        !valid_glimmer_layer(digits)
+                            || !name.starts_with("model.language_model.layers.")
+                    }))
+            {
                 return Err(TrainingPilotError::UnsupportedOrFrozenTarget {
                     target: name.to_owned(),
                     reason: format!(
@@ -687,6 +728,12 @@ pub fn forbidden_frozen_target_reason(name: &str) -> Option<&'static str> {
         return Some("token embeddings / lm_head are frozen and not admitted LoRA targets");
     }
     None
+}
+
+fn valid_glimmer_layer(digits: &str) -> bool {
+    digits
+        .parse::<usize>()
+        .is_ok_and(|index| index < 52 && index.to_string() == digits)
 }
 
 pub fn parse_optional_layer_target(name: &str) -> Option<(&str, &str)> {
@@ -1183,7 +1230,9 @@ impl PilotRunConfig {
         let family = base.family;
         let frozen_families: &[&str] = match family {
             BaseModelFamily::Qwen4Moe => &QWEN4_PILOT_FROZEN_MODULE_FAMILIES,
-            BaseModelFamily::Qwen38Dense => &QWEN38_PILOT_FROZEN_MODULE_FAMILIES,
+            BaseModelFamily::Qwen38Dense | BaseModelFamily::Glimmer => {
+                &QWEN38_PILOT_FROZEN_MODULE_FAMILIES
+            }
         };
         Self {
             schema_version: TRAINING_PILOT_CONFIG_SCHEMA_VERSION.to_owned(),
@@ -1222,7 +1271,9 @@ impl PilotRunConfig {
         let family = base.family;
         let frozen_families: &[&str] = match family {
             BaseModelFamily::Qwen4Moe => &QWEN4_PILOT_FROZEN_MODULE_FAMILIES,
-            BaseModelFamily::Qwen38Dense => &QWEN38_PILOT_FROZEN_MODULE_FAMILIES,
+            BaseModelFamily::Qwen38Dense | BaseModelFamily::Glimmer => {
+                &QWEN38_PILOT_FROZEN_MODULE_FAMILIES
+            }
         };
         let mut lora = LoraTrainingSpec::default_for_family(
             family,
@@ -1238,6 +1289,23 @@ impl PilotRunConfig {
         cloned.frozen_module_families = frozen_families.iter().map(|s| (*s).to_owned()).collect();
         cloned.initial_policy_version = initial_policy_version.into();
         cloned
+    }
+
+    fn validate_training_identity(&self) -> Result<(), TrainingPilotError> {
+        self.base.validate()?;
+        validate_template_identity(&self.template)?;
+        if self.base.family == BaseModelFamily::Glimmer {
+            self.template
+                .glimmer_date()
+                .map_err(|e| TrainingPilotError::InvalidBaseSpec(e.to_string()))?;
+            if self.toolchain.peft_format_version != "peft-0.22" {
+                return Err(TrainingPilotError::InvalidLoraSpec(
+                    "Glimmer requires PEFT 0.22".into(),
+                ));
+            }
+        }
+        self.lora.validate_for_pilot(self.base.family)?;
+        Ok(())
     }
 
     /// Fail-closed validation of the entire bounded pilot configuration.
@@ -1282,9 +1350,7 @@ impl PilotRunConfig {
             &self.dev_dataset_manifest_digest,
         )?;
 
-        self.base.validate()?;
-        validate_template_identity(&self.template)?;
-        self.lora.validate_for_pilot(self.base.family)?;
+        self.validate_training_identity()?;
 
         // Verify mandatory frozen module families are explicitly declared.
         let declared_frozen: BTreeSet<&str> = self
@@ -1294,7 +1360,9 @@ impl PilotRunConfig {
             .collect();
         let required_frozen: &[&str] = match self.base.family {
             BaseModelFamily::Qwen4Moe => &QWEN4_PILOT_FROZEN_MODULE_FAMILIES,
-            BaseModelFamily::Qwen38Dense => &QWEN38_PILOT_FROZEN_MODULE_FAMILIES,
+            BaseModelFamily::Qwen38Dense | BaseModelFamily::Glimmer => {
+                &QWEN38_PILOT_FROZEN_MODULE_FAMILIES
+            }
         };
         for req in required_frozen {
             if !declared_frozen.contains(req) {
@@ -1353,9 +1421,7 @@ impl PilotRunConfig {
     /// Emit the exact `sceneworks.llm_lora_job.v1` native training job specification compatible
     /// with `SceneWorks/inference` (`SW-F383`).
     pub fn to_native_training_job_spec(&self) -> Result<NativeTrainingJobSpec, TrainingPilotError> {
-        self.base.validate()?;
-        validate_template_identity(&self.template)?;
-        self.lora.validate_for_pilot(self.base.family)?;
+        self.validate_training_identity()?;
         self.optimizer.validate()?;
         self.grpo.validate()?;
         self.caps.validate()?;
@@ -1489,11 +1555,17 @@ impl NativeTrainingJobSpec {
             memory_budget_bytes: u64,
         }
 
+        let mut base = self.base.canonical()?;
+        // Glimmer uses the upstream normalized model ID in the digest domain.
+        // Preserve existing Qwen receipt digests and the publisher casing on the wire.
+        if base.family == BaseModelFamily::Glimmer {
+            base.repo_id.make_ascii_lowercase();
+        }
         let canonical = CanonicalJob {
             schema_version: &self.schema_version,
             job_id: self.job_id.trim(),
             objective: self.objective,
-            base: self.base.canonical()?,
+            base,
             lora: CanonicalLora {
                 rank: self.lora.rank,
                 alpha_bits: canonical_f64_bits(self.lora.alpha),
@@ -1974,6 +2046,10 @@ pub fn probe_and_build_grpo_batch(
             )));
         }
         validate_bundle_permissions(&bundle.permissions)?;
+        if config.base.family == BaseModelFamily::Glimmer {
+            super::rollout_capture::validate_rollout_bundle(bundle, redactor)
+                .map_err(|e| TrainingPilotError::IntegrityViolation(e.to_string()))?;
+        }
         let bundle_json = bundle
             .canonical_json()
             .map_err(|e| TrainingPilotError::CanonicalizationFailed(e.to_string()))?;
@@ -3290,6 +3366,11 @@ pub fn verify_single_adapter_tensor_key(
             target: key.to_owned(),
             reason: reason.to_owned(),
         });
+    }
+    if family == BaseModelFamily::Glimmer
+        && (!valid_glimmer_layer(digits) || !GLIMMER_PILOT_TARGET_MODULES.contains(&suffix))
+    {
+        return Err(TrainingPilotError::UnexpectedTensorMutation(key.to_owned()));
     }
     let admitted = allowed_targets.iter().any(|t| {
         let trimmed = t.trim();

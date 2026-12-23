@@ -1,0 +1,71 @@
+# Glimmer candidate bridge
+
+DW-688 uses the pinned inference candidate from Cargo.lock. Glimmer has no
+published DevWorks serving matrix. No command here registers a model or
+qualifies a checkpoint.
+
+## Portable verification
+
+Use this worktree's dev-host build slot and a new output directory.
+
+```sh
+eval "$(dev-host env --format sh --project devworks --worktree "$PWD")"
+cargo test --locked -p devworks-engine --example glimmer_bridge
+python3 -B tools/training-pilot/test_pilot.py
+cargo run --locked -p devworks-engine --example glimmer_bridge -- reference "$TMPDIR/glimmer-reference"
+```
+
+The reference configuration reproduces the SW-7604 GRPO job. The rollout
+contains synthetic draws and rewards from the inference Glimmer training
+fixture. DevWorks gives each episode a separate attempt ID from its turn,
+numbers retries within the group, and seals the resulting fixture under its
+own producer name. The driver checks the independent fixture pin and job pin
+before approving this single transport check. It emits no training grant.
+The pinned runtime resolves the rank, alpha, scale, shapes and PEFT names.
+
+## Manual real-weight validation
+
+Only the dedicated real-weights workflow runs the following commands on Apple
+Silicon MLX or Windows CUDA. Build the feature branch's exact commit with
+`cargo build --release --locked -p devworks-engine --features glimmer-proof --example glimmer_bridge`.
+Use the verified executable from Cargo's target directory. Each OUT must be a
+new directory under a task-owned work folder.
+
+```text
+glimmer_bridge capture BF16_ROOT OUT RUN_ID
+glimmer_bridge draw BF16_ROOT OUT JOB_ID GROUP_ID base
+glimmer_bridge draw BF16_ROOT OUT JOB_ID GROUP_ID VERSION PEFT_DIR RESUME_DIR CHECKPOINT_DIGEST ADAPTER_DIGEST
+```
+
+The disposable parser task and its independent throwaway workspace grader
+are fixed in the pinned runtime. The driver accepts no external task data.
+Each invocation samples two fresh attempts. Capture adds a lookup and its
+ordered continuation, one image and one video. Those inference-only traces
+stay in witnesses.json. V1 training cannot bind frames to visual placeholders.
+Keep raw traces on the approved local training host.
+
+A successful process writes job.json, rollout.json, witnesses.json and
+receipt.json. The internal admission subprocess receives the complete job
+via `--job-spec`, the scored v1 bundle via `--group-input`, and the exact
+approval through stdin. It returns the native validation result through
+stdout. The producer checks that result before writing the receipt.
+
+## Closed-loop trainer
+
+Launch the pinned driver directly. Keep JOB_ID constant and allocate a unique
+GROUP_ID before each draw, including retries after a flat group. On resume,
+pass the current policy version and both independently retained digest pins
+from the last committed checkpoint. The driver verifies the job, committed
+state, policy progression, PEFT bytes and loaded adapter before accepting
+traces. The native trainer owns optimizer and RNG restoration.
+
+Only a successful `draw` returns an ephemeral JSON approval on its stdout
+pipe. Check the exit status first. Compare job_digest, policy, manifest and
+the requested group and attempt IDs to the active job. Construct a
+TrustedRolloutPermissionAuthority that returns the approval's permissions
+only for that exact manifest and bundle_digest. Call
+validate_grpo_job_and_bundle with the active policy. Reject a missing grant,
+a replay or any discrepancy. Never derive approval from a file or reuse an
+old group. Skip flat groups without updating the optimizer. The legacy
+materialized batch omits tool receipts and permission evidence and cannot
+authorize a Glimmer native step.

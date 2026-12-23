@@ -96,6 +96,7 @@ pub(super) fn build_d5_report(
         adapter: AdapterBinding {
             adapter_id: match base.family {
                 BaseModelFamily::Qwen4Moe => "qwen4-harness-v1".into(),
+                BaseModelFamily::Glimmer => panic!("unexpected Glimmer policy in Qwen fixture"),
                 BaseModelFamily::Qwen38Dense => "qwen38-harness-v1".into(),
             },
             adapter_digest: adapter_digest.to_owned(),

@@ -14,6 +14,8 @@ publish.workspace = true
 test-support = []
 # Opt-in hardware validation of the native embedded provider in integration tests.
 local-inference = ["devworks-adapters/local-inference"]
+# Standalone candidate proof only, never registered in the product catalog.
+glimmer-proof = ["local-inference"]
 
 # The package protocol helper the engine's integration tests install inside signed bundles. It is
 # a test fixture, so it builds only with `test-support` (which the dev-dependency on this crate
@@ -29,7 +31,7 @@ path = "src/bin/devworks-trial-worker.rs"
 test = false
 
 [dependencies]
-core-llm = { git = "https://github.com/SceneWorks/inference", tag = "runtime-2026.12.1" }
+core-llm = { git = "https://github.com/SceneWorks/inference", rev = "bc04278b1d3d720b3d4aa99060ff704a646e08c1" }
 getrandom = "=0.3.4"
 devworks-core = { path = "../devworks-core" }
 devworks-extension-protocol = { path = "../devworks-extension-protocol" }

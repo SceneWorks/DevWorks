@@ -120,6 +120,42 @@ pub enum BaseModelFamily {
     Qwen4Moe,
     #[serde(rename = "qwen38_dense")]
     Qwen38Dense,
+    #[serde(rename = "glimmer")]
+    Glimmer,
+}
+
+impl TemplateIdentity {
+    /// The UTC replay date is part of the rendered prompt and policy identity.
+    pub fn glimmer_date(&self) -> Result<&str, RolloutCaptureError> {
+        let invalid = || {
+            RolloutCaptureError::IntegrityViolation(
+                "unrecognized Glimmer renderer or vocabulary".into(),
+            )
+        };
+        let date = self
+            .renderer_revision
+            .strip_prefix(
+                "sha256:77599afc48a3b531f8d45080fee86b1d7c180b99e56b0b71165c1e6db494dd8a@",
+            )
+            .ok_or_else(invalid)?;
+        if self.renderer_id != "core_llm::glimmer::Chat.v1"
+            || self.tokenizer_sha256
+                != "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
+            || self.chat_template_sha256
+                != "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"
+            || date.len() != 10
+            || !date.bytes().enumerate().all(|(i, c)| {
+                if matches!(i, 4 | 7) {
+                    c == b'-'
+                } else {
+                    c.is_ascii_digit()
+                }
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(date)
+    }
 }
 
 impl BaseModelFamily {
@@ -127,6 +163,7 @@ impl BaseModelFamily {
         match self {
             Self::Qwen4Moe => "qwen4_moe",
             Self::Qwen38Dense => "qwen38_dense",
+            Self::Glimmer => "glimmer",
         }
     }
 }
@@ -1094,6 +1131,17 @@ fn validate_episode<'a>(
         prev_turn_index = Some(turn.turn_index);
         prev_context_epoch = Some(turn.context_epoch);
 
+        if episode.policy.base_family == BaseModelFamily::Glimmer
+            && turn
+                .prompt_token_ids
+                .iter()
+                .chain(&turn.sampled_token_ids)
+                .any(|&id| matches!(id, 200091 | 200092 | 202048..))
+        {
+            return Err(RolloutCaptureError::IntegrityViolation(
+                "unbound media or invalid Glimmer token in v1 training input".into(),
+            ));
+        }
         validate_rollout_turn(turn, &episode.policy.policy_version).map_err(|err| match err {
             RolloutCaptureError::MixedPolicyVersion {
                 turn_index,
@@ -1130,6 +1178,18 @@ fn validate_task_identity(task: &TaskIdentity) -> Result<(), RolloutCaptureError
 }
 
 fn validate_policy_identity(policy: &PolicyIdentity) -> Result<(), RolloutCaptureError> {
+    if policy.base_family == BaseModelFamily::Glimmer {
+        policy.template.glimmer_date()?;
+        if !super::training_pilot::is_glimmer_base(
+            &policy.base_model_repo,
+            &policy.base_model_revision,
+            &policy.base_config_sha256,
+        ) {
+            return Err(RolloutCaptureError::IntegrityViolation(
+                "expected the official Glimmer BF16 policy".into(),
+            ));
+        }
+    }
     require_non_empty(&policy.policy_version, "policy.policy_version")?;
     require_non_empty(&policy.base_model_repo, "policy.base_model_repo")?;
     require_non_empty(&policy.base_model_revision, "policy.base_model_revision")?;

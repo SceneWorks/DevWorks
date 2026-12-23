@@ -21,6 +21,7 @@
 //!   (`usable`) groups exist, recording exact `flat`/`invalid`/`unavailable` rejection counts and
 //!   explicit missing acceptance evidence.
 
+pub mod glimmer;
 mod staging;
 use super::{
     EvalSupervisor,
@@ -316,7 +317,7 @@ impl DeterministicPilotBackend {
                 "model.visual.patch_embed.proj.weight",
                 "lm_head.weight",
             ],
-            BaseModelFamily::Qwen38Dense => &[
+            BaseModelFamily::Qwen38Dense | BaseModelFamily::Glimmer => &[
                 "model.language_model.embed_tokens.weight",
                 "model.visual.patch_embed.proj.weight",
                 "lm_head.weight",
@@ -781,6 +782,12 @@ impl TrainingPilotBackend for NativeInferenceProcessBackend {
             path: parent.display().to_string(),
             reason: e.to_string(),
         })?;
+        if request.config.base.family == BaseModelFamily::Glimmer {
+            return Err(TrainingPilotError::IntegrityViolation(
+                "Glimmer requires a fresh authorized v1 rollout through transport_glimmer_group"
+                    .into(),
+            ));
+        }
         let job_spec = request.config.to_native_training_job_spec()?;
         let job_path = parent.join(format!("step-{}-job.json", request.step));
         let group_path = parent.join(format!("step-{}-group.json", request.step));
@@ -921,6 +928,12 @@ impl TrainingPilotBackend for NativeInferenceProcessBackend {
             path: work_parent.display().to_string(),
             reason: e.to_string(),
         })?;
+        if request.config.base.family == BaseModelFamily::Glimmer {
+            return Err(TrainingPilotError::IntegrityViolation(
+                "Glimmer requires a fresh authorized v1 rollout through transport_glimmer_group"
+                    .into(),
+            ));
+        }
         let job_spec = request.config.to_native_training_job_spec()?;
         let job_path = work_parent.join(format!("step-{}-dev-eval-job.json", request.step));
         let dev_bundle_path =

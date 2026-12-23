@@ -376,6 +376,17 @@ impl BaseModelBinding {
     }
 
     pub fn validate(&self) -> Result<(), SealedComparisonError> {
+        if self.family == BaseModelFamily::Glimmer
+            && !super::training_pilot::is_glimmer_base(
+                &self.repo_id,
+                &self.revision,
+                &self.config_sha256,
+            )
+        {
+            return Err(SealedComparisonError::IntegrityViolation(
+                "unrecognized Glimmer base".into(),
+            ));
+        }
         validate_bounded_str("base_model.repo_id", &self.repo_id, MAX_SHORT_LABEL_BYTES)?;
         validate_bounded_str("base_model.revision", &self.revision, MAX_SHORT_LABEL_BYTES)?;
         if !is_valid_sha256_hex(&self.config_sha256) {

@@ -142,6 +142,7 @@ fn standard_support(family: BaseModelFamily) -> SamplingSupport {
             repetition_context: 64,
             constraint_digest: None,
         },
+        BaseModelFamily::Glimmer => panic!("unexpected Glimmer policy in Qwen fixture"),
         BaseModelFamily::Qwen38Dense => SamplingSupport {
             support_kind: SamplingSupportKind::FullSoftmax,
             temperature: 0.5,
@@ -2239,6 +2240,7 @@ fn dw475_ac3_deterministic_immutable_fixture_matches_checked_in_artifact_and_v1_
                 assert_eq!(ep.policy.base_model_repo, "Qwen/Qwen4-35B-A3B");
                 assert_eq!(ep.policy.template.renderer_id, QWEN4_RENDERER_ID);
             }
+            BaseModelFamily::Glimmer => panic!("unexpected Glimmer policy in Qwen fixture"),
             BaseModelFamily::Qwen38Dense => {
                 assert_eq!(ep.policy.base_model_repo, "Qwen/Qwen3.8-27B");
                 assert_eq!(ep.policy.template.renderer_id, QWEN38_RENDERER_ID);
@@ -2276,6 +2278,7 @@ fn dw475_ac3_deterministic_immutable_fixture_matches_checked_in_artifact_and_v1_
             BaseModelFamily::Qwen4Moe => {
                 (&qwen4_verifier, "Fix whitespace handling in src/parser.rs.")
             }
+            BaseModelFamily::Glimmer => panic!("unexpected Glimmer policy in Qwen fixture"),
             BaseModelFamily::Qwen38Dense => (
                 &qwen38_verifier,
                 "Fix signed integer parsing in src/parser.rs.",
