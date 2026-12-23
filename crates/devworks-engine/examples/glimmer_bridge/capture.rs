@@ -298,9 +298,24 @@ mod config_seal {
             return None;
         }
         let mut bytes = Vec::new();
-        file.take(target.size.checked_add(1)?)
+        (&file)
+            .take(target.size.checked_add(1)?)
             .read_to_end(&mut bytes)
             .ok()?;
+        let stamp = |m: &fs::Metadata| {
+            (
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        };
+        if stamp(&meta) != stamp(&file.metadata().ok()?) {
+            return None;
+        }
         Some(<[u8; 32]>::from(Sha256::digest(bytes)) == *seal.content_sha256()?)
     }
 
@@ -315,11 +330,21 @@ mod config_seal {
         })
     }
 
+    fn check_config(path: &Path) -> Result<()> {
+        // Match the official BF16 manifest before the first content hash.
+        let metadata = fs::metadata(path)?;
+        if !metadata.is_file() || metadata.len() != 5179 {
+            return Err("wrong Glimmer config entry or size".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn capture(
         root: &str,
         run: impl FnOnce(PreparedSourcePins) -> Result<Group>,
     ) -> Result<Group> {
         let path = Path::new(root).join("config.json");
+        check_config(&path)?;
         let seal = SourceSeal::pin(path)?;
         if seal.require_content_sha256_hex()?
             != native::TrainingBaseSpec::official_glimmer().config_sha256
@@ -342,8 +367,17 @@ mod config_seal {
     }
 
     #[test]
+    fn rejects_invalid_run_before_reading_config() {
+        let result = super::draw("not-a-snapshot", "bad/id", "capture", None);
+        assert_eq!(result.err().unwrap().to_string(), "invalid run identity");
+    }
+
+    #[test]
     fn diagnostic_exposes_only_field_names_and_equality() -> Result<()> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(check_config(dir).is_err());
+        let path = dir.join("Cargo.toml");
+        assert!(check_config(&path).is_err());
         let seal = SourceSeal::pin(path)?;
         assert_eq!(
             report(&seal),
@@ -368,22 +402,6 @@ pub(super) fn draw(
     mode: &str,
     training: Option<(&str, &[String])>,
 ) -> Result<Group> {
-    #[cfg(target_os = "macos")]
-    if mode == "capture" {
-        return config_seal::capture(root, |pins| {
-            draw_with_pins(root, job_id, mode, training, Some(pins))
-        });
-    }
-    draw_with_pins(root, job_id, mode, training, None)
-}
-
-fn draw_with_pins(
-    root: &str,
-    job_id: &str,
-    mode: &str,
-    training: Option<(&str, &[String])>,
-    pins: Option<core_llm::PreparedSourcePins>,
-) -> Result<Group> {
     let id = training.map_or(job_id, |(group, _)| group);
     if [job_id, id].iter().any(|id| {
         id.is_empty()
@@ -407,18 +425,35 @@ fn draw_with_pins(
         }
         _ => return Err("approved native accelerator unavailable".into()),
     };
+    let contract = evidence::contract(job_id)?;
+    let spec = evidence::request_spec(root, backend, mode)?;
+    let device = json!({"backend":hardware.backend,"device":hardware.device,"compute_capability":hardware.compute_capability,
+            "source":if backend == "mlx-llama" { "mlx-selected-stream" } else { "cuda-current-context" }});
+    let run = |spec| draw_from_spec(id, mode, training, backend, spec, contract, device);
+    #[cfg(target_os = "macos")]
+    if mode == "capture" {
+        return config_seal::capture(root, |pins| run(spec.with_prepared_pins(pins)));
+    }
+    run(spec)
+}
+
+fn draw_from_spec(
+    id: &str,
+    mode: &str,
+    training: Option<(&str, &[String])>,
+    backend: &'static str,
+    mut spec: LoadSpec,
+    contract: evidence::Contract,
+    device: Value,
+) -> Result<Group> {
     let evidence::Contract {
         config,
         task,
         mut policy,
         scope,
         permissions,
-    } = evidence::contract(job_id)?;
+    } = contract;
     let manifest = config.train_dataset_manifest_digest.clone();
-    let mut spec = evidence::request_spec(root, backend, mode)?;
-    if let Some(pins) = pins {
-        spec = spec.with_prepared_pins(pins);
-    }
     if let Some((group, arguments)) = training {
         match arguments {
             [pv] if pv == "base" => {}
@@ -485,10 +520,9 @@ fn draw_with_pins(
     }
     let sampler = Sampler {
         model,
-        device: json!({"backend":hardware.backend,"device":hardware.device,"compute_capability":hardware.compute_capability,
-            "source":if backend == "mlx-llama" { "mlx-selected-stream" } else { "cuda-current-context" }}),
+        device,
         observations: std::cell::Cell::new(0),
-        tokenizer: glimmer::load_tokenizer(Path::new(root))?,
+        tokenizer: glimmer::load_tokenizer(spec.source_path())?,
         policy,
     };
     let mut episodes = Vec::new();
