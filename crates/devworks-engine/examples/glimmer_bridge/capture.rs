@@ -254,6 +254,148 @@ impl Sampler {
     }
 }
 
+// Keep the exact config seal consumed by the provider, so a rejected
+// capture can report which fields still differ. Never refresh a failed pin.
+#[cfg(target_os = "macos")]
+mod config_seal {
+    use super::*;
+    use core_llm::{FileStatFingerprint, PreparedSourcePins, SourceSeal, source::stat_fingerprint};
+    use sha2::{Digest, Sha256};
+    use std::{
+        io::{Read, Write},
+        os::unix::fs::MetadataExt,
+    };
+
+    fn changes(before: &FileStatFingerprint, after: &FileStatFingerprint) -> Vec<&'static str> {
+        [
+            ("device", before.device != after.device),
+            ("inode", before.inode != after.inode),
+            ("size", before.size != after.size),
+            ("mtime", before.modified != after.modified),
+            (
+                "ctime",
+                before.changed_seconds != after.changed_seconds
+                    || before.changed_nanoseconds != after.changed_nanoseconds,
+            ),
+            ("symlink", before.is_symlink != after.is_symlink),
+            ("link_target", before.symlink_target != after.symlink_target),
+        ]
+        .into_iter()
+        .filter_map(|(field, changed)| changed.then_some(field))
+        .collect()
+    }
+
+    // Audit only the original resolved file. Never hash a replacement or
+    // treat equality of bytes as authority to proceed after a stat change.
+    fn content_matches(seal: &SourceSeal) -> Option<bool> {
+        let target = seal.target_fingerprint();
+        if fs::canonicalize(seal.loader_path()).ok()? != seal.canonical_target_path() {
+            return None;
+        }
+        let file = fs::File::open(seal.canonical_target_path()).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.dev() != target.device || meta.ino() != target.inode {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        (&file)
+            .take(target.size.checked_add(1)?)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let stamp = |m: &fs::Metadata| {
+            (
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        };
+        if stamp(&meta) != stamp(&file.metadata().ok()?) {
+            return None;
+        }
+        Some(<[u8; 32]>::from(Sha256::digest(bytes)) == *seal.content_sha256()?)
+    }
+
+    fn report(seal: &SourceSeal) -> Value {
+        let path = seal.loader_path();
+        let entry = stat_fingerprint(path, false).ok();
+        let target = stat_fingerprint(path, true).ok();
+        json!({
+            "entry":entry.map(|f| changes(seal.entry_fingerprint(), &f)),
+            "target":target.map(|f| changes(seal.target_fingerprint(), &f)),
+            "content_matches":content_matches(seal),
+        })
+    }
+
+    fn check_config(path: &Path) -> Result<()> {
+        // Match the official BF16 manifest before the first content hash.
+        let metadata = fs::metadata(path)?;
+        if !metadata.is_file() || metadata.len() != 5179 {
+            return Err("wrong Glimmer config entry or size".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn capture(
+        root: &str,
+        run: impl FnOnce(PreparedSourcePins) -> Result<Group>,
+    ) -> Result<Group> {
+        let path = Path::new(root).join("config.json");
+        check_config(&path)?;
+        let seal = SourceSeal::pin(path)?;
+        if seal.require_content_sha256_hex()?
+            != native::TrainingBaseSpec::official_glimmer().config_sha256
+        {
+            return Err("wrong Glimmer config digest".into());
+        }
+        let mut pins = PreparedSourcePins::prepared();
+        let capture = || -> Result<Group> {
+            pins.insert(seal.clone())?;
+            pins.finalize();
+            run(pins)
+        };
+        capture().inspect_err(|_| {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "capture config readback {}",
+                report(&seal)
+            );
+        })
+    }
+
+    #[test]
+    fn rejects_invalid_run_before_reading_config() {
+        let result = super::draw("not-a-snapshot", "bad/id", "capture", None);
+        assert_eq!(result.err().unwrap().to_string(), "invalid run identity");
+    }
+
+    #[test]
+    fn diagnostic_exposes_only_field_names_and_equality() -> Result<()> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(check_config(dir).is_err());
+        let path = dir.join("Cargo.toml");
+        assert!(check_config(&path).is_err());
+        let seal = SourceSeal::pin(path)?;
+        assert_eq!(
+            report(&seal),
+            json!({"entry":[],"target":[],"content_matches":true})
+        );
+        let original = seal.entry_fingerprint();
+        let mut changed = original.clone();
+        changed.changed_nanoseconds ^= 1;
+        changed.symlink_target = Some("private".into());
+        changed.inode ^= 1;
+        assert_eq!(
+            changes(original, &changed),
+            ["inode", "ctime", "link_target"]
+        );
+        Ok(())
+    }
+}
+
 pub(super) fn draw(
     root: &str,
     job_id: &str,
@@ -283,15 +425,35 @@ pub(super) fn draw(
         }
         _ => return Err("approved native accelerator unavailable".into()),
     };
+    let contract = evidence::contract(job_id)?;
+    let spec = evidence::request_spec(root, backend, mode)?;
+    let device = json!({"backend":hardware.backend,"device":hardware.device,"compute_capability":hardware.compute_capability,
+            "source":if backend == "mlx-llama" { "mlx-selected-stream" } else { "cuda-current-context" }});
+    let run = |spec| draw_from_spec(id, mode, training, backend, spec, contract, device);
+    #[cfg(target_os = "macos")]
+    if mode == "capture" {
+        return config_seal::capture(root, |pins| run(spec.with_prepared_pins(pins)));
+    }
+    run(spec)
+}
+
+fn draw_from_spec(
+    id: &str,
+    mode: &str,
+    training: Option<(&str, &[String])>,
+    backend: &'static str,
+    mut spec: LoadSpec,
+    contract: evidence::Contract,
+    device: Value,
+) -> Result<Group> {
     let evidence::Contract {
         config,
         task,
         mut policy,
         scope,
         permissions,
-    } = evidence::contract(job_id)?;
+    } = contract;
     let manifest = config.train_dataset_manifest_digest.clone();
-    let mut spec = evidence::request_spec(root, backend, mode)?;
     if let Some((group, arguments)) = training {
         match arguments {
             [pv] if pv == "base" => {}
@@ -358,10 +520,9 @@ pub(super) fn draw(
     }
     let sampler = Sampler {
         model,
-        device: json!({"backend":hardware.backend,"device":hardware.device,"compute_capability":hardware.compute_capability,
-            "source":if backend == "mlx-llama" { "mlx-selected-stream" } else { "cuda-current-context" }}),
+        device,
         observations: std::cell::Cell::new(0),
-        tokenizer: glimmer::load_tokenizer(Path::new(root))?,
+        tokenizer: glimmer::load_tokenizer(spec.source_path())?,
         policy,
     };
     let mut episodes = Vec::new();
