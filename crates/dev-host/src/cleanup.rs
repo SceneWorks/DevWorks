@@ -798,12 +798,19 @@ impl Run<'_> {
     }
 
     /// Removes idle runners' CI build folders in `own`'s `cache/`, least recently prepared
-    /// first, until `total` (the bytes counted against the cache budget) is at most `budget`.
-    /// Returns the bytes removed (or, on a dry run, that would be).
-    fn evict_ci_caches(&mut self, own: &Path, total: u64, budget: u64, live: &dyn Liveness) -> u64 {
+    /// first, until that `cache/` plus `shared` bytes is at most `budget`. Returns the bytes
+    /// removed (or, on a dry run, that would be) and the bytes this measured in `cache/` before
+    /// removing any, or none when it stopped before measuring.
+    fn evict_ci_caches(
+        &mut self,
+        own: &Path,
+        shared: u64,
+        budget: u64,
+        live: &dyn Liveness,
+    ) -> Option<(u64, u64)> {
         let cache = own.join("cache");
         if self.skip_link(&cache) {
-            return 0;
+            return None;
         }
         let caches = cache.join(CI_CACHES);
         let mut targets = Vec::new();
@@ -818,7 +825,7 @@ impl Run<'_> {
             }
         }
         if targets.is_empty() {
-            return 0;
+            return None;
         }
         let _lock = if self.report.dry_run {
             None
@@ -829,7 +836,7 @@ impl Run<'_> {
                     self.report
                         .errors
                         .push(format!("{e}; kept every runner's CI build folder"));
-                    return 0;
+                    return None;
                 }
             }
         };
@@ -842,9 +849,12 @@ impl Run<'_> {
                     "cannot tell which runners are running jobs ({e}); kept every runner's CI \
                      build folder"
                 ));
-                return 0;
+                return None;
             }
         };
+        // A job may have removed folders while cleanup waited for the lock.
+        targets.retain(|(_, _, target)| is_real_dir(target));
+        let total = shared + usage(&cache).bytes;
         // A folder without a stamp sorts first, as in the CI helper.
         targets.sort_by_key(|(_, runner, _)| {
             mtime(&runner.join(CI_STAMP)).unwrap_or(SystemTime::UNIX_EPOCH)
@@ -869,11 +879,16 @@ impl Run<'_> {
             }
             let mut c = plain_candidate(target, Area::CiCache);
             let why = "over budget, least recently prepared CI build folder".to_owned();
-            if self.try_remove(&mut c, why, false) {
-                removed += c.bytes;
-            }
+            let gone = self.try_remove(&mut c, why, false);
+            // A removal that failed partway still freed something.
+            let left = match self.report.dry_run {
+                true if gone => 0,
+                true => c.bytes,
+                false => usage(&c.path).bytes,
+            };
+            removed += c.bytes.saturating_sub(left);
         }
-        removed
+        Some((removed, total - shared))
     }
 }
 
@@ -1019,9 +1034,9 @@ pub fn run(
     let mut own_cache = cache_bytes(own.join("cache"));
     if let Some(budget) = budgets.cache
         && shared_cache + own_cache > budget
+        && let Some((removed, measured)) = run.evict_ci_caches(&own, shared_cache, budget, live)
     {
-        let removed = run.evict_ci_caches(&own, shared_cache + own_cache, budget, live);
-        own_cache = own_cache.saturating_sub(removed);
+        own_cache = measured.saturating_sub(removed);
     }
     let cache_total = shared_cache + own_cache;
 
@@ -2122,6 +2137,62 @@ mod tests {
         let report = clean(&host, &cache_budget(0), false, &live);
         assert_eq!(report.removed.len(), 1, "{}", report.render());
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_ci_folder_freed_while_cleanup_waits_for_the_lock_spares_the_next() {
+        let scratch = Scratch::new("cleanup-ci-wait");
+        let (host, own) = host(&scratch);
+        let oldest = ci_target(&own, "mac-a", 9);
+        let next = ci_target(&own, "mac-b", 5);
+        let lock = lock_ci_caches(&own.join("cache/devworks-ci"), Duration::ZERO).unwrap();
+        let report = std::thread::scope(|scope| {
+            let budgets = cache_budget(1);
+            let host = &host;
+            let cleanup = scope.spawn(move || clean(host, &budgets, false, &Jobs(Some(&[]))));
+            // Long enough for cleanup to measure two folders and start waiting.
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!cleanup.is_finished(), "cleanup waits for the lock");
+            std::fs::remove_dir_all(&oldest).unwrap();
+            drop(lock);
+            cleanup.join().unwrap()
+        });
+        assert!(report.removed.is_empty(), "{}", report.render());
+        assert!(report.skipped.is_empty(), "{}", report.render());
+        assert!(report.over_budget.is_empty(), "{}", report.render());
+        assert!(next.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_partly_failed_ci_removal_counts_what_it_freed() {
+        let scratch = Scratch::new("cleanup-ci-partial");
+        let (host, own) = host(&scratch);
+        let target = ci_target(&own, "mac-a", 9);
+        for n in 0..20 {
+            write_aged(&target.join(format!("f{n}")), 100_000, days_ago(1));
+        }
+        let stuck = target.join("stuck");
+        write_aged(&stuck, 10, days_ago(1));
+        let flag = |flag: &str| {
+            let done = std::process::Command::new("/usr/bin/chflags")
+                .arg(flag)
+                .arg(&stuck)
+                .status()
+                .unwrap();
+            assert!(done.success());
+        };
+        flag("uchg");
+        let budgets = budgets(|b| b.cache = Some(0));
+        let report = clean(&host, &budgets, false, &Jobs(Some(&[])));
+        flag("nouchg");
+        assert_eq!(report.errors.len(), 1, "{}", report.render());
+        let cache = report
+            .sizes
+            .iter()
+            .find(|s| s.name == "hosts/mac-a/cache/")
+            .unwrap();
+        assert_eq!(cache.bytes, usage(&own.join("cache")).bytes);
     }
 
     #[cfg(unix)]
