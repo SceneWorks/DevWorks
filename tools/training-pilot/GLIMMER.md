@@ -84,7 +84,7 @@ stdout. The producer checks that result before writing the receipt.
 
 ## Closed-loop trainer
 
-At inference candidate `bc04278b1d3d720b3d4aa99060ff704a646e08c1`, both
+At inference candidate `c3fd9f655bfbbbb97a75f598b88dff6911053fc6`, both
 MLX and Candle refuse Glimmer adapters. The base draw is available for
 validation. Resumed draws require the native adapter support in SW-7602 and
 SW-7603. Preserve the provider's typed refusal until those implementations
