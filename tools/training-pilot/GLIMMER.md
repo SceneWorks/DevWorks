@@ -85,14 +85,12 @@ stdout. The producer checks that result before writing the receipt.
 
 ## Closed-loop trainer
 
-At inference candidate `f70a1b67b52e2147c4de82368aa14e2b99130374`, both
-MLX and Candle refuse Glimmer adapters. The base draw is available for
-validation. Resumed draws require the native adapter support in SW-7602 and
-SW-7603. Preserve the provider's typed refusal until those implementations
-land. Repin Cargo, the catalog runtime commit and the pilot toolchain to the
-published candidate containing them. Before accepting real resumed training,
-exercise a fresh draw from a committed step-one adapter on each backend with
-the following interface.
+Inference candidate `a650fd4f64a1be4d421797500b029ccce97fa9a3` includes
+the MLX BF16 base and standalone BF16 adapter evidence for this pre-release
+check. Use the normal runtime with default features off. Keep the provider's
+typed refusal for unqualified combinations, including CUDA adapters at this
+pin. Each backend still needs a fresh draw from a committed step-one adapter
+before its resumed training can qualify.
 
 ```text
 glimmer_bridge draw BF16_ROOT OUT JOB_ID GROUP_ID VERSION PEFT_DIR RESUME_DIR CHECKPOINT_DIGEST ADAPTER_DIGEST
@@ -103,8 +101,7 @@ the base group and the group after the first committed update. The command
 rejects other backends and requires the same runtime qualification, PEFT
 validation, live grant and two scored attempts. The trainer must check
 the exact mode, device, staged provider counters and settled prefix budget
-in every receipt and witness. The same adapter support and repin prerequisites
-apply to this command.
+in every receipt and witness.
 
 Launch the pinned driver directly. Keep JOB_ID constant and allocate a unique
 GROUP_ID before each draw, including retries after a flat group. On resume,
