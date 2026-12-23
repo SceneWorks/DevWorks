@@ -1800,6 +1800,7 @@ name = "devworks-engine"
 version = "0.1.0"
 dependencies = [
  "core-llm",
+ "cudarc 0.19.10",
  "devworks-adapters",
  "devworks-core",
  "devworks-engine",
@@ -1808,6 +1809,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.3.4",
  "libc",
+ "pmetal-mlx-rs",
  "protobuf",
  "rmcp",
  "rusqlite",

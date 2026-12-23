@@ -2,29 +2,81 @@
 //! No external prompts, scores, transcripts, tools or permission records.
 use super::*;
 use core_llm::{
-    Content, FinishReason, ImageRef, LoadSpec, Message, PolicyTraceContext, ReasoningEffort, Role,
-    Sampling, Speculative, TextLlm, TextLlmOutput, TextLlmRequest, Tokenizer, ToolCallCompletion,
-    ToolSpec, VideoRef, glimmer,
+    Content, FinishReason, ImageRef, LoadSpec, Message, ReasoningEffort, Role, Sampling,
+    Speculative, TextLlm, TextLlmOutput, TextLlmRequest, Tokenizer, ToolCallCompletion, ToolSpec,
+    VideoRef, glimmer,
 };
 use devworks_adapters::local_inference::runtime;
 use devworks_core::services::evals::rollout_capture::{
-    DataPermissionBinding, DatasetSplit, RolloutDestination, RolloutEpisode, RolloutTurn,
-    assert_canonical_redaction_clean, seal_rollout_bundle, sha256_digest_ref,
+    DatasetSplit, RolloutEpisode, RolloutTurn, assert_canonical_redaction_clean,
+    seal_rollout_bundle,
 };
 
 struct Sampler {
     model: Box<dyn TextLlm>,
     tokenizer: Tokenizer,
     policy: native::PolicyIdentity,
+    device: Value,
+    observations: std::cell::Cell<usize>,
+}
+
+// Read inside the synchronous token callback on the provider execution
+// thread. Neither probe changes the stream, creates a context or runs work.
+#[cfg(target_os = "macos")]
+fn selected_device() -> Result<Value> {
+    let ty = mlx_rs::Stream::task_local_or_default()
+        .get_device()?
+        .get_type()?;
+    if !matches!(ty, mlx_rs::DeviceType::Gpu) {
+        return Err("Glimmer draw did not run on a Metal stream".into());
+    }
+    Ok(
+        json!({"source":"mlx-selected-stream","backend":"mlx","device":"metal","compute_capability":null}),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn selected_device() -> Result<Value> {
+    use cudarc::driver::{
+        result::device,
+        sys::{self, CUdevice_attribute as Attr},
+    };
+    let mut ordinal = -1;
+    // SAFETY: a valid output pointer is supplied. Failure (including no
+    // current CUDA context) propagates before the handle is inspected.
+    unsafe { sys::cuCtxGetDevice(&mut ordinal).result()? };
+    let dev = device::get(0)?;
+    if ordinal != dev {
+        return Err("Glimmer draw did not use CUDA device zero".into());
+    }
+    // SAFETY: dev is the live handle from device::get above.
+    let capability = unsafe {
+        [
+            device::get_attribute(dev, Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?,
+            device::get_attribute(dev, Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?,
+        ]
+    };
+    Ok(
+        json!({"source":"cuda-current-context","backend":"candle-cuda","device":"cuda:0","compute_capability":capability}),
+    )
 }
 
 impl Sampler {
     fn generate(&self, req: &TextLlmRequest) -> Result<TextLlmOutput> {
         let prompt = glimmer::Chat::for_request(req)?.encode(req, &self.tokenizer)?;
         self.model.validate(req)?;
+        let mut selected = None;
         let strict = self
             .model
-            .generate_with_strict_tool_completion(req, &mut |_| {})?;
+            .generate_with_strict_tool_completion(req, &mut |event| {
+                if matches!(event, core_llm::StreamEvent::Token { .. }) && selected.is_none() {
+                    selected = Some(selected_device());
+                }
+            })?;
+        if selected.ok_or("missing device observation")?? != self.device {
+            return Err("draw device differs from approved accelerator".into());
+        }
+        self.observations.set(self.observations.get() + 1);
         let out = strict.output;
         let trace = out.policy_trace.as_ref().ok_or("missing native draw")?;
         let sampled = &trace.sampled_token_ids;
@@ -84,12 +136,7 @@ impl Sampler {
         req.seed = Some(seed);
         req.speculative = Some(Speculative::Off);
         req.capture_policy_trace = true;
-        req.policy_trace_context = Some(PolicyTraceContext {
-            attempt_id: Some(attempt),
-            policy_version: Some(self.policy.policy_version.clone()),
-            template: Some(self.policy.template.clone()),
-            ..Default::default()
-        });
+        req.policy_trace_context = Some(evidence::trace_context(&self.policy, &attempt, None));
         req
     }
 
@@ -120,18 +167,11 @@ impl Sampler {
         let result = "42";
         req.messages.extend(first.assistant_messages);
         req.messages.push(Message::text(Role::Tool, result));
-        let ctx = req
-            .policy_trace_context
-            .as_mut()
-            .ok_or("missing tool context")?;
-        ctx.attempt_id = Some(format!("{id}-tool-result"));
-        ctx.turn_index = 1;
-        ctx.tool_receipts.push(native::ToolReceiptRef {
-            call_id: format!("{id}-lookup-7"),
-            tool_name: call.name.clone(),
-            receipt_digest: sha256_digest_ref(b"lookup:7=42"),
-            outcome: "completed".into(),
-        });
+        req.policy_trace_context = Some(evidence::trace_context(
+            &self.policy,
+            &format!("{id}-tool-result"),
+            Some(id),
+        ));
         let after = self.generate(&req)?;
         if !after.text.contains(result) || !after.tool_calls.is_empty() {
             return Err("lookup continuation failed".into());
@@ -175,10 +215,6 @@ pub(super) fn draw(root: &str, job_id: &str, training: Option<(&str, &[String])>
     }) {
         return Err("invalid run identity".into());
     }
-    let mut config: PilotRunConfig = serde_json::from_str(CONFIG)?;
-    if config.toolchain.backend_revision != RUNTIME_COMMIT {
-        return Err("candidate revision mismatch".into());
-    }
     let hardware = runtime::text_backend_capabilities();
     let backend = match (hardware.backend.as_str(), hardware.device.as_str()) {
         ("mlx", "metal") => "mlx-llama",
@@ -192,40 +228,14 @@ pub(super) fn draw(root: &str, job_id: &str, training: Option<(&str, &[String])>
         }
         _ => return Err("approved native accelerator unavailable".into()),
     };
-    let task = native::DevWorksGrpoTaskSpec::qwen4_json_patch_task();
-    let template = native::TemplateIdentity::official_glimmer(config.template.glimmer_date()?)?;
-    let base = native::TrainingBaseSpec::official_glimmer();
-    let mut policy = native::PolicyIdentity {
-        policy_version: "base".into(),
-        base_family: base.family,
-        base_model_repo: base.repo_id,
-        base_model_revision: base.revision,
-        base_config_sha256: base.config_sha256,
-        adapter_digest: None,
-        template,
-    };
-    policy.validate()?;
-    let scope = json!({
-        "task":task.to_task_identity(),"split":"training","destination":"local_native_training",
-        "rights":["resolved_prompts","sampled_tokens","tool_results","rewards","derived_artifacts"],
-        "inference_only":["lookup:7=42","gray_image_112","gray_video_112x2"],
-        "sampler":config.sampler,"effort":"low","template":policy.template,"runtime":RUNTIME_COMMIT,
-    });
-    let manifest = sha256_digest_ref(&serde_json::to_vec(&scope)?);
-    let permissions = DataPermissionBinding {
-        training_authorized: true,
-        derived_data_authorized: true,
-        destination: RolloutDestination::LocalNativeTraining,
-        external_use_approved: false,
-        denied_or_quarantined: false,
-        permission_digest: sha256_digest_ref(format!("dw-688/disposable/v1/{manifest}").as_bytes()),
-    };
-    config.job_id = format!("glimmer-{job_id}");
-    config.initial_policy_version = policy.policy_version.clone();
-    config.train_dataset_manifest_digest = manifest.clone();
-    config.producer_revision = sha256_digest_ref(include_bytes!("capture.rs"));
-    config.max_seq_len = 4096;
-    config.validate(&Redactor::new())?;
+    let evidence::Contract {
+        config,
+        task,
+        mut policy,
+        scope,
+        permissions,
+    } = evidence::contract(job_id)?;
+    let manifest = config.train_dataset_manifest_digest.clone();
     let mut spec = LoadSpec::dense(root);
     if let Some((group, arguments)) = training {
         match arguments {
@@ -287,6 +297,9 @@ pub(super) fn draw(root: &str, job_id: &str, training: Option<(&str, &[String])>
     }
     let sampler = Sampler {
         model,
+        device: json!({"backend":hardware.backend,"device":hardware.device,"compute_capability":hardware.compute_capability,
+            "source":if backend == "mlx-llama" { "mlx-selected-stream" } else { "cuda-current-context" }}),
+        observations: std::cell::Cell::new(0),
         tokenizer: glimmer::load_tokenizer(Path::new(root))?,
         policy,
     };
@@ -295,10 +308,7 @@ pub(super) fn draw(root: &str, job_id: &str, training: Option<(&str, &[String])>
     let mut samplers = Vec::new();
     for retry_index in 0..config.grpo.group_size {
         let attempt = format!("{id}-draw-{retry_index}");
-        let seed = u64::from_str_radix(
-            &devworks_core::fingerprint::sha256_hex(attempt.as_bytes())[..16],
-            16,
-        )?;
+        let seed = evidence::seed(&attempt)?;
         let req = sampler.request(
             vec![
                 Message::system(&task.system_prompt),
@@ -308,10 +318,11 @@ pub(super) fn draw(root: &str, job_id: &str, training: Option<(&str, &[String])>
             seed,
         );
         let output = sampler.generate(&req)?;
+        assert_canonical_redaction_clean(&output.text, &Redactor::new())?;
         let report = output.decode.ok_or("missing native decode report")?;
         let trace = output.policy_trace.ok_or("missing native trace")?;
         samplers
-            .push(json!({"path":report.path,"sampler":report.sampler,"seed":seed,"trace":trace}));
+            .push(json!({"path":report.path,"sampler":report.sampler,"seed":seed,"trace":trace,"answer":output.text}));
         let turn: RolloutTurn = serde_json::from_value(serde_json::to_value(
             trace.to_rollout_turn_from_context(Some(&sampler.policy))?,
         )?)?;
@@ -355,24 +366,17 @@ pub(super) fn draw(root: &str, job_id: &str, training: Option<(&str, &[String])>
         &Redactor::new(),
     )?;
     // Only the freshly observed and graded group can acquire this exact grant.
-    let approval = Approval {
-        manifest,
-        policy: sampler.policy,
-        permissions: serde_json::from_value(serde_json::to_value(permissions)?)?,
-        bundle_digest: serde_json::from_value::<native::RolloutInterchangeBundle>(
-            serde_json::to_value(&bundle)?,
-        )?
-        .canonical_digest()?,
-        job_digest: config.job_identity_digest()?,
-    };
+    let approval = evidence::approval(&config, &bundle, sampler.policy, &permissions)?;
+    let mut device = sampler.device;
+    device["observations"] = json!(sampler.observations.get());
     Ok(Group {
         config,
         bundle,
         approval,
         backend,
-        device: json!({"backend":hardware.backend,"device":hardware.device,"compute_capability":hardware.compute_capability}),
+        device: device.clone(),
         witnesses: Some(
-            json!({"scope":scope,"task":task,"rewards":rewards,"samplers":samplers,"continuations":continuations}),
+            json!({"device":device,"scope":scope,"task":task,"rewards":rewards,"samplers":samplers,"continuations":continuations}),
         ),
     })
 }

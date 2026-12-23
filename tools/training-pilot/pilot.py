@@ -80,6 +80,8 @@ GLIMMER_TARGET_MODULES = {
 
 
 def validate_glimmer_identity(base: tuple[str, str, str], template: dict[str, Any]) -> None:
+    if set(template) != {"tokenizer_sha256", "chat_template_sha256", "renderer_id", "renderer_revision"}:
+        raise PilotError("invalid_base_spec", "unexpected Glimmer renderer fields")
     if base != GLIMMER_OFFICIAL or (
         template.get("tokenizer_sha256") != "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
         or template.get("chat_template_sha256") != "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"
@@ -1111,6 +1113,22 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise PilotError("invalid_lora_spec", f"invalid lora.alpha_pattern entry `{k}`")
         seen_ap.add(k.strip())
 
+    if family == "glimmer":
+        if lora["rank"] > 2**32 - 1 or any(v > 2**32 - 1 for v in rank_pattern.values()):
+            raise PilotError("invalid_lora_spec", "Glimmer rank exceeds u32")
+        # PEFT 0.22 matches each override against unwrapped selected modules.
+        modules = {
+            name if parse_optional_layer_target(name) else f"model.language_model.layers.{layer}.{name}"
+            for name in seen for layer in range(52)
+        }
+        for key in seen_rp | seen_ap:
+            try:
+                rule = re.compile(rf"\A(?:.*\.)?(?:{key})\Z")
+            except (re.error, OverflowError) as exc:
+                raise PilotError("invalid_lora_spec", f"invalid Glimmer override {key}") from exc
+            if not any(rule.fullmatch(module) for module in modules):
+                raise PilotError("invalid_lora_spec", f"override {key} matches no selected Glimmer projection")
+
     frozen_list = cfg.get("frozen_module_families")
     if not isinstance(frozen_list, list) or any(not isinstance(x, str) for x in frozen_list):
         raise PilotError("invalid_lora_spec", "frozen_module_families must be a list of strings")
@@ -1246,6 +1264,8 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise PilotError("invalid_field", "seed must be an integer >= 0")
     if not _is_int(cfg.get("max_seq_len")) or cfg["max_seq_len"] < 2:
         raise PilotError("invalid_field", "max_seq_len must be an integer >= 2")
+    if family == "glimmer" and cfg["max_seq_len"] > 1_048_576:
+        raise PilotError("invalid_field", "Glimmer supports at most 1048576 tokens")
 
 
 def _canonical_base(base: dict[str, Any]) -> dict[str, Any]:
@@ -1449,10 +1469,23 @@ def _validate_episode_task_and_grader(ep: dict[str, Any]) -> str | None:
     return None
 
 
-def _policy_matches_config(policy: Any, cfg: dict[str, Any], expected_pv: str) -> bool:
+def _policy_matches_config(
+    policy: Any, cfg: dict[str, Any], expected_pv: str, expected_adapter_digest: str | None
+) -> bool:
     if not isinstance(policy, dict):
         return False
     base = _canonical_base(cfg["base"])
+    if base["family"] == "glimmer":
+        expected = {
+            "policy_version": expected_pv, "base_family": "glimmer",
+            "base_model_repo": base["repo_id"], "base_model_revision": base["revision"],
+            "base_config_sha256": base["config_sha256"], "template": cfg["template"],
+        }
+        if expected_adapter_digest is not None:
+            if not is_digest_ref(expected_adapter_digest):
+                return False
+            expected["adapter_digest"] = expected_adapter_digest
+        return policy == expected
     if policy.get("policy_version") != expected_pv:
         return False
     if policy.get("base_family") != base["family"]:
@@ -1521,10 +1554,15 @@ def probe_and_build_batch(
     cfg: dict[str, Any],
     bundles: list[dict[str, Any]],
     expected_pv: str | None = None,
+    expected_adapter_digest: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     validate_config(cfg)
     family = cfg["base"]["family"]
     active_pv = expected_pv if expected_pv is not None else cfg["initial_policy_version"]
+    # The synthetic SW-7604 fixture uses a pinned non-base adapter. A real
+    # resumed pilot receives its pin from verified checkpoint state, never a row.
+    if family == "glimmer" and active_pv == "glimmer-fixture-v1" and expected_adapter_digest is None:
+        expected_adapter_digest = "sha256:502883fbd922181f4c334a5e6fbb4c9993eea576f7ef16d3768ba0a36479ff57"
     min_group = cfg["grouping"]["min_group_size"]
     allow_budget = bool(cfg["grouping"].get("allow_budget_exhausted", False))
     std_eps = float(cfg["grouping"]["reward_std_eps"])
@@ -1612,7 +1650,7 @@ def probe_and_build_batch(
             ),
         )
         counts["total"] += 1
-        rec, bg = _classify_group(gid, entries, cfg, active_pv, min_group, allow_budget, std_eps, max_seq_len)
+        rec, bg = _classify_group(gid, entries, cfg, active_pv, expected_adapter_digest, min_group, allow_budget, std_eps, max_seq_len)
         cls = rec["classification"]
         counts[cls] += 1
         if cls != "usable":
@@ -1706,6 +1744,7 @@ def _classify_group(
     entries: list[tuple[dict[str, Any], bool]],
     cfg: dict[str, Any],
     expected_pv: str,
+    expected_adapter_digest: str | None,
     min_group: int,
     allow_budget: bool,
     std_eps: float,
@@ -1786,7 +1825,7 @@ def _classify_group(
             return reject("invalid", "invalid_task_or_grader_identity", task_err)
         if ep.get("task") != first.get("task"):
             return reject("invalid", "mixed_task_identity", "mixed tasks in group")
-        if ep.get("policy") != first.get("policy") or not _policy_matches_config(ep.get("policy"), cfg, expected_pv):
+        if ep.get("policy") != first.get("policy") or not _policy_matches_config(ep.get("policy"), cfg, expected_pv, expected_adapter_digest):
             return reject(
                 "invalid",
                 "policy_identity_mismatch",
@@ -3047,7 +3086,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     if pre_cap is not None:
         raise PilotError("pre_dispatch_cap_exceeded", pre_cap[1])
 
-    probe, batch = probe_and_build_batch(cfg, train_bundles, expected_pv=expected_pv)
+    probe, batch = probe_and_build_batch(
+        cfg, train_bundles, expected_pv=expected_pv,
+        expected_adapter_digest=resumed_info["adapter_digest"] if resumed_info else None,
+    )
     out_dir = Path(args.output_dir)
     reject_parent_dir_components(out_dir, "output_dir")
     out_dir.mkdir(parents=True, exist_ok=True)

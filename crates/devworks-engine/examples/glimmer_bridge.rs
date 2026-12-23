@@ -19,6 +19,9 @@ use std::{env, fs, io, path::Path};
 #[path = "glimmer_bridge/capture.rs"]
 mod capture;
 
+#[path = "glimmer_bridge/evidence.rs"]
+mod evidence;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CONFIG: &str = include_str!("../../../tools/training-pilot/configs/glimmer-reference.json");
 const ROLLOUT: &str = include_str!("../../../tools/training-pilot/glimmer-reference-rollout.json");
@@ -79,6 +82,13 @@ fn main() -> Result<()> {
         serde_json::to_writer(io::stdout().lock(), &report)?;
         return Ok(());
     }
+    if let [mode, out, id] = args.as_slice()
+        && mode == "verify"
+    {
+        let verdict = evidence::verify(Path::new(out), id)?;
+        serde_json::to_writer(io::stdout().lock(), &verdict)?;
+        return Ok(());
+    }
     if let Some(out) = args.get(if args.first().is_some_and(|mode| mode == "reference") {
         1
     } else {
@@ -125,10 +135,11 @@ fn main() -> Result<()> {
         &group.approval,
     )?;
     if let Some(witnesses) = group.witnesses.take() {
-        serde_json::to_writer(
-            fs::File::create_new(out.join("witnesses.json"))?,
-            &witnesses,
-        )?;
+        use std::io::Write;
+        let bytes = serde_json::to_vec(&witnesses)?;
+        fs::File::create_new(out.join("witnesses.json"))?.write_all(&bytes)?;
+        report["witness_digest"] =
+            json!(devworks_core::services::evals::rollout_capture::sha256_digest_ref(&bytes));
     }
     report["schema_version"] = json!("devworks.glimmer_bridge.v1");
     report["mode"] = json!(mode);
@@ -199,6 +210,40 @@ mod tests {
             serde_json::to_value(ServingMatrixSource::for_family(BaseModelFamily::Glimmer))
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn glimmer_limits_and_override_matches_follow_native_resolver() -> Result<()> {
+        let mut config = reference()?.config;
+        config.max_seq_len = 1_048_577;
+        assert!(config.validate(&Redactor::new()).is_err());
+        config.max_seq_len -= 1;
+        config.validate(&Redactor::new())?;
+        for rank in [true, false] {
+            for key in [
+                "noop",
+                "[",
+                r"^model\.language_model\.layers\.1\.self_attn\.q_proj",
+            ] {
+                let mut changed = config.clone();
+                if rank {
+                    changed.lora.rank_pattern.insert(key.into(), 1);
+                } else {
+                    changed.lora.alpha_pattern.insert(key.into(), 1.);
+                }
+                for expanded in [false, true] {
+                    if expanded {
+                        changed.lora.target_modules.push("self_attn.q_proj".into());
+                    }
+                    let lora: native::LoraTrainingSpec =
+                        serde_json::from_value(serde_json::to_value(&changed.lora)?)?;
+                    let admitted = lora.resolve_glimmer_target_specs().is_ok();
+                    assert_eq!(admitted, expanded && key.starts_with('^'));
+                    assert_eq!(changed.validate(&Redactor::new()).is_ok(), admitted);
+                }
+            }
+        }
         Ok(())
     }
 

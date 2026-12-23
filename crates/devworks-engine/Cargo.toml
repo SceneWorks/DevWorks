@@ -15,7 +15,7 @@ test-support = []
 # Opt-in hardware validation of the native embedded provider in integration tests.
 local-inference = ["devworks-adapters/local-inference"]
 # Standalone candidate proof only, never registered in the product catalog.
-glimmer-proof = ["local-inference"]
+glimmer-proof = ["local-inference", "dep:mlx-rs", "dep:cudarc"]
 
 # The package protocol helper the engine's integration tests install inside signed bundles. It is
 # a test fixture, so it builds only with `test-support` (which the dev-dependency on this crate
@@ -42,6 +42,14 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { version = "=1.54.1", default-features = false, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "process", "net", "io-util"] }
+
+# Observe the stream/context selected by the pinned providers from inside
+# the token callback. Reuse exactly the bindings already in each bundle.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+mlx-rs = { package = "pmetal-mlx-rs", git = "https://github.com/SceneWorks/mlx-rs", rev = "11d0ff7c81e628beaa548e1872db974c10529efe", optional = true }
+
+[target.'cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))'.dependencies]
+cudarc = { version = "=0.19.10", default-features = false, features = ["std", "driver", "cuda-version-from-build-system", "dynamic-linking"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # Open local adapter artifacts without following symlinks (`O_NOFOLLOW | O_NONBLOCK`); already in lockfile.

@@ -656,6 +656,32 @@ impl LoraTrainingSpec {
                 });
             }
         }
+        if family == BaseModelFamily::Glimmer {
+            // Match the pinned PEFT 0.22 resolver's unwrapped module names.
+            // The native consumer still resolves exact ranks, scales and keys.
+            for (kind, key) in self
+                .rank_pattern
+                .keys()
+                .map(|k| ("rank_pattern", k))
+                .chain(self.alpha_pattern.keys().map(|k| ("alpha_pattern", k)))
+            {
+                let rule = regex::Regex::new(&format!(r"\A(?:.*\.)?(?:{})\z", key.trim()))
+                    .map_err(|e| TrainingPilotError::InvalidLoraSpec(e.to_string()))?;
+                if !seen.iter().any(|name| {
+                    if parse_optional_layer_target(name).is_some() {
+                        rule.is_match(name)
+                    } else {
+                        (0..52).any(|layer| {
+                            rule.is_match(&format!("model.language_model.layers.{layer}.{name}"))
+                        })
+                    }
+                }) {
+                    return Err(TrainingPilotError::InvalidLoraSpec(format!(
+                        "{kind} key {key} matches no selected Glimmer projection"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1295,6 +1321,12 @@ impl PilotRunConfig {
         self.base.validate()?;
         validate_template_identity(&self.template)?;
         if self.base.family == BaseModelFamily::Glimmer {
+            if self.max_seq_len > 1_048_576 {
+                return Err(TrainingPilotError::InvalidField {
+                    field: "max_seq_len".into(),
+                    reason: "Glimmer supports at most 1048576 tokens".into(),
+                });
+            }
             self.template
                 .glimmer_date()
                 .map_err(|e| TrainingPilotError::InvalidBaseSpec(e.to_string()))?;

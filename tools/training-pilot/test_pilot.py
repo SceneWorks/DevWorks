@@ -189,6 +189,40 @@ class TrainingPilotCliTests(unittest.TestCase):
         self.assertEqual(pilot.probe_and_build_batch(cfg, [group])[0]["counts"]["invalid"], 1)
 
 
+    def test_glimmer_policy_is_pinned_across_groups(self) -> None:
+        cfg = json.loads((TOOL_DIR / "configs" / "glimmer-reference.json").read_text())
+        group = json.loads((TOOL_DIR / "glimmer-reference-rollout.json").read_text())
+        for changes in ({"adapter_digest": "oops"}, {"adapter_digest": "sha256:" + "f" * 64},
+                        {"unexpected": True}, {"base_model_repo": cfg["base"]["repo_id"].lower()}):
+            changed = copy.deepcopy(group)
+            for episode in changed["episodes"]:
+                for field in ("episode_id", "attempt_id", "group_id"):
+                    episode[field] += "-other"
+                episode["turns"][0]["attempt_id"] += "-other"
+                episode["policy"].update(changes)
+            changed["fixture_digest"] = pilot.compute_bundle_fixture_digest(changed)
+            with self.subTest(changes=changes):
+                probe, batch = pilot.probe_and_build_batch(cfg, [changed, group])
+                self.assertEqual(probe["counts"]["invalid"], 1)
+                self.assertEqual(probe["counts"]["usable"], 1)
+                self.assertEqual(batch["groups"][0]["group_id"], group["episodes"][0]["group_id"])
+
+    def test_glimmer_limits_and_selected_pattern_matches(self) -> None:
+        cfg = json.loads((TOOL_DIR / "configs" / "glimmer-reference.json").read_text())
+        cfg["max_seq_len"] = 1_048_577
+        with self.assertRaises(pilot.PilotError):
+            pilot.validate_config(cfg)
+        cfg["max_seq_len"] = 1_048_576
+        pilot.validate_config(cfg)
+        for field in ("rank_pattern", "alpha_pattern"):
+            changed = copy.deepcopy(cfg)
+            for pattern in ("noop", "[", r"^model\.language_model\.layers\.1\.self_attn\.q_proj"):
+                changed["lora"][field] = {pattern: 1}
+                with self.subTest(field=field, pattern=pattern), self.assertRaises(pilot.PilotError):
+                    pilot.validate_config(changed)
+            changed["lora"]["target_modules"].append("self_attn.q_proj")
+            pilot.validate_config(changed)
+
     def test_validate_pinned_qwen4_and_qwen38_configs_and_job_identity_digest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             native_out = Path(tmp) / "qwen4_job.json"

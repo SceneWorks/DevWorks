@@ -28,29 +28,58 @@ The pinned runtime resolves the rank, alpha, scale, shapes and PEFT names.
 Only the dedicated real-weights workflow runs the following commands on Apple
 Silicon MLX or Windows CUDA. Build the feature branch's exact commit with
 `cargo build --release --locked -p devworks-engine --features glimmer-proof --example glimmer_bridge`.
-Use the verified executable from Cargo's target directory. Each OUT must be a
-new directory under a task-owned work folder.
+Use the verified executable from Cargo's target directory. Each capture or
+draw needs a new directory under task-owned dev-host campaign storage.
+Verify reads a completed capture directory without loading any weights.
 
 ```text
 glimmer_bridge capture BF16_ROOT OUT RUN_ID
+glimmer_bridge verify OUT RUN_ID
 glimmer_bridge draw BF16_ROOT OUT JOB_ID GROUP_ID base
-glimmer_bridge draw BF16_ROOT OUT JOB_ID GROUP_ID VERSION PEFT_DIR RESUME_DIR CHECKPOINT_DIGEST ADAPTER_DIGEST
 ```
 
 The disposable parser task and its independent throwaway workspace grader
 are fixed in the pinned runtime. The driver accepts no external task data.
-Each invocation samples two fresh attempts. Capture adds a lookup and its
+Each capture or draw samples two fresh attempts. Capture adds a lookup and its
 ordered continuation, one image and one video. Those inference-only traces
 stay in witnesses.json. V1 training cannot bind frames to visual placeholders.
-Keep raw traces on the approved local training host.
 
-A successful process writes job.json, rollout.json, witnesses.json and
+For each draw the driver observes the selected MLX stream or current CUDA
+context during the first streamed token. Capture requires six matching
+observations. The verifier compares the saved job with the pinned config,
+checks scope and permission digests, validates the rollout and traces against
+the base policy, reruns the grader and compares the complete receipt.
+Its JSON verdict includes digests of the exact witness and receipt files.
+The controller binds these checks to its own live process and device records.
+Verification alone cannot attest that a model ran.
+
+The capture grant covers local native training only. Retain job.json,
+rollout.json, witnesses.json and receipt.json in receiver-controlled dev-host
+campaign evidence with their hashes. Publish only sanitized verification
+results, counts, digests, device and revision IDs through Actions. Never
+upload raw prompts, responses, tokens or traces. Reproduce the pinned capture
+on the training host if the local evidence is inaccessible.
+
+A successful capture or draw writes job.json, rollout.json, witnesses.json and
 receipt.json. The internal admission subprocess receives the complete job
 via `--job-spec`, the scored v1 bundle via `--group-input`, and the exact
 approval through stdin. It returns the native validation result through
 stdout. The producer checks that result before writing the receipt.
 
 ## Closed-loop trainer
+
+At inference candidate `bc04278b1d3d720b3d4aa99060ff704a646e08c1`, both
+MLX and Candle refuse Glimmer adapters. The base draw is available for
+validation. Resumed draws require the native adapter support in SW-7602 and
+SW-7603. Preserve the provider's typed refusal until those implementations
+land. Repin Cargo, the catalog runtime commit and the pilot toolchain to the
+published candidate containing them. Before accepting real resumed training,
+exercise a fresh draw from a committed step-one adapter on each backend with
+the following interface.
+
+```text
+glimmer_bridge draw BF16_ROOT OUT JOB_ID GROUP_ID VERSION PEFT_DIR RESUME_DIR CHECKPOINT_DIGEST ADAPTER_DIGEST
+```
 
 Launch the pinned driver directly. Keep JOB_ID constant and allocate a unique
 GROUP_ID before each draw, including retries after a flat group. On resume,
