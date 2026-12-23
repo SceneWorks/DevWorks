@@ -20,9 +20,9 @@ sha2 = "=0.11.1"
 # Match the Candle sources patched by the same inference release. Cargo only applies
 # patches declared by the consuming workspace.
 [patch."https://github.com/huggingface/candle"]
-candle-core = { git = "https://github.com/SceneWorks/inference", rev = "9aec85bd7e4842ef862d9225e1b18047428faebb" }
-candle-nn = { git = "https://github.com/SceneWorks/inference", rev = "9aec85bd7e4842ef862d9225e1b18047428faebb" }
-candle-kernels = { git = "https://github.com/SceneWorks/inference", rev = "9aec85bd7e4842ef862d9225e1b18047428faebb" }
+candle-core = { git = "https://github.com/SceneWorks/inference", rev = "f70a1b67b52e2147c4de82368aa14e2b99130374" }
+candle-nn = { git = "https://github.com/SceneWorks/inference", rev = "f70a1b67b52e2147c4de82368aa14e2b99130374" }
+candle-kernels = { git = "https://github.com/SceneWorks/inference", rev = "f70a1b67b52e2147c4de82368aa14e2b99130374" }
 
 # Full-size native source verification uses the same SHA-2 algorithms and passes in
 # dev/test builds; optimize their compression instead of weakening integrity checks.
