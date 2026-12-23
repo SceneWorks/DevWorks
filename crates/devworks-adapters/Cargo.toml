@@ -153,10 +153,10 @@ jiff = "=0.2.39"
 # Descriptor-relative no-follow filesystem calls (openat, fstatat, unlinkat) for verified reads
 # and destructive steps. Already in the lockfile; Windows uses std handle flags only.
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-runtime-macos = { git = "https://github.com/SceneWorks/inference", rev = "c3fd9f655bfbbbb97a75f598b88dff6911053fc6", default-features = false, optional = true }
+runtime-macos = { git = "https://github.com/SceneWorks/inference", rev = "9aec85bd7e4842ef862d9225e1b18047428faebb", default-features = false, optional = true }
 
 [target.'cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))'.dependencies]
-runtime-cuda = { git = "https://github.com/SceneWorks/inference", rev = "c3fd9f655bfbbbb97a75f598b88dff6911053fc6", default-features = false, optional = true }
+runtime-cuda = { git = "https://github.com/SceneWorks/inference", rev = "9aec85bd7e4842ef862d9225e1b18047428faebb", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
