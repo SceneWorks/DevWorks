@@ -10,11 +10,18 @@ pub(super) const NEW_TOKENS: u32 = 2048;
 const CONTEXT: usize = 8192;
 const TRAINING_CONTEXT: usize = 4096;
 
-pub(super) fn load_spec(root: &str, backend: &str, capture: bool) -> core_llm::LoadSpec {
+pub(super) fn request_spec(root: &str, backend: &str, mode: &str) -> Result<core_llm::LoadSpec> {
+    match mode {
+        "capture" => Ok(load_spec(root, backend, true)),
+        "draw" => Ok(load_spec(root, backend, false)),
+        "draw-staged-mlx" if backend == "mlx-llama" => Ok(load_spec(root, backend, true)),
+        _ => Err("invalid Glimmer bridge load mode or device".into()),
+    }
+}
+
+pub(super) fn load_spec(root: &str, backend: &str, bounded: bool) -> core_llm::LoadSpec {
     let mut spec = core_llm::LoadSpec::dense(root);
-    // Resumed training needs the resident adapter path. Capture always
-    // measures the pinned unadapted BF16 model and has no adapter argument.
-    if capture {
+    if bounded {
         spec.prefix_cache_bytes = Some(PREFIX_BYTES);
         if backend == "mlx-llama" {
             spec = spec
@@ -261,7 +268,7 @@ pub(super) fn verify(out: &Path, id: &str) -> Result<Value> {
     {
         return Err("missing device observations".into());
     }
-    let spec = load_spec("", backend, true);
+    let spec = request_spec("", backend, "capture")?;
     if witnesses["load_policy"] != policy_report(&spec)
         || !witnesses["settled_prefix_cache_bytes"]
             .as_u64()
@@ -476,18 +483,29 @@ fn persisted_evidence_is_bound_to_the_capture_job_and_scope() -> Result<()> {
 }
 
 #[test]
-fn bounded_staging_is_only_for_mlx_capture() -> Result<()> {
-    for (backend, capture, staged) in [
-        ("mlx-llama", true, true),
-        ("mlx-llama", false, false),
-        ("candle-llama", true, false),
-        ("candle-llama", false, false),
+fn bounded_staging_requires_explicit_mlx_mode() -> Result<()> {
+    assert!(request_spec("snapshot", "candle-llama", "draw-staged-mlx").is_err());
+    assert!(request_spec("snapshot", "mlx-llama", "unknown").is_err());
+    for (backend, mode, staged) in [
+        ("mlx-llama", "capture", true),
+        ("mlx-llama", "draw-staged-mlx", true),
+        ("mlx-llama", "draw", false),
+        ("candle-llama", "capture", false),
+        ("candle-llama", "draw", false),
     ] {
-        let spec = load_spec("snapshot", backend, capture);
+        let spec = request_spec("snapshot", backend, mode)?;
         assert_eq!(spec.layer_residency.is_sequential(), staged);
         assert_eq!(spec.offload_policy.is_sequential(), staged);
-        assert_eq!(spec.prefix_cache_bytes, capture.then_some(PREFIX_BYTES));
+        assert_eq!(
+            spec.prefix_cache_bytes,
+            (mode != "draw").then_some(PREFIX_BYTES)
+        );
     }
+    let resumed = request_spec("snapshot", "mlx-llama", "draw-staged-mlx")?
+        .with_adapter_spec(core_llm::LlmAdapterSpec::from_source("committed-peft"));
+    assert!(resumed.adapter.is_some());
+    assert!(resumed.layer_residency.is_sequential() && resumed.offload_policy.is_sequential());
+    assert_eq!(resumed.prefix_cache_bytes, Some(PREFIX_BYTES));
     for (prompt, scored) in [(2048, true), (6144, false)] {
         check_context(prompt, scored)?;
         assert!(check_context(prompt + 1, scored).is_err());

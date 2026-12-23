@@ -117,13 +117,18 @@ fn main() -> Result<()> {
                 all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")
             )
         ))]
-        [mode, root, out, id, rest @ ..] if mode == "capture" || mode == "draw" => {
-            let group=match (mode.as_str(), rest) {
-                ("capture", []) => capture::draw(root,id,None)?,
-                ("draw",[group,policy @ ..]) => capture::draw(root,id,Some((group,policy)))?,
-                _ => return Err("expected capture ROOT OUT RUN_ID or draw ROOT OUT JOB_ID GROUP_ID POLICY [PEFT RESUME CHECKPOINT_DIGEST ADAPTER_DIGEST]".into()),
+        [mode, root, out, id, rest @ ..] => {
+            let training = match (mode.as_str(), rest) {
+                ("capture", []) => None,
+                ("draw" | "draw-staged-mlx", [group, policy @ ..]) => Some((group.as_str(), policy)),
+                _ => return Err("expected capture ROOT OUT RUN_ID or draw[-staged-mlx] ROOT OUT JOB_ID GROUP_ID POLICY [PEFT RESUME CHECKPOINT_DIGEST ADAPTER_DIGEST]".into()),
             };
-            (group, out, mode, id.as_str())
+            (
+                capture::draw(root, id, mode, training)?,
+                out,
+                mode,
+                id.as_str(),
+            )
         }
         _ => return Err("expected reference OUT or capture BF16_ROOT OUT RUN_ID".into()),
     };
@@ -160,7 +165,7 @@ fn main() -> Result<()> {
     report["runtime_commit"] = json!(RUNTIME_COMMIT);
     report["run_id"] = json!(id);
     serde_json::to_writer_pretty(fs::File::create_new(out.join("receipt.json"))?, &report)?;
-    if mode == "draw" {
+    if matches!(mode.as_str(), "draw" | "draw-staged-mlx") {
         // The trusted trainer consumes the fresh child's pipe after a successful exit.
         // Never persist or reload the grant as part of a bundle.
         serde_json::to_writer(io::stdout().lock(), &group.approval)?;

@@ -34,11 +34,10 @@ fn load(backend: &str, spec: &LoadSpec) -> Result<Loaded> {
     #[cfg(target_os = "macos")]
     if spec.layer_residency.is_sequential() {
         // The registry boxes this same provider at load_registered. Retain
-        // its live layer counters before erasing the concrete type. Only
-        // capture reaches this path. Adapter admission stays in the registry.
-        if backend != "mlx-llama" || !spec.offload_policy.is_sequential() || spec.adapter.is_some()
-        {
-            return Err("invalid staged MLX capture request".into());
+        // its live layer counters before erasing the concrete type. The
+        // normal provider checks adapter qualification and base identity.
+        if backend != "mlx-llama" || !spec.offload_policy.is_sequential() {
+            return Err("invalid staged MLX request".into());
         }
         let provider = runtime::llm::LlamaProvider::load(spec)?;
         let stream = provider
@@ -255,7 +254,12 @@ impl Sampler {
     }
 }
 
-pub(super) fn draw(root: &str, job_id: &str, training: Option<(&str, &[String])>) -> Result<Group> {
+pub(super) fn draw(
+    root: &str,
+    job_id: &str,
+    mode: &str,
+    training: Option<(&str, &[String])>,
+) -> Result<Group> {
     let id = training.map_or(job_id, |(group, _)| group);
     if [job_id, id].iter().any(|id| {
         id.is_empty()
@@ -287,7 +291,7 @@ pub(super) fn draw(root: &str, job_id: &str, training: Option<(&str, &[String])>
         permissions,
     } = evidence::contract(job_id)?;
     let manifest = config.train_dataset_manifest_digest.clone();
-    let mut spec = evidence::load_spec(root, backend, training.is_none());
+    let mut spec = evidence::request_spec(root, backend, mode)?;
     if let Some((group, arguments)) = training {
         match arguments {
             [pv] if pv == "base" => {}
@@ -307,7 +311,8 @@ pub(super) fn draw(root: &str, job_id: &str, training: Option<(&str, &[String])>
                     &config.initial_policy_version,
                 )?;
                 native::verify_resume_peft_binding(Path::new(peft), &saved)?;
-                if saved.state.policy_version != *pv
+                if (mode == "draw-staged-mlx" && saved.state.step != 1)
+                    || saved.state.policy_version != *pv
                     || saved.state.adapter_digest != *adapter
                     || saved
                         .policy_state

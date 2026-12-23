@@ -44,11 +44,12 @@ The provider reads only configuration and safetensors headers. The resulting
 the live request, vision tower, caches, temporary allocations and host
 reserve before capture. A load estimate alone cannot establish a safe fit.
 
-Only MLX capture requests sequential decoder layers and staged vision.
+MLX capture and the explicit `draw-staged-mlx` command request sequential
+decoder layers and staged vision.
 The driver retains the provider's layer counters before erasing its type.
 It requires a staged tower at load and exactly 52 materializations and
 matching view releases per completed decoder pass. Missing readback or
-resident fallback fails capture. CUDA capture and training draws on both
+resident fallback fails the request. CUDA capture and ordinary `draw` on both
 backends keep their resident load path. The driver limits the prefix cache
 to 1 GiB and records its settled size. Including the 2,048-token generation
 budget, scored requests fit 4,096 tokens and continuations fit 8,192.
@@ -97,6 +98,14 @@ the following interface.
 glimmer_bridge draw BF16_ROOT OUT JOB_ID GROUP_ID VERSION PEFT_DIR RESUME_DIR CHECKPOINT_DIGEST ADAPTER_DIGEST
 ```
 
+For staged MLX training use `draw-staged-mlx` in place of `draw` for both
+the base group and the group after the first committed update. The command
+rejects other backends and requires the same runtime qualification, PEFT
+validation, live grant and two scored attempts. The trainer must check
+the exact mode, device, staged provider counters and settled prefix budget
+in every receipt and witness. The same adapter support and repin prerequisites
+apply to this command.
+
 Launch the pinned driver directly. Keep JOB_ID constant and allocate a unique
 GROUP_ID before each draw, including retries after a flat group. On resume,
 pass the current policy version and both independently retained digest pins
@@ -104,7 +113,7 @@ from the last committed checkpoint. The driver verifies the job, committed
 state, policy progression, PEFT bytes and loaded adapter before accepting
 traces. The native trainer owns optimizer and RNG restoration.
 
-Only a successful `draw` returns an ephemeral JSON approval on its stdout
+Only a successful `draw` or `draw-staged-mlx` returns an ephemeral JSON approval on its stdout
 pipe. Check the exit status first. Compare job_digest, policy, manifest and
 the requested group and attempt IDs to the active job. Construct a
 TrustedRolloutPermissionAuthority that returns the approval's permissions
