@@ -56,12 +56,18 @@ usage:
                         grow PROFILE | run PROFILE -- COMMAND [ARGS...]]
       Windows only. Use a single machine-provisioned build volume reservation.
   dev-host cleanup [--dry-run]
+      --dry-run lists what would be deleted and deletes nothing.
       Clean this host's folder <root>/hosts/<host>/ only, never another host's: delete
       build slots whose stamp is older than age_days, and t/<id> and campaigns/*/*/work
       entries whose newest file is older than age_days; then, while this host's build/ or
       t/ is over budget, delete their least recently used idle entries (warm slots last).
-      Only measures this host's locks/ and cache/ and the shared weights/, cache/ and
-      campaigns/*/*/evidence at the root. Never
+      While the shared cache/ plus this host's cache/ is over cache_budget_gb, delete idle
+      runners' DevWorks CI build folders (cache/devworks-ci/<runner>/target-macos in this
+      host's folder), least recently prepared first. This takes the CI job's own lock
+      (devworks-ci/.lock), keeps the folder of a runner with a live Runner.Worker, and keeps
+      them all when a live worker cannot be named.
+      Only measures this host's locks/, everything else in its cache/, and the shared
+      weights/, cache/ and campaigns/*/*/evidence at the root. Never
       deletes an entry whose cargo lock is held or that a live process has open or as its
       working folder (macOS: lsof, Linux: /proc, Windows: handle table and modules). On
       Windows run cleanup elevated: an unelevated cleanup cannot see elevated processes
@@ -72,8 +78,8 @@ usage:
       top-level folder. Settings in <root>/dev-host.conf (key = value), the budgets
       applying to each host's own folder:
         age_days (default 7), build_budget_gb, t_budget_gb, cache_budget_gb (shared
-        cache/ plus this host's cache/, reported only), campaigns_work_budget_gb,
-        docker_budget_gb (GB = 10^9 bytes; unset = no budget);
+        cache/ plus this host's cache/), campaigns_work_budget_gb (reported only),
+        docker_budget_gb (reported only; GB = 10^9 bytes; unset = no budget);
         required_mount = PATH (repeatable; see check)
   dev-host cleanup --migrate PATH [--dry-run]
       Delete an old copy outside the root under the same liveness checks. Refuses a
