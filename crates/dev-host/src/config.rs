@@ -10,8 +10,10 @@
 //! - `build_budget_gb`, `t_budget_gb`, `cache_budget_gb`, `campaigns_work_budget_gb`,
 //!   `docker_budget_gb`: size budgets in GB (10^9 bytes; decimals allowed). An unset budget is
 //!   unbounded. Each host applies them to its own `hosts/<host>/` folder: over budget,
-//!   `cleanup` evicts idle entries from its `build/` and `t/` and reports the others. The
-//!   shared `cache/` is measured once against `cache_budget_gb`, never cleaned.
+//!   `cleanup` evicts idle entries from its `build/` and `t/` and reports the others.
+//!   `cache_budget_gb` covers the shared `cache/` plus the host's own; over it, `cleanup`
+//!   removes only idle runners' DevWorks CI build folders
+//!   (`hosts/<host>/cache/devworks-ci/<runner>/target-macos`) and reports the rest.
 //! - `required_mount = <absolute path>`: a share this host needs besides the root's own
 //!   volume (on the Macs, the share holding the Hugging Face hub cache). One line per share.
 //!   `dev-host check` fails, naming the path, unless each is a mounted volume: on Unix a mount

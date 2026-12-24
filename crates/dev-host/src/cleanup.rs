@@ -7,13 +7,21 @@
 //! - entries of `t/` and `campaigns/<project>/<id>/work/` folders whose newest file (a deep
 //!   scan of every file, not the folder's own mtime) is older than `age_days`;
 //! - when `build/` or `t/` is over its budget, the least recently used idle entries of that
-//!   folder until it is under budget, warm build slots last.
+//!   folder until it is under budget, warm build slots last;
+//! - when the shared `cache/` plus this host's `cache/` is over the cache budget, idle DevWorks
+//!   macOS CI build folders `cache/devworks-ci/<runner>/target-macos`, least recently prepared
+//!   first (that runner's `last-prepare` stamp), until it is under budget.
 //!
-//! The budgets apply to this host's folder. Its `locks/`, its `cache/` (caches a tool updates
-//! in place) and every other folder in it are only measured. At the root, the shared
-//! `weights/`, `cache/` and `campaigns/*/*/evidence/` (and any other top-level folder) are only
-//! measured; `hosts/` is never entered except for this host's own folder. The cache budget is
-//! reported against the shared `cache/` plus this host's `cache/`, and never enforced.
+//! The budgets apply to this host's folder. Its `locks/`, everything else in its `cache/`
+//! (caches a tool updates in place) and every other folder in it are only measured. At the
+//! root, the shared `weights/`, `cache/` and `campaigns/*/*/evidence/` (and any other top-level
+//! folder) are only measured; `hosts/` is never entered except for this host's own folder.
+//!
+//! The CI build folders follow the rules of `tools/ci/mac-build-cache.py`, which every DevWorks
+//! macOS job runs before and after it builds. Cleanup holds that helper's lock
+//! (`devworks-ci/.lock`) while it removes them, keeps the folder of a runner with a live
+//! `Runner.Worker`, and keeps all of them when a live worker cannot be named. A dry run only
+//! reads, so it does not take the lock.
 //!
 //! An entry is never deleted while a cargo `.cargo-lock` in it is held, while a live process
 //! has a file in it open (or mapped, or running) or uses it as its working folder, or when the
@@ -34,8 +42,9 @@
 //! -NoProfile -File C:\path\to\cleanup.ps1"`, where the wrapper script runs `dev-host cleanup`.
 
 use std::collections::HashSet;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::Budgets;
 use crate::host::{HOSTS_DIR, Host};
@@ -44,10 +53,29 @@ use crate::{is_link, resolve};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// The folder in this host's `cache/` that holds one folder per DevWorks macOS CI runner. This
+/// name and the three below are shared with `tools/ci/mac-build-cache.py`.
+const CI_CACHES: &str = "devworks-ci";
+/// The lock in [`CI_CACHES`] that every job's prepare and finish on this Mac take.
+const CI_LOCK: &str = ".lock";
+/// A runner's Cargo output folder.
+const CI_TARGET: &str = "target-macos";
+/// The file beside [`CI_TARGET`] whose mtime is the runner's last prepare.
+const CI_STAMP: &str = "last-prepare";
+/// How long cleanup waits for [`CI_LOCK`]. A prepare that measures and removes caches takes
+/// minutes; past this, cleanup keeps the folders until its next run.
+const CI_LOCK_WAIT: Duration = Duration::from_secs(10 * 60);
+
 /// Lists the paths live processes use.
 pub trait Liveness {
     /// Every path a live process has open, mapped or running, or uses as its working folder.
     fn open_paths(&self) -> Result<Vec<PathBuf>, String>;
+
+    /// The names of this host's GitHub Actions runners that are running a job, or an error when
+    /// a live one cannot be named.
+    fn busy_runners(&self) -> Result<HashSet<String>, String> {
+        Err("this platform has no check for running jobs".to_owned())
+    }
 
     /// A limitation to print with the report when this platform's check is partial.
     fn limitation(&self) -> Option<&'static str> {
@@ -141,6 +169,46 @@ impl Liveness for ProcessLiveness {
         }
         Err(last_err)
     }
+
+    fn busy_runners(&self) -> Result<HashSet<String>, String> {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-axo", "comm="])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot run ps: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("ps failed ({})", out.status));
+        }
+        runners_with_workers(&String::from_utf8_lossy(&out.stdout))
+    }
+}
+
+/// The runners whose `Runner.Worker` is in `commands` (one executable path per line). The runner
+/// folder above the worker's `bin` folder names the runner in `.runner`.
+#[cfg(unix)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn runners_with_workers(commands: &str) -> Result<HashSet<String>, String> {
+    let mut names = HashSet::new();
+    for line in commands.lines() {
+        let worker = Path::new(line.trim());
+        if worker.file_name().is_none_or(|n| n != "Runner.Worker") {
+            continue;
+        }
+        let name = worker
+            .is_absolute()
+            .then(|| worker.parent()?.parent())
+            .flatten()
+            .and_then(|runner| std::fs::read_to_string(runner.join(".runner")).ok())
+            .and_then(|text| {
+                // The runner writes this file with a byte order mark.
+                let text = text.trim_start_matches('\u{feff}');
+                let settings: serde_json::Value = serde_json::from_str(text).ok()?;
+                Some(settings.get("agentName")?.as_str()?.to_owned())
+            })
+            .ok_or_else(|| format!("cannot name the runner of {}", worker.display()))?;
+        names.insert(name);
+    }
+    Ok(names)
 }
 
 #[cfg(windows)]
@@ -241,6 +309,7 @@ pub enum Area {
     Build,
     T,
     CampaignWork,
+    CiCache,
 }
 
 #[derive(Debug, Clone)]
@@ -498,6 +567,91 @@ fn make_folders_writable(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether every folder in `dir`, itself included, is on the volume with device number `device`.
+#[cfg(unix)]
+fn on_volume(dir: &Path, device: u64) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::symlink_metadata(dir)?.dev() != device {
+        return Ok(false);
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && !on_volume(&entry.path(), device)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether nothing is mounted at `dir` or below it, seen from `own`'s volume.
+#[cfg(unix)]
+fn holds_no_mount(dir: &Path, own: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    on_volume(dir, std::fs::symlink_metadata(own)?.dev())
+}
+
+/// Elsewhere the CI build folders do not exist: their job runs only on macOS.
+#[cfg(not(unix))]
+fn holds_no_mount(_dir: &Path, _own: &Path) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+/// Whether `name` is a runner name `tools/ci/mac-build-cache.py` gives a cache folder.
+fn is_runner_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Takes the CI helper's lock in `caches`, waiting at most `wait`; dropping the file releases
+/// it. A lock file created here belongs to the folder's owner, so that a cleanup run as root
+/// does not lock the runners out.
+fn lock_ci_caches(caches: &Path, wait: Duration) -> Result<File, String> {
+    let path = caches.join(CI_LOCK);
+    if is_link(&path) {
+        return Err(format!("{} is a symlink", path.display()));
+    }
+    let fail = |e: std::io::Error| format!("cannot lock {}: {e}", path.display());
+    let mut options = OpenOptions::new();
+    options.write(true);
+    let file = match options.open(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            // Another job may create it first; both then lock the same file.
+            let file = options
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(fail)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let owner = std::fs::symlink_metadata(caches).map_err(fail)?.uid();
+                std::os::unix::fs::fchown(&file, Some(owner), None).map_err(fail)?;
+            }
+            file
+        }
+        other => other.map_err(fail)?,
+    };
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::Error(e)) => return Err(fail(e)),
+            Err(TryLockError::WouldBlock) if start.elapsed() >= wait => {
+                return Err(format!(
+                    "{} stayed held for {} s",
+                    path.display(),
+                    wait.as_secs()
+                ));
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+}
+
 /// Whether a path in `open` (already passed through [`comparable`]) is `path` or inside it.
 fn held_by_process(path: &Path, open: &[PathBuf]) -> bool {
     let path = comparable(path);
@@ -642,6 +796,100 @@ impl Run<'_> {
             }
         }
     }
+
+    /// Removes idle runners' CI build folders in `own`'s `cache/`, least recently prepared
+    /// first, until that `cache/` plus `shared` bytes is at most `budget`. Returns the bytes
+    /// removed (or, on a dry run, that would be) and the bytes this measured in `cache/` before
+    /// removing any, or none when it stopped before measuring.
+    fn evict_ci_caches(
+        &mut self,
+        own: &Path,
+        shared: u64,
+        budget: u64,
+        live: &dyn Liveness,
+    ) -> Option<(u64, u64)> {
+        let cache = own.join("cache");
+        if self.skip_link(&cache) {
+            return None;
+        }
+        let caches = cache.join(CI_CACHES);
+        let mut targets = Vec::new();
+        for runner in self.unlinked_children(&caches) {
+            let name = file_name(&runner);
+            let target = runner.join(CI_TARGET);
+            if !is_runner_name(&name) || !is_real_dir(&runner) || self.skip_link(&target) {
+                continue;
+            }
+            if is_real_dir(&target) {
+                targets.push((name, runner, target));
+            }
+        }
+        if targets.is_empty() {
+            return None;
+        }
+        let _lock = if self.report.dry_run {
+            None
+        } else {
+            match lock_ci_caches(&caches, CI_LOCK_WAIT) {
+                Ok(lock) => Some(lock),
+                Err(e) => {
+                    self.report
+                        .errors
+                        .push(format!("{e}; kept every runner's CI build folder"));
+                    return None;
+                }
+            }
+        };
+        // Checked under the lock: a job that starts later waits for the lock in its prepare
+        // step, before it uses its folder.
+        let busy = match live.busy_runners() {
+            Ok(busy) => busy,
+            Err(e) => {
+                self.report.notes.push(format!(
+                    "cannot tell which runners are running jobs ({e}); kept every runner's CI \
+                     build folder"
+                ));
+                return None;
+            }
+        };
+        // A job may have removed folders while cleanup waited for the lock.
+        targets.retain(|(_, _, target)| is_real_dir(target));
+        let total = shared + usage(&cache).bytes;
+        // A folder without a stamp sorts first, as in the CI helper.
+        targets.sort_by_key(|(_, runner, _)| {
+            mtime(&runner.join(CI_STAMP)).unwrap_or(SystemTime::UNIX_EPOCH)
+        });
+        let mut removed = 0;
+        for (name, _, target) in targets {
+            if total.saturating_sub(removed) <= budget {
+                break;
+            }
+            let kept = if busy.contains(&name) {
+                Some("its runner is running a job".to_owned())
+            } else {
+                match holds_no_mount(&target, own) {
+                    Ok(true) => None,
+                    Ok(false) => Some("a volume is mounted in it".to_owned()),
+                    Err(e) => Some(format!("could not read all of it: {e}")),
+                }
+            };
+            if let Some(why) = kept {
+                self.report.skipped.push(Skipped { path: target, why });
+                continue;
+            }
+            let mut c = plain_candidate(target, Area::CiCache);
+            let why = "over budget, least recently prepared CI build folder".to_owned();
+            let gone = self.try_remove(&mut c, why, false);
+            // A removal that failed partway still freed something.
+            let left = match self.report.dry_run {
+                true if gone => 0,
+                true => c.bytes,
+                false => usage(&c.path).bytes,
+            };
+            removed += c.bytes.saturating_sub(left);
+        }
+        Some((removed, total - shared))
+    }
 }
 
 /// Runs cleanup on this host's folder of `host`'s root. `now` is the reference time for ages.
@@ -773,10 +1021,28 @@ pub fn run(
         }
     }
 
+    // The cache budget covers the shared cache/ and this host's; only idle CI build folders in
+    // this host's are removed.
+    let cache_bytes = |dir: PathBuf| {
+        if is_real_dir(&dir) {
+            usage(&dir).bytes
+        } else {
+            0
+        }
+    };
+    let shared_cache = cache_bytes(root.join("cache"));
+    let mut own_cache = cache_bytes(own.join("cache"));
+    if let Some(budget) = budgets.cache
+        && shared_cache + own_cache > budget
+        && let Some((removed, measured)) = run.evict_ci_caches(&own, shared_cache, budget, live)
+    {
+        own_cache = measured.saturating_sub(removed);
+    }
+    let cache_total = shared_cache + own_cache;
+
     // Report sizes after deletions: this host's folder, then the shared top level.
     let prefix = format!("{HOSTS_DIR}/{}/", host.name());
     let work_total = bytes_in(&candidates, Area::CampaignWork, false);
-    let mut cache_total = 0u64;
     let mut sizes = Vec::new();
     let mut loose = 0u64;
     for path in children(&own) {
@@ -796,11 +1062,7 @@ pub fn run(
                 None,
             ),
             "docker" => (usage(&path).bytes, budgets.docker),
-            "cache" => {
-                let bytes = usage(&path).bytes;
-                cache_total += bytes;
-                (bytes, None)
-            }
+            "cache" => (own_cache, None),
             _ => (usage(&path).bytes, None),
         };
         sizes.push(Size {
@@ -834,10 +1096,11 @@ pub fn run(
             loose += usage(&path).bytes;
             continue;
         }
-        let bytes = usage(&path).bytes;
-        if name == "cache" {
-            cache_total += bytes;
-        }
+        let bytes = if name == "cache" {
+            shared_cache
+        } else {
+            usage(&path).bytes
+        };
         sizes.push(Size {
             name: format!("{name}/"),
             bytes,
@@ -971,7 +1234,6 @@ mod tests {
     use super::*;
     use crate::slots::{CARGO_LOCK, CargoLockProbe};
     use crate::testutil::Scratch;
-    use std::fs::{File, OpenOptions};
 
     #[test]
     fn elevation_warning_is_chosen_by_token_state() {
@@ -1697,6 +1959,303 @@ mod tests {
         let order: Vec<_> = report.removed.iter().map(|r| r.path.clone()).collect();
         assert_eq!(order, vec![older, newer], "{text}");
         assert!(text.contains("GB budget"), "{text}");
+    }
+
+    /// No open files; the named runners are running jobs, or (`None`) a live one has no name.
+    struct Jobs(Option<&'static [&'static str]>);
+    impl Liveness for Jobs {
+        fn open_paths(&self) -> Result<Vec<PathBuf>, String> {
+            Ok(Vec::new())
+        }
+        fn busy_runners(&self) -> Result<HashSet<String>, String> {
+            self.0
+                .map(|names| names.iter().map(|n| (*n).to_owned()).collect())
+                .ok_or_else(|| "unnamed worker".to_owned())
+        }
+    }
+
+    /// A runner's CI build folder holding `CI_BYTES`, last prepared `days` days ago.
+    fn ci_target(own: &Path, runner: &str, days: u64) -> PathBuf {
+        let dir = own.join("cache/devworks-ci").join(runner);
+        write_aged(&dir.join("target-macos/debug/lib"), CI_BYTES, days_ago(1));
+        write_aged(&dir.join("last-prepare"), 0, days_ago(days));
+        dir.join("target-macos")
+    }
+
+    const CI_BYTES: usize = 1 << 20;
+
+    /// Room for `n` CI build folders and the folders' own overhead.
+    fn cache_budget(n: u64) -> Budgets {
+        budgets(|b| b.cache = Some(n * CI_BYTES as u64 + (CI_BYTES / 2) as u64))
+    }
+
+    fn clean(host: &Host, budgets: &Budgets, dry_run: bool, live: &dyn Liveness) -> Report {
+        run(
+            host,
+            budgets,
+            dry_run,
+            SystemTime::now(),
+            live,
+            &CargoLockProbe,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn over_budget_cache_removes_least_recently_prepared_ci_folders_only() {
+        let scratch = Scratch::new("cleanup-ci-over");
+        let (host, own) = host(&scratch);
+        // Neither path order nor file age gives the prepare order.
+        let newest = ci_target(&own, "mac-a", 1);
+        let oldest = ci_target(&own, "mac-b", 9);
+        let middle = ci_target(&own, "mac-c", 5);
+        let other = [
+            own.join("cache/sceneworks/venv/x"),
+            own.join("cache/devworks-ci/mac-b/other/x"),
+            own.join("cache/devworks-ci/not a runner/target-macos/x"),
+            own.join("cache/other-ci/mac-d/target-macos/x"),
+            host.root().join("cache/devworks-ci/mac-e/target-macos/x"),
+        ];
+        for path in &other {
+            write_aged(path, 10, days_ago(90));
+        }
+
+        let budgets = cache_budget(1);
+        let planned = clean(&host, &budgets, true, &Jobs(Some(&[])));
+        assert!(oldest.exists() && middle.exists() && newest.exists());
+        assert!(
+            !own.join("cache/devworks-ci/.lock").exists(),
+            "a dry run writes nothing"
+        );
+        let report = clean(&host, &budgets, false, &Jobs(Some(&[])));
+        for report in [&planned, &report] {
+            let text = report.render();
+            assert_eq!(report.removed.len(), 2, "{text}");
+            assert!(
+                report.removed[0].path.ends_with("mac-b/target-macos"),
+                "{text}"
+            );
+            assert!(
+                report.removed[1].path.ends_with("mac-c/target-macos"),
+                "{text}"
+            );
+            assert!(report.over_budget.is_empty(), "{}", report.render());
+            assert!(report.errors.is_empty(), "{}", report.render());
+        }
+        assert!(planned.render().contains("would remove "));
+        assert!(!oldest.exists() && !middle.exists() && newest.exists());
+        assert!(own.join("cache/devworks-ci/mac-b/last-prepare").exists());
+        for path in &other {
+            assert!(path.exists(), "{} must be kept", path.display());
+        }
+        let size = |r: &Report| {
+            r.sizes
+                .iter()
+                .find(|s| s.name.starts_with("cache/ + "))
+                .unwrap()
+                .bytes
+        };
+        assert!(size(&report) < 2 * CI_BYTES as u64, "{}", report.render());
+    }
+
+    #[test]
+    fn ci_folders_stay_under_budget_and_without_a_budget() {
+        let scratch = Scratch::new("cleanup-ci-under");
+        let (host, own) = host(&scratch);
+        let a = ci_target(&own, "mac-a", 90);
+        let b = ci_target(&own, "mac-b", 80);
+        for budgets in [cache_budget(2), budgets(|_| {})] {
+            let report = clean(&host, &budgets, false, &Jobs(Some(&[])));
+            assert!(report.removed.is_empty(), "{}", report.render());
+            assert!(a.exists() && b.exists());
+        }
+    }
+
+    #[test]
+    fn busy_runners_and_held_cargo_locks_keep_ci_folders() {
+        let scratch = Scratch::new("cleanup-ci-busy");
+        let (host, own) = host(&scratch);
+        let busy = ci_target(&own, "mac-a", 9);
+        let locked = ci_target(&own, "mac-b", 8);
+        let idle = ci_target(&own, "mac-c", 7);
+        let lock_path = locked.join("debug").join(CARGO_LOCK);
+        std::fs::write(&lock_path, "").unwrap();
+        let held = OpenOptions::new().write(true).open(&lock_path).unwrap();
+        held.lock().unwrap();
+
+        // A live worker without a name could belong to any runner.
+        let unnamed = clean(&host, &cache_budget(0), false, &Jobs(None));
+        assert!(unnamed.removed.is_empty(), "{}", unnamed.render());
+        assert!(unnamed.render().contains("unnamed worker"));
+        assert!(idle.exists());
+
+        for dry_run in [true, false] {
+            let report = clean(&host, &cache_budget(0), dry_run, &Jobs(Some(&["mac-a"])));
+            let text = report.render();
+            assert_eq!(report.removed.len(), 1, "{text}");
+            assert!(
+                report.removed[0].path.ends_with("mac-c/target-macos"),
+                "{text}"
+            );
+            assert!(text.contains("its runner is running a job"), "{text}");
+            assert!(text.contains("its cargo lock is held"), "{text}");
+            assert_eq!(report.over_budget.len(), 1, "{text}");
+        }
+        assert!(busy.exists() && locked.exists() && !idle.exists());
+    }
+
+    #[test]
+    fn ci_lock_is_taken_and_a_held_one_is_reported() {
+        let scratch = Scratch::new("cleanup-ci-lock");
+        let caches = scratch.path().join("devworks-ci");
+        std::fs::create_dir_all(&caches).unwrap();
+        let held = lock_ci_caches(&caches, Duration::ZERO).unwrap();
+        let err = lock_ci_caches(&caches, Duration::ZERO).unwrap_err();
+        assert!(err.contains("stayed held"), "{err}");
+        drop(held);
+        // Another test's child process may briefly share the released lock (see slots.rs).
+        lock_ci_caches(&caches, Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn ci_folders_are_removed_only_while_the_ci_lock_is_held() {
+        /// Checks, when asked for the busy runners, that cleanup holds the lock.
+        struct ChecksLock(PathBuf);
+        impl Liveness for ChecksLock {
+            fn open_paths(&self) -> Result<Vec<PathBuf>, String> {
+                Ok(Vec::new())
+            }
+            fn busy_runners(&self) -> Result<HashSet<String>, String> {
+                lock_ci_caches(&self.0, Duration::ZERO).expect_err("cleanup holds the lock");
+                Ok(HashSet::new())
+            }
+        }
+        let scratch = Scratch::new("cleanup-ci-locked");
+        let (host, own) = host(&scratch);
+        let target = ci_target(&own, "mac-a", 9);
+        let live = ChecksLock(own.join("cache/devworks-ci"));
+        let report = clean(&host, &cache_budget(0), false, &live);
+        assert_eq!(report.removed.len(), 1, "{}", report.render());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_ci_folder_freed_while_cleanup_waits_for_the_lock_spares_the_next() {
+        let scratch = Scratch::new("cleanup-ci-wait");
+        let (host, own) = host(&scratch);
+        let oldest = ci_target(&own, "mac-a", 9);
+        let next = ci_target(&own, "mac-b", 5);
+        let lock = lock_ci_caches(&own.join("cache/devworks-ci"), Duration::ZERO).unwrap();
+        let report = std::thread::scope(|scope| {
+            let budgets = cache_budget(1);
+            let host = &host;
+            let cleanup = scope.spawn(move || clean(host, &budgets, false, &Jobs(Some(&[]))));
+            // Long enough for cleanup to measure two folders and start waiting.
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!cleanup.is_finished(), "cleanup waits for the lock");
+            std::fs::remove_dir_all(&oldest).unwrap();
+            drop(lock);
+            cleanup.join().unwrap()
+        });
+        assert!(report.removed.is_empty(), "{}", report.render());
+        assert!(report.skipped.is_empty(), "{}", report.render());
+        assert!(report.over_budget.is_empty(), "{}", report.render());
+        assert!(next.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_partly_failed_ci_removal_counts_what_it_freed() {
+        let scratch = Scratch::new("cleanup-ci-partial");
+        let (host, own) = host(&scratch);
+        let target = ci_target(&own, "mac-a", 9);
+        for n in 0..20 {
+            write_aged(&target.join(format!("f{n}")), 100_000, days_ago(1));
+        }
+        let stuck = target.join("stuck");
+        write_aged(&stuck, 10, days_ago(1));
+        let flag = |flag: &str| {
+            let done = std::process::Command::new("/usr/bin/chflags")
+                .arg(flag)
+                .arg(&stuck)
+                .status()
+                .unwrap();
+            assert!(done.success());
+        };
+        flag("uchg");
+        let budgets = budgets(|b| b.cache = Some(0));
+        let report = clean(&host, &budgets, false, &Jobs(Some(&[])));
+        flag("nouchg");
+        assert_eq!(report.errors.len(), 1, "{}", report.render());
+        let cache = report
+            .sizes
+            .iter()
+            .find(|s| s.name == "hosts/mac-a/cache/")
+            .unwrap();
+        assert_eq!(cache.bytes, usage(&own.join("cache")).bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_ci_folders_are_kept_and_links_inside_are_not_followed() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new("cleanup-ci-links");
+        let (host, own) = host(&scratch);
+        let outside = scratch.path().join("outside");
+        write_aged(&outside.join("target-macos/x"), 10, days_ago(90));
+        // The CI job links <target>/tmp to its RAM disk.
+        let target = ci_target(&own, "mac-a", 9);
+        symlink(&outside, target.join("tmp")).unwrap();
+        let caches = own.join("cache/devworks-ci");
+        symlink(&outside, caches.join("mac-b")).unwrap();
+        std::fs::create_dir_all(caches.join("mac-c")).unwrap();
+        symlink(
+            outside.join("target-macos"),
+            caches.join("mac-c/target-macos"),
+        )
+        .unwrap();
+
+        let report = clean(
+            &host,
+            &budgets(|b| b.cache = Some(0)),
+            false,
+            &Jobs(Some(&[])),
+        );
+        assert_eq!(report.removed.len(), 1, "{}", report.render());
+        assert!(!target.exists());
+        assert!(caches.join("mac-c/target-macos").exists());
+        assert!(outside.join("target-macos/x").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_on_another_volume_is_noticed() {
+        use std::os::unix::fs::MetadataExt;
+        let scratch = Scratch::new("cleanup-volume");
+        std::fs::create_dir_all(scratch.path().join("a/b")).unwrap();
+        let device = std::fs::symlink_metadata(scratch.path()).unwrap().dev();
+        assert!(on_volume(scratch.path(), device).unwrap());
+        assert!(!on_volume(scratch.path(), device + 1).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_workers_are_named_from_their_runner_folder() {
+        let scratch = Scratch::new("cleanup-workers");
+        let runner = scratch.path().join("actions runner");
+        std::fs::create_dir_all(runner.join("bin")).unwrap();
+        std::fs::write(runner.join(".runner"), "\u{feff}{\"agentName\": \"mac-a\"}").unwrap();
+        let worker = runner.join("bin/Runner.Worker");
+        let listed = format!("/sbin/launchd\n{}\n", worker.display());
+        let names = runners_with_workers(&listed).unwrap();
+        assert_eq!(names, HashSet::from(["mac-a".to_owned()]));
+        let idle = format!("{}\n", runner.join("bin/Runner.Listener").display());
+        assert!(runners_with_workers(&idle).unwrap().is_empty());
+        assert!(runners_with_workers("Runner.Worker\n").is_err());
+        std::fs::write(runner.join(".runner"), "{}").unwrap();
+        assert!(runners_with_workers(&listed).is_err());
+        std::fs::remove_file(runner.join(".runner")).unwrap();
+        assert!(runners_with_workers(&listed).is_err());
     }
 
     #[test]
