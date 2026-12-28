@@ -645,6 +645,25 @@ mod tests {
     }
 
     #[test]
+    fn a_ci_jobs_slot_names_its_runner() {
+        let scratch = Scratch::new("plan-ci-slot");
+        let host = Host::new(scratch.path().join("root"), "mac-a").unwrap();
+        std::fs::create_dir_all(host.dir()).unwrap();
+        let req = Request {
+            project: Some("demo".into()),
+            worktree: Some(scratch.path().join("src")),
+            ..Request::default()
+        };
+        let given = |vars: &[(&str, &str)]| {
+            let vars: Vars = vars.iter().copied().collect();
+            slots::given_to_runner(&target_dir(&host, &vars, scratch.path(), &req).unwrap())
+        };
+        let ci = given(&[("GITHUB_ACTIONS", "true"), ("RUNNER_NAME", "runner a")]);
+        assert_eq!(ci.unwrap().0, "runner a");
+        assert_eq!(given(&[]), None);
+    }
+
+    #[test]
     fn two_hosts_on_one_root_never_share_a_slot_or_temp_folder() {
         let scratch = Scratch::new("plan-hosts");
         let (mac_a, mac_b) = (host_named(&scratch, "mac-a"), host_named(&scratch, "mac-b"));

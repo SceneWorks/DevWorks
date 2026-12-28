@@ -20,12 +20,13 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use crate::jobs::Worker;
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS,
 };
 use windows_sys::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
-    STATUS_INFO_LENGTH_MISMATCH,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, HMODULE,
+    INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -164,8 +165,9 @@ pub(super) fn open_paths() -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
-/// Every running process whose executable is called `name`: its path and when it started.
-pub(crate) fn processes_named(name: &str) -> Result<Vec<(PathBuf, SystemTime)>, String> {
+/// Every running process whose executable is called `name`. One this user may not open has
+/// neither a path nor a start time.
+pub(crate) fn workers(name: &str) -> Result<Vec<Worker>, String> {
     let failed = |what: &str| format!("{what} failed: {}", std::io::Error::last_os_error());
     // SAFETY: plain call; the result is checked before use.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -188,13 +190,19 @@ pub(crate) fn processes_named(name: &str) -> Result<Vec<(PathBuf, SystemTime)>, 
         let len = entry.szExeFile.iter().position(|&c| c == 0);
         let exe = String::from_utf16_lossy(&entry.szExeFile[..len.unwrap_or(0)]);
         if exe.eq_ignore_ascii_case(name) {
-            let pid = entry.th32ProcessID;
-            let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)
-                .ok_or_else(|| format!("cannot open process {pid} ({exe})"))?;
-            let found = image_path(process.as_raw_handle(), &mut path)
-                .zip(start_time(process.as_raw_handle()))
-                .ok_or_else(|| format!("cannot read process {pid} ({exe})"))?;
-            out.push(found);
+            match open_process(entry.th32ProcessID, PROCESS_QUERY_LIMITED_INFORMATION) {
+                Some(process) => out.push(Worker {
+                    exe: image_path(process.as_raw_handle(), &mut path),
+                    start: start_time(process.as_raw_handle()).unwrap_or(SystemTime::UNIX_EPOCH),
+                }),
+                // It ended since the snapshot.
+                None if std::io::Error::last_os_error().raw_os_error()
+                    == Some(ERROR_INVALID_PARAMETER as i32) => {}
+                None => out.push(Worker {
+                    exe: None,
+                    start: SystemTime::UNIX_EPOCH,
+                }),
+            }
         }
         // SAFETY: as above.
         more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };

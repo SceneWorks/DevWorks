@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::jobs::{self, Jobs};
+use crate::jobs::Jobs;
 use crate::refuse_link;
 
 pub const REGISTRY_FILE: &str = "slots.json";
@@ -103,15 +103,13 @@ impl BusyProbe for HostProbe {
 
     fn job_holds(&self, runner: &str, given: u64) -> bool {
         let jobs = self.0.get_or_init(|| {
-            jobs::running().unwrap_or_else(|e| {
-                eprintln!(
-                    "dev-host: cannot tell which CI jobs are running ({e}); only cargo's locks \
-                     protect their build slots"
-                );
-                Jobs::new()
-            })
+            let jobs = Jobs::running();
+            if let Some(why) = jobs.unnamed() {
+                eprintln!("dev-host: {why}; only cargo's locks protect that job's build slots");
+            }
+            jobs
         });
-        jobs::holds(jobs, runner, given)
+        jobs.holds(runner, given)
     }
 }
 
@@ -558,6 +556,14 @@ mod tests {
         assert_eq!(take("/w/6", Some("mac-a"), 70, "").unwrap(), other);
         let err = take("/w/7", Some("mac-b"), 80, "").unwrap_err();
         assert!(err.contains("running CI jobs"), "{err}");
+    }
+
+    #[test]
+    fn the_host_probe_goes_by_the_running_jobs() {
+        let start = std::time::UNIX_EPOCH + std::time::Duration::from_secs(15);
+        let probe = HostProbe(OnceCell::from(Jobs::of(&[("mac-a", start)])));
+        assert!(probe.job_holds("mac-a", 20));
+        assert!(!probe.job_holds("mac-a", 10) && !probe.job_holds("mac-b", 20));
     }
 
     #[test]

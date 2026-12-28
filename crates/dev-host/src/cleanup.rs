@@ -8,7 +8,8 @@
 //!   scan of every file, not the folder's own mtime) is older than `age_days`;
 //! - when `build/` or `t/` is over its budget, the least recently used idle entries of that
 //!   folder until it is under budget, warm build slots last. When a large one must go, the
-//!   smaller ones that then need not go stay;
+//!   smaller ones that then need not go stay. When the entries in use are over the budget by
+//!   themselves, the idle ones may still fill one budget of their own;
 //! - when the shared `cache/` plus this host's `cache/` is over the cache budget, idle DevWorks
 //!   macOS CI build folders `cache/devworks-ci/<runner>/target-macos`, least recently prepared
 //!   first (that runner's `last-prepare` stamp), until it is under budget.
@@ -51,7 +52,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::Budgets;
 use crate::host::{HOSTS_DIR, Host};
-use crate::jobs::{self, Jobs};
+use crate::jobs::Jobs;
 use crate::slots::{self, BusyProbe};
 use crate::{is_link, resolve};
 
@@ -75,10 +76,9 @@ pub trait Liveness {
     /// Every path a live process has open, mapped or running, or uses as its working folder.
     fn open_paths(&self) -> Result<Vec<PathBuf>, String>;
 
-    /// The GitHub Actions jobs running on this host, or an error when a live one cannot be
-    /// named.
-    fn running_jobs(&self) -> Result<Jobs, String> {
-        jobs::running()
+    /// The GitHub Actions jobs running on this host.
+    fn running_jobs(&self) -> Jobs {
+        Jobs::running()
     }
 
     /// A limitation to print with the report when this platform's check is partial.
@@ -644,8 +644,8 @@ struct Run<'a> {
     now: SystemTime,
     open: Vec<PathBuf>,
     busy: &'a dyn BusyProbe,
-    /// The CI jobs running after the scan, or why they cannot be told.
-    jobs: Result<Jobs, String>,
+    /// The CI jobs running after the scan.
+    jobs: Jobs,
     report: Report,
 }
 
@@ -686,30 +686,39 @@ impl Run<'_> {
     /// Why a CI job that is still running keeps `c`, if one does. A job may hold no file open in
     /// what it was given (while it checks model files, say), so this goes by when it was given:
     /// a build slot's stamp names the runner; a `t/` entry names none, so any entry used since
-    /// the longest running job started is kept.
+    /// the longest running job started is kept. A job whose runner cannot be named keeps what
+    /// it may have been given too, up to the age limit.
     fn held_by_job(&self, c: &Candidate) -> Option<&'static str> {
-        const UNKNOWN: &str = "cannot tell whether its CI job is still running";
-        match c.area {
+        let (used, held) = match c.area {
             Area::Build => {
                 let (runner, given) = slots::given_to_runner(&c.path)?;
-                match &self.jobs {
-                    Ok(jobs) => jobs::holds(jobs, &runner, given)
-                        .then_some("given to a CI job that is still running"),
-                    Err(_) => Some(UNKNOWN),
-                }
+                let at = SystemTime::UNIX_EPOCH + Duration::from_secs(given);
+                (at, self.jobs.holds(&runner, given))
             }
             Area::T => {
                 let used = mtime(&c.path).map_or(c.last_used, |m| m.max(c.last_used));
-                match &self.jobs {
-                    Ok(jobs) => jobs
-                        .values()
-                        .min()
-                        .is_some_and(|start| used >= *start)
-                        .then_some("used since a CI job that is still running started"),
-                    Err(_) => (idle_for(used, self.now) <= self.age_limit()).then_some(UNKNOWN),
-                }
+                (used, self.jobs.any_since(used, true))
             }
-            Area::CampaignWork | Area::CiCache => None,
+            Area::CampaignWork | Area::CiCache => return None,
+        };
+        if held {
+            return Some(match c.area {
+                Area::Build => "given to a CI job that is still running",
+                _ => "used since a CI job that is still running started",
+            });
+        }
+        (self.jobs.any_since(used, false) && idle_for(used, self.now) <= self.age_limit())
+            .then_some("may belong to a running CI job whose runner has no name")
+    }
+
+    /// Why `c` cannot be removed now, if so.
+    fn in_use(&self, c: &Candidate) -> Option<&'static str> {
+        if !c.complete {
+            Some("could not read all of it")
+        } else if held_by_process(&c.path, &self.open) {
+            Some("in use by a live process")
+        } else {
+            self.held_by_job(c)
         }
     }
 
@@ -728,15 +737,7 @@ impl Run<'_> {
             ));
             return false;
         }
-        if !c.complete {
-            self.keep(c, "could not read all of it");
-            return false;
-        }
-        if held_by_process(&c.path, &self.open) {
-            self.keep(c, "in use by a live process");
-            return false;
-        }
-        if let Some(why) = self.held_by_job(c) {
+        if let Some(why) = self.in_use(c) {
             self.keep(c, why);
             return false;
         }
@@ -842,16 +843,14 @@ impl Run<'_> {
         };
         // Checked under the lock: a job that starts later waits for the lock in its prepare
         // step, before it uses its folder.
-        let busy = match live.running_jobs() {
-            Ok(busy) => busy,
-            Err(e) => {
-                self.report.notes.push(format!(
-                    "cannot tell which runners are running jobs ({e}); kept every runner's CI \
-                     build folder"
-                ));
-                return None;
-            }
-        };
+        let busy = live.running_jobs();
+        if let Some(why) = busy.unnamed() {
+            self.report.notes.push(format!(
+                "cannot tell which runners are running jobs ({why}); kept every runner's CI \
+                 build folder"
+            ));
+            return None;
+        }
         // A job may have removed folders while cleanup waited for the lock.
         targets.retain(|(_, _, target)| is_real_dir(target));
         let total = shared + usage(&cache).bytes;
@@ -864,7 +863,7 @@ impl Run<'_> {
             if total.saturating_sub(removed) <= budget {
                 break;
             }
-            let kept = if busy.contains_key(&name) {
+            let kept = if busy.is_running(&name) {
                 Some("its runner is running a job".to_owned())
             } else {
                 match holds_no_mount(&target, own) {
@@ -937,7 +936,7 @@ pub fn run(
         now,
         open,
         busy,
-        jobs: Ok(Jobs::new()),
+        jobs: Jobs::default(),
         report: Report {
             dry_run,
             ..Report::default()
@@ -1008,10 +1007,9 @@ pub fn run(
     // Listed after the scan: a job that starts later stamps its slot later than the scan saw,
     // which `try_remove` checks.
     run.jobs = live.running_jobs();
-    if let Err(e) = &run.jobs {
+    if let Some(why) = run.jobs.unnamed() {
         run.report.notes.push(format!(
-            "cannot tell which CI jobs are running ({e}); kept the build slots and recent t/ \
-             entries one may use"
+            "{why}; kept the build slots and t/ entries its job may use"
         ));
     }
 
@@ -1032,15 +1030,41 @@ pub fn run(
     ] {
         let Some(budget) = budget else { continue };
         let mut total = bytes_in(&candidates, area, false) + other;
-        // Each pass removes what gets the folder under budget. When something of it had to be
-        // kept, the next pass looks for it among the rest.
-        while total > budget {
+        if total <= budget {
+            continue;
+        }
+        // Settle what must stay first, so the choice is among what can go.
+        for c in candidates
+            .iter_mut()
+            .filter(|c| c.area == area && !c.settled)
+        {
+            let why = run
+                .in_use(c)
+                .or_else(|| busy.is_busy(&c.path).then_some("its cargo lock is held"));
+            if let Some(why) = why {
+                run.keep(c, why);
+            }
+        }
+        // More than one pass only when something came into use meanwhile.
+        loop {
+            let kept = other
+                + candidates
+                    .iter()
+                    .filter(|c| c.area == area && c.settled && !c.gone)
+                    .map(|c| c.bytes)
+                    .sum::<u64>();
+            // When what must stay is over the budget by itself, removing the rest cannot get
+            // the folder under it; then only the rest is held to the budget.
+            let goal = if kept > budget { kept + budget } else { budget };
+            if total <= goal {
+                break;
+            }
             let mut order: Vec<usize> = (0..candidates.len())
                 .filter(|&i| candidates[i].area == area && !candidates[i].settled)
                 .collect();
             order.sort_by_key(|&i| (candidates[i].warm, candidates[i].last_used));
             let sizes: Vec<u64> = order.iter().map(|&i| candidates[i].bytes).collect();
-            let chosen = to_evict(&sizes, total - budget);
+            let chosen = to_evict(&sizes, total - goal);
             if chosen.is_empty() {
                 break;
             }
@@ -1253,7 +1277,7 @@ pub fn migrate(
         now: SystemTime::now(),
         open,
         busy,
-        jobs: Ok(Jobs::new()),
+        jobs: Jobs::default(),
         report: Report {
             dry_run,
             ..Report::default()
@@ -1284,8 +1308,8 @@ mod tests {
 
     struct NoProcesses;
     impl Liveness for NoProcesses {
-        fn running_jobs(&self) -> Result<Jobs, String> {
-            Ok(Jobs::new())
+        fn running_jobs(&self) -> Jobs {
+            Jobs::default()
         }
         fn open_paths(&self) -> Result<Vec<PathBuf>, String> {
             Ok(Vec::new())
@@ -1294,8 +1318,8 @@ mod tests {
 
     struct Listed(Vec<PathBuf>);
     impl Liveness for Listed {
-        fn running_jobs(&self) -> Result<Jobs, String> {
-            Ok(Jobs::new())
+        fn running_jobs(&self) -> Jobs {
+            Jobs::default()
         }
         fn open_paths(&self) -> Result<Vec<PathBuf>, String> {
             Ok(self.0.clone())
@@ -2011,11 +2035,12 @@ mod tests {
         fn open_paths(&self) -> Result<Vec<PathBuf>, String> {
             Ok(Vec::new())
         }
-        fn running_jobs(&self) -> Result<crate::jobs::Jobs, String> {
+        fn running_jobs(&self) -> Jobs {
             let start = SystemTime::now();
-            self.0
-                .map(|names| names.iter().map(|n| ((*n).to_owned(), start)).collect())
-                .ok_or_else(|| "unnamed worker".to_owned())
+            match self.0 {
+                Some(names) => Jobs::of(&names.iter().map(|n| (*n, start)).collect::<Vec<_>>()),
+                None => Jobs::unknown("unnamed worker".to_owned()),
+            }
         }
     }
 
@@ -2170,12 +2195,12 @@ mod tests {
             fn open_paths(&self) -> Result<Vec<PathBuf>, String> {
                 Ok(Vec::new())
             }
-            fn running_jobs(&self) -> Result<crate::jobs::Jobs, String> {
+            fn running_jobs(&self) -> Jobs {
                 // The first call, for build slots, comes before cleanup takes the lock.
                 if self.1.replace(true) {
                     lock_ci_caches(&self.0, Duration::ZERO).expect_err("cleanup holds the lock");
                 }
-                Ok(crate::jobs::Jobs::new())
+                Jobs::default()
             }
         }
         let scratch = Scratch::new("cleanup-ci-locked");
@@ -2308,13 +2333,17 @@ mod tests {
         fn open_paths(&self) -> Result<Vec<PathBuf>, String> {
             Ok(Vec::new())
         }
-        fn running_jobs(&self) -> Result<Jobs, String> {
-            let jobs = self.0.as_ref().ok_or("unnamed worker")?;
+        fn running_jobs(&self) -> Jobs {
             let start = |hours: u64| SystemTime::now() - Duration::from_secs(hours * 3600);
-            Ok(jobs
-                .iter()
-                .map(|(name, hours)| ((*name).to_owned(), start(*hours)))
-                .collect())
+            match &self.0 {
+                Some(jobs) => Jobs::of(
+                    &jobs
+                        .iter()
+                        .map(|(n, h)| (*n, start(*h)))
+                        .collect::<Vec<_>>(),
+                ),
+                None => Jobs::unknown("unnamed worker".to_owned()),
+            }
         }
     }
 
@@ -2347,6 +2376,7 @@ mod tests {
         let (host, own) = host(&scratch);
         let ci = ci_slot(&own, "/w/run-1", "mac-a", 5, 1_000);
         let local = slot(&own, "/w/local", false, 1, 1_000);
+        let stale = ci_slot(&own, "/w/run-0", "mac-a", 8 * 24, 1_000);
         let report = clean(
             &host,
             &budgets(|b| b.build = Some(0)),
@@ -2355,6 +2385,7 @@ mod tests {
         );
         let text = report.render();
         assert!(ci.exists() && !local.exists(), "{text}");
+        assert!(!stale.exists(), "the age limit still applies: {text}");
         assert!(text.contains("unnamed worker"), "{text}");
     }
 
@@ -2398,6 +2429,24 @@ mod tests {
     }
 
     #[test]
+    fn a_large_slot_in_use_spares_small_ones_but_not_a_second_budget_of_them() {
+        for (each, spared) in [(100_000, true), (900_000, false)] {
+            let scratch = Scratch::new("cleanup-large-busy");
+            let (host, own) = host(&scratch);
+            let small: Vec<_> = (1..=4)
+                .map(|n| slot(&own, &format!("/w/{n}"), false, n, each))
+                .collect();
+            let large = ci_slot(&own, "/w/large", "mac-a", 1, 3_000_000);
+            let jobs = JobsFor(Some(vec![("mac-a", 2)]));
+            let report = clean(&host, &budgets(|b| b.build = Some(2_000_000)), false, &jobs);
+            let text = report.render();
+            assert!(large.exists(), "{text}");
+            assert_eq!(small.iter().all(|s| s.exists()), spared, "{text}");
+            assert!(small[0].exists() && small[1].exists(), "{text}");
+        }
+    }
+
+    #[test]
     fn eviction_takes_the_least_valuable_that_free_enough() {
         assert_eq!(to_evict(&[1, 1, 1], 2), vec![0, 1]);
         assert_eq!(to_evict(&[1, 1, 100], 50), vec![2]);
@@ -2425,7 +2474,7 @@ mod tests {
             now: SystemTime::now(),
             open: Vec::new(),
             busy: &CargoLockProbe,
-            jobs: Ok(Jobs::new()),
+            jobs: Jobs::default(),
             report: Report::default(),
         };
         // `dev-host env` hands the slot out between the scan and the budget pass.
