@@ -85,13 +85,12 @@ stdout. The producer checks that result before writing the receipt.
 
 ## Closed-loop trainer
 
-Inference candidate `b38a58a5ee90b45192c520e1582b6fe4ac232f92` is a trial
-revision (branch `proof/sw-f411-probe-mlx1`, never to merge). Its evidence
-rows are MLX only: BF16 base, standalone BF16 adapter, and adapter with draft.
+The pin is the published inference release `runtime-2026.12.2`. Its
+`release/glimmer-evidence.json` lists the qualified combinations. On both MLX
+and CUDA they include the BF16 base, a BF16 adapter, and an adapter with a
+draft, and both trainers are qualified.
 Use the normal runtime with default features off. Keep the provider's typed
-refusal for unqualified combinations, including CUDA adapters at this pin.
-Each backend still needs a fresh draw from a committed step-one adapter
-before its resumed training can qualify.
+refusal for combinations without a recorded row.
 
 ```text
 glimmer_bridge draw BF16_ROOT OUT JOB_ID GROUP_ID VERSION PEFT_DIR RESUME_DIR CHECKPOINT_DIGEST ADAPTER_DIGEST
