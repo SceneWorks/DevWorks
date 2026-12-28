@@ -2401,14 +2401,11 @@ mod tests {
     fn over_budget_t_keeps_entries_used_since_a_running_job_started() {
         let scratch = Scratch::new("cleanup-job-t");
         let (host, own) = host(&scratch);
-        write_aged(&own.join("t/old00001/f"), 1_000, days_ago(3));
+        // A file, since a folder's own time cannot be set back on every platform.
+        write_aged(&own.join("t/old00001"), 1_000, days_ago(3));
         write_aged(&own.join("t/new00001/f"), 1_000, days_ago(1));
         // Unpacked during the job: the file is old, the folder is not.
         write_aged(&own.join("t/new00002/f"), 1_000, days_ago(4));
-        File::open(own.join("t/old00001"))
-            .unwrap()
-            .set_modified(days_ago(3))
-            .unwrap();
         let jobs = JobsFor(Some(vec![("mac-a", 48)]));
         let report = clean(&host, &budgets(|b| b.t = Some(0)), false, &jobs);
         let text = report.render();
