@@ -60,7 +60,10 @@ usage:
       Clean this host's folder <root>/hosts/<host>/ only, never another host's: delete
       build slots whose stamp is older than age_days, and t/<id> and campaigns/*/*/work
       entries whose newest file is older than age_days; then, while this host's build/ or
-      t/ is over budget, delete their least recently used idle entries (warm slots last).
+      t/ is over budget, delete their least recently used idle entries (warm slots last;
+      when a large one must go, smaller ones that then need not go stay).
+      Keeps a build slot given to a CI job that is still running, and t/ entries used since
+      the longest running job started, even when nothing in them is open.
       While the shared cache/ plus this host's cache/ is over cache_budget_gb, delete idle
       runners' DevWorks CI build folders (cache/devworks-ci/<runner>/target-macos in this
       host's folder), least recently prepared first. This takes the CI job's own lock

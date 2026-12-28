@@ -18,12 +18,14 @@ use std::fs::File;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS,
 };
 use windows_sys::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HMODULE, STATUS_INFO_LENGTH_MISMATCH,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
+    STATUS_INFO_LENGTH_MISMATCH,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -32,14 +34,17 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW, QueryDosDeviceW,
     VOLUME_NAME_DOS,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQueryEx};
 use windows_sys::Win32::System::ProcessStatus::{
     EnumProcessModulesEx, GetMappedFileNameW, GetModuleFileNameExW, LIST_MODULES_ALL,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
-    QueryFullProcessImageNameW,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_DUP_HANDLE,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_VM_READ, QueryFullProcessImageNameW,
 };
 
 /// ntexapi.h: the information class that returns `SYSTEM_HANDLE_INFORMATION_EX`.
@@ -157,6 +162,64 @@ pub(super) fn open_paths() -> Result<Vec<PathBuf>, String> {
     // Handle paths are final already; the others name the file as it was opened.
     out.extend(named.into_iter().map(|p| p.canonicalize().unwrap_or(p)));
     Ok(out)
+}
+
+/// Every running process whose executable is called `name`: its path and when it started.
+pub(crate) fn processes_named(name: &str) -> Result<Vec<(PathBuf, SystemTime)>, String> {
+    let failed = |what: &str| format!("{what} failed: {}", std::io::Error::last_os_error());
+    // SAFETY: plain call; the result is checked before use.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(failed("CreateToolhelp32Snapshot"));
+    }
+    // SAFETY: `snapshot` is a fresh handle this function owns.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    // SAFETY: the struct is plain data; all zeros is a valid value.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut out = Vec::new();
+    let mut path = vec![0u16; MAX_PATH_UNITS];
+    // SAFETY: `entry` is writable and its size field is set.
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    if more == 0 {
+        return Err(failed("Process32FirstW"));
+    }
+    while more != 0 {
+        let len = entry.szExeFile.iter().position(|&c| c == 0);
+        let exe = String::from_utf16_lossy(&entry.szExeFile[..len.unwrap_or(0)]);
+        if exe.eq_ignore_ascii_case(name) {
+            let pid = entry.th32ProcessID;
+            let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+                .ok_or_else(|| format!("cannot open process {pid} ({exe})"))?;
+            let found = image_path(process.as_raw_handle(), &mut path)
+                .zip(start_time(process.as_raw_handle()))
+                .ok_or_else(|| format!("cannot read process {pid} ({exe})"))?;
+            out.push(found);
+        }
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+    }
+    Ok(out)
+}
+
+/// When `process` started.
+fn start_time(process: HANDLE) -> Option<SystemTime> {
+    /// 1601-01-01 to 1970-01-01, in the 100 ns units of `FILETIME`.
+    const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: `process` is open with PROCESS_QUERY_LIMITED_INFORMATION; the out pointers are
+    // valid.
+    let ok = unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    let ticks = u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime);
+    let micros = ticks.checked_sub(UNIX_EPOCH_TICKS)? / 10;
+    Some(SystemTime::UNIX_EPOCH + Duration::from_micros(micros))
 }
 
 /// The system handle table, read into a buffer grown until it fits.

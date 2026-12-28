@@ -37,6 +37,7 @@ pub mod disk_budget;
 pub mod guard;
 pub mod host;
 pub mod install;
+pub mod jobs;
 pub mod plan;
 pub mod remount;
 pub mod shim;

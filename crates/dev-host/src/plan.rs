@@ -241,14 +241,14 @@ pub fn target_dir(host: &Host, vars: &Vars, cwd: &Path, req: &Request) -> Result
         let _ = std::fs::write(&key_file, inputs.describe());
     }
     let cap = config::slots_per_key(req.slots, vars, &config::read(root)?.values)?;
-    slots::assign(
-        &key_dir,
-        &worktree.to_string_lossy(),
-        cap,
-        now(),
-        req.warm,
-        &slots::CargoLockProbe,
-    )
+    let claim = slots::Claim {
+        worktree: &worktree.to_string_lossy(),
+        warm: req.warm,
+        runner: vars
+            .get("GITHUB_ACTIONS")
+            .and_then(|_| vars.get("RUNNER_NAME")),
+    };
+    slots::assign_to(&key_dir, &claim, cap, now(), &slots::HostProbe::default())
 }
 
 /// The 8-character temp id: from the session id when given, else from the GitHub Actions run
