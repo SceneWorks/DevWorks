@@ -31,7 +31,7 @@ path = "src/bin/devworks-trial-worker.rs"
 test = false
 
 [dependencies]
-core-llm = { git = "https://github.com/SceneWorks/inference", rev = "a650fd4f64a1be4d421797500b029ccce97fa9a3" }
+core-llm = { git = "https://github.com/SceneWorks/inference", rev = "2e046146c533b91a64f525cc85f43593e914218e" }
 getrandom = "=0.3.4"
 devworks-core = { path = "../devworks-core" }
 devworks-extension-protocol = { path = "../devworks-extension-protocol" }

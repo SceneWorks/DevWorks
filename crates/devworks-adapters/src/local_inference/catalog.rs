@@ -21,8 +21,8 @@ use devworks_core::services::router::qualified_adapter::InstalledBuildIdentity;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-pub const RUNTIME_TAG: &str = "candidate-a650fd4f64a1";
-pub const RUNTIME_COMMIT: &str = "a650fd4f64a1be4d421797500b029ccce97fa9a3";
+pub const RUNTIME_TAG: &str = "candidate-2e046146c533";
+pub const RUNTIME_COMMIT: &str = "2e046146c533b91a64f525cc85f43593e914218e";
 const MODEL_EVIDENCE_TAG: &str = "runtime-2026.12.0";
 const MODEL_EVIDENCE_COMMIT: &str = "d8c63bc1c47a01dd8ca035d9b72250de6ef4b7ba";
 const DATA: &str = include_str!("official_snapshots.json");

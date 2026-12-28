@@ -85,11 +85,12 @@ stdout. The producer checks that result before writing the receipt.
 
 ## Closed-loop trainer
 
-Inference candidate `a650fd4f64a1be4d421797500b029ccce97fa9a3` includes
-the MLX BF16 base and standalone BF16 adapter evidence for this pre-release
-check. Use the normal runtime with default features off. Keep the provider's
-typed refusal for unqualified combinations, including CUDA adapters at this
-pin. Each backend still needs a fresh draw from a committed step-one adapter
+Inference candidate `2e046146c533b91a64f525cc85f43593e914218e` is a trial
+revision (branch `proof/sw-f411-probe1`, never to merge). Its evidence rows
+are CUDA only, including the BF16 base and standalone BF16 adapter. Use the
+normal runtime with default features off. Keep the provider's typed refusal
+for unqualified combinations, including MLX adapters at this pin. Each
+backend still needs a fresh draw from a committed step-one adapter
 before its resumed training can qualify.
 
 ```text
