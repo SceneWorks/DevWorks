@@ -1326,6 +1326,17 @@ mod tests {
         }
     }
 
+    /// The real process scan without the CI jobs running on this host: these tests run in one.
+    struct RealScan;
+    impl Liveness for RealScan {
+        fn open_paths(&self) -> Result<Vec<PathBuf>, String> {
+            ProcessLiveness.open_paths()
+        }
+        fn running_jobs(&self) -> Jobs {
+            Jobs::default()
+        }
+    }
+
     struct Broken;
     impl Liveness for Broken {
         fn open_paths(&self) -> Result<Vec<PathBuf>, String> {
@@ -1635,17 +1646,14 @@ mod tests {
             .unwrap();
         // A Windows child opens its working folder while it starts, after `spawn` returns.
         let started = poll(Duration::from_secs(10), || {
-            held_by_process(
-                &own.join("t/cwdhere1"),
-                &live_paths(&ProcessLiveness).unwrap(),
-            )
+            held_by_process(&own.join("t/cwdhere1"), &live_paths(&RealScan).unwrap())
         });
         let report = run(
             &host,
             &budgets(|_| {}),
             false,
             SystemTime::now(),
-            &ProcessLiveness,
+            &RealScan,
             &CargoLockProbe,
         );
         let alive = child.try_wait().unwrap().is_none();
@@ -1748,7 +1756,7 @@ mod tests {
     /// Which of `dirs` the real scan says a live process uses.
     #[cfg(windows)]
     fn held(dirs: &[PathBuf]) -> Vec<bool> {
-        let open = live_paths(&ProcessLiveness).unwrap();
+        let open = live_paths(&RealScan).unwrap();
         dirs.iter().map(|d| held_by_process(d, &open)).collect()
     }
 
@@ -1805,7 +1813,7 @@ mod tests {
                 &budgets(|_| {}),
                 false,
                 SystemTime::now(),
-                &ProcessLiveness,
+                &RealScan,
                 &CargoLockProbe,
             )
             .unwrap()
