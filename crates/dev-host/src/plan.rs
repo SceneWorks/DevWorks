@@ -241,14 +241,14 @@ pub fn target_dir(host: &Host, vars: &Vars, cwd: &Path, req: &Request) -> Result
         let _ = std::fs::write(&key_file, inputs.describe());
     }
     let cap = config::slots_per_key(req.slots, vars, &config::read(root)?.values)?;
-    slots::assign(
-        &key_dir,
-        &worktree.to_string_lossy(),
-        cap,
-        now(),
-        req.warm,
-        &slots::CargoLockProbe,
-    )
+    let claim = slots::Claim {
+        worktree: &worktree.to_string_lossy(),
+        warm: req.warm,
+        runner: vars
+            .get("GITHUB_ACTIONS")
+            .and_then(|_| vars.get("RUNNER_NAME")),
+    };
+    slots::assign_to(&key_dir, &claim, cap, now(), &slots::HostProbe::default())
 }
 
 /// The 8-character temp id: from the session id when given, else from the GitHub Actions run
@@ -642,6 +642,25 @@ mod tests {
         let moved: Vars = [("MACOSX_DEPLOYMENT_TARGET", "15.0")].into_iter().collect();
         let a3 = target_dir(&host, &moved, scratch.path(), &req(&wt_a)).unwrap();
         assert_ne!(a1.parent(), a3.parent(), "a new key gets a new folder");
+    }
+
+    #[test]
+    fn a_ci_jobs_slot_names_its_runner() {
+        let scratch = Scratch::new("plan-ci-slot");
+        let host = Host::new(scratch.path().join("root"), "mac-a").unwrap();
+        std::fs::create_dir_all(host.dir()).unwrap();
+        let req = Request {
+            project: Some("demo".into()),
+            worktree: Some(scratch.path().join("src")),
+            ..Request::default()
+        };
+        let given = |vars: &[(&str, &str)]| {
+            let vars: Vars = vars.iter().copied().collect();
+            slots::given_to_runner(&target_dir(&host, &vars, scratch.path(), &req).unwrap())
+        };
+        let ci = given(&[("GITHUB_ACTIONS", "true"), ("RUNNER_NAME", "runner a")]);
+        assert_eq!(ci.unwrap().0, "runner a");
+        assert_eq!(given(&[]), None);
     }
 
     #[test]

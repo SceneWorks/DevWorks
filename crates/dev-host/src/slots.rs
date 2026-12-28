@@ -8,18 +8,26 @@
 //! taken, the least recently used slot whose cargo lock is free. Every assignment rewrites
 //! the slot's stamp file, which the cleanup job reads for age. A slot marked `warm` (a CI
 //! checkout's deliberately kept build) is reassigned and evicted last.
+//!
+//! In a CI job the stamp also names the runner. While that job runs, no other job gets the slot
+//! and cleanup keeps it, even when nothing in it is locked or open ([`crate::jobs`]).
 
+use std::cell::OnceCell;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::jobs::Jobs;
 use crate::refuse_link;
 
 pub const REGISTRY_FILE: &str = "slots.json";
 pub const REGISTRY_LOCK: &str = "slots.lock";
 /// Touched in the slot on every assignment; its mtime is the slot's last use.
 pub const STAMP_FILE: &str = ".dev-host-stamp";
+/// Starts the stamp's third line, which names the runner whose job the slot was given to. The
+/// first two are the worktree and the time.
+const RUNNER_LINE: &str = "runner=";
 /// The lock file cargo holds while it builds into a profile folder.
 pub const CARGO_LOCK: &str = ".cargo-lock";
 
@@ -55,6 +63,53 @@ pub trait BusyProbe {
     /// (permissions, I/O) counts as present, so the worktree keeps its slot.
     fn worktree_gone(&self, worktree: &str) -> bool {
         matches!(Path::new(worktree).try_exists(), Ok(false))
+    }
+
+    /// Whether the job `runner` runs now was given a slot at `given` (Unix seconds).
+    fn job_holds(&self, _runner: &str, _given: u64) -> bool {
+        false
+    }
+}
+
+/// A request for a slot.
+#[derive(Debug, Clone, Copy)]
+pub struct Claim<'a> {
+    pub worktree: &'a str,
+    /// Mark the slot warm.
+    pub warm: bool,
+    /// The GitHub Actions runner whose job asks, if one does.
+    pub runner: Option<&'a str>,
+}
+
+/// The runner a slot was last given to and when (Unix seconds), from its stamp. None when that
+/// was not in a CI job.
+pub fn given_to_runner(slot_dir: &Path) -> Option<(String, u64)> {
+    let stamp = std::fs::read_to_string(slot_dir.join(STAMP_FILE)).ok()?;
+    let mut lines = stamp.lines().skip(1);
+    let given = lines.next()?.parse().ok()?;
+    let runner = lines.next()?.strip_prefix(RUNNER_LINE)?;
+    Some((runner.to_owned(), given))
+}
+
+/// The probe `dev-host env` uses: cargo's locks, and the CI jobs running on this host (listed
+/// once, when first needed).
+#[derive(Default)]
+pub struct HostProbe(OnceCell<Jobs>);
+
+impl BusyProbe for HostProbe {
+    fn is_busy(&self, slot_dir: &Path) -> bool {
+        CargoLockProbe.is_busy(slot_dir)
+    }
+
+    fn job_holds(&self, runner: &str, given: u64) -> bool {
+        let jobs = self.0.get_or_init(|| {
+            let jobs = Jobs::running();
+            if let Some(why) = jobs.unnamed() {
+                eprintln!("dev-host: {why}; only cargo's locks protect that job's build slots");
+            }
+            jobs
+        });
+        jobs.holds(runner, given)
     }
 }
 
@@ -151,11 +206,39 @@ impl Locked {
     }
 }
 
-/// Assigns `worktree` its slot under `key_dir` (created if needed) and returns the slot folder.
-/// `warm` marks the slot warm; an existing warm mark is kept while the worktree keeps the slot.
+/// Assigns the claim's worktree its slot under `key_dir` (created if needed) and returns the slot
+/// folder. `warm` marks the slot warm; an existing warm mark is kept while the worktree keeps the slot.
 ///
 /// The caller confines `key_dir` to the root ([`crate::confine`]); this refuses a symlinked
 /// slot folder, registry, lock or stamp inside it.
+pub fn assign_to(
+    key_dir: &Path,
+    claim: &Claim,
+    cap: u32,
+    now: u64,
+    busy: &dyn BusyProbe,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(key_dir).map_err(|e| io_err("cannot create", key_dir, e))?;
+    let mut locked = lock_registry(key_dir)?;
+    let slot = choose(&mut locked.registry, key_dir, claim, cap, now, busy)?;
+    locked.save()?;
+
+    let dir = slot_dir(key_dir, slot);
+    refuse_link(&dir)?;
+    std::fs::create_dir_all(&dir).map_err(|e| io_err("cannot create", &dir, e))?;
+    let stamp = dir.join(STAMP_FILE);
+    refuse_link(&stamp)?;
+    let mut text = format!("{}\n{now}\n", claim.worktree);
+    if let Some(runner) = claim.runner {
+        text.push_str(&format!("{RUNNER_LINE}{runner}\n"));
+    }
+    std::fs::write(&stamp, text).map_err(|e| io_err("cannot write", &stamp, e))?;
+    drop(locked);
+    Ok(dir)
+}
+
+/// [`assign_to`] outside a CI job.
+#[cfg(test)]
 pub fn assign(
     key_dir: &Path,
     worktree: &str,
@@ -164,28 +247,12 @@ pub fn assign(
     warm: bool,
     busy: &dyn BusyProbe,
 ) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(key_dir).map_err(|e| io_err("cannot create", key_dir, e))?;
-    let mut locked = lock_registry(key_dir)?;
-    let slot = choose(
-        &mut locked.registry,
-        key_dir,
+    let claim = Claim {
         worktree,
-        cap,
-        now,
         warm,
-        busy,
-    )?;
-    locked.save()?;
-
-    let dir = slot_dir(key_dir, slot);
-    refuse_link(&dir)?;
-    std::fs::create_dir_all(&dir).map_err(|e| io_err("cannot create", &dir, e))?;
-    let stamp = dir.join(STAMP_FILE);
-    refuse_link(&stamp)?;
-    std::fs::write(&stamp, format!("{worktree}\n{now}\n"))
-        .map_err(|e| io_err("cannot write", &stamp, e))?;
-    drop(locked);
-    Ok(dir)
+        runner: None,
+    };
+    assign_to(key_dir, &claim, cap, now, busy)
 }
 
 /// The registry entries of `key_dir`, read without the lock (a snapshot for planning).
@@ -230,12 +297,23 @@ pub fn remove_slot(
 fn choose(
     registry: &mut Registry,
     key_dir: &Path,
-    worktree: &str,
+    claim: &Claim,
     cap: u32,
     now: u64,
-    warm: bool,
     busy: &dyn BusyProbe,
 ) -> Result<u32, String> {
+    let Claim {
+        worktree,
+        warm,
+        runner,
+    } = *claim;
+    // A runner runs one job at a time, so a slot its running job holds is the asking job's own.
+    let taken = |slot: u32| {
+        let dir = slot_dir(key_dir, slot);
+        busy.is_busy(&dir)
+            || given_to_runner(&dir)
+                .is_some_and(|(r, given)| Some(r.as_str()) != runner && busy.job_holds(&r, given))
+    };
     // A lowered cap applies to existing assignments too: slots at or above it are dropped from
     // the registry, so they are neither kept nor handed out. Their folders age out in cleanup.
     registry.slots.retain(|e| e.slot < cap);
@@ -255,7 +333,7 @@ fn choose(
         .collect();
     gone.sort_by_key(|e| std::cmp::Reverse((e.last_used, e.slot)));
     for entry in gone {
-        if !busy.is_busy(&slot_dir(key_dir, entry.slot)) {
+        if !taken(entry.slot) {
             entry.worktree = worktree.to_owned();
             entry.last_used = now;
             entry.warm = warm;
@@ -274,7 +352,7 @@ fn choose(
     let mut by_age: Vec<&mut Entry> = registry.slots.iter_mut().collect();
     by_age.sort_by_key(|e| (e.warm, e.last_used, e.slot));
     for entry in by_age {
-        if !busy.is_busy(&slot_dir(key_dir, entry.slot)) {
+        if !taken(entry.slot) {
             entry.worktree = worktree.to_owned();
             entry.last_used = now;
             entry.warm = warm;
@@ -282,8 +360,8 @@ fn choose(
         }
     }
     Err(format!(
-        "all {cap} build slots under {} are building right now; wait for one to finish or \
-         raise slots_per_key",
+        "all {cap} build slots under {} are building right now or belong to running CI jobs; \
+         wait for one to finish or raise slots_per_key",
         key_dir.display()
     ))
 }
@@ -439,6 +517,53 @@ mod tests {
         // a lost its slot and gets a reassigned one next time.
         let a_again = assign(&key, "/w/a", 2, 60, false, &Busy(vec![])).unwrap();
         assert_eq!(a_again, c);
+    }
+
+    #[test]
+    fn a_running_ci_jobs_slot_goes_to_no_other_job() {
+        /// Runner mac-a's job started at 15; `.0` is a worktree that is gone.
+        struct MacA(&'static str);
+        impl BusyProbe for MacA {
+            fn is_busy(&self, _: &Path) -> bool {
+                false
+            }
+            fn worktree_gone(&self, worktree: &str) -> bool {
+                worktree == self.0
+            }
+            fn job_holds(&self, runner: &str, given: u64) -> bool {
+                runner == "mac-a" && given >= 15
+            }
+        }
+        let scratch = Scratch::new("job-slot");
+        let key = scratch.path().join("key");
+        let take = |worktree, runner, now, gone| {
+            let claim = Claim {
+                worktree,
+                warm: false,
+                runner,
+            };
+            assign_to(&key, &claim, 2, now, &MacA(gone))
+        };
+        let held = take("/w/1", Some("mac-a"), 20, "").unwrap();
+        assert_eq!(given_to_runner(&held), Some(("mac-a".to_owned(), 20)));
+        let other = take("/w/2", Some("mac-b"), 30, "").unwrap();
+        // /w/1 is the least recently used, and even gone, but its job runs.
+        assert_eq!(take("/w/3", Some("mac-b"), 40, "").unwrap(), other);
+        assert_eq!(take("/w/4", None, 50, "/w/1").unwrap(), other);
+        assert_eq!(given_to_runner(&other), None);
+        // The running job itself may reuse it for another worktree.
+        assert_eq!(take("/w/5", Some("mac-a"), 60, "").unwrap(), held);
+        assert_eq!(take("/w/6", Some("mac-a"), 70, "").unwrap(), other);
+        let err = take("/w/7", Some("mac-b"), 80, "").unwrap_err();
+        assert!(err.contains("running CI jobs"), "{err}");
+    }
+
+    #[test]
+    fn the_host_probe_goes_by_the_running_jobs() {
+        let start = std::time::UNIX_EPOCH + std::time::Duration::from_secs(15);
+        let probe = HostProbe(OnceCell::from(Jobs::of(&[("mac-a", start)])));
+        assert!(probe.job_holds("mac-a", 20));
+        assert!(!probe.job_holds("mac-a", 10) && !probe.job_holds("mac-b", 20));
     }
 
     #[test]
