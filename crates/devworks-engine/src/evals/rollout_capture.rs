@@ -27,6 +27,7 @@ use devworks_core::{
 use std::{collections::BTreeSet, fmt, path::Path};
 
 /// Existing Qwen renderer contract. Glimmer binds the transformed template and date instead.
+/// Change it only when Qwen rendering changes, not with every runtime release.
 pub const CORE_LLM_RENDERER_REVISION: &str = "runtime-2026.12.1";
 pub const QWEN4_RENDERER_ID: &str = "core-llm::qwen4::Qwen4ChatTemplate";
 pub const QWEN38_RENDERER_ID: &str = "core-llm::template::JinjaChatTemplate";

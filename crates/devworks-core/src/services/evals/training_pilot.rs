@@ -794,7 +794,7 @@ impl PilotToolchainSpec {
     pub fn pinned_default() -> Self {
         Self {
             backend_id: "sceneworks-inference-native".to_owned(),
-            backend_revision: "runtime-2026.12.1".to_owned(),
+            backend_revision: "runtime-2026.12.2".to_owned(),
             interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_owned(),
             job_schema_version: NATIVE_TRAINING_JOB_SCHEMA_VERSION.to_owned(),
             resume_schema_version: NATIVE_RESUME_STATE_SCHEMA_VERSION.to_owned(),
