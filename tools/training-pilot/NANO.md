@@ -45,6 +45,33 @@ cannot deserialize the new family. A successful comparison must include the
 native bundle digest, trainable token count and reward variance classification.
 A serving or optimizer proof requires live observations.
 
+## Frozen base and serving adapter
+
+The SW-7720 private CPU consumer ships with the paired Nano training fixtures
+in the inference checkout. Build it with the approved candidate build slot.
+
+```sh
+cargo build --locked --offline -p runtime-catalog --example nano_bridge
+```
+
+To check the complete wire in both processes, run the following in DevWorks.
+Use the reviewed absolute paths for the two executables and the candidate's
+`crates/llm/testdata/nemochonk/training` directory.
+
+```sh
+python3 -B tools/training-pilot/test_nano_bridge.py --binary "$BRIDGE" \
+  --native-example "$CONSUMER" --fixtures "$FIXTURES"
+```
+
+The suite exports the S6 serving PEFT on CPU. `fixture-reference OUT PEFT`
+writes the synthetic job and group. `reference OUT PEFT` adds the portable
+receipt after native admission. Both use a distinct group and policy for
+the adapted case. Each consumer checks metadata only. The native example
+requires the frozen request on stdin and rejects grants, receipt replay,
+changed masks and stale adapter bytes. The process test compares both
+receipt streams byte for byte and corrupts only its disposable PEFT copy.
+The synthetic fixture's local permission claims have no live authority.
+
 ## Live callback
 
 Use the coordinator's approved local lane, a private campaign directory and
@@ -58,17 +85,26 @@ rewards. IDs use ASCII letters, digits, underscores or hyphens, up to 96 bytes.
 ```text
 nano_bridge job JOB
 nano_bridge draw ROOT OUT JOB GROUP base
+nano_bridge draw ROOT OUT JOB GROUP reference PEFT DIGEST
 nano_bridge draw ROOT OUT JOB GROUP VERSION PEFT RESUME CHECKPOINT_DIGEST ADAPTER_DIGEST
 nano_bridge verify ROOT OUT JOB GROUP base
+nano_bridge verify ROOT OUT JOB GROUP reference PEFT DIGEST
 nano_bridge verify ROOT OUT JOB GROUP VERSION PEFT RESUME CHECKPOINT_DIGEST ADAPTER_DIGEST
 ```
 
 1. Obtain the exact native job on the private `job` stdout pipe. Keep the
    same job and candidate commit across the base and adapter draws. The
-   runtime owns the independent committed reference adapter, its PEFT
-   directory, resume directory, policy version, checkpoint and adapter pins.
-   Pass them explicitly for the second draw. For later updates the trainer
-   supplies those values from its own latest committed checkpoint.
+   runtime owns the independent S6 serving adapter. Supply its sealed PEFT
+   directory and the pin from the reviewed runtime's
+   `core_llm::adapter::nemochonk::reference::DIGEST` for the reference draw and
+   verification. This selects policy `base-step-1`. Require both that version
+   and the exact digest. The bridge checks the adapter against the immutable
+   config before load and forwards all three pins to the native provider.
+   This serving witness has no optimizer state. The private controller must
+   keep it out of update and resume paths. For learned policies pass the
+   trainer's own version, PEFT, resume directory and independent checkpoint
+   and adapter digests. The checkpoint path enforces a committed positive
+   step and the checkpoint's binding to the job, group history and PEFT.
 2. Spawn `draw` directly. Use a new OUT under the same private parent each
    time. The producer consumes the group ID before dispatch. A failed draw
    burns it. After successful exit read exactly one JSON object from the

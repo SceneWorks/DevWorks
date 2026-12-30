@@ -56,6 +56,9 @@ fn prepare_policy(
 ) -> Result<LoadSpec> {
     match args {
         [base] if base == "base" => Ok(spec),
+        [mode, peft, pin] if mode == "reference" => {
+            Ok(spec.with_adapter_spec(contract.bind_reference(peft, pin)?))
+        }
         [version, peft, resume, checkpoint, adapter] => {
             let job = serde_json::from_value(serde_json::to_value(
                 contract.config.to_native_training_job_spec()?,
@@ -94,7 +97,7 @@ fn prepare_policy(
                     .with_expected_base_config_sha256(&policy.base_config_sha256),
             ))
         }
-        _ => Err("expected base or VERSION PEFT RESUME CHECKPOINT_DIGEST ADAPTER_DIGEST".into()),
+        _ => Err("expected base, reference PEFT DIGEST or VERSION PEFT RESUME CHECKPOINT_DIGEST ADAPTER_DIGEST".into()),
     }
 }
 

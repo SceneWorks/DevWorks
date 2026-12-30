@@ -66,15 +66,16 @@ fn run() -> Result<()> {
         return Ok(());
     }
     match args.as_slice() {
-        [cmd, out] if cmd == "fixture" => fixture(Path::new(out)),
-        [cmd, out] if cmd == "reference" => {
+        [cmd, out] if cmd == "fixture" => fixture(Path::new(out), None),
+        [cmd, out, peft] if cmd == "fixture-reference" => fixture(Path::new(out), Some(peft)),
+        [cmd, out, peft @ ..] if cmd == "reference" && peft.len() <= 1 => {
             // An older candidate exposes rendering before native interchange.
             // Surface this specific blocker separately from all other errors.
             if !native_wire_supported() {
                 eprintln!("candidate trainer does not recognize the Nano family");
                 std::process::exit(3);
             }
-            reference(Path::new(out))
+            reference(Path::new(out), peft.first().map(String::as_str))
         }
         #[cfg(any(
             all(target_os = "macos", target_arch = "aarch64"),
@@ -217,6 +218,28 @@ fn check_id(value: &str) -> Result<()> {
 }
 
 impl Contract {
+    /// Serving-only proof of a previously committed deterministic PEFT.
+    /// A learned update still needs the separately pinned optimizer resume.
+    fn bind_reference(&mut self, peft: &str, pin: &str) -> Result<core_llm::LlmAdapterSpec> {
+        use core_llm::adapter::nemochonk::{reference, validate_peft_adapter};
+        if pin != reference::DIGEST || self.policy.adapter_digest.is_some() {
+            return Err("unapproved or already bound reference".into());
+        }
+        let spec = core_llm::LlmAdapterSpec::from_source(peft)
+            .with_expected_digest(pin)
+            .with_expected_base_model(&self.policy.base_model_repo)
+            .with_expected_base_config_sha256(&self.policy.base_config_sha256);
+        let checked = validate_peft_adapter(&spec)?;
+        if checked.identity.adapter_digest != pin {
+            return Err("reference adapter identity changed".into());
+        }
+        self.policy.policy_version =
+            native::next_grpo_policy_version(&self.config.initial_policy_version, 1);
+        self.policy.adapter_digest = Some(pin.into());
+        nano::validate_policy(&self.policy)?;
+        Ok(spec)
+    }
+
     fn new(job: &str, revision: &str) -> Result<Self> {
         check_id(job)?;
         let task = native::DevWorksGrpoTaskSpec::qwen4_json_patch_task();
@@ -374,9 +397,15 @@ impl Contract {
 
 // Deliberately synthetic sampler rows exercise permission, score, and job
 // interchange only. The CLI never sends a grant for this fixture to a trainer.
-fn synthetic() -> Result<(Contract, Vec<RolloutEpisode>)> {
-    let contract = Contract::new("nano-reference", "dw-699-synthetic-v1")?;
-    let group = "nano-synthetic";
+fn synthetic(reference: Option<&str>) -> Result<(Contract, &'static str, Vec<RolloutEpisode>)> {
+    let mut contract = Contract::new("nano-reference", "dw-699-synthetic-v1")?;
+    let (group, token) = match reference {
+        Some(peft) => {
+            contract.bind_reference(peft, core_llm::adapter::nemochonk::reference::DIGEST)?;
+            ("nano-synthetic-reference", 2700)
+        }
+        None => ("nano-synthetic", 1700),
+    };
     let mut episodes = Vec::new();
     for (i, answer) in [
         r#"{"file":"src/parser.rs","symbol":"parse_i32","fix":"trim","tests":[" 42 ","-7"]}"#,
@@ -387,21 +416,21 @@ fn synthetic() -> Result<(Contract, Vec<RolloutEpisode>)> {
     {
         let turn: RolloutTurn = serde_json::from_value(json!({
             "turn_index":0, "context_epoch":0, "attempt_id":format!("{group}-draw-{i}"),
-            "policy_version":"base", "prompt_token_ids":[1,3,25415,4],
-            "sampled_token_ids":[1700 + i,2], "processed_logprobs":[-0.75,-0.5],
+            "policy_version":contract.policy.policy_version, "prompt_token_ids":[1,3,25415,4],
+            "sampled_token_ids":[token + i,2], "processed_logprobs":[-0.75,-0.5],
             "sampling_support":contract.config.sampler.support, "action_mask":[0,0,0,0,1,1],
             "tool_receipts":[], "finish_reason":"stop",
         }))?;
         episodes.push(contract.score(group, i, turn, answer)?);
     }
-    Ok((contract, episodes))
+    Ok((contract, group, episodes))
 }
 
 /// Export deterministic DevWorks rows before the native family lands. No
 /// permission pipe, mutable training state, or upstream receipt is produced.
-fn fixture(out: &Path) -> Result<()> {
-    let (contract, episodes) = synthetic()?;
-    let group = contract.seal("nano-synthetic", episodes)?;
+fn fixture(out: &Path, reference: Option<&str>) -> Result<()> {
+    let (contract, id, episodes) = synthetic(reference)?;
+    let group = contract.seal(id, episodes)?;
     let job = contract.config.to_native_training_job_spec()?;
     create_private(out)?;
     serde_json::to_writer(fs::File::create_new(out.join("job.json"))?, &job)?;
@@ -417,9 +446,9 @@ fn native_wire_supported() -> bool {
     serde_json::from_value::<native::TrainingBaseFamily>(json!(family)).is_ok()
 }
 
-fn reference(out: &Path) -> Result<()> {
-    let (contract, episodes) = synthetic()?;
-    let (bundle, approval) = contract.authorize("nano-synthetic", episodes)?;
+fn reference(out: &Path, peft: Option<&str>) -> Result<()> {
+    let (contract, id, episodes) = synthetic(peft)?;
+    let (bundle, approval) = contract.authorize(id, episodes)?;
     let config = contract.config;
     create_private(out)?;
     transport(out, &config, &bundle, &approval, "portable", None)?;
@@ -432,7 +461,7 @@ mod tests {
 
     #[test]
     fn disk_edits_cannot_replace_the_producers_placement_or_sampler_pins() -> Result<()> {
-        let (contract, _) = synthetic()?;
+        let (contract, _, _) = synthetic(None)?;
         let traces = |device: Value| {
             let mut summary = device.clone();
             summary["observations"] = json!(2);
@@ -473,9 +502,8 @@ mod tests {
 
     #[test]
     fn grant_requires_unchanged_scope_fresh_draws_and_active_policy() -> Result<()> {
-        let (mut contract, rows) = synthetic()?;
+        let (mut contract, group, rows) = synthetic(None)?;
         contract.config.to_native_training_job_spec()?;
-        let group = "nano-synthetic";
         let sealed = contract.seal(group, rows.clone())?;
         sealed.verify_fixture_digest()?;
         assert_ne!(
@@ -510,9 +538,27 @@ mod tests {
     }
 
     #[test]
+    fn reference_requires_a_reviewed_pin_and_validated_bytes_before_policy_change() -> Result<()> {
+        let (mut contract, _, _) = synthetic(None)?;
+        let policy = contract.policy.clone();
+        assert!(
+            contract
+                .bind_reference("missing", &sha256_digest_ref(b"stale"))
+                .is_err()
+        );
+        assert!(
+            contract
+                .bind_reference("", core_llm::adapter::nemochonk::reference::DIGEST)
+                .is_err()
+        );
+        assert_eq!(contract.policy, policy);
+        Ok(())
+    }
+
+    #[test]
     fn native_admission_refuses_unknown_family_and_stale_or_resealed_rows() -> Result<()> {
-        let (contract, episodes) = synthetic()?;
-        let admitted = contract.authorize("nano-synthetic", episodes);
+        let (contract, group, episodes) = synthetic(None)?;
+        let admitted = contract.authorize(group, episodes);
         // SW-7713 can render Nano before SW-7720 extends the trainer enum.
         // Require a typed refusal on that candidate. Once the enum exists,
         // admission and every negative assertion below are mandatory.
