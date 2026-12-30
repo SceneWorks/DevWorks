@@ -1,0 +1,76 @@
+# Nano candidate rollout bridge
+
+DW-699 exercises the complete scored v1 interchange before runtime publication.
+The ordinary materialized pilot step omits permission and tool receipts. Its
+process backend rejects Nano. The private binary uses the same native job
+identity, pilot configuration, PEFT resume checks, permission authority and
+GRPO validator as the eventual trainer.
+
+Run the built executable directly so the consumer retains its actual exit
+status, PID and private approval pipe. The coordinator binds
+`DW_NANO_RUNTIME_COMMIT` to the candidate inference revision at compile time.
+Run the CPU-only process tests with `python3 -B tools/training-pilot/test_nano_bridge.py
+--binary ABSOLUTE_EXAMPLE_PATH`.
+
+## Portable contract
+
+Run `nano_bridge fixture OUT` with a new private output folder for the two
+deterministic DevWorks sampler rows, job and sealed rollout. Use
+`nano_bridge reference SECOND_OUT` to pass the same pair through the native
+process consumer. A receipt requires matching canonical identities in
+DevWorks and the candidate inference contract. This test supplies no training
+authority to the caller. Compare job.json and rollout.json to the SW-7720
+portable contract. Exit code 3 from `reference` means the selected trainer
+cannot deserialize the new family. A successful comparison must include the
+native bundle digest, trainable token count and reward variance classification.
+A serving or optimizer proof requires live observations.
+
+## Live callback
+
+Use the coordinator's approved local lane, a private campaign directory and
+the pinned model root. On Windows restrict the parent directory ACL to the
+local trainer identity. Keep one admitted job directory per trainer. The
+controller supplies every challenge and retains the active job, independent
+checkpoint digests and last accepted challenge. Give each request a new
+unpredictable group identifier, including retries after interruption or flat
+rewards. IDs use ASCII letters, digits, underscores or hyphens, up to 96 bytes.
+
+```text
+nano_bridge job JOB
+nano_bridge draw ROOT OUT JOB GROUP base
+nano_bridge draw ROOT OUT JOB GROUP VERSION PEFT RESUME CHECKPOINT_DIGEST ADAPTER_DIGEST
+nano_bridge verify ROOT OUT JOB GROUP base
+nano_bridge verify ROOT OUT JOB GROUP VERSION PEFT RESUME CHECKPOINT_DIGEST ADAPTER_DIGEST
+```
+
+1. Obtain the exact native job on the private `job` stdout pipe. Keep the
+   same job and candidate commit across the base and adapter draws. The
+   runtime owns the independent committed reference adapter, its PEFT
+   directory, resume directory, policy version, checkpoint and adapter pins.
+   Pass them explicitly for the second draw. For later updates the trainer
+   supplies those values from its own latest committed checkpoint.
+2. Spawn `draw` directly. Use a new OUT under the same private parent each
+   time. The producer consumes the group ID before dispatch. A failed draw
+   burns it. Read exactly one five-field JSON grant from the child's stdout
+   pipe after successful exit. Never derive a grant from an artifact. Keep
+   stdout off logs. Refuse a missing pipe, failed exit, reused group, duplicate
+   attempts, stale version, wrong job, changed snapshot or different adapter.
+3. Recheck job identity, active policy, group ID and ordered turn attempts
+   `GROUP-draw-0`, `GROUP-draw-1`. Bind the trusted local permission authority
+   to the pipe's exact `manifest`, `bundle_digest` and `permissions`. Validate
+   the job and rollout through `validate_grpo_job_and_bundle` against the
+   active policy. Check the receipt's PID, accelerator and runtime revision
+   against the process and placement that the controller observed. Consume
+   each approved digest once. Skip flat rewards without taking a step.
+4. Run `verify` with the original challenge and policy arguments. It re-renders
+   the ordered request, decodes the sampled IDs, reruns the grader and checks
+   the exact turns and receipt. It emits digests and public process metadata.
+   The controller retains independent live process evidence for each draw.
+
+The producer only grades the built-in disposable JSON patch task. It writes
+job.json, rollout.json, witnesses.json and receipt.json under OUT. Keep this
+directory local. Token IDs, processed log probabilities, masks, scores,
+resolved prompts, decoded answers and permission details belong in private
+evidence. Publish only approved digests, counts, code revisions and device
+observations. Receipt schema `devworks.nano_bridge.v1` describes group
+admission. The trainer separately proves any committed update.

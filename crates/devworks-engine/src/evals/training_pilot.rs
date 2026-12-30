@@ -21,6 +21,8 @@
 //!   (`usable`) groups exist, recording exact `flat`/`invalid`/`unavailable` rejection counts and
 //!   explicit missing acceptance evidence.
 
+#[cfg(feature = "nano-proof")]
+pub mod nano;
 mod staging;
 use super::{
     EvalSupervisor,
@@ -315,6 +317,11 @@ impl DeterministicPilotBackend {
                 "mtp.layers.0.proj.weight",
                 "model.visual.patch_embed.proj.weight",
                 "lm_head.weight",
+            ],
+            BaseModelFamily::NemoChonkNano => &[
+                "tok_embeddings.weight",
+                "norm.weight",
+                "output.weight",
             ],
             BaseModelFamily::Qwen38Dense => &[
                 "model.language_model.embed_tokens.weight",
@@ -744,6 +751,16 @@ pub struct NativeInferenceProcessBackend {
 }
 
 impl NativeInferenceProcessBackend {
+    // The legacy command materializes a batch and cannot carry local grants.
+    fn require_group_permissions(config: &PilotRunConfig) -> Result<(), TrainingPilotError> {
+        if config.base.family == BaseModelFamily::NemoChonkNano {
+            return Err(TrainingPilotError::IntegrityViolation(
+                "Nano requires the complete authorized scored rollout".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new(
         backend_id: impl Into<String>,
         executable: PathBuf,
@@ -772,6 +789,7 @@ impl TrainingPilotBackend for NativeInferenceProcessBackend {
         &self,
         request: &GroupedStepRequest,
     ) -> Result<GroupedStepOutput, TrainingPilotError> {
+        Self::require_group_permissions(&request.config)?;
         ensure_disjoint_artifact_dirs(&request.peft_output_dir, &request.resume_output_dir)?;
         let parent = request
             .resume_output_dir
@@ -896,6 +914,7 @@ impl TrainingPilotBackend for NativeInferenceProcessBackend {
         &self,
         request: &DevEvaluationRequest,
     ) -> Result<DevCandidateEvaluation, TrainingPilotError> {
+        Self::require_group_permissions(&request.config)?;
         if request.dev_bundle.split.is_sealed() {
             return Err(TrainingPilotError::SealedFinalSplitForbidden);
         }
