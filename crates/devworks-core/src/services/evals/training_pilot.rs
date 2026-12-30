@@ -89,6 +89,35 @@ pub const QWEN38_OFFICIAL_BASE_REVISION: &str = "1d4bf0f2ff6012fd82039f2fa52739d
 pub const QWEN38_OFFICIAL_BASE_CONFIG_SHA256: &str =
     "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab";
 
+/// Publisher projection names from the pinned layer schedule. The GDP layers
+/// also use wq and wo, so bare suffixes would select an additional 32 layers.
+pub const NANO_PILOT_TARGET_MODULES: [&str; 16] = [
+    "layers.5.attention.wq",
+    "layers.5.attention.wo",
+    "layers.12.attention.wq",
+    "layers.12.attention.wo",
+    "layers.21.attention.wq",
+    "layers.21.attention.wo",
+    "layers.30.attention.wq",
+    "layers.30.attention.wo",
+    "layers.39.attention.wq",
+    "layers.39.attention.wo",
+    "layers.48.attention.wq",
+    "layers.48.attention.wo",
+    "layers.57.attention.wq",
+    "layers.57.attention.wo",
+    "layers.64.attention.wq",
+    "layers.64.attention.wo",
+];
+
+pub const NANO_PILOT_FROZEN_MODULE_FAMILIES: &[&str] = &[
+    "vision_encoder",
+    "mtp_layers",
+    "router",
+    "embeddings",
+    "lm_head",
+];
+
 /// Default base rollout attempts per training case required by DW-476.
 pub const DEFAULT_BASE_ATTEMPTS_PER_CASE: usize = 4;
 
@@ -381,7 +410,7 @@ pub enum TrainingObjectiveKind {
     Grpo,
 }
 
-/// Pinned bf16 base model specification aligned with `SW-F383` (`TrainingBaseSpec`).
+/// Pinned base model specification aligned with `SW-F383` (`TrainingBaseSpec`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrainingBaseSpec {
@@ -389,7 +418,7 @@ pub struct TrainingBaseSpec {
     pub repo_id: String,
     pub revision: String,
     pub config_sha256: String,
-    /// Must be `"bf16"`.
+    /// Storage precision of the pinned training base.
     pub build_dtype: String,
     /// Opt-in flag for non-official synthetic/fixture bases during unit/dry-run validation.
     #[serde(default)]
@@ -421,7 +450,27 @@ impl TrainingBaseSpec {
         }
     }
 
+    pub fn official_nemo_chonk_nano() -> Self {
+        use super::rollout_capture::nano;
+        Self {
+            family: BaseModelFamily::NemoChonkNano,
+            repo_id: nano::REPO.into(),
+            revision: nano::REVISION.into(),
+            config_sha256: nano::CONFIG_SHA256.into(),
+            build_dtype: "mxfp4_mxfp8".into(),
+            proof_base: false,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), TrainingPilotError> {
+        if self.family == BaseModelFamily::NemoChonkNano {
+            if *self != Self::official_nemo_chonk_nano() {
+                return Err(TrainingPilotError::InvalidBaseSpec(
+                    "expected the official mixed-precision Nano checkpoint".into(),
+                ));
+            }
+            return Ok(());
+        }
         if self.build_dtype.trim() != "bf16" {
             return Err(TrainingPilotError::InvalidBaseSpec(format!(
                 "native LoRA training requires build_dtype `bf16`, got `{}`",
@@ -438,6 +487,7 @@ impl TrainingBaseSpec {
                     QWEN4_OFFICIAL_BASE_REVISION,
                     QWEN4_OFFICIAL_BASE_CONFIG_SHA256,
                 ),
+                BaseModelFamily::NemoChonkNano => unreachable!("validated above"),
                 BaseModelFamily::Qwen38Dense => (
                     QWEN38_OFFICIAL_BASE_REPO,
                     QWEN38_OFFICIAL_BASE_REVISION,
@@ -503,6 +553,7 @@ impl LoraTrainingSpec {
     /// - Qwen4-35B-A3B: attention, Gated DeltaNet, and shared expert projections; routed experts
     ///   and all non-LoRA architectural modules remain frozen (`target_parameters` empty).
     /// - Qwen3.8-27B: attention, Gated DeltaNet, and dense MLP projections.
+    /// - Nano: sparse-attention query and output projections on the eight pinned layers.
     pub fn default_for_family(
         family: BaseModelFamily,
         rank: u32,
@@ -512,6 +563,7 @@ impl LoraTrainingSpec {
         let targets: &[&str] = match family {
             BaseModelFamily::Qwen4Moe => &QWEN4_PILOT_TARGET_MODULES,
             BaseModelFamily::Qwen38Dense => &QWEN38_PILOT_TARGET_MODULES,
+            BaseModelFamily::NemoChonkNano => &NANO_PILOT_TARGET_MODULES,
         };
         Self {
             rank,
@@ -584,7 +636,19 @@ impl LoraTrainingSpec {
         let admitted: &[&str] = match family {
             BaseModelFamily::Qwen4Moe => &QWEN4_PILOT_TARGET_MODULES,
             BaseModelFamily::Qwen38Dense => &QWEN38_PILOT_TARGET_MODULES,
+            BaseModelFamily::NemoChonkNano => &NANO_PILOT_TARGET_MODULES,
         };
+        if family == BaseModelFamily::NemoChonkNano
+            && self
+                .rank_pattern
+                .keys()
+                .chain(self.alpha_pattern.keys())
+                .any(|key| !self.target_modules.contains(key))
+        {
+            return Err(TrainingPilotError::InvalidLoraSpec(
+                "Nano rank and alpha overrides require an exact selected projection".into(),
+            ));
+        }
         let mut seen = BTreeSet::new();
         for raw in &self.target_modules {
             let name = raw.trim();
@@ -604,7 +668,11 @@ impl LoraTrainingSpec {
                     reason: reason.to_owned(),
                 });
             }
-            let suffix = strip_optional_layer_prefix(name).unwrap_or(name);
+            let suffix = if family == BaseModelFamily::NemoChonkNano {
+                name
+            } else {
+                strip_optional_layer_prefix(name).unwrap_or(name)
+            };
             if !admitted.contains(&suffix) {
                 return Err(TrainingPilotError::UnsupportedOrFrozenTarget {
                     target: name.to_owned(),
@@ -1184,6 +1252,7 @@ impl PilotRunConfig {
         let frozen_families: &[&str] = match family {
             BaseModelFamily::Qwen4Moe => &QWEN4_PILOT_FROZEN_MODULE_FAMILIES,
             BaseModelFamily::Qwen38Dense => &QWEN38_PILOT_FROZEN_MODULE_FAMILIES,
+            BaseModelFamily::NemoChonkNano => NANO_PILOT_FROZEN_MODULE_FAMILIES,
         };
         Self {
             schema_version: TRAINING_PILOT_CONFIG_SCHEMA_VERSION.to_owned(),
@@ -1223,6 +1292,7 @@ impl PilotRunConfig {
         let frozen_families: &[&str] = match family {
             BaseModelFamily::Qwen4Moe => &QWEN4_PILOT_FROZEN_MODULE_FAMILIES,
             BaseModelFamily::Qwen38Dense => &QWEN38_PILOT_FROZEN_MODULE_FAMILIES,
+            BaseModelFamily::NemoChonkNano => NANO_PILOT_FROZEN_MODULE_FAMILIES,
         };
         let mut lora = LoraTrainingSpec::default_for_family(
             family,
@@ -1283,7 +1353,7 @@ impl PilotRunConfig {
         )?;
 
         self.base.validate()?;
-        validate_template_identity(&self.template)?;
+        validate_template_identity(self.base.family, &self.template)?;
         self.lora.validate_for_pilot(self.base.family)?;
 
         // Verify mandatory frozen module families are explicitly declared.
@@ -1295,6 +1365,7 @@ impl PilotRunConfig {
         let required_frozen: &[&str] = match self.base.family {
             BaseModelFamily::Qwen4Moe => &QWEN4_PILOT_FROZEN_MODULE_FAMILIES,
             BaseModelFamily::Qwen38Dense => &QWEN38_PILOT_FROZEN_MODULE_FAMILIES,
+            BaseModelFamily::NemoChonkNano => NANO_PILOT_FROZEN_MODULE_FAMILIES,
         };
         for req in required_frozen {
             if !declared_frozen.contains(req) {
@@ -1354,7 +1425,7 @@ impl PilotRunConfig {
     /// with `SceneWorks/inference` (`SW-F383`).
     pub fn to_native_training_job_spec(&self) -> Result<NativeTrainingJobSpec, TrainingPilotError> {
         self.base.validate()?;
-        validate_template_identity(&self.template)?;
+        validate_template_identity(self.base.family, &self.template)?;
         self.lora.validate_for_pilot(self.base.family)?;
         self.optimizer.validate()?;
         self.grpo.validate()?;
@@ -3222,6 +3293,9 @@ pub fn verify_peft_checkpoint_dir(
             "adapter_model.safetensors contains zero tensors".into(),
         ));
     }
+    if base.family == BaseModelFamily::NemoChonkNano {
+        verify_nano_projection_shapes(&normalized_lora, &header)?;
+    }
     let allowed_targets = normalized_lora.target_modules;
     for key in header.tensors.keys() {
         verify_single_adapter_tensor_key(base.family, &allowed_targets, key)?;
@@ -3251,6 +3325,36 @@ pub fn verify_peft_checkpoint_dir(
     })
 }
 
+/// The pinned snapshot stores 16 x 256 query channels and a 3072-wide
+/// hidden state. PEFT exports a logical pair per target irrespective of
+/// the immutable trunk's packed storage.
+fn verify_nano_projection_shapes(
+    lora: &LoraTrainingSpec,
+    header: &SafetensorsHeader,
+) -> Result<(), TrainingPilotError> {
+    for name in &lora.target_modules {
+        let (input, output) = if name.ends_with(".wq") {
+            (3072, 4096)
+        } else {
+            (4096, 3072)
+        };
+        let rank = *lora.rank_pattern.get(name).unwrap_or(&lora.rank) as usize;
+        for (projection, shape) in [("A", [rank, input]), ("B", [output, rank])] {
+            let key = format!("base_model.model.{name}.lora_{projection}.weight");
+            if header
+                .tensors
+                .get(&key)
+                .is_none_or(|meta| meta.shape != shape)
+            {
+                return Err(TrainingPilotError::PeftVerificationFailed(
+                    "missing or mismatched Nano projection tensor".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_adapter_tensor_keys(
     family: BaseModelFamily,
     allowed_targets: &[String],
@@ -3275,6 +3379,15 @@ pub fn verify_single_adapter_tensor_key(
     else {
         return Err(TrainingPilotError::UnexpectedTensorMutation(key.to_owned()));
     };
+    if family == BaseModelFamily::NemoChonkNano {
+        if let Some(target) = stem_with_prefix.strip_prefix("base_model.model.")
+            && NANO_PILOT_TARGET_MODULES.contains(&target)
+            && allowed_targets.iter().any(|name| name == target)
+        {
+            return Ok(());
+        }
+        return Err(TrainingPilotError::UnexpectedTensorMutation(key.to_owned()));
+    }
     let Some(rest) = stem_with_prefix.strip_prefix("base_model.model.model.language_model.layers.")
     else {
         return Err(TrainingPilotError::UnexpectedTensorMutation(key.to_owned()));
@@ -4605,7 +4718,17 @@ fn require_digest_ref(field: &str, value: &str) -> Result<String, TrainingPilotE
     Ok(trimmed.to_owned())
 }
 
-fn validate_template_identity(template: &TemplateIdentity) -> Result<(), TrainingPilotError> {
+fn validate_template_identity(
+    family: BaseModelFamily,
+    template: &TemplateIdentity,
+) -> Result<(), TrainingPilotError> {
+    if family == BaseModelFamily::NemoChonkNano
+        && *template != super::rollout_capture::nano::template()
+    {
+        return Err(TrainingPilotError::InvalidBaseSpec(
+            "Nano renderer identity changed".into(),
+        ));
+    }
     require_sha256_hex("template.tokenizer_sha256", &template.tokenizer_sha256)?;
     require_sha256_hex(
         "template.chat_template_sha256",
@@ -5023,6 +5146,60 @@ mod tests {
         };
         bundle.fixture_digest = bundle.compute_fixture_digest().unwrap();
         bundle
+    }
+
+    #[test]
+    fn nano_binds_mixed_checkpoint_and_layer_qualified_peft_pairs() {
+        let mut base = TrainingBaseSpec::official_nemo_chonk_nano();
+        base.validate().unwrap();
+        base.proof_base = true;
+        assert!(base.validate().is_err());
+        base.proof_base = false;
+        base.build_dtype = "bf16".into();
+        assert!(base.validate().is_err());
+        let family = BaseModelFamily::NemoChonkNano;
+        let mut spec = LoraTrainingSpec::default_for_family(family, 4, 8., 42);
+        spec.validate_for_pilot(family).unwrap();
+        assert_eq!(spec.target_modules.len(), 16);
+        for bad in [
+            "attention.wq",
+            "layers.0.attention.wq",
+            "layers.5.attention.indexer.wk",
+            "layers.05.attention.wo",
+            "model.layers.5.attention.wq",
+            "mtp_layers.0.attention.wo",
+        ] {
+            let mut invalid = spec.clone();
+            invalid.target_modules = vec![bad.into()];
+            assert!(invalid.validate_for_pilot(family).is_err());
+        }
+        spec.target_modules.truncate(2);
+        let mut header = SafetensorsHeader {
+            header_len: 0,
+            file_len: 0,
+            metadata: BTreeMap::new(),
+            tensors: BTreeMap::new(),
+        };
+        for (projection, input, output) in [("wq", 3072, 4096), ("wo", 4096, 3072)] {
+            for (part, shape) in [("A", vec![4, input]), ("B", vec![output, 4])] {
+                let key =
+                    format!("base_model.model.layers.5.attention.{projection}.lora_{part}.weight");
+                verify_single_adapter_tensor_key(family, &spec.target_modules, &key).unwrap();
+                header.tensors.insert(
+                    key,
+                    SafetensorsTensorMeta {
+                        dtype: SafetensorsDType::F32,
+                        shape,
+                        data_offsets: [0, 0],
+                    },
+                );
+            }
+        }
+        verify_nano_projection_shapes(&spec, &header).unwrap();
+        header.tensors.values_mut().next().unwrap().shape.swap(0, 1);
+        assert!(verify_nano_projection_shapes(&spec, &header).is_err());
+        header.tensors.pop_first();
+        assert!(verify_nano_projection_shapes(&spec, &header).is_err());
     }
 
     #[test]

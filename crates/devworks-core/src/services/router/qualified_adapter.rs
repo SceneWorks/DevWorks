@@ -139,10 +139,7 @@ pub fn qualified_adapter_upstream_id(
     build_tier: BuildQuantizationTier,
     adapter_digest: &str,
 ) -> String {
-    let family = match base_model.family {
-        BaseModelFamily::Qwen4Moe => "qwen4_moe",
-        BaseModelFamily::Qwen38Dense => "qwen38_dense",
-    };
+    let family = base_model.family.as_str();
     let digest_hex = adapter_digest
         .strip_prefix("sha256:")
         .unwrap_or(adapter_digest);
@@ -210,6 +207,9 @@ pub enum ServingMatrixSource {
     Qwen4Sw7394,
     /// Qwen 3.8 (`SW-7293`): permits **`bf16` ONLY** (`q4` and `q8` are unconditionally refused).
     Qwen38Sw7293,
+    /// The isolated Nano trainer has no published serving matrix.
+    #[serde(skip)]
+    NanoUnqualified,
 }
 
 impl ServingMatrixSource {
@@ -217,6 +217,7 @@ impl ServingMatrixSource {
         match self {
             Self::Qwen4Sw7394 => "qwen4_sw_7394",
             Self::Qwen38Sw7293 => "qwen38_sw_7293",
+            Self::NanoUnqualified => "nano_unqualified",
         }
     }
 
@@ -224,6 +225,7 @@ impl ServingMatrixSource {
         match self {
             Self::Qwen4Sw7394 => BaseModelFamily::Qwen4Moe,
             Self::Qwen38Sw7293 => BaseModelFamily::Qwen38Dense,
+            Self::NanoUnqualified => BaseModelFamily::NemoChonkNano,
         }
     }
 
@@ -231,6 +233,7 @@ impl ServingMatrixSource {
         match family {
             BaseModelFamily::Qwen4Moe => Self::Qwen4Sw7394,
             BaseModelFamily::Qwen38Dense => Self::Qwen38Sw7293,
+            BaseModelFamily::NemoChonkNano => Self::NanoUnqualified,
         }
     }
 
@@ -241,6 +244,7 @@ impl ServingMatrixSource {
                 BuildQuantizationTier::Q4 | BuildQuantizationTier::Q8 | BuildQuantizationTier::Bf16
             ),
             Self::Qwen38Sw7293 => matches!(tier, BuildQuantizationTier::Bf16),
+            Self::NanoUnqualified => false,
         }
     }
 }
@@ -278,7 +282,9 @@ impl ServingMatrixEntry {
                 value: self.published_digest.clone(),
             });
         }
-        if self.source.expected_family() != self.base_model.family {
+        if self.source == ServingMatrixSource::NanoUnqualified
+            || self.source.expected_family() != self.base_model.family
+        {
             return Err(QualifiedAdapterError::InvalidInput(format!(
                 "serving matrix entry `{}` source `{}` does not match base family `{}`",
                 self.entry_id,

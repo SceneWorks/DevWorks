@@ -34,6 +34,8 @@ use std::{
     fmt,
 };
 
+pub mod nano;
+
 pub use super::training_dataset::DatasetSplit;
 pub use crate::providers::sampler::{
     RolloutFinishReason, SamplerTurnObservation, SamplingSupport, SamplingSupportKind,
@@ -120,6 +122,8 @@ pub enum BaseModelFamily {
     Qwen4Moe,
     #[serde(rename = "qwen38_dense")]
     Qwen38Dense,
+    #[serde(rename = "nemochonk_nano")]
+    NemoChonkNano,
 }
 
 impl BaseModelFamily {
@@ -127,6 +131,7 @@ impl BaseModelFamily {
         match self {
             Self::Qwen4Moe => "qwen4_moe",
             Self::Qwen38Dense => "qwen38_dense",
+            Self::NemoChonkNano => "nemochonk_nano",
         }
     }
 }
@@ -900,6 +905,21 @@ fn validate_rollout_bundle_contents(
     require_digest_ref(&bundle.dataset_manifest_digest)?;
 
     validate_permissions(&bundle.permissions)?;
+    if bundle
+        .episodes
+        .iter()
+        .any(|ep| ep.policy.base_family == BaseModelFamily::NemoChonkNano)
+        && (bundle.split != DatasetSplit::Training
+            || bundle.permissions.destination != RolloutDestination::LocalNativeTraining
+            || bundle
+                .episodes
+                .iter()
+                .any(|ep| ep.policy != bundle.episodes[0].policy))
+    {
+        return Err(RolloutCaptureError::IntegrityViolation(
+            "Nano requires one active local training policy".into(),
+        ));
+    }
 
     if bundle.episodes.is_empty() {
         return Err(RolloutCaptureError::EmptyEpisodes);
@@ -1109,6 +1129,9 @@ fn validate_episode<'a>(
             other => other,
         })?;
 
+        if episode.policy.base_family == BaseModelFamily::NemoChonkNano {
+            nano::validate_tokens(turn)?;
+        }
         identities.record_attempt_id(turn.attempt_id.as_str())?;
     }
     Ok(())
@@ -1130,6 +1153,12 @@ fn validate_task_identity(task: &TaskIdentity) -> Result<(), RolloutCaptureError
 }
 
 fn validate_policy_identity(policy: &PolicyIdentity) -> Result<(), RolloutCaptureError> {
+    if policy.base_family == BaseModelFamily::NemoChonkNano
+        || policy.base_model_repo.eq_ignore_ascii_case(nano::REPO)
+        || policy.template.renderer_id == nano::RENDERER_ID
+    {
+        nano::validate_policy(policy)?;
+    }
     require_non_empty(&policy.policy_version, "policy.policy_version")?;
     require_non_empty(&policy.base_model_repo, "policy.base_model_repo")?;
     require_non_empty(&policy.base_model_revision, "policy.base_model_revision")?;
@@ -1494,6 +1523,110 @@ mod tests {
             episodes: vec![episode],
         };
         seal_rollout_bundle(bundle, &Redactor::new()).expect("valid sealed bundle")
+    }
+
+    #[test]
+    fn nano_draw_revalidates_the_independent_live_grant_and_exact_observations() {
+        let mut bundle = valid_bundle();
+        let episode = &mut bundle.episodes[0];
+        let policy = PolicyIdentity {
+            policy_version: "base".into(),
+            base_family: BaseModelFamily::NemoChonkNano,
+            base_model_repo: nano::REPO.into(),
+            base_model_revision: nano::REVISION.into(),
+            base_config_sha256: nano::CONFIG_SHA256.into(),
+            adapter_digest: None,
+            template: nano::template(),
+        };
+        episode.policy = policy.clone();
+        episode.turns.truncate(1);
+        let turn = &mut episode.turns[0];
+        turn.policy_version = policy.policy_version.clone();
+        turn.prompt_token_ids = vec![1, 3, 1100, 4];
+        turn.sampled_token_ids = vec![2000, 2];
+        turn.action_mask = vec![0, 0, 0, 0, 1, 1];
+        turn.tool_receipts.clear();
+        let mut second = episode.clone();
+        second.episode_id = "ep-2".into();
+        second.attempt_id = "att-ep2".into();
+        second.retry_index = 1;
+        second.turns[0].attempt_id = "att-ep2-t0".into();
+        second.reward.passed = false;
+        second.reward.score = 0.;
+        second.reward.evidence_digest = dref("ev-2");
+        bundle.episodes.push(second);
+        let redactor = Redactor::new();
+        let sealed = seal_rollout_bundle(bundle, &redactor).unwrap();
+        let first = &sealed.episodes[0];
+        let grant = nano::DrawGrant {
+            group_id: &first.group_id,
+            dataset_manifest_digest: &sealed.dataset_manifest_digest,
+            permissions: &sealed.permissions,
+            task: &first.task,
+            policy: &policy,
+            sampling: &first.turns[0].sampling_support,
+            group_size: 2,
+        };
+        let wire = serde_json::to_string(&sealed).unwrap();
+        let decoded = serde_json::from_str(&wire).unwrap();
+        grant.verify(&decoded).unwrap();
+        let reject = |mutated| {
+            if let Ok(resealed) = seal_rollout_bundle(mutated, &redactor) {
+                assert!(grant.verify(&resealed).is_err());
+            }
+        };
+        let mut stale = sealed.clone();
+        for ep in &mut stale.episodes {
+            ep.policy.adapter_digest = Some(dref("adapter"));
+            ep.policy.policy_version = "base-step-1".into();
+            ep.turns[0].policy_version = ep.policy.policy_version.clone();
+        }
+        let resumed = seal_rollout_bundle(stale, &redactor).unwrap();
+        assert!(grant.verify(&resumed).is_err());
+        let resumed_grant = nano::DrawGrant {
+            policy: &resumed.episodes[0].policy,
+            ..grant
+        };
+        resumed_grant.verify(&resumed).unwrap();
+        assert!(resumed_grant.verify(&sealed).is_err());
+        let mut mixed = sealed.clone();
+        mixed.episodes[1] = resumed.episodes[1].clone();
+        reject(mixed);
+        let mut denied = sealed.clone();
+        denied.permissions.denied_or_quarantined = true;
+        reject(denied);
+        let mut forged = sealed.clone();
+        forged.permissions.permission_digest = dref("untrusted");
+        reject(forged);
+        let mut replay = sealed.clone();
+        replay.episodes[1].turns[0].attempt_id = first.turns[0].attempt_id.clone();
+        reject(replay);
+        let mut other = sealed.clone();
+        for ep in &mut other.episodes {
+            ep.group_id = "previous-draw".into();
+        }
+        reject(other);
+        for id in [10, 12, 13, 24, 25, 262144] {
+            let mut bad = sealed.clone();
+            bad.episodes[1].turns[0].prompt_token_ids[2] = id;
+            reject(bad);
+        }
+        let mut bad = sealed.clone();
+        bad.episodes[0].turns[0].action_mask[4] = 0;
+        reject(bad);
+        let mut bad = sealed.clone();
+        bad.episodes[0].turns[0].sampled_token_ids[1] = 3;
+        reject(bad);
+        let mut wrong = sealed.clone();
+        for ep in &mut wrong.episodes {
+            ep.policy.template.renderer_revision = hex("different");
+        }
+        reject(wrong);
+        let mut wrong = sealed.clone();
+        for ep in &mut wrong.episodes {
+            ep.task.role_digest = dref("different-role");
+        }
+        reject(wrong);
     }
 
     #[test]

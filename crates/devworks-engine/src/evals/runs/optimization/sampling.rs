@@ -44,6 +44,9 @@ impl SampleRequest {
         }
         let tokenizer = read("tokenizer.json", 128 << 20)?;
         let verifier = match policy.base_family {
+            // The standalone native proof owns candidate dispatch. The snapshot
+            // path cannot bind this family's ordered multimodal renderer.
+            BaseModelFamily::NemoChonkNano => return Err(invalid()),
             BaseModelFamily::Qwen4Moe => {
                 let metadata: Value = serde_json::from_str(&config).map_err(|_| invalid())?;
                 let size = metadata

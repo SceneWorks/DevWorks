@@ -3,6 +3,9 @@
 //! (DW-475 / DW-F23 E3).
 
 pub mod optimized;
+
+#[cfg(feature = "nano-proof")]
+pub mod nano;
 use super::{EvalSupervisor, scope};
 use crate::{providers::driver::ProviderInvocation, store};
 use core_llm::{
