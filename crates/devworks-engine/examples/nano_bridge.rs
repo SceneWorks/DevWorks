@@ -26,6 +26,12 @@ use std::{env, fs, io, path::Path};
 ))]
 #[path = "nano_bridge/draw.rs"]
 mod draw;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")
+))]
+#[path = "nano_bridge/qualification.rs"]
+mod qualification;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -85,10 +91,17 @@ fn run() -> Result<()> {
             all(target_os = "macos", target_arch = "aarch64"),
             all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")
         ))]
+        [cmd, root, out, job, revision, device] if cmd == "qualify" => {
+            qualification::run(root, Path::new(out), job, revision, device)
+        }
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")
+        ))]
         [cmd, root, out, job, group, policy @ ..] if matches!(cmd.as_str(), "draw" | "verify") => {
             draw::run(cmd, root, Path::new(out), job, group, policy)
         }
-        _ => Err("expected reference OUT or draw ROOT OUT JOB GROUP POLICY".into()),
+        _ => Err("expected reference OUT, draw/verify ROOT OUT JOB GROUP POLICY or qualify ROOT OUT JOB REVISION DEVICE".into()),
     }
 }
 
@@ -289,6 +302,7 @@ impl Contract {
                 concat!(
                     include_str!("nano_bridge.rs"),
                     include_str!("nano_bridge/draw.rs"),
+                    include_str!("nano_bridge/qualification.rs"),
                     include_str!("../src/evals/training_pilot/nano.rs"),
                 )
                 .as_bytes(),

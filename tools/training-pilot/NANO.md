@@ -85,6 +85,26 @@ changed masks and stale adapter bytes. The process test compares both
 receipt streams byte for byte and corrupts only its disposable PEFT copy.
 The synthetic fixture's local permission claims have no live authority.
 
+## Qualify a candidate runtime
+
+Run the private example under the hardware campaign supervisor with a new
+private output directory. Pass the inference commit from the reviewed build
+and the assigned backend (`mlx` on Apple Silicon or `candle-cuda` on Windows).
+
+```text
+nano_bridge qualify ROOT OUT JOB INFERENCE_COMMIT BACKEND
+```
+
+The coordinator draws an independent group for each policy under one job.
+The base provider exits before the reference adapter loads. Each successful
+producer writes its approval to a private pipe. A second process checks the
+original bytes against the sampler evidence and replays the grader. The parent
+checks the observed backend, child PID, attempts, job, bundle, policy and
+evidence digests. Keep OUT local, under the trainer's restricted account.
+The summary reports each group separately, including a flat reward. These
+two draws qualify the sampler handoff. The trainer issues fresh challenges
+for every update.
+
 ## Live callback
 
 Use the coordinator's approved local lane, a private campaign directory and
