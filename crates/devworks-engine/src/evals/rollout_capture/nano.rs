@@ -1,7 +1,10 @@
 //! Candidate-only native sampler evidence. The caller decodes the sampled continuation for scoring.
 use super::EngineRolloutCaptureError;
 use core_llm::nemochonk::{self, Tekken, chat::Prompt, vision};
-use core_llm::{FinishReason, TextLlmOutput, TextLlmRequest, training as native};
+use core_llm::{
+    FinishReason, Message, PolicyTraceContext, Role, TextLlmOutput, TextLlmRequest, ToolCall,
+    training as native,
+};
 use devworks_core::services::evals::rollout_capture::{self, PolicyIdentity, RolloutTurn};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,8 +16,9 @@ pub fn verify_draw(
     out: &TextLlmOutput,
     policy: &native::PolicyIdentity,
     tokenizer: &Tekken,
+    history: Option<&ToolHistory<'_>>,
 ) -> Result<(), EngineRolloutCaptureError> {
-    let prompt = replay_prompt(req, tokenizer)?;
+    let prompt = replay_prompt(req, tokenizer, history)?;
     if !prompt.images.is_empty() {
         return Err(refuse());
     }
@@ -39,27 +43,51 @@ fn refuse() -> EngineRolloutCaptureError {
     )
 }
 
+/// Independent broker evidence for the current attempt, supplied before
+/// dispatch. The declarations and receipts use call order. Results retain
+/// their actual arrival order, including each result's original content.
+pub struct ToolHistory<'a> {
+    pub context: &'a PolicyTraceContext,
+    pub calls: &'a [(&'a str, &'a ToolCall)],
+    pub results: &'a [(&'a str, &'a Message)],
+}
+
 fn replay_prompt(
     req: &TextLlmRequest,
     tokenizer: &Tekken,
+    history: Option<&ToolHistory<'_>>,
 ) -> Result<Prompt, EngineRolloutCaptureError> {
     let context = req.policy_trace_context.as_ref().ok_or_else(refuse)?;
-    let mut calls = req.messages.iter().flat_map(|message| &message.tool_calls);
+    let calls = req.messages.iter().flat_map(|msg| &msg.tool_calls);
+    let results = req.messages.iter().filter(|msg| msg.role == Role::Tool);
+    let capabilities = nemochonk::capabilities();
+    let Some(history) = history else {
+        if !context.tool_receipts.is_empty() || calls.count() != 0 || results.count() != 0 {
+            return Err(refuse());
+        }
+        return nemochonk::prepare(tokenizer, req, &capabilities).map_err(|_| refuse());
+    };
+    if context != history.context
+        || history.calls.len() != context.tool_receipts.len()
+        || !calls.eq(history.calls.iter().map(|(_, call)| *call))
+        || !results.eq(history.results.iter().map(|(_, msg)| *msg))
+    {
+        return Err(refuse());
+    }
     let mut seen = std::collections::BTreeSet::new();
-    for receipt in &context.tool_receipts {
-        if !seen.insert(&receipt.call_id)
-            || receipt.validate().is_err()
-            || calls
-                .next()
-                .is_none_or(|call| call.name != receipt.tool_name)
+    for ((id, call), receipt) in history.calls.iter().zip(&context.tool_receipts) {
+        if receipt.validate().is_err()
+            || receipt.call_id != *id
+            || receipt.tool_name != call.name
+            || !seen.insert(*id)
         {
             return Err(refuse());
         }
     }
-    if calls.next().is_some() {
-        return Err(refuse());
-    }
-    nemochonk::prepare(tokenizer, req, &nemochonk::capabilities()).map_err(|_| refuse())
+    let calls: Vec<_> = history.calls.iter().map(|(id, _)| *id).collect();
+    let results: Vec<_> = history.results.iter().map(|(id, _)| *id).collect();
+    nemochonk::prepare_with_call_ids(tokenizer, req, &capabilities, Some((&calls, &results)))
+        .map_err(|_| refuse())
 }
 
 /// Decode the observed continuation in original token order. Text, reasoning
@@ -163,6 +191,7 @@ fn verify_sample(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImageWitness {
+    source_index: usize,
     start: usize,
     end: usize,
     width: u32,
@@ -175,6 +204,7 @@ pub struct ImageWitness {
 
 impl ImageWitness {
     pub fn observe(
+        source_index: usize,
         input: &nemochonk::ImageInput<'_>,
         prepared: &vision::PreparedImage,
     ) -> Result<Self, EngineRolloutCaptureError> {
@@ -193,6 +223,7 @@ impl ImageWitness {
             hash.update(value.to_le_bytes());
         }
         Ok(Self {
+            source_index,
             start: input.span.start,
             end: input.span.end,
             width: image.width,
@@ -213,9 +244,10 @@ pub fn verify_media_draw(
     out: &TextLlmOutput,
     policy: &native::PolicyIdentity,
     tokenizer: &Tekken,
+    history: Option<&ToolHistory<'_>>,
     observed: &[ImageWitness],
 ) -> Result<(), EngineRolloutCaptureError> {
-    let prompt = replay_prompt(req, tokenizer)?;
+    let prompt = replay_prompt(req, tokenizer, history)?;
     verify_trace(req, out, policy, &prompt.ids)?;
     verify_reply(req, out, tokenizer)?;
     verify_media(req, &prompt, observed)
@@ -230,9 +262,9 @@ fn verify_media(
     if inputs.is_empty() || inputs.len() != observed.len() {
         return Err(refuse());
     }
-    for (input, witness) in inputs.iter().zip(observed) {
+    for ((input, span), witness) in inputs.iter().zip(&prompt.images).zip(observed) {
         let replay = input.prepare().map_err(|_| refuse())?;
-        if ImageWitness::observe(input, &replay)? != *witness {
+        if ImageWitness::observe(span.source_index, input, &replay)? != *witness {
             return Err(refuse());
         }
     }
@@ -242,7 +274,7 @@ fn verify_media(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_llm::{Content, ImageRef, Message, nemochonk::chat::ImageSpan};
+    use core_llm::{Content, ImageRef, nemochonk::chat::ImageSpan};
 
     #[test]
     fn sampler_requires_the_exact_applied_distribution_and_complete_stop() {
@@ -290,6 +322,131 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the publisher-pinned Tekken file via DW_NANO_TEKKEN"]
+    fn broker_binds_parallel_same_name_calls_and_results_to_source_images() {
+        let path = std::env::var_os("DW_NANO_TEKKEN").unwrap();
+        let tokenizer = Tekken::from_file(std::path::Path::new(&path)).unwrap();
+        let lookup = |value| {
+            ToolCall::new(
+                "lookup",
+                serde_json::Map::from_iter([("id".into(), serde_json::json!(value))]),
+            )
+        };
+        let (first, second) = (lookup(1), lookup(2));
+        let calls = [("first", &first), ("second", &second)];
+        let result = |text: &str, value| {
+            let mut msg = Message::text(Role::Tool, text);
+            msg.content
+                .push(Content::Image(ImageRef::new(1, 1, vec![value; 3]).unwrap()));
+            msg
+        };
+        let (one, two) = (result("alpha", 7), result("beta", 21));
+        let results = [("second", &two), ("first", &one)];
+        let receipt = |id: &str| native::ToolReceiptRef {
+            call_id: id.into(),
+            tool_name: "lookup".into(),
+            outcome: "returned".into(),
+            receipt_digest: rollout_capture::sha256_digest_ref(id.as_bytes()),
+        };
+        let context = PolicyTraceContext {
+            attempt_id: Some("sample-42".into()),
+            tool_receipts: vec![receipt("first"), receipt("second")],
+            ..Default::default()
+        };
+        let history = ToolHistory {
+            context: &context,
+            calls: &calls,
+            results: &results,
+        };
+        let mut req = TextLlmRequest::new(
+            vec![
+                Message::user("look up both"),
+                Message::assistant("").with_tool_calls(vec![first.clone(), second.clone()]),
+                two.clone(),
+                one.clone(),
+            ],
+            32,
+        );
+        req.policy_trace_context = Some(context.clone());
+        let rendered = replay_prompt(&req, &tokenizer, Some(&history)).unwrap();
+        assert_eq!(
+            rendered
+                .images
+                .iter()
+                .map(|s| s.source_index)
+                .collect::<Vec<_>>(),
+            [1, 0]
+        );
+        let expected = nemochonk::chat::render_with_call_ids(
+            &tokenizer,
+            &req,
+            &["first", "second"],
+            &["second", "first"],
+        )
+        .unwrap();
+        assert_eq!(rendered.ids, expected.ids);
+        let evidence = nemochonk::image_inputs(&rendered, &req.messages)
+            .unwrap()
+            .iter()
+            .zip(&rendered.images)
+            .map(|(input, span)| {
+                ImageWitness::observe(span.source_index, input, &input.prepare().unwrap()).unwrap()
+            })
+            .collect::<Vec<_>>();
+        verify_media(&req, &rendered, &evidence).unwrap();
+        assert_eq!(
+            evidence[0].rgb_sha256,
+            devworks_core::fingerprint::sha256_hex(&[7; 3])
+        );
+        let mut wrong_index = evidence.clone();
+        wrong_index[0].source_index = 0;
+        assert!(verify_media(&req, &rendered, &wrong_index).is_err());
+        let reject = |request: &TextLlmRequest| {
+            assert!(replay_prompt(request, &tokenizer, Some(&history)).is_err())
+        };
+        assert!(replay_prompt(&req, &tokenizer, None).is_err());
+        let mut swapped = req.clone();
+        swapped.messages[1].tool_calls.swap(0, 1);
+        reject(&swapped);
+        let mut forged = req.clone();
+        forged.messages.swap(2, 3);
+        reject(&forged);
+        let mut changed = req.clone();
+        changed.messages[2].content[0] = Content::text("replaced");
+        reject(&changed);
+        let mut stale = req.clone();
+        stale.policy_trace_context.as_mut().unwrap().attempt_id = Some("sample-41".into());
+        reject(&stale);
+        let mut stale = req.clone();
+        stale
+            .policy_trace_context
+            .as_mut()
+            .unwrap()
+            .tool_receipts
+            .swap(0, 1);
+        reject(&stale);
+        let mut stale = req.clone();
+        stale.policy_trace_context.as_mut().unwrap().tool_receipts[0] = receipt("earlier");
+        reject(&stale);
+        let mut stale = req.clone();
+        stale.policy_trace_context.as_mut().unwrap().tool_receipts[0].receipt_digest =
+            receipt("stale").receipt_digest;
+        reject(&stale);
+        let forged = [("second", &first), ("first", &second)];
+        assert!(
+            replay_prompt(
+                &req,
+                &tokenizer,
+                Some(&ToolHistory {
+                    calls: &forged,
+                    ..history
+                })
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn ordered_rgb_witness_binds_source_span_and_native_processing() {
         let first = ImageRef::new(31, 15, (0..31 * 15 * 3).map(|i| i as u8).collect()).unwrap();
         let second = ImageRef::new(31, 15, vec![0; 31 * 15 * 3]).unwrap();
@@ -315,7 +472,10 @@ mod tests {
         let mut evidence = nemochonk::image_inputs(&prompt, &req.messages)
             .unwrap()
             .iter()
-            .map(|input| ImageWitness::observe(input, &input.prepare().unwrap()).unwrap())
+            .zip(&prompt.images)
+            .map(|(input, span)| {
+                ImageWitness::observe(span.source_index, input, &input.prepare().unwrap()).unwrap()
+            })
             .collect::<Vec<_>>();
         // Mistral Common / OpenCV fixture for the 31x15 RGB ramp.
         assert_eq!(
