@@ -43,6 +43,10 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args == ["candidate-revision"] {
+        serde_json::to_writer(io::stdout().lock(), candidate_revision()?)?;
+        return Ok(());
+    }
     if let [cmd, job] = args.as_slice()
         && cmd == "job"
     {
@@ -179,7 +183,11 @@ fn enrich_receipt(
     }
     receipt["schema_version"] = json!("devworks.nano_bridge.v1");
     receipt["backend"] = json!(backend);
-    receipt["runtime_commit"] = json!(config.toolchain.backend_revision);
+    if backend == "portable" {
+        receipt["fixture_producer_revision"] = json!(config.producer_revision);
+    } else {
+        receipt["runtime_commit"] = json!(config.toolchain.backend_revision);
+    }
     Ok(())
 }
 

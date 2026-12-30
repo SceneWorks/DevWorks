@@ -51,7 +51,9 @@ The SW-7720 private CPU consumer ships with the paired Nano training fixtures
 in the inference checkout. Build it with the approved candidate build slot.
 
 ```sh
-cargo build --locked --offline -p runtime-catalog --example nano_bridge
+test -z "$(git status --porcelain)"
+test "$(git rev-parse HEAD)" = "$INFERENCE_COMMIT"
+DW_NANO_RUNTIME_COMMIT="$INFERENCE_COMMIT" cargo build --locked --offline -p runtime-catalog --example nano_bridge
 ```
 
 To check the complete wire in both processes, run the following in DevWorks.
@@ -62,6 +64,17 @@ Use the reviewed absolute paths for the two executables and the candidate's
 python3 -B tools/training-pilot/test_nano_bridge.py --binary "$BRIDGE" \
   --native-example "$CONSUMER" --fixtures "$FIXTURES"
 ```
+
+For Windows set `$env:DW_NANO_RUNTIME_COMMIT = $env:INFERENCE_COMMIT` before
+the same Cargo command. Run from the reviewed clean inference checkout.
+Compare its full commit with the coordinator's approved revision first.
+The parity test reads the clean checkout revision from the fixtures'
+repository, compares the bridge's `candidate-revision` output, and sends that
+revision to the native child on each invocation. It rejects a one-digit
+change and the synthetic producer label. Keep the parent's `consumer_commit`
+and `consumer_sha256` output with the process result. Portable receipts use
+`fixture_producer_revision` for the frozen metadata source. Live draws
+continue to record their candidate as `runtime_commit`.
 
 The suite exports the S6 serving PEFT on CPU. `fixture-reference OUT PEFT`
 writes the synthetic job and group. `reference OUT PEFT` adds the portable

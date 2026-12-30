@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -51,6 +52,13 @@ class NanoBridge(unittest.TestCase):
     def test_native_metadata_receipts_match_both_portable_exports(self) -> None:
         if args.native_example is None:
             self.skipTest("requires the paired SW-7720 private metadata consumer")
+        from nano_candidate import clean_revision
+
+        revision = clean_revision(args.fixtures)
+        producer = self.invoke("candidate-revision")
+        self.assertEqual(producer.returncode, 0, producer.stderr)
+        self.assertEqual(json.loads(producer.stdout), revision)
+        fingerprint = hashlib.sha256(args.native_example.read_bytes()).hexdigest()
         peft = self.private / "peft"
         exported = subprocess.run(
             [args.native_example, "reference", peft],
@@ -73,9 +81,19 @@ class NanoBridge(unittest.TestCase):
                 baseline = job.read_bytes()
             self.assertEqual(job.read_bytes(), baseline)
             request = (args.fixtures / f"{mode}.request.json").read_bytes()
-            command = [args.native_example, "--job-spec", job, "--group-input", rows]
+            command = [
+                args.native_example, "--job-spec", job, "--group-input", rows,
+                "--consumer-commit", revision,
+            ]
             if adapter:
                 command.extend(["--reference-peft", peft])
+            changed = "1" if revision[0] == "0" else "0"
+            for wrong in (changed + revision[1:], json.loads(expected)["fixture_producer_revision"]):
+                stale = command.copy()
+                stale[6] = wrong
+                rejected = subprocess.run(stale, input=request, capture_output=True, timeout=30)
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertEqual(rejected.stdout, b"")
             for data in (request, expected, rows.read_bytes(), b'{"training_grant":true}'):
                 check = subprocess.run(command, input=data, capture_output=True, timeout=30)
                 if data == request:
@@ -84,6 +102,9 @@ class NanoBridge(unittest.TestCase):
                 else:
                     self.assertNotEqual(check.returncode, 0)
                     self.assertEqual(check.stdout, b"")
+        self.assertEqual(clean_revision(args.fixtures), revision)
+        self.assertEqual(hashlib.sha256(args.native_example.read_bytes()).hexdigest(), fingerprint)
+        print(json.dumps({"consumer_commit": revision, "consumer_sha256": fingerprint}))
         weights = peft / "adapter_model.safetensors"
         changed = bytearray(weights.read_bytes())
         changed[-1] ^= 1
@@ -158,6 +179,8 @@ class NanoBridge(unittest.TestCase):
         receipt = json.loads((out / "receipt.json").read_bytes())
         self.assertEqual(receipt["schema_version"], "devworks.nano_bridge.v1")
         self.assertEqual(receipt["backend"], "portable")
+        self.assertNotIn("runtime_commit", receipt)
+        self.assertEqual(receipt["fixture_producer_revision"], "dw-699-synthetic-v1")
         self.assertEqual(receipt["trainable_tokens"], 4)
         self.assertFalse(receipt["flat_reward"])
         self.assertEqual(receipt["attempts"], ["nano-synthetic-draw-0", "nano-synthetic-draw-1"])
