@@ -1560,11 +1560,17 @@ impl NativeTrainingJobSpec {
             memory_budget_bytes: u64,
         }
 
+        // The publisher spelling stays on the wire and in checkpoint bindings.
+        // The native trainer lowercases model IDs only in the digest preimage.
+        let mut base = self.base.canonical()?;
+        if base.family == BaseModelFamily::NemoChonkNano {
+            base.repo_id.make_ascii_lowercase();
+        }
         let canonical = CanonicalJob {
             schema_version: &self.schema_version,
             job_id: self.job_id.trim(),
             objective: self.objective,
-            base: self.base.canonical()?,
+            base,
             lora: CanonicalLora {
                 rank: self.lora.rank,
                 alpha_bits: canonical_f64_bits(self.lora.alpha),
@@ -5146,6 +5152,52 @@ mod tests {
         };
         bundle.fixture_digest = bundle.compute_fixture_digest().unwrap();
         bundle
+    }
+
+    #[test]
+    fn nano_digest_uses_the_native_lowercase_job_key_only_after_snapshot_validation() {
+        let cfg = PilotRunConfig::for_base_model(
+            "nano-pilot",
+            "nano-job",
+            "revision-1",
+            TrainingBaseSpec::official_nemo_chonk_nano(),
+            super::super::rollout_capture::nano::template(),
+            dref("train"),
+            dref("development"),
+            "base",
+        );
+        let mut job = cfg.to_native_training_job_spec().unwrap();
+        let digest = job.identity_digest().unwrap();
+        assert_eq!(job.base, cfg.base);
+        assert_eq!(job.base.repo_id, super::super::rollout_capture::nano::REPO);
+        assert_eq!(job.base.canonical().unwrap(), job.base);
+        assert_eq!(digest, cfg.job_identity_digest().unwrap());
+        // SW-7713 acf8c362 uses normalize_model_id(base.repo_id) in its
+        // CanonicalJob. A publisher-case preimage yields a different digest.
+        assert_eq!(
+            digest,
+            "sha256:7a7236accbf107820ecc224bbe5a1b889ee1a73188e901a538e13777ded2c75b"
+        );
+        job.base.repo_id.make_ascii_lowercase();
+        assert!(job.identity_digest().is_err());
+        job.base = cfg.base;
+        job.base.revision = "wrong-revision".into();
+        assert!(job.identity_digest().is_err());
+
+        let mut qwen = PilotRunConfig::default_qwen4(
+            "pilot-q4",
+            "job-q4",
+            "rev-1",
+            qwen4_template(),
+            dref("train"),
+            dref("dev"),
+            "base",
+        )
+        .to_native_training_job_spec()
+        .unwrap();
+        let legacy = qwen.identity_digest().unwrap();
+        qwen.base.repo_id.make_ascii_lowercase();
+        assert_ne!(legacy, qwen.identity_digest().unwrap());
     }
 
     #[test]
