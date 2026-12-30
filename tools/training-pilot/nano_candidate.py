@@ -92,7 +92,7 @@ def build(source: Path, commit: str) -> None:
         cargo = ["cargo", "--config", str(config)]
         metadata = subprocess.check_output(
             [*cargo, "metadata", "--offline", "--format-version", "1",
-             "--features", "devworks-engine/nano-proof"],
+             "--manifest-path", str(ROOT / ENGINE / "Cargo.toml"), "--features", "nano-proof"],
             cwd=ROOT, env=env,
         )
         resolved = json.loads(metadata)
