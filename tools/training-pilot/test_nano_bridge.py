@@ -166,6 +166,16 @@ class NanoBridge(unittest.TestCase):
             self.assertEqual(proc.stdout, b"")
             self.assertFalse((out / "receipt.json").exists())
 
+    def test_live_qualification_checks_runtime_and_platform_before_opening_an_output(self) -> None:
+        revision = json.loads(self.invoke("candidate-revision").stdout)
+        for commit, device in (("0" * 40, "mlx"), (revision, "cpu"), (revision, "auto")):
+            with self.subTest(device=device):
+                target = self.private / "unadmitted"
+                refused = self.invoke("qualify", self.private, target, "probe", commit, device)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, b"")
+                self.assertFalse(target.exists())
+
     def test_reference_admission_never_publishes_a_live_grant(self) -> None:
         out = self.private / "contract"
         proc = self.invoke("reference", out)
