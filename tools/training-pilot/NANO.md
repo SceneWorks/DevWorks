@@ -6,11 +6,31 @@ process backend rejects Nano. The private binary uses the same native job
 identity, pilot configuration, PEFT resume checks, permission authority and
 GRPO validator as the eventual trainer.
 
+For a pre-release build, create a fresh detached consumer worktree at the
+reviewed DevWorks revision. In that checkout, apply the usual dev-host
+environment and use Python 3.11 or newer. Supply a clean inference checkout
+at the complete reviewed candidate commit. Pre-fetch the pinned dependencies
+for each source. Run the following from the disposable consumer checkout.
+
+```sh
+python3 tools/training-pilot/nano_candidate.py "$INFERENCE_CHECKOUT" "$INFERENCE_COMMIT"
+```
+
+The builder checks Cargo's resolved paths to both native bundles and the
+training contract. It writes a checkout-local Cargo.lock and uses the selected
+host build slot. Retain that lock alongside both source IDs and the binary
+digest. A successful build supplies the bridge executable only. Product
+registration still consumes the published runtime through its release pin.
+
 Run the built executable directly so the consumer retains its actual exit
 status, PID and private approval pipe. The coordinator binds
 `DW_NANO_RUNTIME_COMMIT` to the candidate inference revision at compile time.
 Run the CPU-only process tests with `python3 -B tools/training-pilot/test_nano_bridge.py
 --binary ABSOLUTE_EXAMPLE_PATH`.
+By default the tests require a positive native receipt. An earlier candidate
+without the new family can exercise the negative contract by explicitly
+adding `--expect-missing-family`. That mode requires refusal and verifies
+that the child left no receipt. Only the default mode can establish parity.
 
 ## Portable contract
 

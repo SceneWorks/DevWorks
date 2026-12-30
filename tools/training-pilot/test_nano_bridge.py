@@ -91,13 +91,11 @@ class NanoBridge(unittest.TestCase):
         out = self.private / "contract"
         proc = self.invoke("reference", out)
         self.assertEqual(proc.stdout, b"")
-        # A baseline candidate can reproduce the producer side while its
-        # training contract still lacks the new family. Only exact upstream
-        # admission earns a receipt. Qualification invokes reference directly.
-        if proc.returncode == 3:
+        if args.expect_missing_family:
+            self.assertEqual(proc.returncode, 3)
             self.assertFalse(out.exists())
             self.assertIn(b"candidate trainer does not recognize the Nano family", proc.stderr)
-            self.skipTest("upstream trainer does not yet declare the family")
+            return
         self.assertEqual(proc.returncode, 0)
         receipt = json.loads((out / "receipt.json").read_bytes())
         self.assertEqual(receipt["schema_version"], "devworks.nano_bridge.v1")
@@ -111,6 +109,11 @@ class NanoBridge(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument(
+        "--expect-missing-family",
+        action="store_true",
+        help="check refusal on the pre-training-contract build only",
+    )
     args, options = parser.parse_known_args()
     if not args.binary.is_absolute() or not args.binary.is_file():
         parser.error("provide an absolute path to the verified candidate")
