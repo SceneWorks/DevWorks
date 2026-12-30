@@ -48,6 +48,53 @@ class NanoBridge(unittest.TestCase):
         self.assertEqual(len({row["reward"]["score"] for row in group["episodes"]}), 2)
         self.assertNotEqual(self.invoke("fixture", first).returncode, 0)
 
+    def test_native_metadata_receipts_match_both_portable_exports(self) -> None:
+        if args.native_example is None:
+            self.skipTest("requires the paired SW-7720 private metadata consumer")
+        peft = self.private / "peft"
+        exported = subprocess.run(
+            [args.native_example, "reference", peft],
+            capture_output=True, check=True, timeout=30,
+        )
+        digest = json.loads(exported.stdout)["adapter_digest"]
+        baseline = None
+        for mode in ("base", "reference"):
+            out = self.private / mode
+            adapter = [peft] if mode == "reference" else []
+            child = self.invoke("reference", out, *adapter)
+            self.assertEqual(child.returncode, 0, child.stderr)
+            self.assertEqual(child.stdout, b"")
+            job = out / "job.json"
+            rows = out / "rollout.json"
+            expected = (out / "receipt.json").read_bytes()
+            policy = json.loads(expected)["policy"]
+            self.assertEqual(policy.get("adapter_digest"), digest if adapter else None)
+            if baseline is None:
+                baseline = job.read_bytes()
+            self.assertEqual(job.read_bytes(), baseline)
+            request = (args.fixtures / f"{mode}.request.json").read_bytes()
+            command = [args.native_example, "--job-spec", job, "--group-input", rows]
+            if adapter:
+                command.extend(["--reference-peft", peft])
+            for data in (request, expected, rows.read_bytes(), b'{"training_grant":true}'):
+                check = subprocess.run(command, input=data, capture_output=True, timeout=30)
+                if data == request:
+                    self.assertEqual(check.returncode, 0, check.stderr)
+                    self.assertEqual(check.stdout, expected)
+                else:
+                    self.assertNotEqual(check.returncode, 0)
+                    self.assertEqual(check.stdout, b"")
+        weights = peft / "adapter_model.safetensors"
+        changed = bytearray(weights.read_bytes())
+        changed[-1] ^= 1
+        weights.write_bytes(changed)
+        for operation in ("fixture-reference", "reference"):
+            denied = self.private / f"corrupt-{operation}"
+            bad = self.invoke(operation, denied, peft)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertEqual(bad.stdout, b"")
+            self.assertFalse(denied.exists())
+
     def test_persisted_rows_and_derived_permissions_cannot_satisfy_pipe(self) -> None:
         out = self.private / "fixture"
         self.assertEqual(self.invoke("fixture", out).returncode, 0)
@@ -81,6 +128,7 @@ class NanoBridge(unittest.TestCase):
             ("../old", ["base"]),
             ("current", ["base", "extra"]),
             ("current", ["base-step-1", "peft", "resume", "unbound", "stale"]),
+            ("current", ["reference", "peft", "stale"]),
         ):
             refused = self.invoke("draw", self.private, out, "job", challenge, *policy)
             self.assertNotEqual(refused.returncode, 0)
@@ -124,7 +172,16 @@ if __name__ == "__main__":
         action="store_true",
         help="check refusal on the pre-training-contract build only",
     )
+    parser.add_argument("--native-example", type=Path, help="paired SW-7720 native CPU example")
+    parser.add_argument("--fixtures", type=Path, help="explicit SW-7720 training fixture directory")
     args, options = parser.parse_known_args()
+    if args.native_example or args.fixtures:
+        if args.expect_missing_family:
+            parser.error("native parity needs the candidate training family")
+        if not args.native_example or not args.native_example.is_absolute() or not args.native_example.is_file():
+            parser.error("provide the absolute path to the reviewed native example")
+        if not args.fixtures or not args.fixtures.is_absolute() or not args.fixtures.is_dir():
+            parser.error("provide the absolute path to the reviewed SW-7720 training fixtures")
     if not args.binary.is_absolute() or not args.binary.is_file():
         parser.error("provide an absolute path to the verified candidate")
     executable = args.binary.resolve(strict=True)
