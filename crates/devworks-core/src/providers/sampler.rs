@@ -53,6 +53,27 @@ pub struct SamplingSupport {
 }
 
 impl SamplingSupport {
+    /// The native provider derives the support kind from the actual filters.
+    /// Reject inconsistent labels even when the individual numbers are valid.
+    pub fn validate_native(&self) -> Result<(), SamplerDecodeError> {
+        self.validate()?;
+        let expected = if self.constraint_digest.is_some() {
+            SamplingSupportKind::Constrained
+        } else if self.temperature == 0.0 {
+            SamplingSupportKind::Greedy
+        } else if self.top_k > 0 || self.top_p < 1.0 {
+            SamplingSupportKind::TopKTopPFiltered
+        } else {
+            SamplingSupportKind::FullSoftmax
+        };
+        if self.support_kind != expected {
+            return Err(SamplerDecodeError::InvalidSamplingSupport(
+                "native support differs from applied filters".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Validate numerical domains and constraint binding invariants.
     pub fn validate(&self) -> Result<(), SamplerDecodeError> {
         if !self.temperature.is_finite() || self.temperature < 0.0 {
@@ -763,6 +784,19 @@ mod tests {
             repetition_context: 64,
             constraint_digest: None,
         }
+    }
+
+    #[test]
+    fn native_support_must_reflect_the_observed_filters() {
+        let mut observed = sample_support();
+        observed.validate_native().unwrap();
+        observed.support_kind = SamplingSupportKind::FullSoftmax;
+        assert!(observed.validate_native().is_err());
+        observed.top_p = 1.;
+        observed.top_k = 0;
+        observed.validate_native().unwrap();
+        observed.constraint_digest = Some(format!("sha256:{}", "a".repeat(64)));
+        assert!(observed.validate_native().is_err());
     }
 
     #[test]

@@ -13,14 +13,14 @@ pub mod snapshots;
 pub mod generation;
 
 #[cfg(all(
-    feature = "local-inference",
+    feature = "candidate-runtime",
     target_os = "macos",
     target_arch = "aarch64"
 ))]
 pub use runtime_macos as runtime;
 
 #[cfg(all(
-    feature = "local-inference",
+    feature = "candidate-runtime",
     target_os = "windows",
     target_arch = "x86_64",
     target_env = "msvc"

@@ -10,7 +10,9 @@ publish.workspace = true
 # C sources by libsqlite3-sys) must be 3.51.3 or newer; rusqlite 0.41.1 bundles 3.54.1, verified
 # again at startup together with compile options and the sqlite-vec identity.
 [features]
-local-inference = ["dep:runtime-macos", "dep:runtime-cuda"]
+# A candidate process needs the exact provider, before catalog activation.
+candidate-runtime = ["dep:runtime-macos", "dep:runtime-cuda"]
+local-inference = ["candidate-runtime"]
 # Test builds of dependants: `storage::sqlite::seed_migrated_store` gives each test a migrated
 # store without re-running every migration.
 test-support = []
