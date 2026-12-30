@@ -71,21 +71,29 @@ nano_bridge verify ROOT OUT JOB GROUP VERSION PEFT RESUME CHECKPOINT_DIGEST ADAP
    supplies those values from its own latest committed checkpoint.
 2. Spawn `draw` directly. Use a new OUT under the same private parent each
    time. The producer consumes the group ID before dispatch. A failed draw
-   burns it. Read exactly one five-field JSON grant from the child's stdout
-   pipe after successful exit. Never derive a grant from an artifact. Keep
-   stdout off logs. Refuse a missing pipe, failed exit, reused group, duplicate
-   attempts, stale version, wrong job, changed snapshot or different adapter.
-3. Recheck job identity, active policy, group ID and ordered turn attempts
-   `GROUP-draw-0`, `GROUP-draw-1`. Bind the trusted local permission authority
-   to the pipe's exact `manifest`, `bundle_digest` and `permissions`. Validate
-   the job and rollout through `validate_grpo_job_and_bundle` against the
-   active policy. Check the receipt's PID, accelerator and runtime revision
-   against the process and placement that the controller observed. Consume
-   each approved digest once. Skip flat rewards without taking a step.
-4. Run `verify` with the original challenge and policy arguments. It re-renders
-   the ordered request, decodes the sampled IDs, reruns the grader and checks
-   the exact turns and receipt. It emits digests and public process metadata.
-   The controller retains independent live process evidence for each draw.
+   burns it. After successful exit read exactly one JSON object from the
+   child's private stdout pipe. Retain its bytes in memory only. It contains
+   `approval` with `manifest`, `bundle_digest`, `job_digest`, `policy` and
+   `permissions`, plus two sibling fields `receipt_digest` and `witness_digest`.
+   Both fields bind the exact emitted file bytes using `sha256:<lowercase hex>`.
+   Never reconstruct a grant from an artifact or log the pipe.
+3. Before starting a step or publishing any evidence, spawn `verify` with the
+   original challenge and policy arguments. Send the exact captured object
+   through the child's private stdin, then close the pipe. Require success.
+   Verification checks both file digests against the original producer,
+   re-renders the request, decodes sampled IDs, reruns the grader and compares
+   all turns and the receipt. Its output contains digests and process metadata.
+   It cannot grant authority. Retain independent live process evidence for
+   each draw and check the producer PID, placement and runtime revision.
+4. Check both returned digests against the live pipe, then recheck job identity,
+   active policy, group ID and ordered attempts `GROUP-draw-0`, `GROUP-draw-1`.
+   Bind the trusted local permission authority to the nested approval's exact
+   `manifest`, `bundle_digest` and `permissions`. Validate the job and rollout
+   through `validate_grpo_job_and_bundle` against the active policy. Refuse a
+   missing pipe, failed process, reused group, duplicate attempt, stale policy,
+   wrong job, changed snapshot or different adapter. Consume each grant exactly
+   once. Discard it after failure, including after a failed verification.
+   Skip flat rewards without taking a step.
 
 The producer only grades the built-in disposable JSON patch task. It writes
 job.json, rollout.json, witnesses.json and receipt.json under OUT. Keep this

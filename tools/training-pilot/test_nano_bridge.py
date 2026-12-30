@@ -87,6 +87,16 @@ class NanoBridge(unittest.TestCase):
             self.assertEqual(refused.stdout, b"")
             self.assertFalse(out.exists())
 
+    def test_verify_requires_the_private_draw_pipe(self) -> None:
+        out = self.private / "campaign"
+        self.assertEqual(self.invoke("fixture", out).returncode, 0)
+        supplied = (out / "rollout.json").read_bytes()
+        for data in (b"", supplied, b'{"witness_digest":"untrusted","receipt_digest":"untrusted"}'):
+            proc = self.invoke("verify", self.private, out, "job", "current", "base", grant=data)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, b"")
+            self.assertFalse((out / "receipt.json").exists())
+
     def test_reference_admission_never_publishes_a_live_grant(self) -> None:
         out = self.private / "contract"
         proc = self.invoke("reference", out)

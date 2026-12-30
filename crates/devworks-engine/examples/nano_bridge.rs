@@ -16,6 +16,7 @@ use devworks_core::{
 };
 
 use devworks_engine::evals::training_pilot::{NativeInferenceProcessBackend, nano::Approval};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{env, fs, io, path::Path};
 
@@ -97,6 +98,30 @@ fn create_private(out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Evidence pins live only in the controller's private producer pipe. A
+/// reference receipt never gets this wrapper or becomes a trainer grant.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveGrant {
+    approval: Approval,
+    receipt_digest: String,
+    witness_digest: String,
+}
+
+fn check_bytes(
+    receipt_digest: &str,
+    witness_digest: &str,
+    receipt: &[u8],
+    witnesses: &[u8],
+) -> Result<()> {
+    if receipt_digest != sha256_digest_ref(receipt)
+        || witness_digest != sha256_digest_ref(witnesses)
+    {
+        return Err("evidence differs from the private dispatch pipe".into());
+    }
+    Ok(())
+}
+
 fn transport(
     out: &Path,
     config: &PilotRunConfig,
@@ -104,7 +129,7 @@ fn transport(
     approval: &Approval,
     backend: &str,
     witnesses: Option<Value>,
-) -> Result<()> {
+) -> Result<Option<(String, String)>> {
     let bridge = NativeInferenceProcessBackend::new(
         backend,
         env::current_exe()?,
@@ -118,14 +143,26 @@ fn transport(
         approval,
     )?;
     enrich_receipt(&mut receipt, config, backend, witnesses.as_ref())?;
-    if let Some(witnesses) = witnesses {
-        serde_json::to_writer(
-            fs::File::create_new(out.join("witnesses.json"))?,
-            &witnesses,
-        )?;
-    }
-    serde_json::to_writer_pretty(fs::File::create_new(out.join("receipt.json"))?, &receipt)?;
-    Ok(())
+    write_evidence(out, &receipt, witnesses.as_ref())
+}
+
+// Compute both pins from the producer's own buffers, never from the files.
+fn write_evidence(
+    out: &Path,
+    receipt: &Value,
+    witnesses: Option<&Value>,
+) -> Result<Option<(String, String)>> {
+    use std::io::Write;
+    let receipt_bytes = serde_json::to_vec_pretty(receipt)?;
+    let pins = if let Some(witnesses) = witnesses {
+        let bytes = serde_json::to_vec(witnesses)?;
+        fs::File::create_new(out.join("witnesses.json"))?.write_all(&bytes)?;
+        Some((sha256_digest_ref(&receipt_bytes), sha256_digest_ref(&bytes)))
+    } else {
+        None
+    };
+    fs::File::create_new(out.join("receipt.json"))?.write_all(&receipt_bytes)?;
+    Ok(pins)
 }
 
 fn enrich_receipt(
@@ -385,12 +422,54 @@ fn reference(out: &Path) -> Result<()> {
     let (bundle, approval) = contract.authorize("nano-synthetic", episodes)?;
     let config = contract.config;
     create_private(out)?;
-    transport(out, &config, &bundle, &approval, "portable", None)
+    transport(out, &config, &bundle, &approval, "portable", None)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_edits_cannot_replace_the_producers_placement_or_sampler_pins() -> Result<()> {
+        let (contract, _) = synthetic()?;
+        let traces = |device: Value| {
+            let mut summary = device.clone();
+            summary["observations"] = json!(2);
+            json!({
+                "device":summary, "pid":42,
+                "samplers":[{"device":device,"sampler":"device"},{"device":device,"sampler":"device"}],
+            })
+        };
+        let mut rows = traces(json!({"backend":"mlx","device":"metal",
+            "source":"mlx-selected-stream","compute_capability":null}));
+        let receipt = |backend: &str, witnesses: &Value| -> Result<Vec<u8>> {
+            let mut report = json!({"group_id":"challenge-A"});
+            enrich_receipt(&mut report, &contract.config, backend, Some(witnesses))?;
+            Ok(serde_json::to_vec_pretty(&report)?)
+        };
+        let original = receipt("mlx-llama", &rows)?;
+        let observed = serde_json::to_vec(&rows)?;
+        let producer_receipt = sha256_digest_ref(&original);
+        let producer_witness = sha256_digest_ref(&observed);
+        let check = |r: &[u8], w: &[u8]| check_bytes(&producer_receipt, &producer_witness, r, w);
+        check(&original, &observed)?;
+        let forged = traces(
+            json!({"source":"cuda-current-context","backend":"candle-cuda",
+            "device":"cuda:0","compute_capability":[12,0]}),
+        );
+        let altered = serde_json::to_vec(&forged)?;
+        let rewritten = receipt("candle-llama", &forged)?;
+        assert!(check(&rewritten, &altered).is_err());
+        assert!(check(&rewritten, &observed).is_err());
+        rows["samplers"][0]["sampler"] = json!("host:penalty");
+        let altered = serde_json::to_vec(&rows)?;
+        assert!(check(&original, &altered).is_err());
+        assert!(check(&receipt("mlx-llama", &rows)?, &altered).is_err());
+        assert!(check(&[], &observed).is_err());
+        assert!(check(&original, &[]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn grant_requires_unchanged_scope_fresh_draws_and_active_policy() -> Result<()> {

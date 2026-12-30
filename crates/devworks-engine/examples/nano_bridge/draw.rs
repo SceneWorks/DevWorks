@@ -183,7 +183,7 @@ fn sample(
         return Err("inconsistent draw placement or incomplete tools".into());
     }
     let out = strict.output;
-    verify_draw(&request, &out, &policy, tokenizer)?;
+    verify_draw(&request, &out, &policy, tokenizer, None)?;
     let trace = out
         .policy_trace
         .as_ref()
@@ -232,6 +232,17 @@ pub(super) fn run(
 ) -> Result<()> {
     check_id(group)?;
     let mut contract = Contract::new(job, candidate_revision()?)?;
+    // A verifier must start with the producer's private dispatch challenge.
+    // Never load a permission grant or evidence pins from the campaign.
+    let challenge: Option<LiveGrant> = if cmd == "verify" {
+        use std::io::IsTerminal;
+        if io::stdin().is_terminal() {
+            return Err("missing private verification pipe".into());
+        }
+        Some(serde_json::from_reader(io::stdin().lock())?)
+    } else {
+        None
+    };
     // Resolve both job implementations before querying a device or opening
     // any weights. Rendering support alone does not admit a scored group.
     let spec = contract.config.to_native_training_job_spec()?;
@@ -243,8 +254,8 @@ pub(super) fn run(
     }
     let mut spec = prepare_policy(LoadSpec::dense(root), &mut contract, group, args)?;
     spec.prefix_cache_bytes = Some(1 << 30);
-    if cmd == "verify" {
-        return verify(&spec, out, group, &contract);
+    if let Some(challenge) = challenge {
+        return verify(&spec, out, group, &contract, challenge);
     }
     let hardware = runtime::text_backend_capabilities();
     let backend = match (hardware.backend.as_str(), hardware.device.as_str()) {
@@ -303,7 +314,7 @@ pub(super) fn run(
     seal.ensure_unchanged()?;
     device["observations"] = json!(draws.len());
     let (bundle, approval) = contract.authorize(group, episodes)?;
-    transport(
+    let pins = transport(
         out,
         &contract.config,
         &bundle,
@@ -314,19 +325,48 @@ pub(super) fn run(
             "snapshot_revision":manifest.revision,"shards":manifest.shards.len(),
         })),
     )?;
-    serde_json::to_writer(io::stdout().lock(), &approval)?;
+    let (receipt_digest, witness_digest) = pins.ok_or("draw lacks evidence")?;
+    serde_json::to_writer(
+        io::stdout().lock(),
+        &LiveGrant {
+            approval,
+            receipt_digest,
+            witness_digest,
+        },
+    )?;
     Ok(())
 }
 
 /// Reproduce every prompt, answer, grade and turn from the pinned tokenizer,
 /// active policy and sampled IDs. This path cannot grant training authority.
-fn verify(spec: &LoadSpec, out: &Path, group: &str, contract: &Contract) -> Result<()> {
+fn verify(
+    spec: &LoadSpec,
+    out: &Path,
+    group: &str,
+    contract: &Contract,
+    grant: LiveGrant,
+) -> Result<()> {
+    let approval = &grant.approval;
+    if approval.job_digest != contract.config.job_identity_digest()?
+        || approval.permissions != contract.permissions
+        || approval.policy != contract.policy
+        || approval.manifest != contract.config.train_dataset_manifest_digest
+    {
+        return Err("stale or outside the active producer scope".into());
+    }
     let read = |file: &str| fs::read(out.join(file));
     let job = contract.config.to_native_training_job_spec()?;
     if read("job.json")? != serde_json::to_vec(&job)? {
         return Err("stale job".into());
     }
+    let receipt = read("receipt.json")?;
     let evidence_bytes = read("witnesses.json")?;
+    check_bytes(
+        &grant.receipt_digest,
+        &grant.witness_digest,
+        &receipt,
+        &evidence_bytes,
+    )?;
     let evidence: Value = serde_json::from_slice(&evidence_bytes)?;
     let path = spec.source_path().join("tekken.json");
     let tokenizer = nemochonk::Tekken::from_file(&path)?;
@@ -413,14 +453,13 @@ fn verify(spec: &LoadSpec, out: &Path, group: &str, contract: &Contract) -> Resu
         )?)?;
         episodes.push(contract.score(group, index, turn, &reply.text)?);
     }
-    let (bundle, approval) = contract.authorize(group, episodes)?;
+    let bundle = contract.seal(group, episodes)?;
     let stored: RolloutInterchangeBundle = serde_json::from_slice(&read("rollout.json")?)?;
     if stored != bundle {
         return Err("saved group differs from the replayed draws".into());
     }
     let mut expected = approval.validate(&job, &bundle)?;
     enrich_receipt(&mut expected, &contract.config, backend, Some(&evidence))?;
-    let receipt = read("receipt.json")?;
     if expected != serde_json::from_slice::<Value>(&receipt)?
         || expected["witness_digest"] != sha256_digest_ref(&evidence_bytes)
     {
