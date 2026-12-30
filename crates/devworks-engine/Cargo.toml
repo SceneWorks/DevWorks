@@ -16,7 +16,7 @@ test-support = []
 local-inference = ["devworks-adapters/local-inference"]
 
 # Standalone candidate proof only, never registered in the product catalog.
-nano-proof = ["local-inference", "dep:mlx-rs", "dep:cudarc"]
+nano-proof = ["devworks-adapters/candidate-runtime", "dep:mlx-rs", "dep:cudarc"]
 
 [[example]]
 name = "nano_bridge"
